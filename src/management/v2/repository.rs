@@ -1,3 +1,5 @@
+use crate::management::v2::control_timing::http::input::Step as InputStep;
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
@@ -39,6 +41,8 @@ use super::model::PendingEvent;
 use super::model::CONTRACT_VERSION;
 use super::model::MAX_SAFE_SEQUENCE;
 
+#[path = "event_replay.rs"]
+mod event_replay;
 #[path = "integration_lookup_snapshot.rs"]
 mod integration_lookup_snapshot;
 #[path = "submitted_input_lookup.rs"]
@@ -384,6 +388,7 @@ pub struct EventRepository {
     live_deltas: super::live_deltas::LiveHub,
     recovery_reset: Mutex<Option<PendingStreamReset>>,
     replay_index: Mutex<ReplayIndex>,
+    replay_limits: Arc<event_replay::ReplayLimits>,
     stats: AppendStats,
     commits: Mutex<CommitQueue>,
     committed: std::sync::Condvar,
@@ -527,6 +532,7 @@ impl EventRepository {
             live_deltas: super::live_deltas::LiveHub::new(),
             recovery_reset: Mutex::new(None),
             replay_index: Mutex::new(ReplayIndex::default()),
+            replay_limits: Arc::default(),
             stats: AppendStats::default(),
             commits: Mutex::new(CommitQueue::default()),
             committed: std::sync::Condvar::new(),
@@ -610,6 +616,7 @@ impl EventRepository {
         // Fixed-cardinality diagnostics include queue/commit wait and synchronous
         // publication. Fanout is separately timed and is nested, not additive.
         let mut timing = super::control_timing::Trace::metrics_only(super::control_timing::Path::EventAppend);
+        let mut detail = InputStep::EventAppend.enter();
         timing.stage(super::control_timing::Stage::StoreWrite);
         if super::live_deltas::is_live_pending(&pending) {
             anyhow::bail!("text deltas are live-only; use publish_live instead of durable append");
@@ -635,6 +642,7 @@ impl EventRepository {
                 self.host_id
             );
         }
+        detail.next(InputStep::EventQueue);
         timing.stage(super::control_timing::Stage::QueueWait);
         let mut queue = self.lock_commits();
         let ticket = queue.next_ticket;
@@ -655,9 +663,11 @@ impl EventRepository {
                     tickets: batch.iter().map(|(ticket, _)| *ticket).collect(),
                     results: Vec::new(),
                 };
+                detail.next(InputStep::EventAppend);
                 timing.stage(super::control_timing::Stage::StoreWrite);
                 leadership.results = self.commit_batch(batch);
                 drop(leadership);
+                detail.next(InputStep::EventQueue);
                 timing.stage(super::control_timing::Stage::QueueWait);
                 queue = self.lock_commits();
                 continue;
@@ -689,21 +699,7 @@ impl EventRepository {
         let tickets = batch.iter().map(|(ticket, _)| *ticket).collect::<Vec<_>>();
         AppendStats::add(&self.stats.batches, 1);
         AppendStats::add(&self.stats.events, batch.len() as u64);
-        let outcome = self.with_repository_lock(|repository| {
-            let (mut state, reset) = repository.load_append_state_locked()?;
-            repository.record_recovery_reset(reset)?;
-            // Another process may have committed earlier events since our last
-            // append. Deliver those first; a local event must never overtake them.
-            repository.catch_up_live_locked(&state)?;
-            // Reading an unseen corrupt record can recover/reset the stream.
-            // Do not stage this append with the pre-recovery stream/sequence.
-            let recovered = repository.live_checkpoint.lock().unwrap_or_else(|e| e.into_inner())
-                .as_ref().is_some_and(|checkpoint| checkpoint.stream_id != state.stream_id);
-            if recovered {
-                let (current, reset) = repository.load_append_state_locked()?;
-                repository.record_recovery_reset(reset)?;
-                state = current;
-            }
+        let outcome = self.with_live_boundary(|repository, mut state, _| {
             let stream_id = state.stream_id.clone();
             let mut writer = repository.batch_writer_locked()?;
             let mut rotated_any = false;
@@ -819,11 +815,11 @@ impl EventRepository {
             if complete {
                 repository.clear_pending_recovery_reset_locked()?;
             }
-            // Serialize reset publication with journal following and append.
-            // The follower must not race a publication outside this lock.
-            repository.catch_up_live_locked(&state)?;
             Ok(envelopes)
         })?;
+        // An intervening append or subscription also follows through the
+        // same checkpoint before publishing anything newer.
+        self.follow_shared_journal()?;
         Ok(envelopes)
     }
 
@@ -848,7 +844,10 @@ impl EventRepository {
     }
 
     pub fn page(&self, query: ReplayQuery) -> Result<EventPage, ReplayError> {
-        self.with_replay_lock(|repository| repository.page_locked(query))
+        self.retry_replay(|| {
+            let replay = self.with_replay_lock(|repo| repo.capture_replay(&query))?;
+            replay.read(self, &query)
+        })
     }
 
     /// Latest submitted input by recipient and logical input id. The durable
@@ -915,45 +914,55 @@ impl EventRepository {
                 "subscriber capacity must be positive".to_string(),
             ));
         }
-        self.with_replay_lock(|repository| {
-            let (state, reset) = repository.load_append_state_locked()?;
-            repository.record_recovery_reset(reset)?;
-            repository.catch_up_live_locked(&state)?;
-            let page = repository.page_locked(query)?;
-            for event in &page.events { repository.live_deltas.seed_anchor(event); }
-            // An initial/replacement subscription starts at this snapshot's
-            // boundary. Existing retained events belong to its replay page.
-            if !repository.has_live_subscribers() {
-                *repository.live_checkpoint.lock().unwrap_or_else(|e| e.into_inner()) = Some(page.checkpoint.clone());
-            }
-            let (sender, receiver) = mpsc::sync_channel(capacity);
-            let receiver = Arc::new(ReceiverQueue { receiver: Mutex::new(receiver), ready: std::sync::Condvar::new(), closed: AtomicBool::new(false) });
-            let lagged = Arc::new(AtomicBool::new(false));
-            let live = Arc::new(());
-            let wake = Arc::new(super::live_deltas::StreamWake::default());
-            let subscriber_bytes = Arc::new(AtomicU64::new(0));
-            {
-                let mut queues = repository.subscription_metrics.queues.lock().unwrap_or_else(|e| e.into_inner());
-                queues.retain(|entry| entry.queue.strong_count() > 0);
-                queues.push(QueueRegistration { queue: Arc::downgrade(&receiver), bytes: Arc::downgrade(&subscriber_bytes), lagged: Arc::downgrade(&lagged), wake: Arc::downgrade(&wake) });
-            }
-            repository
-                .subscribers
-                .lock()
-                .map_err(|_| {
-                    ReplayError::Repository(anyhow::anyhow!(
-                        "management v2 subscriber lock was poisoned"
-                    ))
-                })?
-                .push((sender, lagged.clone(), Arc::downgrade(&live), wake.clone(), subscriber_bytes, Arc::downgrade(&receiver)));
-            Ok(EventSubscription {
-                page,
-                receiver: EventReceiver(receiver),
-                lagged,
-                live_deltas: None,
-                wake,
-                _live: live,
-            })
+        self.retry_replay(|| {
+            let (replay, mut subscription) = self.with_live_boundary(|repository, _, _| {
+                Ok(repository.capture_replay(&query).and_then(|replay| {
+                    // Register against the captured tail before releasing the lock.
+                    // Newer events queue while replay is decoded. A failed replay
+                    // drops this registration before repair or another attempt.
+                    let subscription = repository.register(replay.empty_page(&query, repository), capacity)?;
+                    Ok((replay, subscription))
+                }))
+            })??;
+            subscription.page = replay.read(self, &query)?;
+            for event in &subscription.page.events { self.live_deltas.seed_anchor(event); }
+            Ok(subscription)
+        })
+    }
+
+    fn register(&self, page: EventPage, capacity: usize) -> Result<EventSubscription, ReplayError> {
+        // An initial/replacement subscription starts at this snapshot's
+        // boundary. Existing retained events belong to its replay page.
+        if !self.has_live_subscribers() {
+            *self.live_checkpoint.lock().unwrap_or_else(|e| e.into_inner()) = Some(page.checkpoint.clone());
+        }
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let receiver = Arc::new(ReceiverQueue { receiver: Mutex::new(receiver), ready: std::sync::Condvar::new(), closed: AtomicBool::new(false) });
+        let lagged = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(());
+        let wake = Arc::new(super::live_deltas::StreamWake::default());
+        let subscriber_bytes = Arc::new(AtomicU64::new(0));
+        {
+            let mut queues = self.subscription_metrics.queues.lock().unwrap_or_else(|e| e.into_inner());
+            queues.retain(|entry| entry.queue.strong_count() > 0);
+            queues.push(QueueRegistration { queue: Arc::downgrade(&receiver), bytes: Arc::downgrade(&subscriber_bytes), lagged: Arc::downgrade(&lagged), wake: Arc::downgrade(&wake) });
+        }
+        self
+            .subscribers
+            .lock()
+            .map_err(|_| {
+                ReplayError::Repository(anyhow::anyhow!(
+                    "management v2 subscriber lock was poisoned"
+                ))
+            })?
+            .push((sender, lagged.clone(), Arc::downgrade(&live), wake.clone(), subscriber_bytes, Arc::downgrade(&receiver)));
+        Ok(EventSubscription {
+            page,
+            receiver: EventReceiver(receiver),
+            lagged,
+            live_deltas: None,
+            wake,
+            _live: live,
         })
     }
 
@@ -961,54 +970,7 @@ impl EventRepository {
     /// synthetic events: offer already durable external events to live readers.
     pub fn follow_shared_journal(&self) -> anyhow::Result<usize> {
         if !self.has_live_subscribers() { return Ok(0); }
-        self.with_repository_lock(|repository| {
-            let (state, reset) = repository.load_append_state_locked()?;
-            repository.record_recovery_reset(reset)?;
-            repository.catch_up_live_locked(&state)
-        })
-    }
-
-    fn catch_up_live_locked(&self, state: &StreamState) -> anyhow::Result<usize> {
-        if !self.has_live_subscribers() { return Ok(0); }
-        let Some(mut checkpoint) = self.live_checkpoint.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            return Ok(0);
-        };
-        if checkpoint.stream_id == state.stream_id && checkpoint.sequence.saturating_add(1) == state.next_sequence {
-            return Ok(0);
-        }
-        let mut count = 0;
-        loop {
-            let query = ReplayQuery { stream_id: Some(checkpoint.stream_id.clone()), after: checkpoint.cursor.clone(), limit: 1000, cutex_session_id: None };
-            let page = match self.page_locked(query) {
-                Ok(page) => page,
-                // Let the normal SSE pump see an event in the new stream and
-                // emit its existing stream_changed frame (never invent a cursor).
-                Err(ReplayError::StreamChanged { .. }) => self.page_locked(ReplayQuery { limit: 1000, ..ReplayQuery::default() })?,
-                Err(ReplayError::CursorExpired { .. }) => {
-                    // Retention overtook the follower. Reconnect/resync rather
-                    // than silently skip the missing prefix for any reader.
-                    let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-                    for (_, lagged, _, wake, _, _) in subscribers.iter() { lagged.store(true, Ordering::SeqCst); wake.notify(); }
-                    subscribers.clear();
-                    *self.live_checkpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    return Ok(count);
-                }
-                Err(error) => return Err(error.into()),
-            };
-            for envelope in &page.events {
-                self.publish(envelope, None);
-                checkpoint = EventCheckpoint { stream_id: envelope.stream_id.clone(), sequence: envelope.sequence, cursor: Some(envelope.cursor.clone()) };
-                count += 1;
-            }
-            if !self.has_live_subscribers() {
-                *self.live_checkpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                return Ok(count);
-            }
-            if !page.has_more {
-                *self.live_checkpoint.lock().unwrap_or_else(|e| e.into_inner()) = Some(page.checkpoint);
-                return Ok(count);
-            }
-        }
+        self.with_live_boundary(|_, _, count| Ok(count))
     }
 
     pub fn recovery_reset(&self) -> anyhow::Result<Option<StreamRecoveryReset>> {
@@ -1032,164 +994,6 @@ impl EventRepository {
             .is_some())
     }
 
-    fn page_locked(&self, query: ReplayQuery) -> Result<EventPage, ReplayError> {
-        if !(1..=1000).contains(&query.limit) {
-            return Err(ReplayError::InvalidQuery(
-                "event page limit must be between 1 and 1000".to_string(),
-            ));
-        }
-        let initial_cursor = query
-            .after
-            .as_deref()
-            .is_none_or(|value| value.is_empty() || value == "0");
-        if !initial_cursor && query.stream_id.is_none() {
-            return Err(ReplayError::InvalidQuery(
-                "streamId is required with a nonzero after cursor".to_string(),
-            ));
-        }
-        let mut touched_cold = false;
-        match self.page_locked_once(&query, initial_cursor, &mut touched_cold) {
-            Err(ReplayError::Repository(_)) => {
-                // A failure in a cold file (only boundary-checked at open)
-                // needs the full check to decide; hot files are always full.
-                let (_, reset) = self
-                    .load_or_recover_state_with_locked(touched_cold)
-                    .map_err(ReplayError::from)?;
-                self.record_recovery_reset(reset)
-                    .map_err(ReplayError::from)?;
-                self.page_locked_once(&query, initial_cursor, &mut touched_cold)
-            }
-            result => result,
-        }
-    }
-
-    fn page_locked_once(
-        &self,
-        query: &ReplayQuery,
-        initial_cursor: bool,
-        touched_cold: &mut bool,
-    ) -> Result<EventPage, ReplayError> {
-        let (snapshot, reset) = self.load_snapshot_locked().map_err(ReplayError::from)?;
-        self.record_recovery_reset(reset)
-            .map_err(ReplayError::from)?;
-        if let Some(requested) = query.stream_id.as_deref() {
-            if requested != snapshot.state.stream_id {
-                return Err(ReplayError::StreamChanged {
-                    requested_stream_id: requested.to_string(),
-                    current_stream_id: snapshot.state.stream_id,
-                });
-            }
-        }
-        let stream_id = snapshot.state.stream_id.clone();
-        self.ensure_replay_index_locked(&stream_id)
-            .map_err(ReplayError::from)?;
-        let start = {
-            let index = self.replay_index.lock().map_err(|_| {
-                ReplayError::Repository(anyhow::anyhow!(
-                    "management v2 replay-index lock was poisoned"
-                ))
-            })?;
-            if initial_cursor {
-                index
-                    .files
-                    .iter()
-                    .position(|file| file.first.is_some())
-                    .map(|file_index| {
-                        let sequence = index.files[file_index]
-                            .first
-                            .as_ref()
-                            .expect("selected nonempty replay-index file")
-                            .sequence;
-                        ReplayLocation {
-                            file_index,
-                            next_offset: 0,
-                            sequence: sequence.saturating_sub(1),
-                        }
-                    })
-            } else {
-                index
-                    .cursors
-                    .get(query.after.as_deref().unwrap_or_default())
-                    .copied()
-            }
-        };
-        let start = match start {
-            None if !initial_cursor => {
-                let cursor = query.after.as_deref().unwrap_or_default();
-                *touched_cold = true;
-                let found = self
-                    .find_cold_cursor_locked(cursor, &stream_id)
-                    .map_err(ReplayError::from)?
-                    .ok_or_else(|| ReplayError::CursorExpired {
-                        stream_id: stream_id.clone(),
-                        cursor: cursor.to_string(),
-                        earliest: snapshot.earliest.as_ref().map(retained_boundary),
-                        latest: snapshot.latest.as_ref().map(retained_boundary),
-                    })?;
-                Some(found)
-            }
-            start => start,
-        };
-        if start.is_some_and(|start| start.file_index < self.options.hot_start()) {
-            *touched_cold = true;
-        }
-        if let (false, Some(start)) = (initial_cursor, start) {
-            self.validate_indexed_cursor_locked(
-                query.after.as_deref().unwrap_or_default(),
-                start,
-                &stream_id,
-            )
-            .map_err(ReplayError::from)?;
-        }
-        let mut scanned = match start {
-            Some(start) => self
-                .read_indexed_records_locked(start, query.limit.saturating_add(1), &stream_id)
-                .map_err(ReplayError::from)?,
-            None => Vec::new(),
-        };
-        let has_more = scanned.len() > query.limit;
-        if has_more {
-            scanned.truncate(query.limit);
-        }
-        if let Some((event, location)) = scanned.last() {
-            // Cold cursors are not indexed: keep the one this page hands out
-            // so the next page of a catch-up needs no search.
-            if location.file_index < self.options.hot_start() {
-                if let Ok(mut index) = self.replay_index.lock() {
-                    index.cursors.entry(event.cursor.clone()).or_insert(*location);
-                }
-            }
-        }
-        let next_cursor = scanned
-            .last()
-            .map(|(event, _)| event.cursor.clone())
-            .or_else(|| (!initial_cursor).then(|| query.after.clone()).flatten());
-        let scanned_count = scanned.len();
-        let events = scanned
-            .into_iter()
-            .map(|(event, _)| event)
-            .filter(|event| {
-                query
-                    .cutex_session_id
-                    .as_deref()
-                    .is_none_or(|session_id| event.cutex_session_id == session_id)
-            })
-            .collect();
-        Ok(EventPage {
-            contract_version: CONTRACT_VERSION,
-            host_id: self.host_id.clone(),
-            stream_id,
-            scope: EventPageScope {
-                cutex_session_id: query.cutex_session_id.clone(),
-            },
-            events,
-            next_cursor,
-            checkpoint: checkpoint_for_snapshot(&snapshot),
-            scanned_count,
-            has_more,
-        })
-    }
-
     /// Assigns the next sequence to `pending` and encodes its journal line.
     fn stage_locked(
         &self,
@@ -1199,6 +1003,15 @@ impl EventRepository {
         if state.next_sequence > MAX_SAFE_SEQUENCE {
             anyhow::bail!("management v2 event sequence exhausted the JSON-safe range");
         }
+        let maintained_reply = if pending.correlation.management_request_id.as_deref()
+            .is_some_and(|id| id.starts_with("maintenance-reply-"))
+        {
+            super::native_events::final_reply_id(&pending)?.filter(|id| {
+                Some(id.as_str()) == pending.correlation.management_request_id.as_deref()
+            })
+        } else {
+            None
+        };
         let envelope = EventEnvelope {
             contract_version: CONTRACT_VERSION,
             // An owner-notify outbox retry is the same logical event. Keeping
@@ -1212,7 +1025,7 @@ impl EventRepository {
                     .unwrap_or_else(Uuid::new_v4).to_string()
             } else if pending.source == EventSource::Cutex && pending.cutex.as_ref().is_some_and(|event|matches!(event.method.as_str(),crate::owner_notify::CREATED_EVENT|crate::owner_notify::UPDATED_EVENT|crate::owner_notify::DELETED_EVENT)) {
                 pending.correlation.management_request_id.as_deref().and_then(|id|id.strip_prefix("owner-notify-outbox:")).and_then(|id|Uuid::parse_str(id).ok()).map(|id|id.to_string()).unwrap_or_else(||Uuid::new_v4().to_string())
-            } else {Uuid::new_v4().to_string()},
+            } else {maintained_reply.unwrap_or_else(|| Uuid::new_v4().to_string())},
             cursor: format!("c2:{}", Uuid::new_v4()),
             stream_id: state.stream_id.clone(),
             sequence: state.next_sequence,
@@ -1440,24 +1253,32 @@ impl EventRepository {
         action: impl FnOnce(&Self) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let mut timing = super::control_timing::Trace::metrics_only(super::control_timing::Path::EventRepositoryLock);
+        let mut detail = InputStep::RepositoryProcessWait.enter();
         timing.stage(super::control_timing::Stage::LockWait);
         let waiting = std::time::Instant::now();
-        let _process_guard = self
+        let process_wait = crate::platform::lock_accounting::runtime::Wait::start();
+        let process_guard = self
             .process_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("management v2 process lock was poisoned"))?;
+        let _process_guard = process_wait.guard(process_guard, "repository_process");
+        detail.next(InputStep::RepositoryFileWait);
         timing.stage(super::control_timing::Stage::ContextRead);
+        let mut file_hold;
         let lock_path = self.root.join(LOCK_FILE_NAME);
         let file = open_private_file(&lock_path, false)?;
         timing.stage(super::control_timing::Stage::LockWait);
+        let file_wait = crate::platform::lock_accounting::runtime::Wait::start();
         file.lock().with_context(|| {
             format!(
                 "Failed to lock management v2 repository: {}",
                 lock_path.display()
             )
         })?;
+        file_hold = file_wait.acquired("repository_lock", "exclusive");
         let holding = std::time::Instant::now();
         AppendStats::add(&self.stats.lock_wait_ns, (holding - waiting).as_nanos() as u64);
+        detail.next(InputStep::RepositoryAction);
         timing.stage(super::control_timing::Stage::Dispatch);
         let result = action(self);
         AppendStats::add(&self.stats.lock_hold_ns, holding.elapsed().as_nanos() as u64);
@@ -1470,7 +1291,7 @@ impl EventRepository {
                     )
                 });
             }
-        }
+        } else { file_hold.finish(); }
         result
     }
 
@@ -1480,19 +1301,24 @@ impl EventRepository {
     ) -> Result<T, ReplayError> {
         let mut timing = super::control_timing::Trace::metrics_only(super::control_timing::Path::EventReplayLock);
         timing.stage(super::control_timing::Stage::LockWait);
-        let _process_guard = self.process_lock.lock().map_err(|_| {
+        let process_wait = crate::platform::lock_accounting::runtime::Wait::start();
+        let process_guard = self.process_lock.lock().map_err(|_| {
             ReplayError::Repository(anyhow::anyhow!("management v2 process lock was poisoned"))
         })?;
+        let _process_guard = process_wait.guard(process_guard, "repository_process");
         timing.stage(super::control_timing::Stage::ContextRead);
+        let mut file_hold;
         let lock_path = self.root.join(LOCK_FILE_NAME);
         let file = open_private_file(&lock_path, false).map_err(ReplayError::from)?;
         timing.stage(super::control_timing::Stage::LockWait);
+        let file_wait = crate::platform::lock_accounting::runtime::Wait::start();
         file.lock().map_err(|error| {
             ReplayError::Repository(anyhow::Error::new(error).context(format!(
                 "Failed to lock management v2 repository: {}",
                 lock_path.display()
             )))
         })?;
+        file_hold = file_wait.acquired("repository_lock", "exclusive");
         timing.stage(super::control_timing::Stage::Dispatch);
         let result = action(self);
         if let Err(error) = file.unlock() {
@@ -1504,15 +1330,17 @@ impl EventRepository {
                     ),
                 )));
             }
-        }
+        } else { file_hold.finish(); }
         result
     }
 
     fn load_append_state_locked(
         &self,
     ) -> anyhow::Result<(StreamState, Option<StreamRecoveryReset>)> {
-        if let Ok(Some(state)) = self.try_load_append_state_locked() {
-            return Ok((state, None));
+        match self.try_load_append_state_locked() {
+            Ok(Some(state)) => return Ok((state, None)),
+            Err(error) if event_replay::io_failure(&error) => return Err(error),
+            _ => {}
         }
         self.load_or_recover_state_locked()
     }
@@ -1520,8 +1348,10 @@ impl EventRepository {
     fn load_snapshot_locked(
         &self,
     ) -> anyhow::Result<(RepositorySnapshot, Option<StreamRecoveryReset>)> {
-        if let Ok(Some(snapshot)) = self.try_load_snapshot_locked() {
-            return Ok((snapshot, None));
+        match self.try_load_snapshot_locked() {
+            Ok(Some(snapshot)) => return Ok((snapshot, None)),
+            Err(error) if event_replay::io_failure(&error) => return Err(error),
+            _ => {}
         }
         let (state, reset) = self.load_or_recover_state_locked()?;
         let snapshot = self
@@ -1649,9 +1479,9 @@ impl EventRepository {
         });
         let scan = match self.scan_records_locked(false, validate_cold) {
             Ok(scan) => scan,
-            // AV quarantine/access denial is not evidence of corrupt bytes.
-            // Do not rename/reset the journal while it is merely unreadable.
-            Err(error) if super::runtime_journal::blocked_io(&error).is_some() => return Err(error),
+            // Only verified journal damage authorizes quarantine. Resource
+            // exhaustion, I/O errors and poisoned process locks do not.
+            Err(error) if !error.is::<event_replay::JournalDamage>() || event_replay::io_failure(&error) => return Err(error),
             Err(error) => {
                 return self.reset_uncertain_stream_locked(
                     loaded_state.as_ref(),
@@ -1748,7 +1578,7 @@ impl EventRepository {
         secure_directory(&orphaned)?;
         let quarantine_id = Uuid::new_v4();
         for (index, path) in self.read_paths().into_iter().enumerate() {
-            if !path.exists() {
+            if !path.try_exists()? {
                 continue;
             }
             let destination = orphaned.join(format!("{quarantine_id}-{index}.jsonl"));
@@ -1861,6 +1691,20 @@ impl EventRepository {
         collect_records: bool,
         validate_cold: bool,
     ) -> anyhow::Result<JournalScan> {
+        #[cfg(test)]
+        event_replay::SCANS.with(|calls| calls.borrow_mut().push(validate_cold));
+        let (scan, index) = self.scan_segments(collect_records, validate_cold)
+            .map_err(|error| event_replay::journal_error(error, validate_cold))?;
+        *self.replay_index.lock()
+            .map_err(|_| anyhow::anyhow!("management v2 replay-index lock was poisoned"))? = index;
+        Ok(scan)
+    }
+
+    fn scan_segments(
+        &self,
+        collect_records: bool,
+        validate_cold: bool,
+    ) -> anyhow::Result<(JournalScan, ReplayIndex)> {
         let hot_start = self.options.hot_start();
         let mut records = Vec::new();
         let mut files = Vec::with_capacity(self.options.retained_files + 1);
@@ -1876,6 +1720,10 @@ impl EventRepository {
                 }
                 files.push(stamp);
                 continue;
+            }
+            #[cfg(test)]
+            if let Some(code) = event_replay::OPEN_FAILURE.take() {
+                return Err(std::io::Error::from_raw_os_error(code).into());
             }
             let file = match File::open(&path) {
                 Ok(file) => file,
@@ -1894,23 +1742,23 @@ impl EventRepository {
                 }
             };
             let mut reader = BufReader::new(file);
-            let mut line = String::new();
+            let mut line = Vec::new();
             let mut offset = 0_u64;
             let mut first = None;
             let mut last = None;
             loop {
                 line.clear();
-                let read = reader.read_line(&mut line).with_context(|| {
+                let read = reader.read_until(b'\n', &mut line).with_context(|| {
                     format!("Failed to read management v2 log: {}", path.display())
                 })?;
                 if read == 0 {
                     break;
                 }
-                if !line.ends_with('\n') {
+                if line.last() != Some(&b'\n') {
                     anyhow::bail!("management v2 log has a partial tail: {}", path.display());
                 }
                 let event: EventEnvelope =
-                    serde_json::from_str(line.trim_end()).with_context(|| {
+                    serde_json::from_slice(&line).with_context(|| {
                         format!("Invalid management v2 event in {}", path.display())
                     })?;
                 event.validate().with_context(|| {
@@ -1956,29 +1804,21 @@ impl EventRepository {
                 last,
             });
         }
-        *self
-            .replay_index
-            .lock()
-            .map_err(|_| anyhow::anyhow!("management v2 replay-index lock was poisoned"))? =
-            ReplayIndex {
-                stream_id: stream_id.clone(),
-                files,
-                cursors,
-            };
-        Ok(JournalScan {
+        let index = ReplayIndex { stream_id: stream_id.clone(), files, cursors };
+        Ok((JournalScan {
             stream_id,
             last: last_record,
             records,
-        })
+        }, index))
     }
 
     fn read_first_record_locked(&self) -> anyhow::Result<Option<EventEnvelope>> {
         // One directory listing instead of failed opens of every empty slot
         // below the oldest retained file (this runs for every page).
-        let present = match fs::read_dir(&self.root) {
+        let present = match checked_operation!(DirectoryScan, fs::read_dir(&self.root)) {
             Ok(entries) => entries
-                .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
-                .collect::<HashSet<_>>(),
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<HashSet<_>>>()?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -2016,311 +1856,27 @@ impl EventRepository {
         let hot_start = self.options.hot_start().min(paths.len());
         let mut stamps = paths[hot_start..]
             .iter()
-            .map(|path| file_stamp(path))
+            .map(|path| file_stamp(path).map_err(|e| event_replay::journal_error(e, false)))
             .collect::<anyhow::Result<Vec<_>>>()?;
         if hot_start == 0 {
             return Ok(stamps);
         }
-        let indexed_cold = self
-            .replay_index
-            .lock()
-            .ok()
-            .filter(|index| {
-                index.files.len() == paths.len()
-                    && index.files[hot_start..paths.len() - 1] == stamps[..stamps.len() - 1]
-            })
-            .map(|index| index.files[..hot_start].to_vec());
+        let indexed_cold = {
+            let index = self.replay_index.lock()
+                .map_err(|_| anyhow::anyhow!("management v2 replay-index lock was poisoned"))?;
+            (index.files.len() == paths.len()
+                && index.files[hot_start..paths.len() - 1] == stamps[..stamps.len() - 1])
+                .then(|| index.files[..hot_start].to_vec())
+        };
         let mut cold = match indexed_cold {
             Some(cold) => cold,
             None => paths[..hot_start]
                 .iter()
-                .map(|path| file_stamp(path))
+                .map(|path| file_stamp(path).map_err(|e| event_replay::journal_error(e, true)))
                 .collect::<anyhow::Result<Vec<_>>>()?,
         };
         cold.append(&mut stamps);
         Ok(cold)
-    }
-
-    fn ensure_replay_index_locked(&self, stream_id: &str) -> anyhow::Result<()> {
-        let paths = self.read_paths();
-        let current_files = self.current_stamps_locked(&paths)?;
-        {
-            let mut index = self
-                .replay_index
-                .lock()
-                .map_err(|_| anyhow::anyhow!("management v2 replay-index lock was poisoned"))?;
-            if index.stream_id.as_deref() == Some(stream_id) && index.files == current_files {
-                return Ok(());
-            }
-            if index.stream_id.as_deref() == Some(stream_id)
-                && self.try_extend_replay_index_locked(
-                    &mut index,
-                    &paths,
-                    &current_files,
-                    stream_id,
-                )?
-            {
-                return Ok(());
-            }
-        }
-
-        self.scan_records_locked(false, false)?;
-        let mut index = self
-            .replay_index
-            .lock()
-            .map_err(|_| anyhow::anyhow!("management v2 replay-index lock was poisoned"))?;
-        match index.stream_id.as_deref() {
-            Some(indexed_stream_id) if indexed_stream_id != stream_id => {
-                anyhow::bail!(
-                    "management v2 replay index stream {indexed_stream_id} differs from active stream {stream_id}"
-                );
-            }
-            Some(_) => {}
-            None => index.stream_id = Some(stream_id.to_string()),
-        }
-        Ok(())
-    }
-
-    fn try_extend_replay_index_locked(
-        &self,
-        index: &mut ReplayIndex,
-        paths: &[PathBuf],
-        current_files: &[JournalFileStamp],
-        stream_id: &str,
-    ) -> anyhow::Result<bool> {
-        if index.files.len() != current_files.len() || current_files.is_empty() {
-            return Ok(false);
-        }
-        let active_index = current_files.len() - 1;
-        if index.files[..active_index] != current_files[..active_index] {
-            return Ok(false);
-        }
-        let previous = &index.files[active_index];
-        let current = &current_files[active_index];
-        if current.length <= previous.length
-            || (previous.length > 0 && previous.first != current.first)
-        {
-            return Ok(false);
-        }
-        if previous.length > 0 {
-            let Some(encoded) =
-                read_complete_line_ending_at(&paths[active_index], previous.length)?
-            else {
-                return Ok(false);
-            };
-            let previous_tail = parse_record(&paths[active_index], &encoded)?;
-            if Some(boundary_for_event(&previous_tail)) != previous.last {
-                return Ok(false);
-            }
-        }
-
-        let mut file = File::open(&paths[active_index]).with_context(|| {
-            format!(
-                "Failed to open management v2 log: {}",
-                paths[active_index].display()
-            )
-        })?;
-        file.seek(SeekFrom::Start(previous.length))
-            .with_context(|| {
-                format!(
-                    "Failed to seek management v2 log: {}",
-                    paths[active_index].display()
-                )
-            })?;
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        let mut offset = previous.length;
-        let mut expected_sequence = index
-            .files
-            .iter()
-            .rev()
-            .find_map(|file| file.last.as_ref().map(|boundary| boundary.sequence))
-            .map_or(1, |sequence| sequence.saturating_add(1));
-        loop {
-            line.clear();
-            let read = reader.read_line(&mut line).with_context(|| {
-                format!(
-                    "Failed to read management v2 log: {}",
-                    paths[active_index].display()
-                )
-            })?;
-            if read == 0 {
-                break;
-            }
-            if !line.ends_with('\n') {
-                anyhow::bail!(
-                    "management v2 log has a partial tail: {}",
-                    paths[active_index].display()
-                );
-            }
-            let event = parse_record(&paths[active_index], line.trim_end().as_bytes())?;
-            if event.stream_id != stream_id || event.sequence != expected_sequence {
-                anyhow::bail!(
-                    "management v2 incremental replay index expected stream {stream_id} sequence {expected_sequence}, found stream {} sequence {}",
-                    event.stream_id,
-                    event.sequence
-                );
-            }
-            offset = offset.saturating_add(read as u64);
-            index
-                .cursors
-                .entry(event.cursor.clone())
-                .or_insert(ReplayLocation {
-                    file_index: active_index,
-                    next_offset: offset,
-                    sequence: event.sequence,
-                });
-            expected_sequence = expected_sequence.saturating_add(1);
-        }
-        if offset != current.length {
-            anyhow::bail!(
-                "management v2 incremental replay index stopped at {offset}, expected {}",
-                current.length
-            );
-        }
-        index.files[active_index] = current.clone();
-        Ok(true)
-    }
-
-    fn read_indexed_records_locked(
-        &self,
-        start: ReplayLocation,
-        limit: usize,
-        stream_id: &str,
-    ) -> anyhow::Result<Vec<(EventEnvelope, ReplayLocation)>> {
-        let paths = self.read_paths();
-        if start.file_index >= paths.len() {
-            anyhow::bail!(
-                "management v2 replay index file {} is outside the retained journal",
-                start.file_index
-            );
-        }
-        let mut records = Vec::with_capacity(limit);
-        let mut expected_sequence = start.sequence.saturating_add(1);
-        for (file_index, path) in paths.iter().enumerate().skip(start.file_index) {
-            let file = match File::open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("Failed to open management v2 log: {}", path.display())
-                    })
-                }
-            };
-            let mut reader = BufReader::new(file);
-            let mut offset = if file_index == start.file_index { start.next_offset } else { 0 };
-            if file_index == start.file_index {
-                reader
-                    .seek(SeekFrom::Start(start.next_offset))
-                    .with_context(|| {
-                        format!("Failed to seek management v2 log: {}", path.display())
-                    })?;
-            }
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let read = reader.read_line(&mut line).with_context(|| {
-                    format!("Failed to read management v2 log: {}", path.display())
-                })?;
-                if read == 0 {
-                    break;
-                }
-                if !line.ends_with('\n') {
-                    anyhow::bail!("management v2 log has a partial tail: {}", path.display());
-                }
-                let mut event = parse_record(path, line.trim_end().as_bytes())?;
-                if event.stream_id != stream_id || event.sequence != expected_sequence {
-                    anyhow::bail!(
-                        "management v2 bounded replay expected stream {stream_id} sequence {expected_sequence}, found stream {} sequence {}",
-                        event.stream_id,
-                        event.sequence
-                    );
-                }
-                expected_sequence = expected_sequence.saturating_add(1);
-                offset = offset.saturating_add(read as u64);
-                let location = ReplayLocation { file_index, next_offset: offset, sequence: event.sequence };
-                let blobs = super::event_blobs::EventBlobStore::at(self.root.join("event-blobs"));
-                if let Some(native) = &mut event.native {
-                    super::native_errors::annotate_notification(&mut native.message);
-                    blobs.normalize(&event.cutex_session_id, &mut native.message)?;
-                }
-                if let Some(cutex) = &mut event.cutex { blobs.normalize_cutex(&event.cutex_session_id, &mut cutex.params)?; }
-                records.push((event, location));
-                if records.len() == limit {
-                    return Ok(records);
-                }
-            }
-        }
-        Ok(records)
-    }
-
-    fn validate_indexed_cursor_locked(
-        &self,
-        cursor: &str,
-        location: ReplayLocation,
-        stream_id: &str,
-    ) -> anyhow::Result<EventEnvelope> {
-        let paths = self.read_paths();
-        let path = paths.get(location.file_index).with_context(|| {
-            format!(
-                "management v2 replay index file {} is outside the retained journal",
-                location.file_index
-            )
-        })?;
-        let encoded =
-            read_complete_line_ending_at(path, location.next_offset)?.with_context(|| {
-                format!(
-                "management v2 replay index cursor {cursor} has no complete record at offset {}",
-                location.next_offset
-            )
-            })?;
-        let event = parse_record(path, &encoded)?;
-        if event.stream_id != stream_id
-            || event.cursor != cursor
-            || event.sequence != location.sequence
-        {
-            anyhow::bail!(
-                "management v2 replay index cursor {cursor} expected stream {stream_id} sequence {}, found cursor {} stream {} sequence {}",
-                location.sequence,
-                event.cursor,
-                event.stream_id,
-                event.sequence
-            );
-        }
-        Ok(event)
-    }
-
-    /// A cursor older than the hot index: searched in the cold files, newest
-    /// first, and indexed when found. `None` means it is not retained.
-    fn find_cold_cursor_locked(
-        &self,
-        cursor: &str,
-        stream_id: &str,
-    ) -> anyhow::Result<Option<ReplayLocation>> {
-        let hot_start = self.options.hot_start();
-        if hot_start == 0 || cursor.is_empty() {
-            return Ok(None);
-        }
-        let search = ByteSearch::new(format!("\"cursor\":{}", serde_json::to_string(cursor)?).into_bytes());
-        let paths = self.read_paths();
-        for file_index in (0..hot_start).rev() {
-            let Some((event, next_offset)) = find_cursor_in_file(&paths[file_index], &search, cursor)?
-            else {
-                continue;
-            };
-            if event.stream_id != stream_id {
-                anyhow::bail!(
-                    "management v2 cold cursor {cursor} belongs to stream {}, not {stream_id}",
-                    event.stream_id
-                );
-            }
-            let location = ReplayLocation { file_index, next_offset, sequence: event.sequence };
-            if let Ok(mut index) = self.replay_index.lock() {
-                index.cursors.insert(cursor.to_string(), location);
-            }
-            return Ok(Some(location));
-        }
-        Ok(None)
     }
 
     fn record_indexed_append(
@@ -2715,10 +2271,12 @@ fn read_complete_line_ending_at(path: &Path, end: u64) -> anyhow::Result<Option<
     }
     let mut file = File::open(path)
         .with_context(|| format!("Failed to open management v2 log: {}", path.display()))?;
-    let length = file
-        .metadata()
-        .with_context(|| format!("Failed to stat management v2 log: {}", path.display()))?
-        .len();
+    complete_line_at(&mut file, path, end)
+}
+
+fn complete_line_at(file: &mut File, path: &Path, end: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    if end == 0 { return Ok(None); }
+    let length = file.metadata()?.len();
     if end > length {
         anyhow::bail!(
             "management v2 log shrank below indexed offset {end}: {}",
@@ -2859,18 +2417,11 @@ impl ByteSearch {
 /// its line, since a payload may quote the same text.
 fn find_cursor_in_file(
     path: &Path,
+    mut file: impl Read,
     search: &ByteSearch,
     cursor: &str,
 ) -> anyhow::Result<Option<(EventEnvelope, u64)>> {
     const CHUNK: usize = 8 * 1024 * 1024;
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Failed to open management v2 log: {}", path.display()))
-        }
-    };
     let mut buffer = Vec::with_capacity(CHUNK);
     // File offset of `buffer[0]`.
     let mut base = 0_u64;
@@ -3326,6 +2877,7 @@ mod tests {
         };
         super::super::server::enable_live_deltas(&repo,&request,&ReplayQuery::default(),&mut sub).unwrap();
         let context=AppServerRuntimeEventContext {cutex_session_id:"cutex.a".into(),thread_id:"root".into(),runtime_generation:7,
+            claude_account_id: None,
             runtime_backend:"host".into(),full_text_item_terminal:false,launched_profile:None,launched_profile_id:None,
             usage:Default::default(),schema:Default::default()};
         repo.publish_background_work(&context,Some(BackgroundWork {running:true,terminals:1,..Default::default()}));
@@ -3390,6 +2942,226 @@ mod tests {
         assert_eq!(retained.native.unwrap().message["params"]["delta"],"你🙂");
         assert_eq!(repo.page(ReplayQuery::default()).unwrap().events.len(),2);
         drop(repo); fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_and_recovery_open_errors_leave_the_stream_intact() {
+        let root = test_root("replay-open-error");
+        let repo = EventRepository::open(&root, "devbox").unwrap();
+        let first = repo.append(pending("cutex.a", 1)).unwrap();
+        let log = fs::read(root.join(EVENTS_FILE_NAME)).unwrap();
+        let state = fs::read(root.join(STATE_FILE_NAME)).unwrap();
+        event_replay::SCANS.take();
+        for code in [24, 23, 5, 12] {
+            event_replay::OPEN_FAILURE.set(Some(code));
+            assert!(matches!(repo.page(ReplayQuery::default()), Err(ReplayError::Repository(_))));
+            assert!(event_replay::SCANS.take().is_empty());
+            event_replay::OPEN_FAILURE.set(Some(code));
+            let failure = repo.with_repository_lock(|r| r.load_or_recover_state_with_locked(true));
+            assert!(failure.is_err());
+            assert_eq!(event_replay::SCANS.take(), [true]);
+            assert_eq!(repo.checkpoint().unwrap().stream_id, first.stream_id);
+            assert_eq!(fs::read(root.join(EVENTS_FILE_NAME)).unwrap(), log);
+            assert_eq!(fs::read(root.join(STATE_FILE_NAME)).unwrap(), state);
+            assert!(!root.join(ORPHANED_DIR_NAME).exists());
+            assert!(repo.recovery_reset().unwrap().is_none());
+        }
+        assert_eq!(repo.page(ReplayQuery::default()).unwrap().events, vec![first]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_blob_failure_skips_recovery_for_replay_and_nested_follow() {
+        use base64::Engine;
+        let root = test_root("replay-blob-error");
+        let repo = EventRepository::open(&root, "devbox").unwrap();
+        let live = repo.page_and_subscribe(ReplayQuery::default(), 8).unwrap();
+        let peer = EventRepository::open(&root, "devbox").unwrap();
+        let first = peer.append(pending("cutex.a", 1)).unwrap();
+        let mut old = serde_json::to_value(&first).unwrap();
+        old["cutex"]["params"] = json!({"item":{"type":"imageGeneration",
+            "result":base64::engine::general_purpose::STANDARD.encode(vec![7;65536])}});
+        let line = format!("{}\n", serde_json::to_string(&old).unwrap());
+        fs::write(root.join(EVENTS_FILE_NAME), &line).unwrap();
+        fs::write(root.join("event-blobs"), b"not a directory").unwrap();
+        event_replay::SCANS.take();
+        let failure = repo.page(ReplayQuery::default()).unwrap_err();
+        assert!(failure.to_string().contains("persist native event image"), "{failure}");
+        assert!(repo.page_and_subscribe(ReplayQuery::default(), 8).is_err());
+        assert!(event_replay::SCANS.take().is_empty());
+        assert!(repo.recovery_reset().unwrap().is_none());
+        assert_eq!(repo.checkpoint().unwrap().stream_id, first.stream_id);
+        assert_eq!(fs::read_to_string(root.join(EVENTS_FILE_NAME)).unwrap(), line);
+        fs::remove_file(root.join("event-blobs")).unwrap();
+        assert_eq!(repo.follow_shared_journal().unwrap(), 1);
+        assert_eq!(live.receiver.try_recv().unwrap().cursor, first.cursor);
+        drop(live);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cold_search_bounds_open_handles_and_survives_rotation_while_waiting() {
+        let root = test_root("cold-search-rotation");
+        let options = RepositoryOptions { rotate_bytes: 1, retained_files: 8 };
+        let peer = EventRepository::open_with_options(&root, "devbox", options).unwrap();
+        let first = peer.append(pending("cutex.a", 1)).unwrap();
+        for i in 2..=9 {
+            peer.append(pending("cutex.a", i)).unwrap();
+        }
+        let repo = EventRepository::open_with_options(&root, "devbox", options).unwrap();
+        let query = ReplayQuery {
+            stream_id: Some(first.stream_id), after: Some(first.cursor),
+            limit: 2, cutex_session_id: None,
+        };
+        thread::scope(|threads| {
+            let repo = &repo;
+            let query = &query;
+            let timeout = std::time::Duration::from_secs(10);
+            let mut held = Vec::new();
+            for _ in 0..event_replay::WIDE {
+                let (ready, opened) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let read = threads.spawn(move || {
+                    event_replay::BEFORE_DECODE.set(Some(Box::new(move || {
+                        ready.send(event_replay::OPENED.get()).unwrap();
+                        resume.recv_timeout(timeout).unwrap();
+                    })));
+                    repo.page(query.clone()).unwrap()
+                });
+                assert_eq!(opened.recv_timeout(timeout).unwrap(), options.slot_count());
+                held.push((release, read));
+            }
+            let (waiting, blocked) = mpsc::channel();
+            let queued = threads.spawn(move || {
+                event_replay::BEFORE_WAIT.set(Some(Box::new(move || {
+                    waiting.send(event_replay::OPENED.get()).unwrap();
+                })));
+                repo.page(query.clone())
+            });
+            assert_eq!(blocked.recv_timeout(timeout).unwrap(), 0);
+            assert!(repo.process_lock.try_lock().is_ok());
+            for i in 10..=19 {
+                peer.append(pending("cutex.a", i)).unwrap();
+            }
+            for (release, read) in held {
+                release.send(()).unwrap();
+                let page = read.join().unwrap();
+                assert_eq!(sequences(&page), vec![2, 3]);
+                assert_eq!(page.checkpoint.sequence, 9);
+            }
+            assert!(matches!(queued.join().unwrap(), Err(ReplayError::CursorExpired { .. })));
+        });
+        assert!(repo.recovery_reset().unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_releases_both_locks_and_preserves_the_sse_boundary_during_rotation() {
+        let root = test_root("replay-snapshot-rotation");
+        let options = RepositoryOptions { rotate_bytes: 1, retained_files: 2 };
+        let repo = EventRepository::open_with_options(&root, "devbox", options).unwrap();
+        let peer = EventRepository::open_with_options(&root, "devbox", options).unwrap();
+        let first = repo.append(pending("cutex.a", 1)).unwrap();
+        let query = ReplayQuery {
+            stream_id: Some(first.stream_id.clone()), after: Some(first.cursor.clone()),
+            ..ReplayQuery::default()
+        };
+        let second = peer.append(pending("cutex.a", 2)).unwrap();
+        let (frozen, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let subscription = thread::scope(|threads| {
+            let read = threads.spawn(|| {
+                event_replay::BEFORE_DECODE.set(Some(Box::new(move || {
+                    frozen.send(()).unwrap();
+                    resume.recv_timeout(std::time::Duration::from_secs(10)).expect("append blocked by replay");
+                })));
+                repo.page_and_subscribe(query.clone(), 32).unwrap()
+            });
+            ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            // Local and independent repositories both have to make progress
+            // before decoding can continue. The replay files rotate away.
+            for i in 3..=7 {
+                let writer = if i % 2 == 0 { &peer } else { &repo };
+                writer.append(pending("cutex.a", i)).unwrap();
+            }
+            release.send(()).unwrap();
+            read.join().unwrap()
+        });
+        assert_eq!(subscription.page.events, vec![second]);
+        assert_eq!(subscription.page.checkpoint.sequence, 2);
+        assert_eq!(subscription.receiver.try_iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![3,4,5,6,7]);
+        assert!(matches!(repo.page(query), Err(ReplayError::CursorExpired { .. })));
+        assert!(repo.recovery_reset().unwrap().is_none());
+        drop(subscription);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_does_not_consume_appends_beyond_a_frozen_active_segment() {
+        let root = test_root("replay-snapshot-append");
+        let repo = EventRepository::open(&root, "devbox").unwrap();
+        let first = repo.append(pending("cutex.a", 1)).unwrap();
+        let query = ReplayQuery::default();
+        let snapshot = repo.with_replay_lock(|repo| repo.capture_replay(&query)).unwrap();
+        repo.append(pending("cutex.a", 2)).unwrap();
+        let page = snapshot.read(&repo, &query).unwrap();
+        assert_eq!(page.events, vec![first]);
+        assert!(!page.has_more);
+        assert_eq!(page.checkpoint.sequence, 1);
+        assert_eq!(repo.page(query).unwrap().scanned_count, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn follower_detects_retention_gap_even_from_empty_checkpoint() {
+        let root = test_root("empty-checkpoint-gap");
+        let options = RepositoryOptions { rotate_bytes: 1, retained_files: 1 };
+        let repo = EventRepository::open_with_options(&root, "devbox", options).unwrap();
+        let peer = EventRepository::open_with_options(&root, "devbox", options).unwrap();
+        let live = repo.page_and_subscribe(ReplayQuery::default(), 16).unwrap();
+        for i in 1..=4 {
+            peer.append(pending("cutex.a", i)).unwrap();
+        }
+        assert_eq!(repo.follow_shared_journal().unwrap(), 0);
+        assert!(live.lagged.load(Ordering::SeqCst));
+        assert!(matches!(live.receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        drop(live);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_followers_discard_prepared_rows_after_recovery() {
+        let root = test_root("replay-follow-recovery");
+        let repo = EventRepository::open(&root, "devbox").unwrap();
+        let peer = EventRepository::open(&root, "devbox").unwrap();
+        let live = repo.page_and_subscribe(ReplayQuery::default(), 16).unwrap();
+        let stale = peer.append(pending("cutex.a", 1)).unwrap();
+        let (frozen, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let replacement = thread::scope(|threads| {
+            let follow = threads.spawn(|| {
+                event_replay::BEFORE_DECODE.set(Some(Box::new(move || {
+                    frozen.send(()).unwrap();
+                    resume.recv_timeout(std::time::Duration::from_secs(10)).expect("recovery blocked by follower");
+                })));
+                repo.follow_shared_journal().unwrap()
+            });
+            ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            fs::write(root.join(STATE_FILE_NAME), b"invalid").unwrap();
+            let replacement = peer.append(pending("cutex.b", 2)).unwrap();
+            assert_ne!(replacement.stream_id, stale.stream_id);
+            repo.follow_shared_journal().unwrap();
+            release.send(()).unwrap();
+            assert_eq!(follow.join().unwrap(), 0);
+            replacement
+        });
+        let offered = live.receiver.try_iter().collect::<Vec<_>>();
+        assert!(offered.contains(&replacement));
+        assert!(offered.iter().all(|e| e.stream_id == replacement.stream_id));
+        assert_eq!(offered.iter().filter(|e| e.cursor == replacement.cursor).count(), 1);
+        assert_eq!(repo.follow_shared_journal().unwrap(), 0);
+        drop(live);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3699,7 +3471,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_append_contention() {
-        let base = std::env::var_os("CUTEX_BENCH_DIR")
+        let base = crate::config::env::var_os("CUTEX_BENCH_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         for (writers, per_writer) in [(1_usize, 1000_usize), (4, 400), (8, 250), (16, 125)] {
@@ -3932,6 +3704,7 @@ mod tests {
             location.next_offset = 0;
         }
 
+        event_replay::SCANS.take();
         let page = repository
             .page(ReplayQuery {
                 stream_id: Some(initial.stream_id),
@@ -3940,6 +3713,7 @@ mod tests {
                 cutex_session_id: None,
             })
             .expect("rebuild stale replay index");
+        assert_eq!(event_replay::SCANS.take(), [false]);
         assert_eq!(page.events.len(), 2);
         assert_eq!(page.events[0].sequence, first.sequence + 1);
         assert!(repository.recovery_reset().unwrap().is_none());
@@ -4857,7 +4631,7 @@ mod tests {
         let validator_store = store.clone();
         let watch = crate::management::listeners::RevocationWatch::with_validator(
             Some(verified),
-            move |token| token.still_valid_in(&validator_store),
+            move |token| token.still_valid_at(&validator_store),
         );
         let revoker = {
             let store = store.clone();
@@ -5220,7 +4994,9 @@ mod tests {
         let repository =
             EventRepository::open_with_options(&root, "devbox", options).expect("reopen");
         assert!(repository.recovery_reset().unwrap().is_none(), "boundaries are intact");
+        event_replay::SCANS.take();
         let page = repository.page(ReplayQuery::default()).expect("replay repairs");
+        assert_eq!(event_replay::SCANS.take(), [true]);
         let reset = repository.recovery_reset().unwrap().expect("corruption reset");
         assert_ne!(page.stream_id, before.stream_id);
         assert_eq!(page.stream_id, reset.stream_id);

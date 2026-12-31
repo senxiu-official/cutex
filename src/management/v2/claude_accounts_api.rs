@@ -183,6 +183,9 @@ fn parse_create(request: &SimpleHttpRequest) -> Result<NewClaudeAccount, String>
         Some(text) => ClaudeAccountKind::parse(&text).ok_or("kind: must be subscription or api")?,
     };
     let base_url = string_field(&object, "baseUrl")?;
+    if base_url.as_deref().is_some_and(crate::profiles::interface_urls::has_hidden_path) {
+        return Err("baseUrl: enter the complete gateway URL".into());
+    }
     let key_env = key_env_field(&object)?;
     let env = env_field(&object)?;
     let api_key = string_field(&object, "apiKey")?
@@ -321,7 +324,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
                     );
                 }
             }
-            match claude_accounts::update(id, patch) {
+            match claude_accounts::update_from_view(id, patch) {
                 Ok(_) => write_item(stream, 200, id),
                 Err(err) => bad_request(stream, &format!("{err:#}")),
             }

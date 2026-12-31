@@ -3,6 +3,7 @@
 //! `agent_create` / `member_replace` results (F3) and the requester notice
 //! when a start message ends undelivered (F4).
 
+use cutex::platform::lock_accounting::checked_operation;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -191,7 +192,7 @@ fn add_first_message_with(
                     "note": "queued is not delivered: the agent has not read it yet; agent_list shows first_message until it is delivered"})
             });
         }
-        std::thread::sleep(FIRST_MESSAGE_POLL);
+        checked_operation!(RetrySleep, std::thread::sleep(FIRST_MESSAGE_POLL));
     };
     response["outcome"]["receipt"]["result"]["first_message"] = report;
 }

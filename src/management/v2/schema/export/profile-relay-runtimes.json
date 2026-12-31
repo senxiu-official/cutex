@@ -38,7 +38,11 @@
       "description": "GET /v2/profile-presets items: a new profile of the preset on its default address (deepseek adds deepseekNative; moonshot / kimi-code add kimiNative).",
       "required": ["providerInterfaces"],
       "properties": {
-        "providerInterfaces": { "type": "array", "items": { "$ref": "#/$defs/providerInterface" } }
+        "providerInterfaces": { "type": "array", "items": { "$ref": "#/$defs/providerInterface" } },
+        "protocolCompatibility": {
+          "type": "object", "required": ["openaiCompatible", "anthropicCompatible"],
+          "properties": { "openaiCompatible": { "type": "boolean" }, "anthropicCompatible": { "type": "boolean" } }
+        }
       }
     },
     "interfaceBaseUrlsWrite": {

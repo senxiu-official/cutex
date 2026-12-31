@@ -41,7 +41,7 @@ pub(crate) fn warn_if_resume_target_is_already_running(
         runtime.codex_session_id
     ));
     output.line(format_args!(
-        "  {DIM}session{RESET} {}  {DIM}cutex{RESET} {}  {DIM}pid{RESET} {}",
+        "  {DIM}session{RESET} {}  {DIM}Session ID{RESET} {}  {DIM}pid{RESET} {}",
         runtime.display_name, runtime.cutex_session_id, runtime.alden_pid
     ));
     output.line(format_args!(
@@ -49,11 +49,11 @@ pub(crate) fn warn_if_resume_target_is_already_running(
         compact_home_path(&runtime.cwd)
     ));
     output.line(format_args!(
-        "  {GREEN}reconnect{RESET} cutex session attach --name {}",
+        "  {GREEN}reconnect{RESET} tethys-une-core session attach --name {}",
         runtime.alden_session_name
     ));
     output.line(format_args!(
-        "  {YELLOW}takeover{RESET} cutex session attach --name {} --takeover",
+        "  {YELLOW}takeover{RESET} tethys-une-core session attach --name {} --takeover",
         runtime.alden_session_name
     ));
     output.line(format_args!(

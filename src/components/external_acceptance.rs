@@ -39,7 +39,9 @@ impl AcceptanceEnvironment {
         for (name, value) in [
             ("HOME", home.clone()),
             ("CUTEX_TEST_PRIVATE_HOME", home.clone()),
-            ("CUTEX_HOME", home.join(".cutex")),
+            ("TETHYS_UNE_TEST_PRIVATE_HOME", home.clone()),
+            ("TETHYS_UNE_HOME", PathBuf::new()),
+            ("CUTEX_HOME", PathBuf::new()),
             ("CUTEX_INSTALL_BASE", home.join("unused-install")),
             ("TEMP", tmp.clone()),
             ("TMP", tmp.clone()),
@@ -50,6 +52,8 @@ impl AcceptanceEnvironment {
         // Readiness receives explicit paths. Do not inherit a prefix, Node
         // preload or module override from the harness/owner's environment.
         for name in [
+            crate::config::identity::INSTALL_BASE_ENV,
+            "TETHYS_UNE_UPGRADE_TEST_PUBKEY",
             "DSH_INSTALL_ROOT",
             "KIMI_INSTALL_ROOT",
             "CUTEX_DSH_INSTALL_ROOT",
@@ -276,6 +280,11 @@ fn linux_real_prefix_canonical_install_kit_and_pinned_r2_acceptance() -> anyhow:
     ) else {
         return Ok(());
     };
+    if crate::test_support::test_runs_in_private_home(
+        "components::external_acceptance::linux_real_prefix_canonical_install_kit_and_pinned_r2_acceptance",
+    ) {
+        return Ok(());
+    }
     let evidence_path = std::env::var_os("CUTEX_R269_ACCEPTANCE_EVIDENCE").map(PathBuf::from);
     let _home_lock = crate::config::paths::test_home_env_lock();
     let prefix_root = std::fs::canonicalize(prefix_root)?;

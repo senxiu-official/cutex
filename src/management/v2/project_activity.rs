@@ -303,7 +303,9 @@ fn observe_asks(
         if ask.awaiting.is_some()
             || continuation.is_some_and(|r| {
                 r.state == Phase::Waiting
-                    && matches!(r.declaration.wake, Some(WakeCondition::Children { .. }))
+                    && matches!(r.declaration.wake, Some(WakeCondition::Children { .. }
+                        | WakeCondition::Command { .. } | WakeCondition::ProcessExit { .. }
+                        | WakeCondition::Http { .. } | WakeCondition::File { .. }))
             })
         {
             project.dependencies += 1;
@@ -341,7 +343,7 @@ fn collect(
     let mut projects = active_projects(&roster)?;
     let primary_projects = group_members(&roster, rows.as_ref(), &mut projects);
     let asks = asks::store::AskStore::open_default()
-        .and_then(|store| store.shared())
+        .and_then(|store| store.overview(asks::overview::Scope::Active))
         .ok()
         .filter(|state| state.asks.len() <= 16_384 && state.questions.len() <= 16_384);
     if let Some(state) = asks.as_deref() {

@@ -37,6 +37,12 @@ impl<'a> ReadView<'a> {
                 super::verify_digest(ask,ownership).is_ok() && ownership.history.iter().any(|id|id==caller))
     }
 
+    /// Negative prefilter for list windows. Never grants visibility by itself.
+    pub(crate) fn possible_handover(&self, id: &str, caller: &str) -> bool {
+        self.ownership.asks.get(id).is_some_and(|o|
+            o.controller == caller || o.history.iter().any(|previous| previous == caller))
+    }
+
     pub(crate) fn question_recipient(&self, ask: &AskRecord) -> Result<Option<String>, AskError> {
         if let Some(project) = self.ownership.question_projects.get(&ask.ask_id) {
             return self.director(project).map(Some);

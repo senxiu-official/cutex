@@ -81,6 +81,8 @@ impl NativeProbe {
                     "thread/resume" | "thread/read" => {
                         json!({"thread":{"id":"thread-q","status":{"type":"idle"},"turns":[]}})
                     }
+                    "thread/turns/list" => json!({"data": [], "nextCursor": null}),
+                    "turn/start" => json!({"turn": {"id": "probe-turn", "status": "inProgress"}}),
                     "claude/input/status" => json!({"threadId":"thread-q","state":"unknown"}),
                     "claude/tasks/list" => {
                         json!({"tasks":[],"completeInventory":true,"nextCursor":null})
@@ -147,6 +149,7 @@ fn reserved_ask(session: &str, occurrence: u64) -> (String, Submission) {
             let (ask, _) = state
                 .create_ask(
                     cutex::asks::store::NewAsk {
+                        owner_project: None,
                         ask_id: None,
                         action_id: uuid::Uuid::new_v4().to_string(),
                         requester: Requester::Agent {
@@ -196,7 +199,7 @@ fn reserved_ask(session: &str, occurrence: u64) -> (String, Submission) {
             (
                 request_occurrence_id(&id, occurrence),
                 Submission {
-                    message_id: message,
+                    delegation_source_v1: false, message_id: message,
                     source_agent: Some("cutex.requester".into()),
                     event_type: "ASK",
                     text: "dispatch regression".into(),
@@ -245,7 +248,7 @@ fn disposed_result_delivery_never_reaches_real_submit_or_steer_dispatch() {
             state.events.insert(
                 message.clone(),
                 EventOutboxRecord {
-                    automatic_batch_id: None,
+                    delegation_source_v1: false, automatic_batch_id: None,
                     held_runtime_generation: None,
                     event_id: message.clone(),
                     cutex_session_id: session.clone(),
@@ -263,7 +266,7 @@ fn disposed_result_delivery_never_reaches_real_submit_or_steer_dispatch() {
         })
         .unwrap();
     let submission = Submission {
-        message_id: message,
+        delegation_source_v1: false, message_id: message,
         source_agent: None,
         event_type: "ANSWER",
         text: "result".into(),

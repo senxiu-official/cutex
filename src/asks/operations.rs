@@ -42,7 +42,12 @@ pub fn execute(
         ActionLookup::InFlight => return Err(AskError::new("outcome_unknown", "inspect the original action; never replay with a new ID")),
         ActionLookup::New => {}
     }
+    // A queued HTTP owner may have lost device access while waiting for
+    // authority or a writer. Discard the entire speculative edit on change.
+    crate::management::v2::delegations::control_queue::check_device()?;
+    crate::management::v2::delegations::control_queue::check_admission()?;
     let (mut result, effect) = mutate(&mut next)?;
+    crate::management::v2::delegations::control_queue::check_device()?;
     if !result.is_object() {
         return Err(AskError::new("invalid_operation_result", "operation result must be an object"));
     }
@@ -65,7 +70,11 @@ pub fn execute(
 /// request field. A miss cannot prove that an operation did not run.
 pub fn lookup(state: &AskState, caller: &str, action: &str) -> Value {
     let key = format!("{caller}\u{1f}{action}");
-    match state.actions.get(&key).filter(|r| r.tool.starts_with(PREFIX)) {
+    lookup_record(state.actions.get(&key),action)
+}
+
+pub(super) fn lookup_record(record:Option<&super::store::ActionRecord>,action:&str)->Value {
+    match record.filter(|r| r.tool.starts_with(PREFIX)) {
         Some(record) => match &record.result {
             Some(result) => json!({"schema":SCHEMA,"actionId":action,"status":"found","outcomeUnknown":result.pointer("/receipt/outcomeUnknown").and_then(Value::as_bool).unwrap_or(true),"result":result}),
             None => json!({"schema":SCHEMA,"actionId":action,"status":"unknown","outcomeUnknown":true,"result":null}),

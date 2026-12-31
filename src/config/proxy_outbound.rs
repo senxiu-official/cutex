@@ -16,6 +16,7 @@
 //! are refused for cutex's own requests (its HTTP client is built without SOCKS support and would
 //! otherwise connect directly); runtimes still receive them as environment variables.
 
+use crate::platform::lock_accounting::checked_operation;
 use crate::config::proxy::{effective_proxy_config, with_loopback_no_proxy};
 use crate::profiles::model::{CodezConfig, ProxyConfig, StoredAccount};
 
@@ -310,30 +311,46 @@ pub fn parse_scutil_proxy(output: &str) -> Option<OsSystemProxy> {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
+type MacProxySample = (std::time::Instant, Option<OsSystemProxy>);
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct MacProxyCache {
+    current: std::sync::Mutex<std::sync::Arc<std::sync::OnceLock<MacProxySample>>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacProxyCache {
+    fn get_or_refresh(&self, load: impl FnOnce() -> Option<OsSystemProxy>) -> Option<OsSystemProxy> {
+        use std::time::{Duration, Instant};
+        let sample = {
+            let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if current.get().is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(30)) {
+                *current = Default::default();
+            }
+            current.clone()
+        };
+        sample.get_or_init(|| {
+            let value = load();
+            (Instant::now(), value)
+        }).1.clone()
+    }
+}
+
 /// The macOS network proxy settings via `scutil --proxy`, cached for 30 s (every outbound request
 /// in "follow system" mode asks).
 #[cfg(target_os = "macos")]
 pub fn macos_system_proxy() -> Option<OsSystemProxy> {
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    static CACHE: OnceLock<Mutex<Option<(Instant, Option<OsSystemProxy>)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut cached = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, value)) = cached.as_ref() {
-        if at.elapsed() < Duration::from_secs(30) {
-            return value.clone();
-        }
-    }
-    let value = std::process::Command::new("/usr/sbin/scutil")
+    static CACHE: std::sync::OnceLock<MacProxyCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default).get_or_refresh(|| checked_operation!(ProcessStart, std::process::Command::new("/usr/sbin/scutil")
         .arg("--proxy")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .output()
+        .output())
         .ok()
         .filter(|output| output.status.success())
-        .and_then(|output| parse_scutil_proxy(&String::from_utf8_lossy(&output.stdout)));
-    *cached = Some((Instant::now(), value.clone()));
-    value
+        .and_then(|output| parse_scutil_proxy(&String::from_utf8_lossy(&output.stdout))))
 }
 
 /// `ProxyServer` (`host:port` or `http=h:p;https=h:p;…`) to one HTTP proxy URL: the `https=`
@@ -611,6 +628,17 @@ mod tests {
         .collect();
         assert_eq!(envs["HTTPS_PROXY"], "http://127.0.0.1:7890");
         assert!(envs["NO_PROXY"].contains("*.corp") && envs["NO_PROXY"].contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn mac_proxy_refresh_does_not_hold_cache_mutex() {
+        let cache = MacProxyCache::default();
+        let result = cache.get_or_refresh(|| {
+            assert!(cache.current.try_lock().is_ok());
+            None
+        });
+        assert!(result.is_none());
+        assert!(cache.get_or_refresh(|| panic!("cached empty sample must be reused")).is_none());
     }
 
     #[test]

@@ -1,14 +1,14 @@
 //! Owner pins (备忘): things an agent pinned for the owner with the
 //! `owner_pin` tool — something to decide or do, or a note worth keeping —
-//! kept until the agent or the owner resolves them. Never delivered, never
-//! counted as needs-you; the owner reads them from Management v2
+//! kept until the agent or the owner resolves them. The owner reads them from Management v2
 //! (`/v2/owner-pins`, host event `cutex/ownerPin/changed`).
 //!
 //! Rules the agent cannot get around (design owner-pins-design-20261110 §4.3):
 //! at most [`MAX_OPEN_PER_AGENT`] open pins per agent and [`MAX_OPEN_PER_HOST`]
 //! per host, [`MAX_WRITES_PER_HOUR`] creates / updates / resolves per agent
-//! per hour, an agent touches only its own pins, and nothing expires: only the
-//! agent (its own) or the owner resolves or deletes a pin.
+//! per hour. The ordinary agent tool only touches its own pins, and pins do not
+//! expire. The separate, owner-configured PA memo tool can manage local memos
+//! and attributes its answers to the PA.
 
 pub mod store;
 pub mod tool;
@@ -19,6 +19,10 @@ use serde_json::{json, Value};
 pub use store::OwnerPinsStore;
 
 pub const CHANGED_EVENT: &str = "cutex/ownerPin/changed";
+pub const ANSWERS_CAPABILITY: &str = "owner-pin-answers";
+pub const MAX_OPTION_LABEL: usize = 80;
+pub const MAX_OPTION_DESCRIPTION: usize = 300;
+pub const MAX_ANSWER_TEXT: usize = 2000;
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_DETAIL_CHARS: usize = 2000;
 pub const MAX_LINKS: usize = 5;
@@ -95,6 +99,47 @@ pub struct Link {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Answer {
+    Option { option_index: usize, label: String, #[serde(skip_serializing_if = "Option::is_none")] note: Option<String>, answered_at: String },
+    Custom { text: String, #[serde(skip_serializing_if = "Option::is_none")] note: Option<String>, answered_at: String },
+    None { answered_at: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnswerActor {
+    Owner,
+    PersonalAssistant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Decision {
+    pub options: Vec<DecisionOption>,
+    pub allow_custom: bool,
+    pub answer: Option<Answer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<AnswerActor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by_session_id: Option<String>,
+}
+
+impl Default for Decision {
+    fn default() -> Self {
+        Self { options: Vec::new(), allow_custom: true, answer: None, answered_by: None, answered_by_session_id: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerPin {
     pub pin_id: String,
@@ -115,6 +160,8 @@ pub struct OwnerPin {
     pub updated_at: String,
     pub resolved_at: Option<String>,
     pub revision: u64,
+    #[serde(default, flatten)]
+    pub decision: Option<Decision>,
 }
 
 #[derive(Debug)]
@@ -122,11 +169,17 @@ pub enum PinError {
     Invalid(String),
     NotFound,
     NotOpen,
+    OwnerNoteImmutable,
+    NotAuthor,
     TooManyOpen(usize),
     HostFull,
     RateLimited,
     IdempotencyConflict,
     RevisionConflict(u64),
+    OptionsRequireDecision,
+    NotDecision,
+    CustomDisabled,
+    AnswerConflict,
     Storage(anyhow::Error),
 }
 
@@ -155,6 +208,12 @@ impl PinError {
             Self::Invalid(message) => ("invalid_arguments", message.clone()),
             Self::NotFound => ("pin_not_found", "no such pin".into()),
             Self::NotOpen => ("pin_not_open", "the pin is already resolved".into()),
+            Self::OwnerNoteImmutable => ("owner_note_immutable", "The owner wrote this memo. Personal Assistants can edit their own memos.".into()),
+            Self::NotAuthor => ("pin_not_owned", "You can edit only memos you wrote.".into()),
+            Self::OptionsRequireDecision => ("pin_options_require_decide", "only decide pins accept options or allowCustom".into()),
+            Self::NotDecision => ("pin_not_decision", "only decide pins accept an answer".into()),
+            Self::CustomDisabled => ("pin_custom_answer_disabled", "choose one of the offered options".into()),
+            Self::AnswerConflict => ("pin_answer_conflict", "the pin already has a different answer".into()),
             Self::TooManyOpen(n) => ("too_many_open_pins", format!(
                 "you already have {n} open pins (limit {MAX_OPEN_PER_AGENT}); resolve one (state done/dropped) or update one with its key first")),
             Self::HostFull => ("pinboard_full", format!("the owner's Memos have {MAX_OPEN_PER_HOST} open pins; it takes no more until some are resolved")),
@@ -164,6 +223,12 @@ impl PinError {
             Self::Storage(error) => ("persistence_unavailable", crate::asks::truncate_chars(&format!("{error:#}"), 300)),
         }
     }
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.len() <= 80 && id.strip_prefix("pin-").is_some_and(|rest| {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 pub(crate) fn invalid(message: impl Into<String>) -> PinError {
@@ -230,7 +295,7 @@ pub(crate) fn publish_pin(pin: &OwnerPin) {
 /// Tests: a fresh directory inside the marked private home (owner-private ACLs need it under the profile).
 #[cfg(test)]
 pub(crate) fn test_root(name: &str) -> std::path::PathBuf {
-    let home = std::env::var_os("CUTEX_TEST_PRIVATE_HOME").map(std::path::PathBuf::from).expect("owner pins tests require CUTEX_TEST_PRIVATE_HOME");
+    let home = crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").map(std::path::PathBuf::from).expect("owner pins tests require CUTEX_TEST_PRIVATE_HOME");
     assert!(home.join(".cutex-test-private-home").is_file());
     home.join(format!("{name}-{}", uuid::Uuid::new_v4().simple()))
 }

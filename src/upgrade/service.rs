@@ -1,9 +1,9 @@
 //! `cutex service install | uninstall | status` for the new-install layout
 //! (RFC §4.1, §4.3, §4.4) and the service control the upgrade runner uses.
 //!
-//! Linux: two systemd `--user` units, `cutex-agent-bus.service` and
-//! `cutex-management-api.service` (the names `cutex human service` already
-//! controls), `ExecStart=<base>/current/cutex …`, `KillMode=process` on both
+//! Existing installations retain the original controller and service names.
+//! New Linux installs register two systemd user units under tethys-une.
+//! ExecStart uses the current selector and both units use KillMode=process
 //! (the agent runtimes the Management API or the Agent Bus started survive a
 //! restart of either: reload upgrades re-adopt them; units written before r248
 //! had it on the Management API only and are patched before the next stop,
@@ -11,7 +11,7 @@
 //! logout.
 //!
 //! Windows: no runtime-host for colleague installs (lead decision,
-//! 2026-10-15). A per-user Task Scheduler task `\Cutex\cutex-supervisor`
+//! 2026-10-15). A per-user task uses the recorded Task Scheduler name
 //! (logon trigger for this user, least privilege, no time limit, restart
 //! on failure) runs `<base>\bin\cutex.exe service run`, the supervisor in
 //! [`super::supervisor`]. The desktop may start the same command when the
@@ -25,19 +25,27 @@
 //! existing managed install gets it with the next backend update (new
 //! binary, same units / task); `status` reports its heartbeat.
 //!
-//! Safety: install refuses to overwrite a unit (or a task) it did not write
-//! (marker line), and refuses on a host with a published runtime-host, so
+//! Safety: install checks both registration families, effective definitions,
+//! selectors and physical file identity. It refuses a published runtime-host, so
 //! the owner's hand-deployed hosts are never changed. With `--unit-dir`
 //! (tests, staging) nothing is started and `systemctl` is never called.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, ensure, Context};
+use anyhow::{ensure, Context};
 use serde_json::{json, Value};
 
-use super::layout::{InstallRecord, Layout, CUTEX_EXE, FACADE_EXE, INSTALL_SCHEMA};
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+use super::layout::FACADE_EXE;
+use super::layout::{InstallRecord, Layout, CUTEX_EXE, INSTALL_SCHEMA};
+use super::service_identity as identity;
 
+// Historical defaults belong to records predating explicit service names.
+pub const NEW_BUS_UNIT: &str = "tethys-une-agent-bus.service";
+pub const NEW_MANAGEMENT_UNIT: &str = "tethys-une-management-api.service";
+pub const NEW_TASK_NAME: &str = r"\TethysUNE\tethys-une-supervisor";
 pub const BUS_UNIT: &str = "cutex-agent-bus.service";
 pub const MANAGEMENT_UNIT: &str = "cutex-management-api.service";
 pub const UNIT_MARKER: &str = "# Managed by `cutex service install`; edits are overwritten.";
@@ -76,7 +84,8 @@ impl ServiceNames {
     /// the drill names of `CUTEX_SERVICE_TEST_NAME`.
     pub fn for_install() -> anyhow::Result<Self> {
         if cfg!(debug_assertions) {
-            if let Some(label) = std::env::var(TEST_SERVICE_NAME_ENV).ok().filter(|v| !v.is_empty()) {
+            if let Some(label) = crate::config::env::var_os(TEST_SERVICE_NAME_ENV).filter(|v| !v.is_empty()) {
+                let label = label.into_string().map_err(|_| anyhow::anyhow!("invalid service test label"))?;
                 ensure!(
                     super::layout::valid_label(&label) && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
                     "{TEST_SERVICE_NAME_ENV} must be [A-Za-z0-9-]"
@@ -84,7 +93,55 @@ impl ServiceNames {
                 return Ok(Self::for_test_label(&label));
             }
         }
-        Ok(Self::default())
+        Ok(Self::fresh())
+    }
+
+    pub(crate) fn fresh() -> Self {
+        Self {
+            bus_unit: NEW_BUS_UNIT.into(),
+            management_unit: NEW_MANAGEMENT_UNIT.into(),
+            task_name: NEW_TASK_NAME.into(),
+        }
+    }
+
+    // Windows records contain only taskName. Unix records contain only the two
+    // unit fields. Complete the unused fields from the same family, never from
+    // an environment override or a product name inferred from the executable.
+    pub fn checked(record: &InstallRecord) -> anyhow::Result<Self> {
+        let names = Self::of(record);
+        for key in ["busUnit", "managementUnit"] {
+            ensure!(record.extra.get(key).is_none_or(Value::is_string), "invalid recorded {key}");
+        }
+        let mut allowed = vec![Self::default(), Self::fresh()];
+        if cfg!(debug_assertions) {
+            let tag = names.bus_unit.strip_prefix("cutex-").and_then(|v| v.strip_suffix("-agent-bus.service")).or_else(
+                || names.task_name.strip_prefix(r"\Cutex-").and_then(|v| v.strip_suffix(r"\cutex-supervisor")),
+            );
+            if let Some(tag) = tag
+                .filter(|v| super::layout::valid_label(v) && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+            {
+                allowed.push(Self::for_test_label(tag));
+            }
+        }
+        let family = allowed.into_iter().find(|candidate| {
+            let unix = record.os != "windows"
+                || record.extra.contains_key("busUnit")
+                || record.extra.contains_key("managementUnit");
+            (!unix || (candidate.bus_unit == names.bus_unit && candidate.management_unit == names.management_unit))
+                && ((record.os != "windows" && record.task_name.is_none()) || candidate.task_name == names.task_name)
+        });
+        family.context("unrecognized or mixed service names in install record")
+    }
+
+    pub fn for_layout(layout: &Layout) -> anyhow::Result<Self> {
+        match std::fs::symlink_metadata(layout.install_record_path()) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "invalid or linked install record");
+                Self::checked(&layout.read_install()?)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::for_install(),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The names an existing install recorded (older records: the real ones).
@@ -110,10 +167,10 @@ pub struct RealExec;
 
 impl Exec for RealExec {
     fn run(&self, program: &str, args: &[String]) -> anyhow::Result<String> {
-        let output = std::process::Command::new(program)
+        let output = checked_operation!(ProcessStart, std::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
-            .output()
+            .output())
             .with_context(|| format!("cannot run {program}"))?;
         ensure!(
             output.status.success(),
@@ -131,7 +188,7 @@ fn args(list: &[&str]) -> Vec<String> {
 
 /// systemd quoting for ExecStart / Environment values.
 pub(crate) fn systemd_quote(value: &str) -> String {
-    if value.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:@%".contains(c)) {
+    if value.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:@".contains(c)) {
         value.to_string()
     } else {
         format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
@@ -139,17 +196,19 @@ pub(crate) fn systemd_quote(value: &str) -> String {
 }
 
 /// `Environment=` lines every unit carries: the service manager, the
-/// install base and, for an independent instance, its `CUTEX_HOME` (else the
-/// services would run the default instance).
+/// install base and `CUTEX_HOME`: an independent instance's directory, or empty
+/// for the default instance ([`InstallOptions::unit_home`]).
 fn unit_environment(base: &Path, cutex_home: Option<&Path>) -> String {
     let mut lines = vec![
         format!("{}={}", super::service_manager::SERVICE_MANAGER_ENV, super::service_manager::SYSTEMD),
         format!("{}={}", super::layout::INSTALL_BASE_ENV, base.display()),
     ];
+    // An empty value (the default home) overrides a CUTEX_HOME of the manager's environment.
     if let Some(home) = cutex_home {
         lines.push(format!("{}={}", crate::config::instance::HOME_ENV, home.display()));
     }
-    lines.iter().map(|line| format!("Environment={}\n", systemd_quote(line))).collect()
+    let primary: Vec<_> = lines.iter().map(|line| line.replacen("CUTEX_", "TETHYS_UNE_", 1)).collect();
+    lines.iter().chain(&primary).map(|line| format!("Environment={}\n", systemd_quote(line))).collect()
 }
 
 pub fn bus_unit(base: &Path) -> String {
@@ -157,7 +216,11 @@ pub fn bus_unit(base: &Path) -> String {
 }
 
 pub fn bus_unit_with(base: &Path, cutex_home: Option<&Path>) -> String {
-    let exe = base.join("current").join(CUTEX_EXE);
+    bus_unit_for(base, cutex_home, CUTEX_EXE)
+}
+
+fn bus_unit_for(base: &Path, cutex_home: Option<&Path>, main: &str) -> String {
+    let exe = base.join("current").join(main);
     format!(
         "{UNIT_MARKER}\n[Unit]\nDescription=cutex Agent Bus\n\n[Service]\nType=simple\n\
          {}ExecStart={} agent serve\nRestart=on-failure\nRestartSec=3\n\
@@ -172,7 +235,7 @@ pub fn bus_unit_with(base: &Path, cutex_home: Option<&Path>) -> String {
 /// started (Claude adapters, Codex app-servers and their tools live in its
 /// cgroup) alive across a stop: without them `systemctl --user stop` kills
 /// every one (found on a Linux managed install, 2026-10-22).
-const BUS_KEEP_CHILDREN: &str = "# Agent runtimes the Agent Bus started live in its cgroup and must\n\
+pub(super) const BUS_KEEP_CHILDREN: &str = "# Agent runtimes the Agent Bus started live in its cgroup and must\n\
 # survive its restart (reload upgrades re-adopt them).\nKillMode=process\nTimeoutStopSec=30\n";
 
 /// Migration of a bus unit written before r248 (no `KillMode`): when `unit`
@@ -208,7 +271,7 @@ pub fn keep_bus_children(unit_dir: &Path, unit: &str) -> anyhow::Result<bool> {
         patched.push('\n');
     }
     patched.push_str(&text[end..]);
-    crate::config::atomic::write_bytes_atomic(&path, patched.as_bytes())?;
+    crate::config::atomic::write_private_bytes_atomic(&path, patched.as_bytes())?;
     Ok(true)
 }
 
@@ -217,7 +280,11 @@ pub fn management_unit(base: &Path) -> String {
 }
 
 pub fn management_unit_with(base: &Path, bus: &str, cutex_home: Option<&Path>) -> String {
-    let exe = base.join("current").join(CUTEX_EXE);
+    management_unit_for(base, bus, cutex_home, CUTEX_EXE)
+}
+
+fn management_unit_for(base: &Path, bus: &str, cutex_home: Option<&Path>, main: &str) -> String {
+    let exe = base.join("current").join(main);
     format!(
         "{UNIT_MARKER}\n[Unit]\nDescription=cutex Management API\nWants={bus}\nAfter={bus}\n\n[Service]\nType=simple\n\
          {}ExecStart={} management serve\nRestart=on-failure\nRestartSec=3\n\
@@ -229,9 +296,38 @@ pub fn management_unit_with(base: &Path, bus: &str, cutex_home: Option<&Path>) -
     )
 }
 
-/// `CUTEX_HOME` of this process (an independent instance), if any.
-fn instance_home() -> Option<PathBuf> {
-    std::env::var_os(crate::config::instance::HOME_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
+/// Unit generation, repair and ownership checks must agree on the instance.
+/// Only an existing, physically confirmed default can replace a nonempty
+/// selector with an empty HOME. Keep independent paths byte-for-byte.
+pub(super) fn instance_home(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
+    use crate::config::{env, identity as roots, instance, paths};
+
+    let home = env::pair_os(instance::HOME_ENV);
+    let raw = explicit.or_else(|| home.iter().flatten().next().map(Path::new))
+        .unwrap_or_else(|| Path::new(""));
+    if cfg!(windows) || raw.as_os_str().is_empty() {
+        return Ok(raw.to_owned());
+    }
+    ensure!(raw.to_str().is_some_and(|s| !s.chars().any(char::is_control)), "invalid service home");
+    // Probe just the data selection. The installation and service identities
+    // are separately verified by the caller, including during a pending swap.
+    let facts = roots::probe(&roots::Request {
+        user_home: paths::home_dir().context("missing OS user home")?,
+        intent: roots::Intent::Install,
+        home: home.clone(),
+        base: [None, None],
+        explicit_home: explicit.map(Path::to_owned),
+        explicit_base: None,
+        expected_instance: None,
+        run_id: None,
+    })?;
+    ensure!(facts.blocked.is_none(), "conflicting service home");
+    if facts.scope == roots::Scope::Default {
+        let data = facts.data.context("missing default service home")?;
+        ensure!(roots::Root::open(raw)? == data, "different default service home");
+        return Ok(PathBuf::new());
+    }
+    Ok(raw.to_owned())
 }
 
 fn xml_escape(value: &str) -> String {
@@ -300,6 +396,7 @@ pub fn task_xml(base: &Path, user: &str) -> String {
     )
 }
 
+#[cfg(all(test,target_os="linux"))]
 fn utf16_with_bom(text: &str) -> Vec<u8> {
     let mut bytes = vec![0xFF, 0xFE];
     for unit in text.encode_utf16() {
@@ -310,7 +407,7 @@ fn utf16_with_bom(text: &str) -> Vec<u8> {
 
 /// Default systemd user unit directory.
 pub fn default_unit_dir() -> Option<PathBuf> {
-    let test = std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_some();
+    let test = crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_some();
     if !test {
         if let Some(config) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
             if config.is_absolute() {
@@ -330,15 +427,19 @@ pub struct InstallOptions {
     pub channel: String,
     pub no_start: bool,
     pub dry_run: bool,
-    /// Overwrite units / a task this command did not write.
+    /// Retained for CLI compatibility. Never grants ownership of foreign services.
     pub force: bool,
-    /// Directory holding the `cutex` + `cutex-mcp` to install (default: the
-    /// running executable's directory).
+    /// Directory holding the release's main executable and MCP facade
+    /// (default: the running executable's directory).
     pub source_dir: PathBuf,
     /// Release label for that build.
     pub release: String,
     /// Unit / task names ([`ServiceNames::for_install`]).
     pub names: ServiceNames,
+    /// The `CUTEX_HOME` the units set (systemd / launchd). `None`: this process's
+    /// `CUTEX_HOME` if any ([`instance_home`]), else the default instance. An empty
+    /// path is the default instance.
+    pub cutex_home: Option<PathBuf>,
 }
 
 /// The label a build installs as: `r240`, else `dev-<commit7>`, else `dev`.
@@ -350,54 +451,87 @@ pub fn build_release_label() -> String {
     }
 }
 
-fn existing_foreign(path: &Path) -> bool {
-    std::fs::read_to_string(path).is_ok_and(|text| !text.starts_with(UNIT_MARKER))
-}
-
 fn runtime_host_present() -> bool {
     std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("runtime-host").join("endpoint.json"))
         .is_some_and(|p| p.is_file())
 }
 
-fn current_windows_user() -> String {
-    match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
-        // An OpenSSH session on a workgroup machine reports USERDOMAIN=WORKGROUP,
-        // which is no account domain; local accounts live under the computer name.
-        (Ok(domain), Ok(user)) if !domain.is_empty() && !domain.eq_ignore_ascii_case("WORKGROUP") => format!("{domain}\\{user}"),
-        (_, Ok(user)) => match std::env::var("COMPUTERNAME") {
-            Ok(computer) if !computer.is_empty() => format!("{computer}\\{user}"),
-            _ => user,
-        },
-        _ => String::new(),
-    }
-}
-
-/// The SID in `whoami /user /fo csv /nh` output (`"host\user","S-1-5-…"`).
+#[cfg(all(test,target_os="linux"))]
 fn parse_whoami_sid(output: &str) -> Option<String> {
     let line = output.lines().find(|line| !line.trim().is_empty())?;
     let sid = line.rsplit(',').next()?.trim().trim_matches('"');
     (sid.starts_with("S-1-") && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then(|| sid.to_string())
 }
 
-/// The task principal: the installing user's SID (unambiguous in every
-/// session type), else `DOMAIN\user` from the environment.
-fn windows_task_user(exec: &dyn Exec) -> String {
-    exec.run("whoami", &args(&["/user", "/fo", "csv", "/nh"]))
-        .ok()
-        .and_then(|out| parse_whoami_sid(&out))
-        .unwrap_or_else(current_windows_user)
+impl InstallOptions {
+    /// The `CUTEX_HOME` the units carry ([`InstallOptions::cutex_home`]). None
+    /// means the selection failed validation. A valid unit always sets the key:
+    /// empty for the default instance, so a `CUTEX_HOME` from the service manager's
+    /// environment (systemd environment.d, `launchctl setenv`) cannot point the
+    /// services at another home, also after a later `cutex service install`. Not the
+    /// absolute default path: under another spelling of HOME the services would read
+    /// it as an independent instance, which refuses the default ports.
+    pub fn unit_home(&self) -> Option<PathBuf> {
+        instance_home(self.cutex_home.as_deref()).ok()
+    }
 }
 
 /// Plan (and unless `dry_run`, perform) an install. Returns the actions.
 pub fn install(options: &InstallOptions, exec: &dyn Exec) -> anyhow::Result<Vec<String>> {
-    super::layout::ensure_label(&options.release, "release")?;
+    install_with_id(options,exec,None)
+}
+
+pub fn install_with_id(
+    options: &InstallOptions,
+    exec: &dyn Exec,
+    install_id: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    install_with_payload(options, exec, install_id, None)
+}
+
+/// The CLI's manual/source installation, separate from signed bootstrap.
+pub fn install_manual(options: &InstallOptions, exec: &dyn Exec) -> anyhow::Result<Vec<String>> {
+    install_inner(options, exec, None, None, true)
+}
+
+pub(super) fn install_with_payload(
+    options: &InstallOptions,
+    exec: &dyn Exec,
+    install_id: Option<&str>,
+    payload: Option<&super::bootstrap::VerifiedPayload<'_>>,
+) -> anyhow::Result<Vec<String>> {
+    install_inner(options, exec, install_id, payload, false)
+}
+
+fn install_inner(
+    options: &InstallOptions,
+    exec: &dyn Exec,
+    install_id: Option<&str>,
+    payload: Option<&super::bootstrap::VerifiedPayload<'_>>,
+    manual: bool,
+) -> anyhow::Result<Vec<String>> {
+    let pair = super::program_pair::ProgramPair::for_release(&options.release)?;
+    let main = pair.main_name();
+    let renamed = main != CUTEX_EXE;
+    let verified = if renamed {
+        let verified =
+            payload.context("a renamed installation requires a verified bootstrap archive")?;
+        ensure!(
+            cfg!(any(windows, target_os = "linux")),
+            "unsupported bootstrap platform"
+        );
+        verified.verify(&options.source_dir, &options.release)?;
+        Some(verified)
+    } else {
+        None
+    };
     let channel = crate::build_info::normalize_channel(&options.channel)
         .with_context(|| format!("unknown channel `{}` (release or main)", options.channel))?;
     let layout = Layout::at(&options.base);
     ensure!(options.base.is_absolute(), "install base must be absolute");
-    let exe = options.source_dir.join(CUTEX_EXE);
-    let facade = options.source_dir.join(FACADE_EXE);
+    let exe = options.source_dir.join(main);
+    let facade = options.source_dir.join(pair.facade_name());
     ensure!(exe.is_file(), "{} not found", exe.display());
     ensure!(facade.is_file(), "{} not found (cutex-mcp must be next to cutex)", facade.display());
     let release_dir = layout.release_dir(&options.release);
@@ -410,14 +544,78 @@ pub fn install(options: &InstallOptions, exec: &dyn Exec) -> anyhow::Result<Vec<
     let windows = cfg!(windows);
     let macos = cfg!(target_os = "macos");
     ensure!(linux || windows || macos, "cutex service install supports Linux, macOS and Windows");
+    ensure!(
+        options.base.to_str().is_some_and(|s| !s.chars().any(char::is_control))
+            && !options.base.components().any(|c| c == std::path::Component::ParentDir),
+        "invalid service install path"
+    );
+    let unit_home = instance_home(options.cutex_home.as_deref())?;
+    ensure!(
+        unit_home.to_str().is_some_and(|s| !s.chars().any(char::is_control))
+            && (unit_home.as_os_str().is_empty() || unit_home.is_absolute()),
+        "invalid service home"
+    );
+    if let Some(id) = install_id {
+        ensure!(!id.trim().is_empty() && !id.chars().any(char::is_control), "invalid install ID");
+    }
+    if let Some(mut record) = identity::read_record(&layout)? {
+        // Repair is never a second upgrade path. Keep the old controller,
+        // release, enablement, unit directory, registration and unknown fields.
+        let owned = identity::verify(&layout, exec)?;
+        if let Some(dir) = &options.unit_dir {
+            ensure!(!windows && *dir == identity::recorded_dir(&record)?, "refusing to relocate registered services");
+        }
+        ensure!(record.active_release == options.release, "use the upgrade runner to change the active release");
+        ensure!(unit_home == instance_home(None)?, "refusing to change the service home");
+        if let Some(id) = install_id {
+            ensure!(record.extra.get("installId").is_none_or(|v| v.as_str() == Some(id)), "different install ID");
+            record.extra.insert("installId".into(), json!(id));
+        }
+        if windows {
+            record.task_name = Some(owned.names().task_name.clone());
+        } else {
+            record.extra.insert("busUnit".into(), json!(owned.names().bus_unit));
+            record.extra.insert("managementUnit".into(), json!(owned.names().management_unit));
+        }
+        identity::recheck(&owned, exec)?;
+        if !options.dry_run && record != layout.read_install()? {
+            layout.write_install(&record)?;
+        }
+        return Ok(vec!["retain existing managed services and their startup settings".into()]);
+    }
     let names = &options.names;
-    let (bus_name, management_name, task_name) = (&names.bus_unit, &names.management_unit, &names.task_name);
     let default_units = options.unit_dir.is_none();
+    if default_units || windows {
+        ensure!(*names == ServiceNames::for_install()?, "unexpected fresh service names");
+    } else {
+        let tag = names.bus_unit.strip_prefix("cutex-").and_then(|s| s.strip_suffix("-agent-bus.service"));
+        ensure!(
+            *names == ServiceNames::default()
+                || *names == ServiceNames::fresh()
+                || (cfg!(debug_assertions)
+                    && tag.is_some_and(|tag| super::layout::valid_label(tag)
+                        && tag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                        && *names == ServiceNames::for_test_label(tag))),
+            "unexpected staging service names"
+        );
+    }
+    let (bus_name, management_name, task_name) = (&names.bus_unit, &names.management_unit, &names.task_name);
     let unit_dir = match &options.unit_dir {
-        Some(dir) => dir.clone(),
-        None if macos => super::launchd::default_agents_dir().context("no home directory for launchd agents")?,
-        None => default_unit_dir().context("no home directory for systemd user units")?,
+        Some(dir) => {
+            ensure!(
+                dir.is_absolute()
+                    && !dir.components().any(|c| c == std::path::Component::ParentDir)
+                    && *dir != identity::default_dir()?,
+                "staging must use a separate absolute directory"
+            );
+            dir.clone()
+        }
+        None if windows => PathBuf::new(),
+        None => identity::default_dir()?,
     };
+    if !windows {
+        identity::check_vacant(&unit_dir, names, default_units, exec)?;
+    }
     // macOS: launchd agents named after the units (`super::launchd`).
     let (bus_label, management_label) =
         (super::launchd::label_for_unit(bus_name), super::launchd::label_for_unit(management_name));
@@ -427,40 +625,41 @@ pub fn install(options: &InstallOptions, exec: &dyn Exec) -> anyhow::Result<Vec<
     );
     let uid = super::launchd::current_uid();
     if linux {
-        for unit in [bus_name, management_name] {
-            let path = unit_dir.join(unit);
-            if existing_foreign(&path) && !options.force {
-                bail!("{} exists and was not written by `cutex service install` (owner host?); refusing (use --force to replace it)", path.display());
-            }
-        }
         actions.push(format!("point {} at releases/{}", layout.current_link().display(), options.release));
-        actions.push(format!("write {} and {}", unit_dir.join(bus_name).display(), unit_dir.join(management_name).display()));
+        actions.push(format!(
+            "write {} and {}",
+            unit_dir.join(bus_name).display(),
+            unit_dir.join(management_name).display()
+        ));
         if default_units && !options.no_start {
             actions.push("systemctl --user daemon-reload".into());
             actions.push(format!("systemctl --user enable --now {bus_name} {management_name}"));
         }
     }
     if macos {
-        for path in [&bus_plist, &management_plist] {
-            if super::launchd::existing_foreign(path) && !options.force {
-                bail!("{} exists and was not written by `cutex service install`; refusing (use --force to replace it)", path.display());
-            }
-        }
         actions.push(format!("point {} at releases/{}", layout.current_link().display(), options.release));
         actions.push(format!("write {} and {}", bus_plist.display(), management_plist.display()));
         if default_units && !options.no_start {
-            actions.push(format!("launchctl bootout {}/{management_label} and {}/{bus_label} (if loaded)", super::launchd::domain(uid), super::launchd::domain(uid)));
-            actions.push(format!("launchctl bootstrap {} {} {}", super::launchd::domain(uid), bus_plist.display(), management_plist.display()));
+            actions.push(format!(
+                "launchctl bootstrap {} {} {}",
+                super::launchd::domain(uid),
+                bus_plist.display(),
+                management_plist.display()
+            ));
         }
     }
     if windows {
-        if runtime_host_present() && !options.force {
-            bail!("a runtime-host is installed for this user (owner host?); refusing (use --force)");
-        }
-        actions.push(format!("copy cutex.exe and cutex-mcp.exe to {}", layout.bin_dir().display()));
-        actions.push(format!("schtasks /Create /TN {task_name} /XML {}", layout.supervisor_dir().join("cutex-supervisor.xml").display()));
+        ensure!(!runtime_host_present(), "private runtime-host already installed");
+        #[cfg(windows)]
+        super::supervisor::task::preflight(&layout, task_name, exec)?;
+        actions.push(format!(
+            "copy {main} and {} to {}",
+            pair.facade_name(),
+            layout.bin_dir().display()
+        ));
+        actions.push(format!("stage disabled logon task {task_name}"));
         if !options.no_start {
-            actions.push(format!("schtasks /Run /TN {task_name}"));
+            actions.push(format!("enable and start logon task {task_name}"));
         }
     }
     actions.push(format!("write {}", layout.install_record_path().display()));
@@ -468,11 +667,16 @@ pub fn install(options: &InstallOptions, exec: &dyn Exec) -> anyhow::Result<Vec<
         return Ok(actions);
     }
 
+    // Publish identity before staging or enabling services. Repair, signed
+    // bootstrap and dry runs never take this first-use path.
+    if manual {
+        super::identity::manual_install(&options.base, exec)?;
+    }
     // Perform.
     if !same_dir {
-        std::fs::create_dir_all(&release_dir)?;
-        super::layout::copy_file_atomic(&exe, &release_dir.join(CUTEX_EXE))?;
-        super::layout::copy_file_atomic(&facade, &release_dir.join(FACADE_EXE))?;
+        identity::create_service_dir(&release_dir)?;
+        super::layout::copy_file_atomic(&exe, &release_dir.join(main))?;
+        super::layout::copy_file_atomic(&facade, &release_dir.join(pair.facade_name()))?;
         for extra in [super::stage::MANIFEST_FILE, "manifest.json.minisig", "release-receipt.json"] {
             let source = options.source_dir.join(extra);
             if source.is_file() {
@@ -480,37 +684,64 @@ pub fn install(options: &InstallOptions, exec: &dyn Exec) -> anyhow::Result<Vec<
             }
         }
     }
-    // The release file record (integrity.rs): rollback / runner starts of
-    // this release check its executable against it.
-    let manifest_bytes = std::fs::read(release_dir.join(super::stage::MANIFEST_FILE)).ok();
-    super::integrity::record(
-        &layout,
-        &options.release,
-        super::integrity::SOURCE_SERVICE_INSTALL,
-        super::integrity::file_hashes(&layout, &options.release)?,
-        manifest_bytes.as_deref(),
-        None,
-    )?;
-    let previous = layout.read_install().ok();
+    if let Some(verified) = verified {
+        // A service-install receipt alone cannot authorize the new layout.
+        // Bind both copied files to the verified manifest and archive before activation.
+        verified.record(&layout, &options.release)?;
+    } else {
+        // The release file record (integrity.rs): rollback / runner starts of
+        // this release check its executable against it.
+        let manifest_bytes = std::fs::read(release_dir.join(super::stage::MANIFEST_FILE)).ok();
+        super::integrity::record(
+            &layout,
+            &options.release,
+            super::integrity::SOURCE_SERVICE_INSTALL,
+            super::integrity::file_hashes(&layout, &options.release)?,
+            manifest_bytes.as_deref(),
+            None,
+        )?;
+    }
+    ensure!(identity::read_record(&layout)?.is_none(), "installation claimed while staging");
+    if !windows {
+        identity::check_vacant(&unit_dir, names, default_units, exec)?;
+    }
     if linux {
         #[cfg(unix)]
         super::layout::point_current(&layout, &options.release)?;
-        std::fs::create_dir_all(&unit_dir)?;
-        let home = instance_home();
-        crate::config::atomic::write_bytes_atomic(&unit_dir.join(bus_name), bus_unit_with(&options.base, home.as_deref()).as_bytes())?;
-        crate::config::atomic::write_bytes_atomic(
+        identity::create_service_dir(&unit_dir)?;
+        identity::publish_new(
+            &unit_dir.join(bus_name),
+            &bus_unit_for(&options.base, Some(&unit_home), main),
+        )?;
+        identity::publish_new(
             &unit_dir.join(management_name),
-            management_unit_with(&options.base, bus_name, home.as_deref()).as_bytes(),
+            &management_unit_for(&options.base, bus_name, Some(&unit_home), main),
         )?;
     }
     if macos {
         #[cfg(unix)]
         super::layout::point_current(&layout, &options.release)?;
-        super::launchd::write_agents(&unit_dir, &options.base, names, instance_home().as_deref(), options.force)?;
+        identity::create_service_dir(&unit_dir)?;
+        identity::create_service_dir(&options.base.join("logs"))?;
+        identity::publish_new(&bus_plist, &super::launchd::bus_agent(&options.base, names, Some(&unit_home)).plist())?;
+        identity::publish_new(
+            &management_plist,
+            &super::launchd::management_agent(&options.base, names, Some(&unit_home)).plist(),
+        )?;
     }
     if windows {
-        super::layout::copy_file_atomic(&release_dir.join(CUTEX_EXE), &layout.bin_dir().join(CUTEX_EXE))?;
-        super::layout::copy_file_atomic(&release_dir.join(FACADE_EXE), &layout.bin_dir().join(FACADE_EXE))?;
+        let bin = layout.bin_dir();
+        if renamed {
+            // Fresh bootstrap only. Never replace an unrelated command or follow a bin junction.
+            std::fs::create_dir(&bin)?;
+        }
+        for name in pair.names() {
+            super::layout::copy_file_atomic(&release_dir.join(name), &bin.join(name))?;
+        }
+        if renamed {
+            // Task Scheduler's stable command must be the same file as the active main.
+            std::fs::hard_link(bin.join(main), bin.join(CUTEX_EXE))?;
+        }
     }
     let record = InstallRecord {
         schema: INSTALL_SCHEMA.into(),
@@ -524,13 +755,16 @@ pub fn install(options: &InstallOptions, exec: &dyn Exec) -> anyhow::Result<Vec<
         }
         .into(),
         channel: channel.into(),
-        created_at: previous.as_ref().map(|p| p.created_at.clone()).unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+        created_at: chrono::Utc::now().to_rfc3339(),
         active_release: options.release.clone(),
-        previous_release: previous.as_ref().map(|p| p.active_release.clone()).filter(|r| r != &options.release),
+        previous_release: None,
         unit_dir: (linux || macos).then(|| unit_dir.display().to_string()),
         task_name: windows.then(|| task_name.clone()),
         extra: {
-            let mut extra = previous.map(|p| p.extra).unwrap_or_default();
+            let mut extra = serde_json::Map::new();
+            if let Some(id) = install_id {
+                extra.insert("installId".into(), json!(id));
+            }
             if linux || macos {
                 extra.insert("busUnit".into(), json!(bus_name));
                 extra.insert("managementUnit".into(), json!(management_name));
@@ -541,24 +775,15 @@ pub fn install(options: &InstallOptions, exec: &dyn Exec) -> anyhow::Result<Vec<
     layout.write_install(&record)?;
     if linux && default_units && !options.no_start {
         exec.run("systemctl", &args(&["--user", "daemon-reload"]))?;
+        let owned = identity::verify(&layout, exec)?;
+        identity::recheck(&owned, exec)?;
         exec.run("systemctl", &args(&["--user", "enable", "--now", bus_name, management_name]))?;
     }
     if macos && default_units && !options.no_start {
-        let control = super::launchd::LaunchdControl { exec, names: names.clone(), agents_dir: unit_dir.clone(), uid };
-        control.stop_all()?;
-        control.start_all()?;
+        identity::start_fresh(&layout,exec)?;
     }
-    if windows {
-        let xml = layout.supervisor_dir().join("cutex-supervisor.xml");
-        std::fs::create_dir_all(layout.supervisor_dir())?;
-        std::fs::write(&xml, utf16_with_bom(&task_xml(&options.base, &windows_task_user(exec))))?;
-        exec.run("schtasks", &[
-            "/Create".into(), "/TN".into(), task_name.clone(), "/XML".into(), xml.display().to_string(), "/F".into(),
-        ])?;
-        if !options.no_start {
-            exec.run("schtasks", &args(&["/Run", "/TN", task_name]))?;
-        }
-    }
+    #[cfg(windows)]
+    super::supervisor::task::install(&layout, task_name, options.no_start, exec)?;
     Ok(actions)
 }
 
@@ -575,83 +800,42 @@ pub fn linger_hint(exec: &dyn Exec) -> Option<String> {
 /// Remove the units / task this install wrote (never data: releases,
 /// natives, state and ~/.cutex stay). The install record is renamed.
 pub fn uninstall(layout: &Layout, dry_run: bool, exec: &dyn Exec) -> anyhow::Result<Vec<String>> {
-    let record = layout.read_install().context("not a managed install")?;
-    let names = ServiceNames::of(&record);
-    let (bus_name, management_name, task_name) = (&names.bus_unit, &names.management_unit, &names.task_name);
+    let owned = identity::verify(layout, exec)?;
+    let record = layout.read_install()?;
     let mut actions = Vec::new();
-    if record.os == "linux" {
-        let unit_dir = record.unit_dir.as_ref().map(PathBuf::from).context("install record lacks unit_dir")?;
-        let default = default_unit_dir().is_some_and(|d| d == unit_dir);
-        // Component services (Job Service) first: they depend on the bus.
-        actions.extend(crate::components::job_service::uninstall_unit(exec, dry_run)?);
-        if default {
-            actions.push(format!("systemctl --user disable --now {management_name} {bus_name}"));
-        }
-        for unit in [management_name, bus_name] {
-            let path = unit_dir.join(unit);
-            if path.exists() {
-                ensure!(!existing_foreign(&path), "{} was not written by `cutex service install`; leaving it", path.display());
-                actions.push(format!("remove {}", path.display()));
+    if record.os == "linux" || record.os == "macos" {
+        let dir = identity::recorded_dir(&record)?;
+        if dir == identity::default_dir()? {
+            if record.os == "linux" {
+                identity::recheck(&owned, exec)?;
+                actions.extend(crate::components::job_service::uninstall_unit(exec, dry_run)?);
+                actions.push(format!(
+                    "systemctl --user disable --now {} {}",
+                    owned.names().management_unit,
+                    owned.names().bus_unit
+                ));
+            } else {
+                actions.push("bootout verified launchd agents".into());
             }
         }
-        if default {
-            actions.push("systemctl --user daemon-reload".into());
-        }
-        if !dry_run {
-            if default {
-                exec.run("systemctl", &args(&["--user", "disable", "--now", management_name, bus_name]))?;
-            }
-            for unit in [management_name, bus_name] {
-                let _ = std::fs::remove_file(unit_dir.join(unit));
-            }
-            if default {
-                exec.run("systemctl", &args(&["--user", "daemon-reload"]))?;
-            }
-        }
-    } else if record.os == "macos" {
-        let agents_dir = record.unit_dir.as_ref().map(PathBuf::from).context("install record lacks unit_dir")?;
-        let default = super::launchd::default_agents_dir().is_some_and(|d| d == agents_dir);
-        let uid = super::launchd::current_uid();
-        let plists: Vec<PathBuf> = [management_name, bus_name]
-            .iter()
-            .map(|unit| agents_dir.join(super::launchd::plist_file_name(&super::launchd::label_for_unit(unit))))
-            .collect();
-        if default {
-            actions.push(format!(
-                "launchctl bootout {0}/{1} and {0}/{2}",
-                super::launchd::domain(uid),
-                super::launchd::label_for_unit(management_name),
-                super::launchd::label_for_unit(bus_name)
-            ));
-        }
-        for path in &plists {
-            if path.exists() {
-                ensure!(!super::launchd::existing_foreign(path), "{} was not written by `cutex service install`; leaving it", path.display());
-                actions.push(format!("remove {}", path.display()));
-            }
+        for unit in [&owned.names().management_unit, &owned.names().bus_unit] {
+            actions.push(format!("remove {}", identity::path_for(&dir, unit).display()));
         }
         if !dry_run {
-            if default {
-                super::launchd::LaunchdControl { exec, names: names.clone(), agents_dir: agents_dir.clone(), uid }.stop_all()?;
-            }
-            for path in &plists {
-                let _ = std::fs::remove_file(path);
-            }
+            identity::remove_unix(&owned, exec)?;
         }
     } else {
-        actions.push("ask the supervisor to stop the services and exit".into());
-        actions.push(format!("schtasks /Delete /TN {task_name} /F"));
-        if !dry_run {
-            if super::supervisor::running(layout) {
-                let seq = super::supervisor::request(layout, super::supervisor::Desired::Exit, "service uninstall")?;
-                let _ = super::supervisor::wait_ack(layout, seq, Duration::from_secs(60));
-            }
-            exec.run("schtasks", &args(&["/Delete", "/TN", task_name, "/F"]))?;
+        actions.push(format!("disable and remove supervisor task {}", owned.names().task_name));
+        #[cfg(windows)]
+        {
+            identity::recheck(&owned, exec)?;
+            super::supervisor::task::uninstall(layout, &owned.names().task_name, dry_run, exec)?;
         }
     }
     let aside = layout.base.join(format!("install.json.uninstalled-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")));
     actions.push(format!("rename install.json to {}", aside.display()));
     if !dry_run {
+        ensure!(layout.read_install()? == record, "installation changed during withdrawal");
         std::fs::rename(layout.install_record_path(), aside)?;
     }
     Ok(actions)
@@ -668,6 +852,10 @@ pub fn status(layout: &Layout, exec: &dyn Exec) -> Value {
         "releases": layout.installed_releases(),
     });
     let Some(record) = record else { return value };
+    let Ok(names) = ServiceNames::checked(&record) else {
+        value["serviceError"] = json!("invalid recorded service names");
+        return value;
+    };
     // The notification worker runs inside the Management API of a managed
     // install (no unit / child of its own): report its heartbeat.
     value["notificationWorker"] = match crate::notify::outbound::status() {
@@ -682,7 +870,6 @@ pub fn status(layout: &Layout, exec: &dyn Exec) -> Value {
         Err(error) => json!({"embeddedInManagement": true, "error": format!("{error:#}")}),
     };
     if record.service_manager == super::service_manager::SYSTEMD {
-        let names = ServiceNames::of(&record);
         let mut units = serde_json::Map::new();
         for unit in [&names.bus_unit, &names.management_unit] {
             let show = exec
@@ -698,7 +885,6 @@ pub fn status(layout: &Layout, exec: &dyn Exec) -> Value {
         }
         value["units"] = Value::Object(units);
     } else if record.service_manager == super::service_manager::LAUNCHD {
-        let names = ServiceNames::of(&record);
         let uid = super::launchd::current_uid();
         let mut agents = serde_json::Map::new();
         for unit in [&names.bus_unit, &names.management_unit] {
@@ -768,24 +954,32 @@ pub struct SupervisorControl<'a> {
 
 impl ServiceControl for SupervisorControl<'_> {
     fn stop_all(&self) -> anyhow::Result<()> {
-        ensure!(super::supervisor::running(self.layout), "the cutex supervisor is not running");
-        let seq = super::supervisor::request(self.layout, super::supervisor::Desired::Stopped, "upgrade")?;
-        super::supervisor::wait_ack(self.layout, seq, self.timeout)?;
-        Ok(())
+        #[cfg(windows)]
+        return super::supervisor::task::stop_for_upgrade(self.layout, &self.task_name, &RealExec, self.timeout);
+        #[cfg(not(windows))]
+        anyhow::bail!("Windows supervisor unavailable on this platform")
     }
     fn start_all(&self) -> anyhow::Result<()> {
-        if !super::supervisor::running(self.layout) {
-            // Start the supervisor itself (the task normally does this).
-            RealExec.run("schtasks", &args(&["/Run", "/TN", &self.task_name]))?;
+        #[cfg(not(windows))]
+        anyhow::bail!("Windows supervisor unavailable on this platform");
+        #[cfg(windows)]
+        {
+            use super::supervisor::{self, task};
+            // Restore login authorization even when the old supervisor still
+            // holds its lock. An originally offline group stays offline.
+            if !task::start_for_upgrade(self.layout, &self.task_name, &RealExec)? {
+                return Ok(());
+            }
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while !super::supervisor::running(self.layout) {
+            while !supervisor::running_checked(self.layout)? {
                 ensure!(std::time::Instant::now() < deadline, "the cutex supervisor did not start");
                 std::thread::sleep(Duration::from_millis(200));
             }
+            task::verify_live(self.layout)?;
+            let seq = supervisor::request(self.layout, supervisor::Desired::Running, "upgrade")?;
+            supervisor::wait_ack(self.layout, seq, self.timeout)?;
+            Ok(())
         }
-        let seq = super::supervisor::request(self.layout, super::supervisor::Desired::Running, "upgrade")?;
-        super::supervisor::wait_ack(self.layout, seq, self.timeout)?;
-        Ok(())
     }
 }
 
@@ -806,7 +1000,7 @@ pub(crate) mod fake {
             self.calls.lock().unwrap().push(line.clone());
             if let Some(fail) = self.fail.lock().unwrap().as_ref() {
                 if line.contains(fail.as_str()) {
-                    bail!("fake failure: {line}");
+                    anyhow::bail!("fake failure: {line}");
                 }
             }
             if line.contains("show") && line.contains("Linger") {
@@ -846,7 +1040,42 @@ mod tests {
             source_dir: source.to_path_buf(),
             release: "r240".into(),
             names: ServiceNames::default(),
+            cutex_home: None,
         }
+    }
+
+    #[test]
+    fn service_names_are_record_first_and_complete() {
+        let mut record: InstallRecord = serde_json::from_value(json!({
+            "schema": INSTALL_SCHEMA, "os":"linux", "serviceManager":"systemd",
+            "channel":"release", "activeRelease":"r1", "createdAt":"then"
+        })).unwrap();
+        let layout = Layout::at(temp("names"));
+        let old = ServiceNames::default();
+        let fresh = ServiceNames::fresh();
+        assert_eq!(fresh.task_name, r"\TethysUNE\tethys-une-supervisor");
+        assert_eq!(ServiceNames::for_layout(&layout).unwrap(), fresh);
+        layout.write_install(&record).unwrap();
+        assert_eq!(ServiceNames::for_layout(&layout).unwrap(), old);
+        record.extra.insert("busUnit".into(), json!(NEW_BUS_UNIT));
+        assert!(ServiceNames::checked(&record).is_err());
+        record.extra.insert("managementUnit".into(), json!(NEW_MANAGEMENT_UNIT));
+        assert_eq!(ServiceNames::checked(&record).unwrap(), fresh);
+        for bad in [json!(null), json!("--all"), json!("../foreign.service"), json!(BUS_UNIT)] {
+            record.extra.insert("busUnit".into(), bad);
+            assert!(ServiceNames::checked(&record).is_err());
+        }
+        record.extra.clear();
+        record.os = "windows".into();
+        record.service_manager = super::super::service_manager::SUPERVISOR.into();
+        assert_eq!(ServiceNames::checked(&record).unwrap(), old);
+        record.task_name = Some(NEW_TASK_NAME.into());
+        assert_eq!(ServiceNames::checked(&record).unwrap(), fresh);
+        record.task_name = Some(NEW_TASK_NAME.replacen(r"\TethysUNE\", r"\Elsewhere\", 1));
+        assert!(ServiceNames::checked(&record).is_err());
+        std::fs::write(layout.install_record_path(), b"broken").unwrap();
+        assert!(ServiceNames::for_layout(&layout).is_err());
+        std::fs::remove_dir_all(layout.base).unwrap();
     }
 
     #[test]
@@ -881,8 +1110,10 @@ mod tests {
         std::fs::write(dir.join(BUS_UNIT), old_bus_unit("/srv/cutex")).unwrap();
         assert!(keep_bus_children(&dir, BUS_UNIT).unwrap());
         let patched = std::fs::read_to_string(dir.join(BUS_UNIT)).unwrap();
-        // The same text a fresh install writes (environment lines included).
-        let mut fresh = bus_unit(Path::new("/srv/cutex"));
+        // The patch only adds process preservation. Legacy environment stays untouched.
+        let mut fresh = bus_unit(Path::new("/srv/cutex")).lines()
+            .filter(|line| !line.starts_with("Environment=TETHYS_UNE_"))
+            .map(|line|format!("{line}\n")).collect::<String>();
         fresh = fresh.replace("Environment=\"CUTEX_INSTALL_BASE=/srv/cutex\"", "Environment=CUTEX_INSTALL_BASE=/srv/cutex");
         assert_eq!(patched, fresh, "patched:\n{patched}\nfresh:\n{fresh}");
         assert!(!keep_bus_children(&dir, BUS_UNIT).unwrap(), "idempotent");
@@ -966,6 +1197,11 @@ mod tests {
         let record = layout.read_install().unwrap();
         assert_eq!((record.service_manager.as_str(), record.channel.as_str()), ("systemd", "release"));
         assert!(std::fs::read_to_string(units.join(MANAGEMENT_UNIT)).unwrap().contains(&base.display().to_string()));
+        // The default instance: an empty CUTEX_HOME overrides the user manager's environment.
+        for unit in [BUS_UNIT, MANAGEMENT_UNIT] {
+            let text = std::fs::read_to_string(units.join(unit)).unwrap();
+            assert!(text.lines().any(|l| l == "Environment=CUTEX_HOME="), "{text}");
+        }
         // Re-install is idempotent.
         install(&options(&base, Some(units.clone()), &source), &exec).unwrap();
         // Status reads the units through systemctl show (fake).
@@ -1096,6 +1332,7 @@ mod macos_tests {
             source_dir: source.to_path_buf(),
             release: "r240".into(),
             names: ServiceNames::default(),
+            cutex_home: None,
         }
     }
 
@@ -1139,10 +1376,10 @@ mod macos_tests {
         let base = temp("base");
         let source = build_dir();
         let exec = FakeExec::default();
-        let plan = install(&InstallOptions { dry_run: true, ..options(&base, None, &source) }, &exec).unwrap();
+        let plan = install(&InstallOptions { names: ServiceNames::fresh(),dry_run: true, ..options(&base, None, &source) }, &exec).unwrap();
         let uid = unsafe { libc::getuid() };
-        assert!(plan.iter().any(|a| a.starts_with(&format!("launchctl bootstrap gui/{uid} ")) && a.contains("Library/LaunchAgents/dev.cutex.agent-bus.plist")), "{plan:?}");
-        assert!(exec.calls.lock().unwrap().is_empty());
+        assert!(plan.iter().any(|a| a.starts_with(&format!("launchctl bootstrap gui/{uid} ")) && a.contains("Library/LaunchAgents/dev.tethysune.agent-bus.plist")), "{plan:?}");
+        assert!(exec.calls.lock().unwrap().iter().all(|call|call=="launchctl list"));
         assert!(!Layout::at(&base).is_managed());
         for dir in [base, source] {
             std::fs::remove_dir_all(dir).unwrap();

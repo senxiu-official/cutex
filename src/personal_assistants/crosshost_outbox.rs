@@ -51,7 +51,8 @@ pub(super) fn save(
     assistant: &str,
     action: &str,
     epoch: &str,
-    intent: &Intent,
+    intent: &mut Intent,
+    fallback_images: usize,
     now_ms: i64,
 ) -> Result<i64> {
     intent.draft.validate()?;
@@ -60,18 +61,30 @@ pub(super) fn save(
         intent.target.project_id == intent.draft.project_id,
         "project_mismatch",
     )?;
-    let body = serde_json::to_string(intent)?;
     if let Some((original_epoch, original, saved)) = tx.query_row(
         "SELECT epoch,COALESCE((SELECT intent FROM pa_crosshost_initial_intents WHERE assistant=?1 AND action=?2),intent),saved_ms FROM pa_crosshost_outbox WHERE assistant=?1 AND action=?2",
         params![assistant,action], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get(2)?))
     ).optional()? {
         let original: Intent = serde_json::from_str(&original)?;
+        // The caller verifies the image digest. Reconstruct the exact old suffix only
+        // for a replay of the same fallback, never infer provenance from user text.
+        if fallback_images > 0 {
+            let old = format!("{}{}", intent.draft.outcome, "\n接收主机无法接收此图片。".repeat(fallback_images));
+            if original.draft.outcome == old {
+                intent.draft.outcome = old;
+            } else {
+                super::communications::append_unavailable_images(&mut intent.draft.outcome, fallback_images, super::inbox::MAX_OUTCOME_BYTES);
+            }
+        }
         require(original_epoch == epoch && original.target == intent.target
             && serde_json::to_value(original.draft)? == serde_json::to_value(&intent.draft)?
             && serde_json::to_value(original.image_manifest)? == serde_json::to_value(&intent.image_manifest)?,
             "action_conflict")?;
         return Ok(saved);
     }
+    super::communications::append_unavailable_images(&mut intent.draft.outcome, fallback_images, super::inbox::MAX_OUTCOME_BYTES);
+    intent.draft.validate()?;
+    let body = serde_json::to_string(intent)?;
     tx.execute("INSERT INTO pa_crosshost_outbox(assistant,action,destination,epoch,intent,saved_ms) VALUES(?1,?2,?3,?4,?5,?6)",
         params![assistant,action,intent.target.instance_id,epoch,body,now_ms])?;
     Ok(now_ms)
@@ -122,6 +135,33 @@ fn writable_projection_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crosshost_notice_response_identity_requires_receipt_and_pinned_seat() {
+        use serde_json::{json, Value};
+        let director = "cutex.00000000-0000-0000-0000-00000000000b";
+        let intent: Intent = serde_json::from_value(json!({
+            "target":{"instanceId":"ci-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","projectId":"remote"},
+            "director":{"sessionId":director,"epoch":2},
+            "draft":{"projectId":"remote","outcome":"A report","sourceRef":"fixture"},
+        })).unwrap();
+        let receipt = json!({"requestId":"dr-demo","revision":3,"response":"report","sourceInstanceId":"home",
+            "assistantId":"pa", "projectRef":intent.target,"director":intent.director});
+        let proof = json!({"requestId":"dr-demo","revision":3,"sessionId":director,"displayName":"Lead"});
+        let actor = response_actor(&proof, &receipt, &intent, "home", "pa").unwrap();
+        assert_eq!((actor.1, actor.2), (director, Some("Lead")));
+        assert!(response_actor(&Value::Null, &receipt, &intent, "home", "pa").is_none());
+        for (key, fake) in [("requestId", json!("dr-other")), ("revision", json!(4)),
+                ("sessionId", json!("cutex.00000000-0000-0000-0000-00000000000a"))] {
+            let mut wrong = proof.clone();
+            wrong[key] = fake;
+            assert!(response_actor(&wrong, &receipt, &intent, "home", "pa").is_none(), "{key}");
+        }
+        let mut wrong = receipt;
+        wrong["director"]["epoch"] = json!(3);
+        assert!(response_actor(&proof, &wrong, &intent, "home", "pa").is_none());
+    }
+
     #[test]
     fn remote_prepare_binds_the_live_role_to_the_confirmed_destination_shard() {
         use super::super::phase1::Role::{Coordinate, Observe};
@@ -202,23 +242,29 @@ mod tests {
         .unwrap();
         let tx = conn.transaction().unwrap();
         assert_eq!(
-            save(&tx, "pa", "action", "pair1", &intent, 123).unwrap(),
+            save(&tx, "pa", "action", "pair1", &mut intent, 0, 123).unwrap(),
             123
         );
         tx.commit().unwrap();
         let tx = conn.transaction().unwrap();
         assert_eq!(
-            save(&tx, "pa", "action", "pair1", &intent, 456).unwrap(),
+            save(&tx, "pa", "action", "pair1", &mut intent, 0, 456).unwrap(),
             123
         );
         intent.director.session_id = Some("replacement".into());
-        assert_eq!(save(&tx, "pa", "action", "pair1", &intent, 789).unwrap(), 123);
+        assert_eq!(save(&tx, "pa", "action", "pair1", &mut intent, 0, 789).unwrap(), 123);
         let frozen: String = tx.query_row("SELECT intent FROM pa_crosshost_outbox",
             [], |row| row.get(0)).unwrap();
         assert_eq!(serde_json::from_str::<Intent>(&frozen).unwrap().director.session_id.as_deref(), Some("director"));
-        assert!(save(&tx, "pa", "action", "pair2", &intent, 789).is_err());
+        assert!(save(&tx, "pa", "action", "pair2", &mut intent, 0, 789).is_err());
+        intent.draft.outcome = "测试\n接收主机无法接收此图片。".into();
+        save(&tx, "pa", "old", "pair1", &mut intent, 0, 111).unwrap();
+        intent.draft.outcome = "测试".into();
+        assert_eq!(save(&tx, "pa", "old", "pair1", &mut intent, 1, 222).unwrap(), 111);
+        intent.draft.outcome = "其他".into();
+        assert!(save(&tx, "pa", "old", "pair1", &mut intent, 1, 222).is_err());
         intent.draft.outcome = "changed".into();
-        assert!(save(&tx, "pa", "action", "pair1", &intent, 789).is_err());
+        assert!(save(&tx, "pa", "action", "pair1", &mut intent, 0, 789).is_err());
     }
 
     #[test]
@@ -281,7 +327,7 @@ pub(super) fn prepare(
     caller: &super::project_admin::VerifiedCaller,
     action: &str,
     target: ProjectRef,
-    mut draft: super::inbox::Draft,
+    draft: super::inbox::Draft,
     refs: &[String],
 ) -> Result<serde_json::Value> {
     caller.revalidate()?;
@@ -315,6 +361,7 @@ pub(super) fn prepare(
     caller.revalidate()?;
     let pa=store.get(caller.assistant_id())?;
     let mut image_manifest=None;
+    let mut fallback_images = 0;
     if !refs.is_empty() {
         use crate::peers::owner_images::{Manifest,Image,Authority,Route};
         require(refs.len()<=8,"invalid_arguments")?;
@@ -341,8 +388,7 @@ pub(super) fn prepare(
         if peer.negotiated_features.iter().any(|f|f==crate::peers::owner_images::FEATURE) {
             image_manifest=Some(manifest);
         } else {
-            for _ in refs {draft.outcome.push_str("\n接收主机无法接收此图片。");}
-            draft.validate()?;
+            fallback_images = refs.len();
         }
     }
     let mut db = store.connection()?;
@@ -352,7 +398,7 @@ pub(super) fn prepare(
     require(pa.id == caller.assistant_id(), "assistant_required")?;
     require(pa.project_rules.as_ref().is_some_and(|rules| rules.revision == rule_revision),
         "destination_scope_stale")?;
-    let intent = Intent {
+    let mut intent = Intent {
         image_manifest,
         target,
         awaiting_first_seat: observed.as_ref().is_none_or(|seat|seat.session_id.is_none()),
@@ -379,7 +425,8 @@ pub(super) fn prepare(
         &pa.id,
         action,
         &epoch,
-        &intent,
+        &mut intent,
+        fallback_images,
         chrono::Utc::now().timestamp_millis(),
     )?;
     if !existing {
@@ -458,6 +505,23 @@ pub(super) fn revise(
         })?;
     crate::peers::worker::wake();
     Ok(result)
+}
+
+fn response_actor<'a>(source: &'a serde_json::Value, receipt: &serde_json::Value, intent: &Intent,
+    home: &str, assistant: &str,
+) -> Option<(super::crosshost_notice::Role, &'a str, Option<&'a str>)> {
+    let session = source["sessionId"].as_str()?;
+    if source["requestId"].as_str()? != receipt["requestId"].as_str()?
+        || source["revision"].as_i64()? != receipt["revision"].as_i64()?
+        || receipt["sourceInstanceId"] != home || receipt["assistantId"] != assistant
+        || receipt["projectRef"] != serde_json::to_value(&intent.target).ok()?
+        || receipt["director"] != serde_json::to_value(&intent.director).ok()?
+        || intent.director.session_id.as_deref() != Some(session)
+        || !matches!(receipt["response"].as_str(), Some("accept" | "clarify" | "decline" | "progress" | "report"))
+    {
+        return None;
+    }
+    Some((super::crosshost_notice::Role::Director, session, source["displayName"].as_str()))
 }
 
 pub(crate) fn deliver_one(
@@ -603,8 +667,8 @@ pub(crate) fn deliver_one(
                     let notice=serde_json::json!({"kind":"remoteRevisionResult","requestId":edit.request_id,
                         "actionId":edit_action,"state":status,"receipt":receipt});
                     let id=crate::asks::sha256_hex(&serde_json::to_vec(&(&assistant,&edit_action))?);
-                    tx.execute("INSERT OR IGNORE INTO pa_notices(id,recipient,message,retry_at) VALUES(?1,?2,?3,?4)",
-                        params![format!("pa-revision-{id}"),session,notice.to_string(),chrono::Utc::now().timestamp()])?;
+                    use super::crosshost_notice::Source;
+                    super::store::enqueue_crosshost_notice(&tx, &format!("pa-revision-{id}"), session, &notice, Source::remote(peer, None), None)?;
                 }
             }
             tx.commit()?; Ok(())
@@ -686,8 +750,12 @@ pub(crate) fn deliver_one(
                     &epoch,
                     &receipt["revision"],
                 ))?);
-                tx.execute("INSERT OR IGNORE INTO pa_notices(id,recipient,message,retry_at) VALUES(?1,?2,?3,?4)",
-                    params![format!("pa-remote-{key}"),session,serde_json::json!({"kind":"remoteDirectorResponse","requestId":receipt["requestId"],"projectRef":intent.target,"actionId":action,"state":state,"response":receipt["response"],"reason":receipt["reason"]}).to_string(),chrono::Utc::now().timestamp()])?;
+                use super::crosshost_notice::Source;
+                let notice = serde_json::json!({"kind":"remoteDirectorResponse","requestId":receipt["requestId"],
+                    "projectRef":intent.target,"actionId":action,"state":state,"response":receipt["response"],"reason":receipt["reason"]});
+                let actor = (state != "directorChanged").then(|| response_actor(&received["directorSource"], &receipt, &intent, &home, &assistant)).flatten();
+                super::store::enqueue_crosshost_notice(&tx, &format!("pa-remote-{key}"), session, &notice,
+                    Source::remote(peer, actor), receipt["detail"].as_str())?;
             }
         }
         tx.commit()?;

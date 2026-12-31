@@ -1,6 +1,8 @@
 //! Immutable event-blob children of an owner-private, handle-bound directory.
 //! No caller-controlled pathname is resolved below the root. Unix uses openat;
 //! Windows pins every ancestor against rename and rejects all reparse points.
+#[cfg(windows)]
+use crate::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context, Result};
 use std::{
     fs::File,
@@ -45,7 +47,7 @@ struct Root {
 mod os {
     use super::*;
     use std::{
-        ffi::CString,
+        ffi::{CStr, CString},
         os::{
             fd::{AsRawFd, FromRawFd},
             unix::{
@@ -167,10 +169,14 @@ mod os {
         Ok(())
     }
 
-    pub(super) fn child(root: &Root, name: &str, create: bool) -> Result<File> {
+    pub(super) fn open_child(root: &Root, name: &str, create: bool) -> Result<File> {
         filename(name)?;
         validate(root)?;
         let name = CString::new(name)?;
+        open_child_at(&root.handle, &name, create)
+    }
+
+    fn open_child_at(dir: &File, name: &CStr, create: bool) -> Result<File> {
         let flags = libc::O_CLOEXEC
             | libc::O_NOFOLLOW
             | libc::O_NONBLOCK
@@ -179,11 +185,14 @@ mod os {
             } else {
                 libc::O_RDONLY
             };
-        let fd = unsafe { libc::openat(root.handle.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        let file = unsafe { File::from_raw_fd(fd) };
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub(super) fn validate_child(file: &File) -> Result<()> {
         let m = file.metadata()?;
         ensure!(
             m.is_file()
@@ -192,6 +201,12 @@ mod os {
                 && m.mode() & 0o077 == 0,
             "event blob child owner/type/links"
         );
+        Ok(())
+    }
+
+    pub(super) fn child(root: &Root, name: &str, create: bool) -> Result<File> {
+        let file = open_child(root, name, create)?;
+        validate_child(&file)?;
         validate(root)?;
         Ok(file)
     }
@@ -206,7 +221,8 @@ mod os {
         Ok(())
     }
 
-    pub(super) fn publish(root: &Root, temp: &str, name: &str) -> Result<()> {
+    /// Returns false when another writer has already published the name.
+    pub(super) fn publish(root: &Root, temp: &str, name: &str) -> Result<bool> {
         validate(root)?;
         let temp = CString::new(temp)?;
         let name = CString::new(name)?;
@@ -238,15 +254,26 @@ mod os {
         );
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if published != 0 {
-            return Err(std::io::Error::last_os_error().into());
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Ok(false);
+            }
+            return Err(error.into());
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Ok(())
+        Ok(true)
     }
 
-    pub(super) fn remove_temp(root: &Root, name: &str) -> Result<()> {
+    pub(super) fn remove_temp(root: &Root, name: &str, staged: &File) -> Result<()> {
         filename(name)?;
         let name = CString::new(name)?;
+        // Clean up via the held directory, including after a root move.
+        // A replacement of the staged name does not belong to this writer.
+        match open_child_at(&root.handle, &name, false) {
+            Ok(named) => same_file(staged, &named)?,
+            Err(error) if missing(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        }
         if unsafe { libc::unlinkat(root.handle.as_raw_fd(), name.as_ptr(), 0) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -467,6 +494,27 @@ fn missing(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Share the same private, handle-bound root with the Management log
+/// writer. Keep the ancestor pins alive until the operation completes.
+pub(in crate::management::v2) fn with_private_directory<T>(
+    path: &Path,
+    names: &[&str],
+    run: impl FnOnce(&Path, &File) -> Result<T>,
+) -> Result<T> {
+    let root = os::root(path, true)?;
+    // Reject links before any writable open, including Windows ACL repair.
+    for name in names {
+        match os::child(&root, name, false) {
+            Ok(file) => drop(file),
+            Err(error) if missing(&error) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    let result = run(&root.path, &root.handle)?;
+    os::validate(&root)?;
+    Ok(result)
+}
+
 fn read_child(root: &Root, name: &str, max: usize) -> Result<Vec<u8>> {
     let mut file = os::child(root, name, false)?;
     let before = file.metadata()?;
@@ -525,7 +573,7 @@ fn sharing_retry<T>(mut run: impl FnMut() -> Result<T>) -> Result<T> {
         let result = run();
         let sharing = result.as_ref().err().is_some_and(retryable_race);
         if sharing && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(2)));
             continue;
         }
         return result;
@@ -546,21 +594,79 @@ fn retryable_race(e: &anyhow::Error) -> bool {
 }
 
 #[cfg(not(windows))]
-fn retryable_race(_: &anyhow::Error) -> bool {
-    false
-}
-
-#[cfg(not(windows))]
 fn sharing_retry<T>(mut run: impl FnMut() -> Result<T>) -> Result<T> {
     run()
 }
 
+#[cfg(unix)]
+fn publish_once(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    publish_unix(root, name, bytes, |file, bytes| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+fn publish_unix(
+    root: &Path,
+    name: &str,
+    bytes: &[u8],
+    prepare: impl FnOnce(&mut File, &[u8]) -> Result<()>,
+) -> Result<()> {
+    filename(name)?;
+    let root = os::root(root, true)
+        .with_context(|| format!("create event blob root {}", root.display()))?;
+    fs2::FileExt::lock_shared(&root.handle)?;
+    match read_child(&root, name, bytes.len()) {
+        Ok(existing) => {
+            ensure!(existing == bytes, "existing event blob differs");
+            return Ok(());
+        }
+        Err(e) if missing(&e) => {}
+        Err(e) => return Err(e),
+    }
+    fs2::FileExt::unlock(&root.handle)?;
+
+    // Cleanup is local to each writer. Only a successful O_EXCL open owns
+    // this name, and the open file stays available for the pre-rename check.
+    let temp = format!(".e-{}", uuid::Uuid::new_v4().simple());
+    let mut file = os::open_child(&root, &temp, true)?;
+    let publication = (|| -> Result<bool> {
+        os::validate_child(&file)?;
+        os::validate(&root)?;
+        prepare(&mut file, bytes)?;
+
+        fs2::FileExt::lock_exclusive(&root.handle)?;
+        let named = os::child(&root, &temp, false)?;
+        os::same_file(&file, &named)?;
+        os::publish(&root, &temp, name)
+    })();
+    match publication {
+        Ok(true) => root.handle.sync_all()?,
+        Ok(false) => os::remove_temp(&root, &temp, &file)?,
+        Err(error) => {
+            let _ = os::remove_temp(&root, &temp, &file);
+            return Err(error);
+        }
+    }
+
+    // The published name is immutable. Verify its full contents with a
+    // shared lock so unrelated readers can proceed during the readback.
+    fs2::FileExt::unlock(&root.handle)?;
+    fs2::FileExt::lock_shared(&root.handle)?;
+    ensure!(
+        read_child(&root, name, bytes.len())? == bytes,
+        "published event blob differs"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
 fn publish_once(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     filename(name)?;
     let root = os::root(root, true)
         .with_context(|| format!("create event blob root {}", root.display()))?;
-    #[cfg(unix)]
-    fs2::FileExt::lock_exclusive(&root.handle)?;
     match read_child(&root, name, bytes.len()) {
         Ok(existing) => {
             ensure!(existing == bytes, "existing event blob differs");
@@ -578,8 +684,6 @@ fn publish_once(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
         file.sync_all()?;
         drop(file);
         let publication = os::publish(&root, &temp, name);
-        #[cfg(unix)]
-        os::remove_temp(&root, &temp)?;
         // This also verifies the winner of a competing atomic publication.
         let actual = read_child(&root, name, bytes.len());
         match actual {
@@ -671,6 +775,108 @@ mod tests {
             assert_eq!(read(&root, "same.bin", 65536).unwrap(), vec![42; 65536]);
             assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_writer_allows_other_io_and_checks_same_name_winner() {
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let f = Fixture::new();
+        let timeout = Duration::from_secs(5);
+        for (index, attempted) in [b"winner", b"losing"].into_iter().enumerate() {
+            let root = f.0.join(format!("store-{index}"));
+            write_once(&root, "published", b"old").unwrap();
+
+            thread::scope(|scope| {
+                let (staged, staging) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let (done, other_io) = mpsc::channel();
+                let root = &root;
+                let writer = scope.spawn(move || {
+                    publish_unix(root, "contended", attempted, |file, bytes| {
+                        file.write_all(bytes)?;
+                        staged.send(())?;
+                        resume.recv()?;
+                        file.sync_all()?;
+                        Ok(())
+                    })
+                });
+                staging.recv_timeout(timeout).unwrap();
+                let start = Instant::now();
+                scope.spawn(move || {
+                    assert_eq!(read(root, "published", 3).unwrap(), b"old");
+                    assert!(missing(&read(root, "contended", 6).unwrap_err()));
+                    write_once(root, "unrelated", b"new").unwrap();
+                    write_once(root, "contended", b"winner").unwrap();
+                    done.send(start.elapsed()).unwrap();
+                });
+
+                let completion = other_io.recv_timeout(timeout);
+                let _ = release.send(());
+                let outcome = writer.join().unwrap();
+                let elapsed = completion.expect("other blob I/O blocked on a staged write");
+                eprintln!(
+                    "Read and two publications while the staging writer was paused: {elapsed:?}"
+                );
+                if attempted == b"winner" {
+                    outcome.unwrap();
+                } else {
+                    assert_eq!(
+                        outcome.unwrap_err().to_string(),
+                        "published event blob differs"
+                    );
+                }
+            });
+            assert_eq!(read(&root, "contended", 6).unwrap(), b"winner");
+            assert_eq!(read(&root, "unrelated", 3).unwrap(), b"new");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_staging_removes_partial_file_without_publishing() {
+        let f = Fixture::new();
+        let root = f.0.join("store");
+        write_once(&root, "published", b"old").unwrap();
+
+        let result = publish_unix(&root, "new", b"whole", |file, _| {
+            file.write_all(b"partial")?;
+            anyhow::bail!("injected staging failure");
+        });
+        assert_eq!(result.unwrap_err().to_string(), "injected staging failure");
+        assert!(missing(&read(&root, "new", 5).unwrap_err()));
+        assert_eq!(read(&root, "published", 3).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_writer_rechecks_directory_binding_before_publication() {
+        let f = Fixture::new();
+        let root = f.0.join("store");
+        let moved = f.0.join("moved");
+        write_once(&root, "published", b"old").unwrap();
+
+        let result = publish_unix(&root, "new", b"bytes", |file, bytes| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&root, &moved)?;
+            os::root(&root, true)?;
+            Ok(())
+        });
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "event blob root binding changed"
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
+        assert_eq!(read(&moved, "published", 3).unwrap(), b"old");
     }
 
     #[test]

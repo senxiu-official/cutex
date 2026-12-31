@@ -1,5 +1,6 @@
 //! Owner-only host diagnostics. A finding is an observation, never permission
 //! to kill a process. Fixes recheck the observed occurrence under writer locks.
+use crate::platform::lock_accounting::checked_operation;
 use crate::http::server::{write_json_response, SimpleHttpRequest};
 use crate::management::server::ManagementRequestContext;
 use crate::session::model::{CutexSessionRecord, CutexSessionRuntimeBackend, CutexSessionStore};
@@ -262,7 +263,7 @@ fn profile_directory_findings(root: &Path) -> anyhow::Result<Vec<Finding>> {
         Err(error) => return Err(error).context("inspect profiles directory permissions"),
     };
     let mut directories = vec![(root.to_path_buf(), metadata)];
-    for entry in std::fs::read_dir(root).context("list profile directories for health scan")? {
+    for entry in checked_operation!(DirectoryScan, std::fs::read_dir(root)).context("list profile directories for health scan")? {
         let entry = entry?;
         let metadata = std::fs::symlink_metadata(entry.path())?;
         if metadata.is_dir() {
@@ -352,6 +353,24 @@ fn integration_dedupe_findings(root: &Path) -> Vec<Finding> {
     }
 }
 
+// The background worker stops for the lifetime of this daemon. Retain its
+// terminal error in memory so reporting a failed write needs no further I/O.
+static BACKFILL_STOPPED: std::sync::OnceLock<Finding> = std::sync::OnceLock::new();
+
+pub fn report_delegation_backfill_stopped(error: &anyhow::Error) {
+    BACKFILL_STOPPED.get_or_init(|| backfill_stopped_finding(error));
+}
+
+fn backfill_stopped_finding(error: &anyhow::Error) -> Finding {
+    let mut issue = finding("delegation_summary_backfill_stopped", None, json!({
+        "reason": format!("{error:#}").chars().take(512).collect::<String>(),
+        "nextAction": "Delegation summary backfill stopped. Affected lists may scan history and load slowly. Resolve the storage error and restart the daemon to resume.",
+        "nextActionZhCN": "委托摘要回填已停止。受影响的列表会扫描历史记录，加载可能较慢。请修复存储错误并重启守护进程以继续回填。"
+    }), None);
+    issue.severity = "error".into();
+    issue
+}
+
 fn scheduler_worker_finding(code: &str, worker: &crate::asks::scheduler_health::Worker) -> Option<Finding> {
     let (reason, restarts) = worker.finding()?;
     let mut issue = finding(code, None, json!({ "reason": reason, "restartCount": restarts }), None);
@@ -376,6 +395,54 @@ fn admission_session_findings(worker: &crate::asks::scheduler_health::Worker) ->
         .collect()
 }
 
+fn upgrade_settings_finding(layout: &crate::upgrade::layout::Layout) -> Option<Finding> {
+    crate::upgrade::state::Settings::try_load(layout).err().map(|_| finding(
+        "upgrade_settings_invalid",
+        None,
+        json!({
+            "path": layout.settings_path(),
+            "message": "Upgrade settings are unreadable or invalid. Automatic upgrade actions are paused until valid settings are saved."
+        }),
+        None,
+    ))
+}
+
+fn upgrade_online_restoration_finding(
+    layout: &crate::upgrade::layout::Layout,
+    store: &CutexSessionStore,
+) -> Option<Finding> {
+    let run = crate::upgrade::state::State::load(layout).run?;
+    if !run.phase.terminal() {
+        return None;
+    }
+    let finished_at = run.finished_at.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+    let sessions: BTreeSet<_> = run.extra.get("pendingOnlineRestoration")?.as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|id| {
+            let Some(session) = store.sessions.get(*id) else { return false };
+            if session.current_runtime_agent_id.as_deref().is_some_and(|id| !id.is_empty()) {
+                return false;
+            }
+            let updated_at = chrono::DateTime::parse_from_rfc3339(&session.updated_at).ok();
+            !updated_at.as_ref().zip(finished_at.as_ref()).is_some_and(|(updated, finished)| updated > finished)
+        })
+        .collect();
+    if sessions.is_empty() {
+        return None;
+    }
+    Some(finding(
+        "upgrade_online_restoration_pending",
+        None,
+        json!({
+            "runId": run.run_id,
+            "cutexSessionIds": sessions,
+            "message": "The latest upgrade could not request online restoration for these sessions. Review their current state before bringing them online."
+        }),
+        None,
+    ))
+}
+
 pub fn scan() -> anyhow::Result<Value> {
     let store = crate::session::store::load_cutex_session_store_shared()?;
     let mut findings = session_findings(&store, &process_may_be_running);
@@ -388,6 +455,11 @@ pub fn scan() -> anyhow::Result<Value> {
     findings.extend(scheduler_worker_finding("delegation_scheduler_unavailable", &SCHEDULER));
     findings.extend(scheduler_worker_finding("admission_worker_unavailable", &ADMISSION));
     findings.extend(admission_session_findings(&ADMISSION));
+    findings.extend(BACKFILL_STOPPED.get().cloned());
+    if let Some(layout) = super::upgrade_api::layout() {
+        findings.extend(upgrade_settings_finding(&layout));
+        findings.extend(upgrade_online_restoration_finding(&layout, &store));
+    }
     // Report-only and best-effort: a profile store problem must not hide the
     // other findings.
     if let Ok(accounts) = load_accounts() {
@@ -409,16 +481,26 @@ pub fn scan() -> anyhow::Result<Value> {
         crate::platform::now_epoch_secs(),
         &|_| None,
     )?;
-    let alarms = crate::agent_bus::alarms::list(None)?;
-    findings.extend(bus_findings(&stuck, &alarms, &|id| {
-        Ok(repository.message_state(id)?.is_some())
-    })?);
+    findings.extend(stored_bus_findings(&stuck, repository)?);
     Ok(
         json!({"contractVersion":super::model::CONTRACT_VERSION,"scannedAt":chrono::Utc::now().to_rfc3339(),"findings":findings,"claudeObservers":super::claude_observer::diagnostics()}),
     )
 }
 
-fn bus_findings(
+pub(crate) fn stored_bus_findings(
+    stuck: &Value,
+    repository: &super::agent_bus_state::AgentBusMessageRepository,
+) -> anyhow::Result<Vec<Finding>> {
+    let alarms = crate::agent_bus::alarms::health_snapshot()?;
+    let ids: Vec<_> = alarms.as_array().into_iter().flatten().filter_map(|alarm| {
+        crate::agent_bus::alarms::retire::queued_id(alarm["state"].as_str()?, alarm["message_id"].as_str()?)
+            .map(str::to_owned)
+    }).collect();
+    let present = repository.present_alarm_ids(&ids)?;
+    bus_findings(stuck, &alarms, &|id| Ok(present.contains(id)))
+}
+
+pub(crate) fn bus_findings(
     stuck: &Value,
     alarms: &Value,
     exists: &dyn Fn(&str) -> anyhow::Result<bool>,
@@ -428,12 +510,12 @@ fn bus_findings(
         findings.push(finding("stuck_bus_messages", None, json!({"count":stuck["total"],"nextAction":super::agent_bus_stuck::LIST_PATH,"liveQueue":stuck["liveQueue"]}), None));
     }
     for alarm in alarms.as_array().into_iter().flatten() {
-        if alarm["state"] == "queued" {
-            if let Some(message_id) = alarm["message_id"].as_str() {
-                if !exists(message_id)? {
-                    findings.push(finding("lost_alarms", None, json!({"alarmId":alarm["alarm_id"],"messageId":message_id,"to":alarm["to"],
-                        "criterion":"queued alarm without durable Bus record; report only, no replay"}), None));
-                }
+        if let Some(message_id) = crate::agent_bus::alarms::retire::queued_id(
+            alarm["state"].as_str().unwrap_or_default(), alarm["message_id"].as_str().unwrap_or_default(),
+        ) {
+            if !exists(message_id)? {
+                findings.push(finding("lost_alarms", None, json!({"alarmId":alarm["alarm_id"],"messageId":message_id,"to":alarm["to"],
+                    "criterion":"queued alarm without durable Bus record; no replay"}), None));
             }
         }
     }
@@ -926,6 +1008,80 @@ pub fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_lists_failed_online_restorations_from_the_latest_terminal_upgrade() {
+        use crate::upgrade::{
+            layout::Layout,
+            manifest::{MigrationClass, Mode},
+            stage::fixtures::temp,
+            state::{record_run, PackageRun, Phase, Run, RunKind},
+        };
+
+        let layout = Layout::at(temp("health-upgrade-online"));
+        let mut x = record("cutex.x", None);
+        let mut y = record("cutex.y", None);
+        x.current_runtime_agent_id = None;
+        y.current_runtime_agent_id = None;
+        let mut sessions = store(vec![x, y]);
+        assert!(upgrade_online_restoration_finding(&layout, &sessions).is_none());
+        let mut run = Run::new(RunKind::Apply, "r239", "r240", Mode::Full, MigrationClass::RollbackSafe, 60, PackageRun::During);
+        run.extra.insert("pendingOnlineRestoration".into(), json!(["cutex.x", "cutex.y", "cutex.gone"]));
+        record_run(&layout, &run).unwrap();
+        assert!(upgrade_online_restoration_finding(&layout, &sessions).is_none());
+        run.fail(Phase::Deferred, "quiesce_deferred", "could not quiesce");
+        run.finished_at = Some("2026-10-11T00:00:00Z".into());
+        record_run(&layout, &run).unwrap();
+        let finding = upgrade_online_restoration_finding(&layout, &sessions).unwrap();
+        assert_eq!(finding.code, "upgrade_online_restoration_pending");
+        assert_eq!(finding.severity, "warn");
+        assert_eq!(finding.detail["runId"], run.run_id);
+        assert_eq!(finding.detail["cutexSessionIds"], json!(["cutex.x", "cutex.y"]));
+        assert!(finding.fix.is_none());
+
+        sessions.sessions.get_mut("cutex.x").unwrap().current_runtime_agent_id = Some("restored-runtime".into());
+        let finding = upgrade_online_restoration_finding(&layout, &sessions).unwrap();
+        assert_eq!(finding.detail["cutexSessionIds"], json!(["cutex.y"]));
+        sessions.sessions.get_mut("cutex.y").unwrap().updated_at = "2026-10-10T21:00:00.001-03:00".into();
+        assert!(upgrade_online_restoration_finding(&layout, &sessions).is_none());
+
+        sessions.sessions.get_mut("cutex.x").unwrap().current_runtime_agent_id = None;
+        assert!(upgrade_online_restoration_finding(&layout, &sessions).is_some());
+        let mut next = Run::new(RunKind::Apply, "r239", "r240", Mode::Full, MigrationClass::RollbackSafe, 60, PackageRun::During);
+        next.enter(Phase::Committed, None);
+        record_run(&layout, &next).unwrap();
+        assert!(upgrade_online_restoration_finding(&layout, &sessions).is_none());
+        std::fs::remove_dir_all(&layout.base).unwrap();
+    }
+
+    #[test]
+    fn health_reports_invalid_upgrade_settings_until_repaired() {
+        use crate::upgrade::{layout::Layout, stage::fixtures::temp, state::Settings};
+
+        let layout = Layout::at(temp("health-upgrade-settings"));
+        assert!(upgrade_settings_finding(&layout).is_none());
+        std::fs::create_dir_all(layout.upgrade_dir()).unwrap();
+        std::fs::write(layout.settings_path(), b"{").unwrap();
+        let finding = upgrade_settings_finding(&layout).unwrap();
+        assert_eq!(finding.code, "upgrade_settings_invalid");
+        assert_eq!(finding.severity, "warn");
+        assert!(finding.fix.is_none());
+        Settings::default().save(&layout).unwrap();
+        assert!(upgrade_settings_finding(&layout).is_none());
+        std::fs::remove_dir_all(layout.base).unwrap();
+    }
+
+    #[test]
+    fn health_reports_backfill_stop_with_last_error_and_no_automatic_fix() {
+        let error = anyhow::anyhow!("disk full").context("project history backfill stopped after 5 failures");
+        let issue = serde_json::to_value(backfill_stopped_finding(&error)).unwrap();
+        assert_eq!(issue["code"], "delegation_summary_backfill_stopped");
+        assert_eq!(issue["severity"], "error");
+        assert_eq!(issue["detail"]["reason"], "project history backfill stopped after 5 failures: disk full");
+        assert!(issue["detail"]["nextActionZhCN"].as_str().unwrap().contains("重启守护进程"));
+        assert!(issue["fix"].is_null());
+        assert!(issue.get("cutexSessionId").is_none());
+    }
 
     #[test]
     fn health_reports_an_admission_worker_panic_until_a_good_pass() {

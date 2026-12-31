@@ -15,12 +15,13 @@ import sys
 import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 import time
 from typing import Any, Awaitable, Callable
 import uuid
 
-from .model_catalog import reference_catalog, resolved_display
+from .model_catalog import parse_cli_version, reference_catalog, resolved_display
 from .provider import ProviderError, TransportFailure
 from .runtime_diagnostics import RuntimeDiagnostics
 from .runtime_tasks import stop_outcome
@@ -156,6 +157,18 @@ def safe_error(exc: BaseException, stage: str) -> ProviderError:
     hint = ('Check the selected CLI and isolated official login.' if stage == 'connect'
             else 'Inspect the native session and tool journal; the input is not replayed.')
     return ProviderError(f'SDK {stage} failed ({kind}). {hint}')
+
+
+def side_question_error(exc: BaseException) -> ProviderError:
+    """A failed `side_question`, without its body. `unsupported`: this CLI does not know the subtype."""
+    message = str(exc).lower()
+    error = ProviderError(f'Claude Code side question failed ({type(exc).__name__})')
+    error.error_class = type(exc).__name__
+    error.unsupported = (any(word in message for word in ('unknown', 'unsupported', 'not supported', 'unrecognized'))
+                         and any(word in message for word in ('subtype', 'side_question', 'control request')))
+    # The SDK raises its timeout only after it wrote the request: the CLI may have sent it to the API.
+    error.requested = 'control request timeout' in message
+    return error
 
 
 class NativeSessionLease:
@@ -309,6 +322,14 @@ class Control:
     fast: bool | None = None
     # Model / effort / fast mode go to the running child (live_settings); False = replace the child.
     live: bool = False
+    defer_coupled: bool = False
+
+
+@dataclass(frozen=True)
+class PendingModelEffort:
+    after_turn_id: str
+    prior_model: str
+    prior_effort: str | None
 
 
 @dataclass
@@ -348,6 +369,7 @@ class RuntimeOwner:
         self.finishing_turn_id = None
         self.deferred: list[Run] = []
         self.deferred_until: float | None = None
+        self.side_requests: set[asyncio.Task] = set()  # side_question replies being awaited
         self.client = self.bridge = self.reader = self.process = self.lease = None
         self.accepting = True
         self.state = 'starting'
@@ -360,6 +382,7 @@ class RuntimeOwner:
         self.resolved_models: dict[str, str] = {}
         self.resolved_model_display: dict[str, dict] = {}
         self.applied_effort: dict | None = None
+        self.pending_model_effort: PendingModelEffort | None = None
         self.effort_resolution_deadline: float | None = None
         self.effort_resolution_unreported = False
         self.native_connection_generation = 1
@@ -444,6 +467,41 @@ class RuntimeOwner:
         # Cancelling this read cancels only its reply, not the runtime owner.
         return await asyncio.wait_for(future, timeout=4)
 
+    async def side_question(self, question: str, timeout: float) -> dict:
+        """Claude Code's `side_question` control request (cache_keepalive.py), idle or mid-turn.
+
+        The owner loop hands it to the SDK like `get_usage`; the reply is awaited in its own task
+        so the loop keeps draining events (a long wait must not stall the SDK reader).
+        """
+        if not self.ready.done() or self.task.done() or not self.accepting:
+            raise ProviderError('Runtime is offline or starting; no side question was sent')
+        future = asyncio.get_running_loop().create_future()
+        future.add_done_callback(self._observe)
+        await self.mailbox.put(Control('side_question', future, arguments={'question': question, 'timeout': timeout}))
+        return await asyncio.shield(future)
+
+    async def _cancel_side_requests(self) -> None:
+        """Before the SDK child goes away: an unanswered side question fails instead of timing out."""
+        for task in list(self.side_requests):
+            task.cancel()
+        await asyncio.gather(*self.side_requests, return_exceptions=True)
+
+    async def _side_question(self, command: Control) -> None:
+        args = command.arguments or {}
+        try:
+            result = await self.client._query._send_control_request(
+                {'subtype': 'side_question', 'question': args['question'], 'history': []}, timeout=args['timeout'])
+        except asyncio.CancelledError:
+            if not command.future.done():
+                command.future.set_exception(ProviderError('Runtime closed before the side question was answered'))
+            raise
+        except Exception as exc:
+            if not command.future.done():
+                command.future.set_exception(side_question_error(exc))
+            return
+        if not command.future.done():
+            command.future.set_result(result if isinstance(result, dict) else {})
+
     async def control(self, kind: str, **arguments):
         if kind not in {'mcp_status', 'mcp_reconnect', 'mcp_toggle', 'task_list', 'task_stop', 'rewind_files',
                         'flag_settings', 'apply_inherited_effort'}:
@@ -458,14 +516,14 @@ class RuntimeOwner:
         await self.mailbox.put(Control(kind, future, arguments=arguments))
         return await asyncio.shield(future)
 
-    async def set_permission_mode(self, mode: str) -> None:
+    async def set_permission_mode(self, mode: str) -> str | None:
         await asyncio.shield(self.ready)
         if not self.accepting or self.task.done():
             raise ProviderError('Runtime is offline; start it before changing permissions')
         future = asyncio.get_running_loop().create_future()
         future.add_done_callback(self._observe)
         await self.mailbox.put(Control('permissions', future, permission_mode=mode))
-        await asyncio.shield(future)
+        return await asyncio.shield(future)
 
     async def set_model(self, model: str) -> None:
         await asyncio.shield(self.ready)
@@ -476,14 +534,16 @@ class RuntimeOwner:
         await self.mailbox.put(Control('model', future, model=model))
         await asyncio.shield(future)
 
-    async def set_model_effort(self, model: str, effort: str | None, fast: bool | None = None, *, live: bool = False) -> None:
+    async def set_model_effort(self, model: str, effort: str | None, fast: bool | None = None, *,
+                               live: bool = False, defer_coupled: bool = False) -> str | None:
         await asyncio.shield(self.ready)
         if not self.accepting or self.task.done():
             raise ProviderError('Runtime is offline; start it before changing effort')
         future = asyncio.get_running_loop().create_future()
         future.add_done_callback(self._observe)
-        await self.mailbox.put(Control('model_effort', future, model=model, effort=effort, fast=fast, live=live))
-        await asyncio.shield(future)
+        await self.mailbox.put(Control('model_effort', future, model=model, effort=effort, fast=fast,
+                                       live=live, defer_coupled=defer_coupled))
+        return await asyncio.shield(future)
 
     async def interrupt(self, turn_id: str) -> None:
         if self.task.done():
@@ -501,24 +561,55 @@ class RuntimeOwner:
         await asyncio.shield(self.task)
         return self.snapshot()
 
-    async def _apply_live(self, command: Control) -> None:
-        """Model / effort / fast mode (and the model's auto-compaction) on the running child, also while a
-        turn runs: Claude Code uses them from its next model request (live_settings)."""
-        engine, tid = self.engine, self.tid
-        current, effort = engine.store.thread(tid)['model'], engine.thread_effort(tid)
+    def _live_flags(self, current: str, model: str, effort: str | None, fast: bool | None):
         inherited = self.applied_effort
-        if (inherited is not None and inherited['requestedModel'] == command.model
-                and command.model == current and command.effort is None):
+        if (inherited is not None and inherited['requestedModel'] == model
+                and (model == current or self.pending_model_effort) and effort is None):
             settings: dict = {'effortLevel': inherited['effort']}
         else:
             inherited = None
-            settings = {'effortLevel': command.effort}
-        if command.fast is not None:
-            settings['fastMode'] = command.fast
-        compaction = getattr(engine, 'compaction', None)
-        env = compaction.switch_env(current, command.model) if compaction is not None else None
+            settings = {'effortLevel': effort}
+        if fast is not None:
+            settings['fastMode'] = fast
+        compaction = getattr(self.engine, 'compaction', None)
+        env = compaction.switch_env(current, model) if compaction is not None else None
         if env:
             settings['env'] = env
+        return settings, inherited
+
+    async def _apply_live(self, command: Control) -> None:
+        """Apply settings to the running child, possibly during a turn."""
+        engine, tid = self.engine, self.tid
+        current, effort = engine.store.thread(tid)['model'], engine.thread_effort(tid)
+        if self.pending_model_effort or (command.defer_coupled and self.active
+                and command.model != current and command.effort != effort):
+            # Save the selected values for resume and successive patches.
+            # The current SDK turn retains its own model and effort.
+            engine.save_model_effort(tid, command.model, command.effort, command.fast)
+            if self.pending_model_effort is None:
+                inherited = self.applied_effort
+                if effort is None and inherited and inherited['requestedModel'] == current:
+                    effort = inherited['effort']
+                self.pending_model_effort = PendingModelEffort(self.active.turn_id, current, effort)
+            if command.effort is not None:
+                self.effort_resolution_deadline = None
+                self.effort_resolution_unreported = False
+            if self.active or engine.store.turn(self.pending_model_effort.after_turn_id)['status'] == 'inProgress':
+                command.future.set_result('nextTurn')
+                await self.status(self.state)
+            else:
+                try:
+                    await self._apply_pending_model_effort()
+                except OutcomeUncertain as exc:
+                    try:
+                        await self._recover(exc)
+                    except BaseException:
+                        command.future.set_exception(exc)
+                        raise
+                command.future.set_result(None)
+                await self.status('waiting')
+            return
+        settings, inherited = self._live_flags(current, command.model, command.effort, command.fast)
         stage = 'set_model'
         try:
             async with asyncio.timeout(self.driver.control_timeout):
@@ -548,6 +639,34 @@ class RuntimeOwner:
         command.future.set_result(None)
         if not self.active:
             await self.status('waiting')
+
+    async def _apply_pending_model_effort(self) -> None:
+        pending = self.pending_model_effort
+        if pending is None:
+            return
+        engine, tid = self.engine, self.tid
+        model = engine.store.thread(tid)['model']
+        effort = engine.thread_effort(tid)
+        settings, inherited = self._live_flags(pending.prior_model, model, effort, engine.thread_fast(tid))
+        settings['model'] = model
+        try:
+            async with asyncio.timeout(self.driver.control_timeout):
+                await self.client._query._send_control_request({'subtype': 'apply_flag_settings', 'settings': settings})
+        except Exception:
+            raise OutcomeUncertain('Claude Code did not confirm the selected model and effort. '
+                                   'If automatic recovery fails, restart the Claude runtime.') from None
+        self.pending_model_effort = None
+        if pending.prior_model != model:
+            self.model_selection_id = str(uuid.uuid4())
+        self.applied_effort = inherited
+        if effort is not None:
+            self.effort_resolution_deadline = None
+            self.effort_resolution_unreported = False
+
+    async def model_effort_after_completion(self, turn_id: str) -> None:
+        pending = self.pending_model_effort
+        if pending and pending.after_turn_id == turn_id and self.accepting:
+            await self.mailbox.put(Control('apply_completed_model_effort', turn_id=turn_id))
 
     async def _read(self) -> None:
         """The only application reader for this client. No ResultMessage break."""
@@ -732,6 +851,16 @@ class RuntimeOwner:
         if terminal:
             if field(message, 'session_id') != self.session_id:
                 raise OutcomeUncertain('Terminal result omitted the bound native session ID.')
+            boundary_error = None
+            success = (not field(message, 'is_error') and field(message, 'subtype') == 'success'
+                       and field(message, 'terminal_reason') in (None, 'completed'))
+            if self.pending_model_effort and (success or active.interrupted):
+                # Send the pair as soon as the CLI proves this turn ended.
+                # The CLI can start an autonomous wake before acknowledging it.
+                try:
+                    await self._apply_pending_model_effort()
+                except OutcomeUncertain as exc:
+                    boundary_error = exc
             if checkpoint is not None:
                 from .queue_recovery import owner_stamp
                 checkpoint.empty_terminal_stamp = owner_stamp(self)
@@ -763,6 +892,8 @@ class RuntimeOwner:
                 else:
                     active.future.set_result(None)
             self._complete_interrupts()
+            if boundary_error is not None:
+                await self._recover(boundary_error)
         else:
             await active.callback(message)
 
@@ -791,6 +922,14 @@ class RuntimeOwner:
                 return True
             self.autonomous_until = None
             await self._publish_notification_hold()
+            pending = self.pending_model_effort
+            if pending and pending.after_turn_id != command.turn_id:
+                try:
+                    await self._apply_pending_model_effort()
+                except OutcomeUncertain as exc:
+                    command.future.set_exception(ProviderError(f'{exc} The input was not sent.'))
+                    await self._recover(exc)
+                    return True
             checkpoint = getattr(self.engine, 'checkpoints', {}).get(command.turn_id)
             if checkpoint is not None and checkpoint.pending_note is not None and not checkpoint.stable(self):
                 command.future.set_exception(ProviderError('Continuation checkpoint changed; no request was submitted.'))
@@ -803,9 +942,13 @@ class RuntimeOwner:
                     return True
                 checkpoint.queue_revision = self.recovery_arrivals
             self.engine.metrics.context.pop(self.tid, None)
+            refresh_roles = getattr(self.client, 'refresh_roles_before_turn', None)
+            if refresh_roles is not None:
+                await refresh_roles()
             self.active = command
             self.finishing_turn_id = None
-            self.bridge.begin_turn(command.turn_id)
+            async with self.bridge.catalog_lock:
+                self.bridge.begin_turn(command.turn_id)
             if checkpoint is not None and checkpoint.pending_note is not None:
                 self.bridge.native.turn_diff = checkpoint.prior_diff
             await self.status('working')
@@ -876,7 +1019,7 @@ class RuntimeOwner:
                                 raise ProviderError('Claude inherited effort configuration changed')
                             effort = args['effort']
                             previous = self.applied_effort
-                            if effort is not None or previous is not None:
+                            if not self.pending_model_effort and (effort is not None or previous is not None):
                                 await self.client._query._send_control_request({
                                     'subtype': 'apply_flag_settings', 'settings': {'effortLevel': effort}})
                             self.applied_effort = {
@@ -895,6 +1038,9 @@ class RuntimeOwner:
                             except ProviderError:
                                 result = stop_outcome(self.tid, args['task_id'], 'refused', 'taskNotRunning')
                             else:
+                                subagents = getattr(self.engine, 'subagents', None)
+                                if subagents is not None:
+                                    subagents.stop_requested(self.tid, self.session_id, args['task_id'])
                                 try:
                                     await self.client.stop_task(args['task_id'])
                                 except Exception:
@@ -908,6 +1054,16 @@ class RuntimeOwner:
                 command.future.set_result(result)
             except Exception as exc:
                 command.future.set_exception(safe_error(exc, command.kind))
+            return True
+        if command.kind == 'side_question':
+            if command.future.done():
+                return True
+            if not self.accepting or self.client is None:
+                command.future.set_exception(ProviderError('Runtime is closing; no side question was sent'))
+                return True
+            task = asyncio.create_task(self._side_question(command), name=f'claude-sdk-side-question:{self.tid}')
+            self.side_requests.add(task)
+            task.add_done_callback(self.side_requests.discard)
             return True
         if command.kind in {'context_usage', 'plan_usage'}:
             if command.future.done():
@@ -926,6 +1082,18 @@ class RuntimeOwner:
                 if not command.future.done():
                     command.future.set_exception(ProviderError(f'Metrics unavailable ({type(exc).__name__})'))
             return True
+        if command.kind == 'apply_completed_model_effort':
+            pending = self.pending_model_effort
+            if pending and pending.after_turn_id == command.turn_id and not self.active and self.accepting:
+                # Error results may lead to a same-turn retry. The engine asks
+                # for this control only once that logical turn has finished.
+                try:
+                    await self._apply_pending_model_effort()
+                except OutcomeUncertain as exc:
+                    await self._recover(exc)
+                else:
+                    await self.status('waiting')
+            return True
         if command.kind == 'model_effort' and command.live:
             if not self.accepting:
                 command.future.set_exception(ProviderError('Runtime is offline; start it before changing effort'))
@@ -943,6 +1111,7 @@ class RuntimeOwner:
                 await self.bridge.cancel_tools()
                 self.reader.cancel()
                 await asyncio.gather(self.reader, return_exceptions=True)
+                await self._cancel_side_requests()
                 await self.client.disconnect()
                 if self.process is None or self.process.returncode is None:
                     raise ProviderError('Prior Claude child exit is unverified; effort was not changed')
@@ -991,8 +1160,14 @@ class RuntimeOwner:
                 return True
             try:
                 async with asyncio.timeout(self.driver.control_timeout):
-                    await self.client.set_permission_mode(command.permission_mode)
-                command.future.set_result(None)
+                    receipt = await self.client.set_permission_mode(command.permission_mode)
+                actual = receipt.get('mode') if isinstance(receipt, dict) else None
+                if receipt is None:
+                    with suppress(PackageNotFoundError):
+                        installed = parse_cli_version(version('claude-agent-sdk'))
+                        if installed is not None and tuple(map(int, installed.split('.'))) < (0, 2, 201):
+                            actual = command.permission_mode
+                command.future.set_result(actual)
             except Exception as exc:
                 command.future.set_exception(safe_error(exc, 'set_permission_mode'))
             return True
@@ -1075,6 +1250,7 @@ class RuntimeOwner:
         await self.bridge.cancel_tools()
         self.reader.cancel()
         await asyncio.gather(self.reader, return_exceptions=True)
+        await self._cancel_side_requests()
         if self.process is None:
             self.process = getattr(getattr(self.client, '_transport', None), '_process', None)
         await self.client.disconnect()
@@ -1113,6 +1289,8 @@ class RuntimeOwner:
         if self.process is None:
             raise OutcomeUncertain('Replacement child has no observable process; refusing an unleased writer.')
         self.lease.record_process(self.process.pid)
+        # Replacement launch already uses the saved selection.
+        self.pending_model_effort = None
         await self.restore_model_handshake()
         self.process_exit_confirmed = None
         self.native_connection_generation += 1
@@ -1294,6 +1472,7 @@ class RuntimeOwner:
             if self.reader:
                 self.reader.cancel()
                 await asyncio.gather(self.reader, return_exceptions=True)
+                await self._cancel_side_requests()
             if self.client:
                 # Capture even a partially started child before SDK clears its
                 # private handle. PID observation is not a public SDK guarantee.

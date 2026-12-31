@@ -24,6 +24,7 @@
 //!
 //! Never reads credentials and never sends a model request.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -116,7 +117,7 @@ pub struct Options {
 impl Options {
     /// `CUTEX_CLAUDE_PYTHON`, `CUTEX_CLAUDE_CLI`, `CUTEX_CLAUDE_TUI_BINARY`.
     pub fn from_env() -> Self {
-        let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let var = |name: &str| crate::config::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
         Self {
             python: var(PYTHON_ENV),
             claude_cli: var(CLAUDE_CLI_ENV),
@@ -286,7 +287,7 @@ impl Handler for ClaudeRuntime {
         let bootstrap = find_python(&self.options())?;
         let platform = crate::upgrade::manifest::platform_key();
         let log = dest.join("vendor.log");
-        let mut vendor_python = Command::new(&bootstrap.path);
+        let mut vendor_python = crate::launch::command::claude_vendor_python_command(&bootstrap.path);
         vendor_python.arg(dir.join("scripts").join("vendor_python.py"))
             .args(["--platform", &platform, "--manifest"])
             .arg(dir.join("python-build-standalone-assets.json"))
@@ -294,7 +295,7 @@ impl Handler for ClaudeRuntime {
         let out = run_logged(vendor_python, &log, PIP_TIMEOUT)?;
         ensure!(out.success, "vendoring standalone Python failed ({}; needs GitHub): {}", out.status, out.tail.trim());
 
-        let mut command = Command::new(&bootstrap.path);
+        let mut command = crate::launch::command::external_command(&bootstrap.path);
         command
             .arg(dir.join("scripts").join("vendor_wheels.py"))
             .args(["--platform", &platform, "--requirements"])
@@ -303,7 +304,7 @@ impl Handler for ClaudeRuntime {
             .arg(dest);
         let out = run_logged(command, &log, PIP_TIMEOUT)?;
         ensure!(out.success, "vendoring the Claude runtime's wheels failed ({}; needs PyPI): {}", out.status, out.tail.trim());
-        let mut notices = Command::new(&bootstrap.path);
+        let mut notices = crate::launch::command::external_command(&bootstrap.path);
         notices.arg(dir.join("scripts").join("wheel_notices.py"))
             .arg("--wheels").arg(dest.join(WHEELS_DIR))
             .arg("--out").arg(dest.join("THIRD_PARTY_NOTICES.md"));
@@ -374,6 +375,10 @@ impl Handler for ClaudeRuntime {
         pins_under(&super::components_dir(layout).join(NAME))
     }
 
+    fn pins_checked(&self, layout: &Layout) -> anyhow::Result<BTreeMap<String, usize>> {
+        pins_under_checked(&super::components_dir(layout).join(NAME))
+    }
+
     fn restart_gate(&self, _layout: &Layout) -> Result<(), String> {
         Ok(())
     }
@@ -403,7 +408,7 @@ pub fn prepare_venv(dir: &Path, options: &Options) -> anyhow::Result<Value> {
     }
     let base = find_base_python(dir, options)?;
     log(&log_path, &format!("base Python {} ({}, {})", base.path.display(), base.version_text(), base.source));
-    let mut command = Command::new(&base.path);
+    let mut command = crate::launch::command::external_command(&base.path);
     command.args(["-m", "venv", "--copies"]).arg(&venv);
     let out = run_logged(command, &log_path, PROBE_TIMEOUT * 5)?;
     if !out.success {
@@ -418,7 +423,7 @@ pub fn prepare_venv(dir: &Path, options: &Options) -> anyhow::Result<Value> {
         bail!("creating the venv with {} failed ({}). See {}", base.path.display(), out.status, log_path.display());
     }
     ensure!(python.is_file(), "the venv has no {}", python.display());
-    let mut pip = Command::new(&python);
+    let mut pip = crate::launch::command::external_command(&python);
     pip.args(["-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--no-index", "--require-hashes", "--find-links"])
         .arg(dir.join(WHEELS_DIR))
         .arg("-r")
@@ -437,7 +442,7 @@ pub fn prepare_venv(dir: &Path, options: &Options) -> anyhow::Result<Value> {
             log_path.display()
         );
     }
-    let mut check = Command::new(&python);
+    let mut check = crate::launch::command::external_command(&python);
     check
         .args([
             "-c",
@@ -602,20 +607,41 @@ pub fn probe_dir(dir: &Path) -> Value {
 /// Version -> all durable sessions (including retired) whose Claude deployment is that version
 /// dir under `root` (`<base>/components/claude-runtime`).
 pub fn pins_under(root: &Path) -> BTreeMap<String, usize> {
+    pins_under_checked(root).unwrap_or_default()
+}
+
+fn pins_under_checked(root: &Path) -> anyhow::Result<BTreeMap<String, usize>> {
+    use crate::runtime::claude_pin::{pending_reference, previous_reference};
+    let references = crate::session::store::runtime_references_at(&crate::session::store::cutex_sessions_path()?)
+        .context("cannot read durable Claude runtime pins; refusing to prune")?;
     let mut out = BTreeMap::new();
-    let Ok(store) = crate::session::store::load_cutex_session_store() else { return out };
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    for record in store.sessions.values() {
-        let Some(session) = &record.claude_session else { continue };
-        let source = &session.deployment.adapter_source;
-        let source = source.canonicalize().unwrap_or_else(|_| source.clone());
-        if source.parent() == Some(root.as_path()) {
-            if let Some(version) = source.file_name().and_then(|n| n.to_str()) {
-                *out.entry(version.to_string()).or_insert(0) += 1;
+    for record in references.into_values() {
+        let Some(session) = record.claude_session else { continue };
+        let pending = pending_reference(&session.state_dir)?;
+        let previous = previous_reference(&session.state_dir)?;
+        let mut versions = std::collections::BTreeSet::new();
+        for deployment in std::iter::once(session.deployment)
+            .chain(pending.map(|p| p.deployment))
+            .chain(previous)
+        {
+            // A manually selected CLI or TUI can live in a different
+            // component version. Protect both the path and its target.
+            for path in [deployment.adapter_source, deployment.python, deployment.claude_cli, deployment.tui_binary] {
+                for candidate in std::iter::once(&path).chain(path.canonicalize().ok().as_ref()) {
+                    if let Ok(relative) = candidate.strip_prefix(&root) {
+                        if let Some(std::path::Component::Normal(version)) = relative.components().next() {
+                            versions.insert(version.to_str().context("invalid Claude runtime version")?.to_owned());
+                        }
+                    }
+                }
             }
         }
+        for version in versions {
+            *out.entry(version).or_insert(0) += 1;
+        }
     }
-    out
+    Ok(out)
 }
 
 fn copy_source(dir: &Path, dest: &Path) -> anyhow::Result<()> {
@@ -678,7 +704,7 @@ pub fn find_python(options: &Options) -> anyhow::Result<Python> {
     }
     let mut seen = Vec::new();
     for (exe, prefix) in &candidates {
-        let mut command = Command::new(exe);
+        let mut command = crate::launch::command::external_command(exe);
         command.args(prefix).args(["-c", "import json, sys; print(json.dumps({'v': list(sys.version_info[:3]), 'exe': sys.executable}))"]);
         let Ok(out) = capture(command, Duration::from_secs(20)) else { continue };
         if !out.success {
@@ -712,7 +738,7 @@ pub fn bundled_python_path(dir: &Path) -> PathBuf {
 fn probe_bundled_python(dir: &Path) -> anyhow::Result<Python> {
     let path = bundled_python_path(dir);
     ensure!(path.is_file(), "{} names bundled Python but {} is missing", dir.join(BUNDLED_PYTHON_METADATA).display(), path.display());
-    let mut command = Command::new(&path);
+    let mut command = crate::launch::command::external_command(&path);
     command.args(["-c", "import json, sys; print(json.dumps(list(sys.version_info[:3])))"]);
     let out = capture(command, Duration::from_secs(20)).with_context(|| format!("run bundled Python {}", path.display()))?;
     ensure!(out.success, "bundled Python {} failed: {}", path.display(), out.tail.trim());
@@ -803,20 +829,22 @@ fn probe_claude_cli(path: &Path) -> anyhow::Result<String> {
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat"))
     {
-        let mut command = Command::new(std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()));
+        let mut command = crate::launch::command::external_command(std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()));
         command.args(["/d", "/c"]).arg(path).arg("--version");
         command
     } else {
-        let mut command = Command::new(path);
+        let mut command = crate::launch::command::external_command(path);
         command.arg("--version");
         command
     };
     #[cfg(not(windows))]
     let command = {
-        let mut command = Command::new(path);
+        let mut command = crate::launch::command::external_command(path);
         command.arg("--version");
         command
     };
+    let mut command = command;
+    command.envs(crate::runtime::privacy::CLAUDE.iter().copied());
     let out = capture(command, Duration::from_secs(30))?;
     ensure!(out.success && !out.stdout.trim().is_empty(), "{} failed ({}): {}", path.display(), out.status, out.tail.trim());
     Ok(out.stdout.trim().lines().next().unwrap_or_default().to_string())
@@ -1200,8 +1228,8 @@ fn wait(child: &mut std::process::Child, timeout: Duration) -> anyhow::Result<st
             return Ok(status);
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
             bail!("timed out after {} s", timeout.as_secs());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1217,7 +1245,7 @@ fn tail_of(text: &str) -> String {
 fn capture(mut command: Command, timeout: Duration) -> anyhow::Result<Output> {
     hide_window(&mut command);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn()?;
+    let mut child = checked_operation!(ProcessStart, command.spawn())?;
     let mut stdout_pipe = child.stdout.take().context("stdout")?;
     let mut stderr_pipe = child.stderr.take().context("stderr")?;
     let out_thread = std::thread::spawn(move || {
@@ -1231,8 +1259,8 @@ fn capture(mut command: Command, timeout: Duration) -> anyhow::Result<Output> {
         s
     });
     let status = wait(&mut child, timeout)?;
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    let stdout = checked_operation!(ThreadWait, out_thread.join()).unwrap_or_default();
+    let stderr = checked_operation!(ThreadWait, err_thread.join()).unwrap_or_default();
     Ok(Output { success: status.success(), status: status.to_string(), tail: tail_of(&format!("{stdout}{stderr}")), stdout })
 }
 
@@ -1245,12 +1273,14 @@ fn log(path: &Path, line: &str) {
 }
 
 fn run_logged(mut command: Command, log_path: &Path, timeout: Duration) -> anyhow::Result<Output> {
-    log(log_path, &format!("run {:?}", command));
+    // Command's Debug representation can include the child's environment.
+    let args = command.get_args().collect::<Vec<_>>();
+    log(log_path, &format!("run {:?} {args:?}", command.get_program()));
     let file = std::fs::OpenOptions::new().create(true).append(true).open(log_path)?;
     let start = file.metadata()?.len();
     hide_window(&mut command);
     command.stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file);
-    let mut child = command.spawn().with_context(|| format!("start {:?}", command.get_program()))?;
+    let mut child = checked_operation!(ProcessStart, command.spawn()).with_context(|| format!("start {:?}", command.get_program()))?;
     let status = wait(&mut child, timeout)?;
     let mut tail = String::new();
     if let Ok(mut file) = std::fs::File::open(log_path) {

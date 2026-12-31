@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::stock::VerifiedFile;
+use crate::profiles::ProfileModelUnset;
 use crate::role_revision::Sha256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,6 +422,55 @@ pub struct ApiProviderCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_field: Option<bool>,
 }
+
+/// Launch-only overrides. A profile may supply explicit values, but the
+/// reviewed provider and its durable receipt keep the r331 capability shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProviderImageBudget {
+    request_body_max_bytes: Option<u64>,
+    inline_image_max_bytes: Option<u64>,
+}
+
+impl ProviderImageBudget {
+    const BODY: &'static str = "request_body_max_bytes";
+    const INLINE: &'static str = "inline_image_max_bytes";
+
+    fn take(capabilities: &mut toml::Table) -> anyhow::Result<Self> {
+        let mut limit = |key: &str| {
+            capabilities.remove(key).map(|value| {
+                value.as_integer().and_then(|value| u64::try_from(value).ok())
+                    .with_context(|| format!("invalid provider capability {key}"))
+            }).transpose()
+        };
+        Ok(Self {
+            request_body_max_bytes: limit(Self::BODY)?,
+            inline_image_max_bytes: limit(Self::INLINE)?,
+        })
+    }
+
+    pub fn from_toml(raw: &str, provider_id: &str) -> anyhow::Result<Self> {
+        let mut root: toml::Value = toml::from_str(raw).context("invalid profile config.toml")?;
+        match root.get_mut("model_providers")
+            .and_then(|providers| providers.get_mut(provider_id))
+            .and_then(|provider| provider.get_mut("capabilities"))
+            .and_then(toml::Value::as_table_mut)
+        {
+            Some(capabilities) => Self::take(capabilities),
+            None => Ok(Self::default()),
+        }
+    }
+
+    pub fn of_profile(profile_id: &str, provider_id: &str) -> anyhow::Result<Self> {
+        ensure!(uuid::Uuid::parse_str(profile_id).is_ok(), "invalid profile ID");
+        let path = crate::profiles::materialize::materialized_profiles_dir()?
+            .join(profile_id).join("config.toml");
+        match std::fs::read_to_string(path) {
+            Ok(raw) => Self::from_toml(&raw, provider_id),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).context("profile config.toml unreadable"),
+        }
+    }
+}
 /// Base URL of the native's built-in `openai` provider.
 pub const BUILTIN_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 fn file_storage() -> String { "file".into() }
@@ -443,6 +493,24 @@ impl ApiConnection {
             "API-key profile must use its selected API credential file");
         Ok(())
     }
+
+    fn provider_for_native(&self, mut budget: ProviderImageBudget) -> serde_json::Result<serde_json::Value> {
+        use crate::profiles::preset_spec::{
+            DEEPSEEK_INLINE_IMAGE_MAX_BYTES, DEEPSEEK_REQUEST_BODY_MAX_BYTES,
+        };
+        if self.provider_id.eq_ignore_ascii_case("deepseek") {
+            budget.request_body_max_bytes.get_or_insert(DEEPSEEK_REQUEST_BODY_MAX_BYTES);
+            budget.inline_image_max_bytes.get_or_insert(DEEPSEEK_INLINE_IMAGE_MAX_BYTES);
+        }
+        let mut provider = serde_json::to_value(&self.provider)?;
+        if let Some(value) = budget.request_body_max_bytes {
+            provider["capabilities"][ProviderImageBudget::BODY] = value.into();
+        }
+        if let Some(value) = budget.inline_image_max_bytes {
+            provider["capabilities"][ProviderImageBudget::INLINE] = value.into();
+        }
+        Ok(provider)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -464,6 +532,16 @@ impl Config {
         let mut root: toml::Table =
             toml::from_str(raw).map_err(|_| anyhow::anyhow!("unsupported selected profile fields or types"))?;
         let ignored_keys = strip_unknown_keys(&mut root)?;
+        if let Some(providers) = root.get_mut("model_providers").and_then(toml::Value::as_table_mut) {
+            for provider in providers.iter_mut().filter_map(|(_, value)| value.as_table_mut()) {
+                if let Some(capabilities) = provider.get_mut("capabilities").and_then(toml::Value::as_table_mut) {
+                    let budget = ProviderImageBudget::take(capabilities)?;
+                    if budget != ProviderImageBudget::default() && capabilities.is_empty() {
+                        provider.remove("capabilities");
+                    }
+                }
+            }
+        }
         let mut config: Self = toml::Value::Table(root)
             .try_into()
             .map_err(|_| anyhow::anyhow!("unsupported selected profile fields or types"))?;
@@ -476,6 +554,20 @@ impl Config {
         auth_path: PathBuf,
         selected_model: Option<&String>,
         selected_effort: Option<&String>,
+    ) -> anyhow::Result<(Projection, String, Option<String>)> {
+        self.review_with_catalog(
+            id, auth_path, selected_model, selected_effort,
+            crate::profiles::native_models::StockCatalogRead::Direct,
+        )
+    }
+
+    pub(crate) fn review_with_catalog(
+        self,
+        id: &str,
+        auth_path: PathBuf,
+        selected_model: Option<&String>,
+        selected_effort: Option<&String>,
+        stock_catalog: crate::profiles::native_models::StockCatalogRead<'_>,
     ) -> anyhow::Result<(Projection, String, Option<String>)> {
         ensure!(
             self.cutex_provider_mode == "selected_profile_v2",
@@ -510,10 +602,6 @@ impl Config {
                 "subscription credentials require the native OpenAI subscription route");
             None
         };
-        let model = selected_model
-            .cloned()
-            .or(self.model)
-            .context("effective selected model missing")?;
         // An explicit effort must be offered by the model (validate_model
         // refuses it with the offered list); the profile default falls back
         // instead (docs/design/028), so a stale default never blocks a create.
@@ -531,6 +619,22 @@ impl Config {
                 })
             })
             .transpose()?;
+        let model = match selected_model.cloned().or(self.model) {
+            Some(model) => model,
+            None => {
+                use crate::profiles::native_models;
+                let rows = match &catalog {
+                    Some(catalog) => catalog_models(catalog)?,
+                    None if route == Route::ChatgptFile => match stock_catalog.rows(native_models::Rows::All) {
+                        Ok(rows) => rows,
+                        Err(error) if native_models::stock_catalog_boundary_error(&error) => return Err(error),
+                        Err(_) => Vec::new(),
+                    },
+                    None => Vec::new(),
+                };
+                native_models::default_model(&rows, route == Route::ChatgptFile).ok_or(ProfileModelUnset)?
+            }
+        };
         let effort = match selected_effort {
             Some(explicit) => Some(explicit.clone()),
             None => default_effort_for(&model, profile_default, catalog.as_ref())?,
@@ -741,17 +845,28 @@ impl EffortFallback {
 
 /// The catalog row of `model` (exactly one), from a reviewed catalog file.
 pub(super) fn catalog_row(catalog: &VerifiedFile, model: &str) -> anyhow::Result<Option<serde_json::Value>> {
+    let models = catalog_models(catalog)?;
+    let mut matched = models.into_iter().filter(|m| m["slug"].as_str() == Some(model));
+    Ok(match (matched.next(), matched.next()) {
+        (Some(row), None) => Some(row),
+        _ => None,
+    })
+}
+
+pub(crate) fn read_verified_catalog(catalog: &VerifiedFile) -> anyhow::Result<serde_json::Value> {
     catalog.validate()?;
     let bytes = bounded_asset(&catalog.path)?;
     use sha2::Digest;
     ensure!(format!("{:x}", sha2::Sha256::digest(&bytes)) == catalog.sha256.as_str(), "catalog changed during projection");
-    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid model catalog"))?;
-    let models = v["models"].as_array().context("catalog models missing")?;
-    let mut matched = models.iter().filter(|m| m["slug"].as_str() == Some(model));
-    Ok(match (matched.next(), matched.next()) {
-        (Some(row), None) => Some(row.clone()),
-        _ => None,
-    })
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid model catalog"))
+}
+
+fn catalog_models(catalog: &VerifiedFile) -> anyhow::Result<Vec<serde_json::Value>> {
+    let mut value = read_verified_catalog(catalog)?;
+    match value.get_mut("models").map(serde_json::Value::take) {
+        Some(serde_json::Value::Array(models)) => Ok(models),
+        _ => anyhow::bail!("catalog models missing"),
+    }
 }
 
 /// The efforts a catalog row offers, in its order.
@@ -886,7 +1001,7 @@ pub fn validate_listed_model(
         .map_err(|refusal| crate::profiles::model_check::UnlistedModel(refusal).into())
 }
 
-pub(super) fn bounded_asset(path: &Path) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn bounded_asset(path: &Path) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -1113,7 +1228,7 @@ impl Projection {
     }
     /// The same nonsecret argv projection is used by owner launch and the
     /// independent process test. Remote attach deliberately omits auth-file.
-    pub fn native_args(&self, owner: bool) -> anyhow::Result<Vec<String>> {
+    pub fn native_args(&self, owner: bool, image_budget: ProviderImageBudget) -> anyhow::Result<Vec<String>> {
         self.validate_for_launch(owner)?;
         let mut args = Vec::new();
         if owner {
@@ -1134,8 +1249,9 @@ impl Projection {
         option("cli_auth_credentials_store", serde_json::json!("file"))?;
         if let Some(api) = &self.api {
             api.validate()?;
+            let provider = api.provider_for_native(image_budget)?;
             option("model_providers", serde_json::to_value(BTreeMap::from([
-                (&api.provider_id, &api.provider)
+                (&api.provider_id, &provider)
             ]))?)?;
         }
         let settings = serde_json::to_value(&self.settings)?;
@@ -1173,8 +1289,9 @@ impl Projection {
         owner: bool,
         source_home: &Path,
         destination: &Path,
+        image_budget: ProviderImageBudget,
     ) -> anyhow::Result<Vec<String>> {
-        let mut args = self.native_args(owner)?;
+        let mut args = self.native_args(owner, image_budget)?;
         if let Some(skills) = &self.settings.skills {
             let mut mapped = skills.clone();
             for skill in &mut mapped.config {
@@ -1641,7 +1758,7 @@ trust_level = "untrusted"
         assert_eq!(projection.route, Route::ChatgptFile);
         assert_eq!(model, "future-model/revision-2");
         assert_eq!(effort, None);
-        let args = projection.native_args(true).unwrap().join(" ");
+        let args = projection.native_args(true, ProviderImageBudget::default()).unwrap().join(" ");
         // Subscription routes carry no provider key in the environment.
         assert!(!args.contains(API_KEY_SHELL_ENV_BLANK_OVERRIDE));
         assert!(args.contains("custom@tools"));
@@ -1853,9 +1970,36 @@ trust_level = "untrusted"
     }
 
     /// The `-c model_providers=...` value `native_args` emits for a provider.
-    fn provider_override(id: &str, provider: &ApiProvider) -> String {
+    fn provider_override(id: &str, provider: &impl Serialize) -> String {
         let value = toml::Value::try_from(serde_json::to_value(BTreeMap::from([(id, provider)])).unwrap()).unwrap();
         format!("model_providers={value}")
+    }
+
+    #[test]
+    fn deepseek_launch_adds_missing_budget_fields_on_relay_and_local_routes() {
+        for endpoint in ["https://relay.example/v1", "http://127.0.0.1:9/v1"] {
+            let provider = ApiProvider {
+                name: "DeepSeek".into(), base_url: endpoint.into(), wire_api: "responses".into(),
+                requires_openai_auth: false, env_key: "OPENAI_API_KEY".into(),
+                capabilities: Some(ApiProviderCapabilities {
+                    instructions_field: Some(true),
+                }),
+            };
+            let connection = ApiConnection { provider_id: "deepseek".into(), provider };
+            let launch = connection.provider_for_native(ProviderImageBudget {
+                request_body_max_bytes: Some(42_000_000),
+                ..Default::default()
+            }).unwrap();
+            let arg = provider_override(&connection.provider_id, &launch);
+            let parsed: toml::Value = toml::from_str(&arg).unwrap();
+            let capabilities = &parsed["model_providers"]["deepseek"]["capabilities"];
+            assert_eq!(capabilities["request_body_max_bytes"].as_integer(), Some(42_000_000));
+            assert_eq!(capabilities["inline_image_max_bytes"].as_integer(), Some(20_971_520));
+            assert_eq!(parsed["model_providers"]["deepseek"]["base_url"].as_str(), Some(endpoint));
+            assert_eq!(capabilities["instructions_field"].as_bool(), Some(true));
+            assert_eq!(serde_json::to_value(&connection.provider).unwrap()["capabilities"],
+                serde_json::json!({"instructions_field": true}));
+        }
     }
 
     #[test]
@@ -1872,12 +2016,120 @@ trust_level = "untrusted"
 
         let with = Config::parse(&format!("{base}[model_providers.relay.capabilities]\ninstructions_field=true\n"))
             .unwrap().model_providers.remove("relay").unwrap();
-        assert_eq!(with.capabilities, Some(ApiProviderCapabilities { instructions_field: Some(true) }));
+        assert_eq!(with.capabilities, Some(ApiProviderCapabilities {
+            instructions_field: Some(true),
+            ..Default::default()
+        }));
         let arg = provider_override("relay", &with);
         let parsed: toml::Value = toml::from_str(&arg).unwrap();
         assert_eq!(parsed["model_providers"]["relay"]["capabilities"]["instructions_field"].as_bool(), Some(true));
         // Other native capability keys are not forwarded blindly.
         assert!(Config::parse(&format!("{base}[model_providers.relay.capabilities]\nnamespace_tools=true\n")).is_err());
+    }
+
+    #[test]
+    fn provider_image_budget_is_forwarded_to_native() {
+        let raw = "cutex_provider_mode='selected_profile_v2'\nmodel_provider='relay'\n\
+             [model_providers.relay]\nname='relay'\nbase_url='https://relay.example/v1'\n\
+             requires_openai_auth=false\nenv_key='TEST_PROVIDER_KEY'\n\
+             [model_providers.relay.capabilities]\nrequest_body_max_bytes=50331648\ninline_image_max_bytes=20971520\n";
+        let mut config = Config::parse(raw).unwrap();
+        let connection = ApiConnection { provider_id: "relay".into(), provider: config.model_providers.remove("relay").unwrap() };
+        assert!(connection.provider.capabilities.is_none());
+        let budget = ProviderImageBudget::from_toml(raw, &connection.provider_id).unwrap();
+        let arg = provider_override("relay", &connection.provider_for_native(budget).unwrap());
+        let overrides: toml::Value = toml::from_str(&arg).unwrap();
+        let capabilities = &overrides["model_providers"]["relay"]["capabilities"];
+        assert_eq!(capabilities["request_body_max_bytes"].as_integer(), Some(50_331_648));
+        assert_eq!(capabilities["inline_image_max_bytes"].as_integer(), Some(20_971_520));
+        assert!(serde_json::to_value(&connection).unwrap()["provider"]["capabilities"].is_null());
+    }
+
+    #[test]
+    fn deepseek_preset_and_launch_receipt_keep_r331_wire_format() {
+        let mut root = toml::Table::new();
+        root.insert("cutex_provider_mode".into(), "selected_profile_v2".into());
+        crate::profiles::deepseek::apply_profile_preset(&mut root, Some("http://127.0.0.1:9/v1")).unwrap();
+        let raw = toml::to_string(&root).unwrap();
+        // Deserialize without Config::parse's launch-only key extraction. This
+        // is the strict provider layout shared with r331.
+        let strict: Config = toml::from_str(&raw).unwrap();
+        let connection = ApiConnection {
+            provider_id: "deepseek".into(),
+            provider: strict.model_providers["deepseek"].clone(),
+        };
+        let launch_provider = connection.provider_for_native(ProviderImageBudget::default()).unwrap();
+        assert_eq!(launch_provider["capabilities"][ProviderImageBudget::BODY], 50_331_648);
+        assert_eq!(launch_provider["capabilities"][ProviderImageBudget::INLINE], 20_971_520);
+
+        let projection = Projection {
+            version: Version,
+            route: Route::ApiKey,
+            auth: AuthCustody {
+                path: PathBuf::from("fixture/auth.json"),
+                parent_device: 0,
+                parent_inode: 0,
+                owner: 0,
+                account: None,
+                api_file: None,
+                windows_parent_file_id: None,
+                windows_api_file_id: None,
+            },
+            api: Some(connection),
+            settings: Settings::default(),
+            catalog: None,
+            requires_job: false,
+            status: None,
+        };
+        let digest = "a".repeat(64);
+        let receipt = serde_json::json!({
+            "action_id": "image-budget-fixture",
+            "review": {
+                "subject": {
+                    "cutex_session_id": "cutex.11111111-1111-4111-8111-111111111111",
+                    "formal_name": "fixture",
+                    "durable_sha256": digest,
+                    "authority_sha256": digest,
+                    "current_project_id": null,
+                    "revision": 1,
+                    "runtime_generation": 1
+                },
+                "contract": {
+                    "version": 4,
+                    "native_id": "11111111-1111-4111-8111-111111111111",
+                    "native_home": "fixture/native",
+                    "bundle_manifest": "fixture/bundle.json",
+                    "bundle_sha256": digest
+                },
+                "configuration": {
+                    "selected_projection": projection,
+                    "profile_name": "DeepSeek",
+                    "profile_id": "11111111-1111-4111-8111-111111111111",
+                    "inherited": false,
+                    "profile_sha256": digest,
+                    "account_sha256": digest,
+                    "model": "deepseek-flash",
+                    "reasoning": null,
+                    "model_provider": "deepseek",
+                    "provider": {
+                        "name": "DeepSeek",
+                        "base_url": "http://127.0.0.1:9/v1",
+                        "wire_api": "responses",
+                        "requires_openai_auth": false,
+                        "supports_websockets": false
+                    },
+                    "sandbox": "read-only",
+                    "approval": "never"
+                }
+            },
+            "activated_revision": 1,
+            "committed_at": "2026-01-01T00:00:00Z"
+        });
+        assert!(receipt.pointer("/review/configuration/selected_projection/api/provider/capabilities").is_none());
+        let _: crate::agent_management::ExplicitLaunchReceipt = serde_json::from_value(receipt.clone()).unwrap();
+        // The release oracle can consume this synthetic fixture using the exact
+        // r331 binary. The Rust harness captures stdout during ordinary runs.
+        println!("rollback_fixture={}", serde_json::json!({"config": raw, "receipt": receipt}));
     }
 
     #[test]
@@ -1907,7 +2159,7 @@ trust_level = "untrusted"
             .review(&uuid::Uuid::new_v4().to_string(), auth.clone(), None, None).unwrap();
         assert_eq!(projection.route, Route::ApiKey);
         for owner in [true, false] {
-            let args = projection.native_args(owner).unwrap();
+            let args = projection.native_args(owner, ProviderImageBudget::default()).unwrap();
             assert!(!args.iter().any(|arg| arg.contains("sk-fixture")), "no key in argv");
             let blank = args.iter().position(|arg| arg == "shell_environment_policy.set.OPENAI_API_KEY=\"\"")
                 .expect("API-key route blanks the provider key for tools");

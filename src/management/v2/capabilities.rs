@@ -4,14 +4,18 @@ use serde_json::json;
 use serde_json::Value;
 
 pub(super) const PROJECT_COLOR_HEX: (&str, &str) = ("project-color-hex", "projectColorHex");
+pub(super) const PROJECT_WORKSPACE_ROOT: (&str, &str) = ("project-workspace-root", "projectWorkspaceRoot");
 
 /// Additive Management features beyond the frozen v2 baseline. Clients
 /// feature-detect on these strings (and the boolean `features` map).
 pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
+    super::voice::FEATURE,
+    ("agent-reach-v1", "agentReachV1"),
     ("service-notifications-v1", "serviceNotificationsV1"),
     (super::service_notification_receivers::FEATURE, "serviceNotificationReceiversV1"),
     (super::project_table::FEATURE, "projectTableSummaryV1"),
     (super::project_batch::FEATURE, "projectLifecycleBatchV1"),
+    ("project-permanent-delete-v1", "projectPermanentDeleteV1"),
     // r290 P6
     ("project-board-summary-v1","projectBoardSummaryV1"),
     ("delegation-steps-v1","delegationStepsV1"),
@@ -29,11 +33,15 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     (crate::personal_assistants::project_admin::FEATURE, "personalAssistantsProjectAdminV1"),
     (crate::personal_assistants::project_admin::CREATION_FEATURE, "personalAssistantsProjectCreationV1"),
     (crate::personal_assistants::standalone::FEATURE, "personalAssistantsStandaloneV1"),
+    (crate::personal_assistants::parity::FEATURE, "paParityV1"),
     (crate::personal_assistants::profile_access::FEATURE, "personalAssistantsProfileAccessV1"),
+    (crate::personal_assistants::profile_access::ALL_FEATURE, "personalAssistantsProfileAccessAllV1"),
     (crate::personal_assistants::owner_settings::FEATURE, "personalAssistantsOwnerSettingsV1"),
     (crate::personal_assistants::phase1::BRIEF_FEATURE, "personalAssistantsBriefV1"),
     (crate::personal_assistants::phase1::REMINDER_FEATURE, "personalAssistantsRemindersWriteV1"),
     ("owner-pins-create-v1", "ownerPinsCreateV1"),
+    (crate::owner_pins::ANSWERS_CAPABILITY, "ownerPinAnswers"),
+    (crate::member_requests::FEATURE, "projectMemberRequests"),
     ("personal-assistants-recurring-v1", "personalAssistantsRecurringV1"),
     ("personal-assistants-qualified-project-refs-v1", "personalAssistantsQualifiedProjectRefsV1"),
     ("personal-assistants-owner-views-v1", "personalAssistantsOwnerViewsV1"),
@@ -97,8 +105,14 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("claude-runtime-diagnostics-v1", "claudeRuntimeDiagnosticsV1"),
     // Project workspace_root (set_workspace_root mutation, summaries).
     ("project-workspace-root", "projectWorkspaceRoot"),
+    ("storage-default-directories-v1", "storageDefaultDirectoriesV1"),
+    ("storage-temp-root-recovery-v1", "storageTempRootRecoveryV1"),
+    ("storage-directory-root-recovery-v1", "storageDirectoryRootRecoveryV1"),
+    ("storage-workspace-migrations-v1", "storageWorkspaceMigrationsV1"),
     // POST /v2/human/agents.
     ("human-create-agent", "humanCreateAgent"),
+    ("managed-worktrees-create-v1", "managedWorktreesCreateV1"),
+    ("managed-worktrees-ownership-v1", "managedWorktreesOwnershipV1"),
     ("quick-chat-promote-v1", "quickChatPromoteV1"),
     // POST /v2/human/sessions (quick chats: owned sessions, scratch cwd) and the
     // optional `launch` overrides object on POST /v2/human/{agents,sessions}.
@@ -108,6 +122,10 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("new-thread-defaults", "newThreadDefaults"),
     // GET /v2/profiles/{profile}/quota, GET|PUT /v2/profiles/{profile}/quota-config.
     ("profile-quota", "profileQuota"),
+    ("profile-quota-alert-mode-v1", "profileQuotaAlertModeV1"),
+    (crate::agent_management::profile_scope::FEATURE, "projectProfileScopeV1"),
+    (crate::agent_management::profile_scope::ULTRAFAST_FEATURE, "projectProfileUltrafastPolicyV1"),
+    ("same-service-profile-switch-v1", "sameServiceProfileSwitchV1"),
     // Quota config `display_label` (any printable text, <= 6 columns, CJK = 2,
     // e.g. 「余额」) in GET|PUT quota-config, and gauges' `displayLabel`
     // (show it instead of `label` when set). `label` stays 1-6 ASCII
@@ -152,6 +170,9 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("profile-catalog-overlay", "profileCatalogOverlay"),
     // /v2/projects/{id}/memory[...] (root) + launch `# Memory` / `# File references` injection.
     ("project-memory", "projectMemory"),
+    ("memory-revert-v1", "memoryRevertV1"),
+    ("memory-rewind-release-v1", "memoryRewindReleaseV1"),
+    ("memory-created-version-v1", "memoryCreatedVersionV1"),
     ("project-memory-index-v2", "projectMemoryIndexV2"),
     // GET /v2/usage, GET|PUT /v2/usage/prices, GET /v2/usage/quota-history.
     ("usage-ledger", "usageLedger"),
@@ -238,6 +259,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Owner PATCH /v2/services/{slug} {remoteAccess: bool}; list/view field.
     ("services-remote-access-v1", "servicesRemoteAccessV1"),
     ("service-idle-presets-v1", "serviceIdlePresetsV1"),
+    (crate::services::usage::CAPABILITY, "serviceUseRenewalV1"),
     ("services-workers-v1", "servicesWorkersV1"),
     // Owner Management GET /v2/services/{slug}/eligible-owners: all known
     // non-archived sessions, including hidden, unnamed and offline sessions.
@@ -298,6 +320,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // (source "claude", gauges claude-<n>), refreshed every
     // claudeUsageRefreshMinutes and pushed as cutex/profile/quota/updated.
     ("profile-quota-claude", "profileQuotaClaude"),
+    ("profile-quota-cache-only", "profileQuotaCacheOnly"),
     ("auto-thread-titles", "autoThreadTitles"),
     // Delegation tools (agent_delegate / delegation_* / question_answer) and
     // the profile delegationWait option in /v2/profiles.
@@ -320,9 +343,15 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // r290 P10 (c): POST /v2/peers {ownHost: true} and
     // POST /v2/peers/{id}/own-host apply the owner-to-owner peer preset.
     ("peer-own-host-preset", "peerOwnHostPreset"),
-    // /v2/settings archiveDeleteEmpty (default true): cutex/session/retire of a
+    ("peer-own-host-revert", "peerOwnHostRevert"),
+    (crate::peers::OWNER_PAIR_UPGRADE_FEATURE, "peerOwnerPairUpgradeV1"),
+    // With /v2/settings archiveDeleteEmpty enabled, cutex/session/retire of a
     // session that never received input deletes it and answers {deleted: true}.
     ("session-delete-empty-on-archive", "sessionDeleteEmptyOnArchive"),
+    // Deleting one Claude agent moves its native history (transcript, sidecar, tasks/,
+    // file-history/ and retained account-switch copies) into the session recovery copy under
+    // runtime/session-deletes/. Project deletion previews the same paths and removes them.
+    ("delete-keeps-recovery-copy", "deleteKeepsRecoveryCopy"),
     // r290 P10 (B4/A8): full-scope owner requests open \\wsl$\…, \\wsl.localhost\…
     // and the /v2/settings `ownerShares` roots (\\server\share or Z:) in GET
     // /v2/fs/file, /v2/fs/dirs, the workspace tree, writable roots, localImage
@@ -363,6 +392,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // cutex/session/profile/switch refuses cross-family switches with
     // provider_family_mismatch.
     ("profile-switch-family", "profileSwitchFamily"),
+    ("claude-account-switch", "claudeAccountSwitch"),
     // /v2/settings quickChatDefaultProfile (+ read-only quickChatEffectiveProfile),
     // used by POST /v2/human/sessions without a profile before defaultProfile.
     ("quick-chat-default-profile", "quickChatDefaultProfile"),
@@ -556,6 +586,28 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // cutex/asks/pauseChanged {asksPaused, reason: paused|resumed|ownerMessage}.
     ("asks-pause-v2", "asksPauseV2"),
     ("agent-pause", "agentPause"),
+    ("runtime-work-state", "runtimeWorkState"),
+    // B3held: the maintenance kit's conditional stop. cutex/runtime/offline
+    // (owner, expectedRuntimeGeneration, force false, reason
+    // cutex:upgrade-maintenance) takes maintenanceStop {workState: held|idle,
+    // turnId, callId, pauseId, maintenancePauseId}; it is rechecked under the
+    // mutation lock and
+    // refused as retryable runtime_not_idle (details.maintenanceStop) if the
+    // runtime is no longer exactly so. docs/maintenance-held-stop.md.
+    ("maintenance-held-stop", "maintenanceHeldStop"),
+    // Claude sessions must add maintenanceStop.backgroundInventory (the detail's
+    // runtime.backgroundInventory); rechecked against the same observer
+    // connection, generation and thread, a successful read and zero tasks.
+    ("maintenance-held-stop-inventory", "maintenanceHeldStopInventory"),
+    ("claude-background-inventory", "claudeBackgroundInventory"),
+    ("runtime-connection-reason", "runtimeConnectionReason"),
+    // cutex/agent/pause also takes {reason: "maintenance"} from the owner (still
+    // by "owner"; pauseId "maintenance:<uuid>"); conditional resume matches
+    // the stable identity without pausedAt; Director agent_resume lifts only
+    // Director pauses (agent_pause_owner_only). docs/agent-pause.md.
+    ("agent-pause-identity-v2", "agentPauseIdentityV2"),
+    ("agent-pause-layers-v1", "agentPauseLayersV1"),
+    ("agent-pause-evidence-v1", "agentPauseEvidenceV1"),
     ("feature-profiles", "featureProfiles"),
     ("feature-profile-test-v1", "featureProfileTestV1"),
     ("text-rewrite-v1", "textRewriteV1"),
@@ -598,7 +650,9 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("project-events", "projectEvents"),
     // Shared presentation icon; omission keeps it, explicit null clears it.
     ("project-icon", "projectIcon"),
+    ("project-icon-pictures", "projectIconPictures"),
     PROJECT_COLOR_HEX,
+    PROJECT_WORKSPACE_ROOT,
     // ?compact=1 on bootstrap / history: tool item strings > 2 KB cut, item
     // gets truncated: true (full text = same request without compact).
     ("compact-history", "compactHistory"),
@@ -630,6 +684,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // acknowledges its notification reminder (no reminderId needed).
     ("summary-read", "summaryRead"),
     ("attention-state-v1", "attentionStateV1"),
+    ("attention-turn-origin-v1", "attentionTurnOriginV1"),
     // Root-only runtime package upgrade of explicit-launch agents:
     // GET /v2/runtime-packages (selected bundle + outdated agents + active /
     // last run), POST /v2/runtime-packages/runs {agentIds | all} (202, one
@@ -650,14 +705,16 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("owner-messages", "ownerMessages"),
     ("owner-ask-disposition-v1", "ownerAskDispositionV1"),
     ("owner-notify-direct-v1", "ownerNotifyDirectV1"),
+    ("owner-notify-agent-allowlist", "ownerNotifyAgentAllowlist"),
     ("agent-bus-owner-end-followup-v1", "agentBusOwnerEndFollowupV1"),
     // 备忘 (cutex-desktop .claude/reports/owner-pins-design-20261110.md):
-    // agent tools owner_pin / owner_pins (same audience as owner_notify);
+    // agent tools owner_pin / owner_pins (ownerNotify global audience only);
     // GET /v2/owner-pins?state=open|all&agentId=&limit=, PATCH
     // /v2/owner-pins/{id} {state, expectedRevision?}, DELETE
     // /v2/owner-pins/{id}; host event cutex/ownerPin/changed {pin} |
     // {pinId, deleted}. Never needs-you, never delivered.
     ("owner-pins", "ownerPins"),
+    ("owner-variables", "ownerVariables"),
     // Owner-notify records carry origin agent | system (system = cutex's own
     // notices: delivery failures, delegation reminders); root-only session
     // method cutex/ownerNotify/delete {notificationId} removes a record
@@ -742,6 +799,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // {displayCurrency, exchangeRates, exchangeRateAutoFetch}; manual
     // entries may set currency; reports carry currency + pricing.exchangeRates.
     ("usage-currency", "usageCurrency"),
+    ("usage-price-periods", "usagePricePeriods"),
     // Extra usage sources (usage/external.rs, docs/usage-pricing.md §Extra
     // usage sources): token usage of Claude Code / Codex runs outside cutex.
     // GET|POST /v2/usage/sources, GET|PATCH|DELETE /v2/usage/sources/{id}
@@ -762,6 +820,15 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("runtimes-view", "runtimesView"),
     ("runtime-prune-v1", "runtimePruneV1"),
     ("runtime-prune-archived-pins-v1", "runtimePruneArchivedPinsV1"),
+    // Plan versions carry references (agent, archived, pin | undo), repin_undo /
+    // upgrade_undo / undo_only reasons; POST accepts discardUndo (2026-12-26).
+    ("runtime-prune-undo-v1", "runtimePruneUndoV1"),
+    // Batch upgrades may include archived agents (2026-12-26), only when the client asks:
+    // GET runtime-packages?includeArchived=true lists them (archived: true), POST runs
+    // {all, includeArchived} or {agentIds} moves them offline without an undo record (undoDiscarded);
+    // POST acp-runtime/repin accepts an offline archived session (offline commit only,
+    // no undo record); a Claude repin of an archived session keeps no previous file.
+    ("runtime-upgrade-archived-v1", "runtimeUpgradeArchivedV1"),
     // GET /v2/runtimes/idle + POST /v2/runtimes/stop-idle (root): which online
     // agents are idle (stoppable / caution / blocked with reasons) and a batch
     // stop, wakeable by default or as the owner's stop (design 031).
@@ -780,6 +847,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // assign_director {cutex_session_id}, clear_director; project summaries /
     // workspaces omit director_cutex_session_id / director when there is none
     // (docs/agent-management-provider.md §Projects without a Director).
+    ("project-archive-members", "projectArchiveMembers"),
     ("project-optional-director", "projectOptionalDirector"),
     // r219 removed the legacy Task Service (docs/r219-removals.md): no
     // session-tasks / task-detail; /v2/task-service/*, /v2/tasks/{id},
@@ -806,6 +874,15 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // idle recipient still gets a turn at once; Claude runtimes keep waiting
     // for the turn end. Read per delivery (no restart).
     ("wake-busy-wait", "wakeBusyWait"),
+    // /v2/settings agentBus.operationNotices {memberLifecycle, runtimeSettings,
+    // serviceChanges} (all default true): whether routine member start / stop /
+    // restart, model / effort / fast / service tier operation notices and
+    // service-management notices (SERVICE_CHANGED) are sent into agent
+    // conversations. Decided when a batch / service notice becomes ready; a
+    // member batch with any other fact is sent as before
+    // (agent_bus::operation_notices, services::change_notice).
+    (crate::config::agent_bus::OPERATION_NOTICE_SWITCHES_FEATURE, "operationNoticeSwitchesV1"),
+    ("agent-wake-chain-limit-v1", "agentWakeChainLimitV1"),
     ("owner-rotation", "ownerRotation"), // /v2/director-rotations (owner_rotation_api.rs), mutation rotate_director, event cutex/ownerRotation/updated
     (crate::agent_names::RENAME_FEATURE, "formalAgentNameRenameV1"),
     (crate::agent_names::FEATURE, "agentNameResolutionV1"),
@@ -825,7 +902,11 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Whole-library source/latest-publisher filters and stable sorted pages.
     ("artifact-library", "artifactLibrary"),
     ("artifact-audience", "artifactAudience"),
+    ("artifact-archive", "artifactArchive"),
+    ("artifact-agenda", "artifactAgenda"),
+    ("artifact-version-notices", "artifactVersionNotices"),
     ("artifact-raw-download", "artifactRawDownload"),
+    (crate::browser_relay::files::BINARY_CAPABILITY, "fileTransferBinaryV1"),
     // MCP artifact_publish {show: true}: after the publish, host event
     // cutex/artifact/showRequested {artifactId, version, ref, scope, name,
     // kind, mediaType, cutexSessionId, displayName, hostId, newVersion,
@@ -883,6 +964,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // cutex/workflow/run/changed, cutex/workflow/step/changed,
     // cutex/workflow/log; settings block `workflows` in config.json.
     ("workflows", "workflows"),
+    ("workflow-agent-proposal-v1", "workflowAgentProposalV1"),
     // Runs survive a daemon restart (live steps re-attach; otherwise
     // stopped(interrupted)) and resume from a finished run's journal
     // (resume_from_run_id / POST …/{id}/resume).
@@ -896,6 +978,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // ({dismissed}); restore = cutex/runtime/online; schema export
     // runtime-restore.
     ("runtime-restore-candidates", "runtimeRestoreCandidates"),
+    ("runtime-auto-online-on-boot", "runtimeAutoOnlineOnBoot"),
     // r233: Claude quota auto-continue (quota_continue.rs): a Claude turn
     // that failed on an exhausted usage limit gets one owner-origin
     // continuation at the limit's reset (+ 30-119 s jitter), per agent,
@@ -904,6 +987,14 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // /v2/quota-auto-continue/{sessionId}/pending; host event
     // cutex/quotaAutoContinue/changed; schema export `quota-auto-continue`.
     ("claude-quota-auto-continue", "claudeQuotaAutoContinue"),
+    // Quota guard (quota_guard.rs, owner 2026-12-26): opt-in per-agent pause
+    // at a 5-hour usage threshold (default 98 %), resumed after the reset,
+    // with a 50-minute Claude cache keepalive while paused. The pause is an
+    // owner pause with pauseId prefix `quota-guard:` (session pauseReasons
+    // agent `source: "quotaGuard"`). GET /v2/quota-guard[?sessionId=], PUT /
+    // DELETE /v2/quota-guard/{sessionId}, POST …/{sessionId}/resume; host
+    // event cutex/quotaGuard/changed; Director tool quota_guard.
+    ("quota-guard", "quotaGuard"),
     ("model-overload-auto-retry", "modelOverloadAutoRetry"),
     ("model-overload-retry-visible", "modelOverloadRetryVisible"),
     // Usage-limit reset credits of a profile's account:
@@ -960,6 +1051,9 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // avatarEtag in /v2/users items, /v2/capabilities user and actingUser.
     // Stored in runtime/users/profiles-v1.json + avatars/ (never config.json).
     ("users-self-profile", "usersSelfProfile"),
+    ("chat-bubbles-v1", "chatBubbles"),
+    (crate::project_agendas::FEATURE, "projectAgendas"),
+    ("chat-bubble-colors-v1", "chatBubbleColors"),
     // Person identity (P2): GET /v2/identity/challenge + POST
     // /v2/identity/claim (Ed25519 over a one-use 30 s nonce; any
     // authenticated principal, own credential only; a known key auto-binds a
@@ -1050,6 +1144,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("im-exposure-retired", "imExposureRetired"),
     // Owner-granted browser leases, cxa1-only tools and targeted device SSE.
     ("browser-relay-v1", "browserRelayV1"),
+    (crate::browser_relay::files::CAPABILITY, "browserTaskFilesV1"),
+    (crate::browser_relay::files::TRANSFER_DEADLINE, "browserTaskFilesTransferDeadlineV1"),
     (crate::browser_relay::model::IDENTITIES_V1, "browserIdentitiesV1"),
     // Root + loopback owner recovery for stuck browser idempotency rows.
     ("browser-idempotency-clear", "browserIdempotencyClear"),
@@ -1065,7 +1161,12 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // netError? {code, name}, reason?, field?}: where it failed, the
     // (display-redacted) page, Chromium's net error, what was busy, which
     // field was invalid. Shape-checked here and in the façade.
-    ("browser-error-detail-v1", "browserErrorDetailV1"),
+    (crate::browser_relay::model::ERROR_DETAIL_V1, "browserErrorDetailV1"),
+    (crate::browser_relay::model::ACTION_EVIDENCE_V1, "browserActionEvidenceV1"),
+    ("browser-snapshot-coverage-v1", "browserSnapshotCoverageV1"),
+    ("browser-content-read-v1", "browserContentReadV1"),
+    ("browser-tab-observation-v1", "browserTabObservationV1"),
+    ("browser-open-visibility-v1", "browserOpenVisibilityV1"),
     // A tab.act result may say `newTab: true` (the click opened a new tab;
     // it is granted under the opener lease, see browser-popup-grant), and
     // snapshot / find nodes of links and images may carry `url`.
@@ -1112,6 +1213,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // profiles on /api/coding/paas/v4 (finding
     // profile_chat_completions_endpoint, report-only).
     ("profile-presets-v2", "profilePresetsV2"),
+    ("profile-key-check-v2", "profileKeyCheckV2"),
     // Native r53 (0.162.1) integration: Codex profile
     // providerInstructionsField (true | false | null = not set, native
     // default false) in /v2/profiles detail config + PATCH, stored as the
@@ -1138,9 +1240,13 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("agent-badge-tint-hex", "agentBadgeTintHex"),
     ("session-fork-profile", "sessionForkProfile"),
     ("session-fork-preview", "sessionForkPreview"),
+    ("session-fork-reminder", "sessionForkReminder"),
+    ("session-fork-options", "sessionForkOptions"),
     ("project-badge-wide", "projectBadgeWide"),
     ("host-storage", "hostStorage"),
     ("storage-cleanup", "storageCleanup"),
+    ("storage-cleanup-categories", "storageCleanupCategories"),
+    ("archived-workspace-stats", "archivedWorkspaceStats"),
     // r236: browser_open (a page in the agent login pool) needs no owner
     // approval for an agent whose session runs with full access (native
     // sandbox danger-full-access + approval never, the desktop's 完全访问;
@@ -1188,6 +1294,13 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // component state is only in GET /v2/components.
     ("components", "components"),
     ("component-index-v1", "componentIndexV1"),
+    ("runtime-setup-v1", "runtimeSetupV1"),
+    ("runtime-setup-onboarding-v1", "runtimeSetupOnboardingV1"),
+    ("runtime-setup-antigravity-v1", "runtimeSetupAntigravityV1"),
+    // POST /v2/components/runtime-setup/uninstall {name, version}: 202 {operation} removes the one
+    // selected component version nothing else keeps; 409 in_use_by_agents {references},
+    // version_changed, version_busy. Profiles stay.
+    ("runtime-setup-uninstall-v1", "runtimeSetupUninstallV1"),
     ("external-runtime-root-v1", "externalRuntimeRootV1"),
     ("component-dsh-adapter-v1", "componentDshAdapterV1"),
     ("component-kimi-adapter-v1", "componentKimiAdapterV1"),
@@ -1197,12 +1310,17 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // a file in the way is workspace_root_not_directory, any other failure
     // workspace_root_create_failed.
     ("project-create-workspace-root", "projectCreateWorkspaceRoot"),
+    ("project-workspace-required", "projectWorkspaceRequired"),
     // DELETE /v2/profiles/{p}: profile_in_use counts only this host's
     // sessions (records of another host name that host's profiles); with
     // ?archived=detach archived references no longer refuse: their stored
     // profile is cleared (restore uses the default profile) and the 200
     // body lists them in `detachedSessions`. Active ones still refuse.
     ("profile-delete-detach-archived", "profileDeleteDetachArchived"),
+    ("profile-delete-archive-batch", "profileDeleteArchiveBatch"),
+    ("profile-agent-lifecycle-batch", "profileAgentLifecycleBatch"),
+    ("profile-account-cleanup", "profileAccountCleanup"),
+    ("profile-delete-id-fence", "profileDeleteIdFence"),
     // Fast mode per session (Codex): the record keeps the native service tier
     // (`priority` = Fast, `default`, `flex`) mirrored from
     // thread/settings/updated and sends it as `serviceTier` on every thread
@@ -1213,6 +1331,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // {serviceTier} on a model whose model/list serviceTiers offer it.
     ("session-fast-mode", "sessionFastMode"),
     ("project-member-settings-v1", "projectMemberSettingsV1"),
+    ("project-member-scope-v1", "projectMemberScopeV1"),
     ("session-member-settings-history-v1", "sessionMemberSettingsHistoryV1"),
     // 2026-10-15: new agents default to the composer's auto mode
     // (workspace-write + on-request + network on) when the agent new-thread
@@ -1293,6 +1412,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // cutex/safetyCheck/dismiss {blockId}; GET /v2/safety-checks
     // ?state=open|all&agentId=&limit=. Live via cutex/ownerNotify/created|updated.
     ("claude-safety-grants", "claudeSafetyGrants"),
+    ("safety-block-stale", "safetyBlockStale"),
     // 2026-10-16: Windows sandbox readiness. Native `windowsSandbox/readiness`
     // (no params; `{status: ready|notConfigured|updateRequired}`) on a
     // session (POST /v2/sessions/{id}/app-server/requests: that runtime's native
@@ -1333,6 +1453,14 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // whether it now sits at the edge in the requested direction (e.g. the
     // bottom for `down`). The desktop sends it only when advertised.
     ("browser-scroll-outcome", "browserScrollOutcome"),
+    // Desktop main may attach its observed main-frame transition to an
+    // acknowledged tab.act click. Older desktops omit the field.
+    (crate::browser_relay::edit_actions::CAPABILITY, "browserEditActionsV1"),
+    ("browser-action-navigation-v1", "browserActionNavigationV1"),
+    ("browser-click-dialog-v1", "browserClickDialogV1"),
+    ("browser-action-batch-v1", "browserActionBatchV1"),
+    ("browser-action-batch-readback-v1", "browserActionBatchReadbackV1"),
+    ("browser-locator-v1", "browserLocatorV1"),
     // 2026-10-16: Kimi Code membership plan. Quota reader `kimi_code_plan`
     // (quota-config `presetOptions`): GET <profile base URL>/usages on the
     // Kimi Code API (api.kimi.com / api.kimi.ai `/coding/v1`, Bearer key),
@@ -1434,6 +1562,10 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Claude runtime does not offer answer 400 unsupported_launch_option.
     // Profiles (Claude) list the offered modes as `claudeLaunchPermissionModes`.
     ("claude-launch-permission-mode", "claudeLaunchPermissionMode"),
+    // Owner agent creation resolves saved sandbox/approval defaults for every
+    // runtime. DSH and Antigravity accept explicit sandbox/approval overrides.
+    // Successful runtime-specific fallbacks are reported as permissionFallback.
+    ("runtime-create-permissions-v1", "runtimeCreatePermissionsV1"),
     // 2026-10-17: owner-only import of Claude Code skills into the host's
     // shared ~/.cutex/claude-skills (management/v2/claude_skills_import.rs).
     // GET /v2/claude/skills/import[?source=<abs dir>] -> {source,
@@ -1522,6 +1654,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // changed), claude_runtime_changed, claude_runtime_not_installed,
     // unsupported_runtime, remote_session. Schema export `claude-runtime`.
     ("claude-runtime-repin", "claudeRuntimeRepin"),
+    ("acp-runtime-repin", "acpRuntimeRepin"),
+    ("acp-approval-authority-v1", "acpApprovalAuthorityV1"),
     // 2026-10-18: the repin offer without a per-agent request. Claude session
     // resources carry runtime.claudeRuntime {release, pendingRelease | null}
     // (absent on other sessions; in single sessions, list items and archived
@@ -1641,6 +1775,11 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // required}); token items and /v2/capabilities user.token carry `scope`,
     // user.scope = this connection's scope.
     ("device-scope", "deviceScope"),
+    // Owner decision 2026-12-24 (audit56-1b F4): a `chat` device may answer
+    // item/commandExecution/requestApproval and item/fileChange/requestApproval
+    // with accept / acceptForSession / decline / cancel (or a JSON-RPC error).
+    // Lasting-rule decisions and other approvals still need `full`.
+    ("chat-scope-session-approvals", "chatScopeSessionApprovals"),
     // Remote close of a desktop client (cutex-desktop
     // docs/research/remote-close-desktop-20261019.md; clients_api.rs):
     // POST /v2/clients/presence {installId, instanceId, appName, appVersion,
@@ -1735,8 +1874,126 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("job-service", "jobService"),
 ];
 
+// Check once at Management startup. A capabilities request must never probe disk.
+#[cfg(not(feature = "external-subagents"))]
+pub mod external_subagents_warning {
+    use crate::config::paths;
+    use serde_json::{json, Value};
+    use std::{path::Path, sync::OnceLock};
+
+    const MODULE: &str = "external-subagents";
+    const WARNING: &str = "Existing data found for a module missing from this build. Restore a build with the module before relying on its data protection or backups.";
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+
+    fn present(home: Option<&Path>, custom: Option<&Path>, config: Option<&Path>) -> bool {
+        config.is_some_and(|p| p.join(MODULE).is_dir())
+            || home.is_some_and(|p| p.join(".cutex-external").is_dir())
+            || custom.is_some_and(|p| p.is_absolute() && p.is_dir())
+    }
+
+    pub fn check_at_startup() {
+        DETECTED.get_or_init(|| {
+            // As with the module itself, never consult a real override in a test home.
+            let custom = (!paths::real_home_forbidden())
+                .then(|| crate::config::env::var_os("CUTEX_EXTERNAL_HOME"))
+                .flatten()
+                .map(std::path::PathBuf::from);
+            let found = present(
+                paths::home_dir().as_deref(),
+                custom.as_deref(),
+                paths::config_dir().ok().as_deref(),
+            );
+            if found {
+                eprintln!("warning: {MODULE}: {WARNING}");
+            }
+            found
+        });
+    }
+
+    pub(in crate::management::v2) fn annotate(
+        value: Value,
+        stream: &std::net::TcpStream,
+        root: bool,
+    ) -> Value {
+        add(value, DETECTED.get() == Some(&true), || {
+            root && stream.peer_addr().is_ok_and(|addr| addr.ip().is_loopback())
+                && crate::management::users::caller_is_owner()
+                && crate::management::listeners::current_client_token().is_none()
+        })
+    }
+
+    fn add(mut value: Value, found: bool, local_owner: impl FnOnce() -> bool) -> Value {
+        if found && local_owner() {
+            let warnings = &mut value["warnings"];
+            if warnings.is_null() {
+                *warnings = json!([]);
+            }
+            if let Some(items) = warnings.as_array_mut() {
+                items.push(json!({"code":"moduleNotBuilt","module":MODULE,"message":WARNING}));
+            }
+        }
+        value
+    }
+
+    #[test]
+    fn startup_warns_for_any_existing_module_directory_without_creating_or_changing_it() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let custom = root.join("custom");
+        let check = || present(Some(&root), Some(&custom), Some(&root));
+        assert!(!check());
+        assert!(!root.exists());
+        std::fs::create_dir(&root).unwrap();
+        for dir in [
+            root.join(MODULE),
+            root.join(".cutex-external"),
+            custom.clone(),
+        ] {
+            std::fs::create_dir(&dir).unwrap();
+            let marker = dir.join("sentinel");
+            std::fs::write(&marker, b"unchanged").unwrap();
+            assert!(check());
+            assert_eq!(std::fs::read(&marker).unwrap(), b"unchanged");
+            std::fs::remove_file(marker).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+            assert!(!check());
+        }
+        std::fs::write(&custom, b"file").unwrap();
+        assert!(!check());
+        std::fs::remove_file(&custom).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn missing_module_warning_is_local_only_and_never_enables_a_feature() {
+        let caps = json!({"features":{},"featureList":[]});
+        assert_eq!(add(caps.clone(), true, || false), caps);
+        assert_eq!(add(caps.clone(), false, || panic!("no data")), caps);
+        let mut warned = add(caps.clone(), true, || true);
+        let warnings = warned.as_object_mut().unwrap().remove("warnings").unwrap();
+        assert_eq!(warned, caps);
+        assert_eq!(
+            warnings,
+            json!([{"code":"moduleNotBuilt","module":MODULE,"message":WARNING}])
+        );
+        assert_eq!(
+            add(json!({"warnings":["existing"]}), true, || true)["warnings"][0],
+            "existing"
+        );
+    }
+}
+
+#[cfg(feature = "external-subagents")]
+pub(super) fn add_external_subagents(mut value: Value) -> Value {
+    value["features"]["externalSubagentsV1"] = Value::Bool(true);
+    if let Some(list) = value["featureList"].as_array_mut() {
+        list.push(Value::String("external-subagents-v1".into()));
+    }
+    value
+}
+
 pub fn capabilities_resource() -> Value {
     let mut value = capabilities_with_jobs(super::human_jobs::cached_capabilities());
+    value["fileTransfer"] = super::file_data::advertised_limits();
     if crate::asks::store::AskStore::open_default().is_ok_and(|store| store.short_id_lookup_ready()) {
         value["features"]["asksShortIdLookupV1"] = Value::Bool(true);
         if let Some(list) = value["featureList"].as_array_mut() {
@@ -1755,7 +2012,19 @@ fn capabilities_with_jobs(jobs: super::human_jobs::JobCapabilities) -> Value {
         if let Some(features) = value["features"].as_object_mut() { features.insert("antigravityRuntime".into(), true.into()); }
         if let Some(list) = value["featureList"].as_array_mut() { list.push("antigravity-runtime".into()); }
     }
-    add_input_ledger_feature(&mut value, super::input_ledger::enabled());
+    add_owner_ingress_features(
+        &mut value,
+        super::owner_ingress::running(),
+        super::owner_ingress::all_available().then_some(super::owner_ingress::ALL_CAPABILITY),
+    );
+    let input_ledger = super::input_ledger::enabled();
+    if input_ledger {
+        value["features"]["incomingReviewV1"] = Value::Bool(true);
+        if let Some(list) = value["featureList"].as_array_mut() {
+            list.push(super::incoming_review::CAPABILITY.into());
+        }
+    }
+    add_input_ledger_feature(&mut value, input_ledger);
     value
 }
 
@@ -1768,6 +2037,8 @@ fn add_input_ledger_feature(value: &mut Value, enabled: bool) {
     }
     if let Some(features) = value.get_mut("features").and_then(Value::as_object_mut) {
         features.insert("mentionGrantsV1".into(), Value::Bool(true));
+        features.insert("mentionGrantsRecipientFilterV1".into(), Value::Bool(true));
+        features.insert("mentionGrantsBatchV1".into(), Value::Bool(true));
         features.insert("inputDisposalV1".into(),Value::Bool(true));
         features.insert("requestAdmissionOccurrencesV1".into(),Value::Bool(true));
         features.insert("inputLedgerV1".into(), Value::Bool(true));
@@ -1778,9 +2049,12 @@ fn add_input_ledger_feature(value: &mut Value, enabled: bool) {
     }
     if let Some(list) = value.get_mut("featureList").and_then(Value::as_array_mut) {
         list.push(Value::String("mention-grants-v1".into()));
+        list.push(Value::String("mention-grants-recipient-filter-v1".into()));
+        list.push(Value::String("mention-grants-batch-v1".into()));
         list.push(Value::String("input-disposal-v1".into()));
         list.push(Value::String(super::input_ledger::CAPABILITY.into()));
         list.push(Value::String(super::input_ledger::OWNER_INPUT_NEXTUP_CAPABILITY.into()));
+        list.push(Value::String(super::input_ledger_wake::CAPABILITY.into()));
         list.push(Value::String(super::input_ledger::OWNER_CARRIES_CAPABILITY.into()));
         list.push(Value::String(super::input_interrupt_send::MANY_FEATURE.into()));
         list.push(Value::String(super::input_ledger::OWNER_IDLE_BUSY_TIMELINE_CAPABILITY.into()));
@@ -1798,13 +2072,66 @@ fn add_kimi_runtime_feature(value: &mut Value) {
     }
 }
 
-fn capabilities_with_optional_dsh(jobs: super::human_jobs::JobCapabilities, dsh_installed: bool) -> Value {
+// Keep discovery of the expanded submit path separate from the original
+// text-only capability. Neither survives a stopped dispatcher.
+fn add_owner_ingress_features(value: &mut Value, running: bool, all: Option<&str>) {
+    if !running {
+        return;
+    }
+    let mut advertise = |key: &str, name: &str| {
+        value["features"][key] = Value::Bool(true);
+        if let Some(list) = value["featureList"].as_array_mut() {
+            list.push(name.into());
+        }
+    };
+    advertise("ownerIngressV1", super::owner_ingress::CAPABILITY);
+    if let Some(name) = all {
+        advertise("ownerIngressAllV1", name);
+    }
+}
+
+fn supports_condition_wakes(kinds: &[&str]) -> bool {
+    ["command", "processExit", "file", "http"].iter().all(|kind| kinds.contains(kind))
+}
+
+#[derive(Default)]
+struct RuntimeFeatures {
+    jobs: super::human_jobs::JobCapabilities,
+    dsh_installed: bool,
+    pa_agent_ready: bool,
+}
+
+/// Client builds have no daemon. Keep all target and build features in the
+/// same order as discovery, without claiming any verified local runtimes.
+pub(super) fn schema_feature_list() -> Vec<&'static str> {
+    management_features(RuntimeFeatures::default()).1
+}
+
+fn management_features(
+    runtime: RuntimeFeatures,
+) -> (serde_json::Map<String, Value>, Vec<&'static str>) {
+    let RuntimeFeatures {
+        jobs,
+        dsh_installed,
+        pa_agent_ready,
+    } = runtime;
     let mut features = serde_json::Map::new();
     for (_, key) in MANAGEMENT_FEATURES {
         features.insert((*key).to_string(), Value::Bool(true));
     }
     let mut feature_list = MANAGEMENT_FEATURES.iter().map(|(name, _)| *name).collect::<Vec<_>>();
-    let pa_agent_ready=crate::personal_assistants::runtime_policy::verified_current_facade().is_ok();
+    // Per-kind discovery remains authoritative. Even on a complete host,
+    // each handler must pass the current permission and resource checks.
+    if supports_condition_wakes(crate::asks::continuation::runtime::WAKE_KINDS) {
+        features.insert("delegationContinuationConditionsV1".into(), Value::Bool(true));
+        feature_list.push("delegation-continuation-conditions-v1");
+    }
+    if !crate::browser_relay::files::host_supports(MANAGEMENT_FEATURES) {
+        features.remove("browserTaskFilesV1");
+        features.remove("browserTaskFilesTransferDeadlineV1");
+        feature_list.retain(|name| !matches!(*name,
+            crate::browser_relay::files::CAPABILITY | crate::browser_relay::files::TRANSFER_DEADLINE));
+    }
     features.insert("personalAssistantsAgentV1".into(),Value::Bool(pa_agent_ready));
     if !pa_agent_ready {feature_list.retain(|name|*name!=crate::personal_assistants::runtime_policy::FEATURE);}
     let cross_host_scope = crate::personal_assistants::CROSS_HOST_SCOPE_AVAILABLE;
@@ -1817,6 +2144,7 @@ fn capabilities_with_optional_dsh(jobs: super::human_jobs::JobCapabilities, dsh_
     }
     features.insert("personalAssistantsCommunicationsV1".into(), Value::Bool(true));
     feature_list.push(crate::personal_assistants::communications::FEATURE);
+    feature_list.push(crate::personal_assistants::message_wake::FEATURE);
     // An optional runtime is offered only after installation. Its component
     // status separately explains a missing/broken Node without hiding repair.
     if dsh_installed {
@@ -1860,6 +2188,19 @@ fn capabilities_with_optional_dsh(jobs: super::human_jobs::JobCapabilities, dsh_
         features.insert("nciMailAddress".into(), Value::Bool(true));
         feature_list.push("nci-mail-address");
     }
+    (features, feature_list)
+}
+
+fn capabilities_with_optional_dsh(
+    jobs: super::human_jobs::JobCapabilities,
+    dsh_installed: bool,
+) -> Value {
+    let (features, feature_list) = management_features(RuntimeFeatures {
+        jobs,
+        dsh_installed,
+        pa_agent_ready: crate::personal_assistants::runtime_policy::verified_current_facade()
+            .is_ok(),
+    });
     json!({
         "contractVersion": 2,
         // Build identity (build_info.rs): {version (Cargo), release, commit,
@@ -1885,6 +2226,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owner_receipt_capabilities_require_a_live_dispatcher_and_ready_route() {
+        for (running, ready) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut value = json!({"features": {}, "featureList": []});
+            let all = "owner-ingress-all-v1";
+            add_owner_ingress_features(&mut value, running, ready.then_some(all));
+            for (flag, name, available) in [
+                ("ownerIngressV1", "owner-ingress-v1", running),
+                ("ownerIngressAllV1", all, running && ready),
+            ] {
+                assert_eq!(value["features"].get(flag), available.then_some(&Value::Bool(true)));
+                let count = value["featureList"].as_array().unwrap().iter().filter(|item| *item == name).count();
+                assert_eq!(count, usize::from(available));
+            }
+        }
+    }
+
+    #[test]
+    fn workflow_agent_proposal_advertises_approval_details() {
+        let value = capabilities_with_optional_dsh(super::super::human_jobs::JobCapabilities::default(), false);
+        assert_eq!(value["features"]["workflowAgentProposalV1"], true);
+        assert!(value["featureList"].as_array().unwrap().iter().any(|feature| feature == "workflow-agent-proposal-v1"));
+    }
+
+    #[test]
     fn input_ledger_v1_is_last_and_only_while_the_switch_is_on() {
         let base = capabilities_with_optional_dsh(super::super::human_jobs::JobCapabilities::default(), true);
         let mut off = base.clone();
@@ -1896,7 +2261,7 @@ mod tests {
         add_kimi_runtime_feature(&mut on);
         add_input_ledger_feature(&mut on, true);
         let list = on["featureList"].as_array().unwrap();
-        assert_eq!(&list[list.len() - 5..], [json!("input-ledger-v1"), json!("owner-input-nextup-v1"), json!("owner-carries-v1"), json!("interrupt-send-many-v1"), json!("owner-idle-busy-timeline-v1")]);
+        assert_eq!(&list[list.len() - 6..], [json!("input-ledger-v1"), json!("owner-input-nextup-v1"), json!("input-skip-wait-v1"), json!("owner-carries-v1"), json!("interrupt-send-many-v1"), json!("owner-idle-busy-timeline-v1")]);
         assert_eq!(on["features"]["inputLedgerV1"], true);
         assert_eq!(on["features"]["ownerInputNextupV1"], true);
         assert_eq!(on["features"]["ownerCarriesV1"], true);
@@ -1912,6 +2277,20 @@ mod tests {
             assert_eq!(value["features"].get("dshRuntime"), installed.then_some(&Value::Bool(true)));
             assert!(value["featureList"].as_array().unwrap().iter().any(|feature| feature == "components"));
             assert_eq!(value["features"]["liveTextDeltas"], true);
+        }
+    }
+
+    #[test]
+    fn runtime_create_permissions_v1_matches_manifest_and_host_capabilities() {
+        let name = "runtime-create-permissions-v1";
+        assert!(crate::components::index::capabilities().contains(name));
+        for installed in [false, true] {
+            let snapshot = capabilities_with_optional_dsh(Default::default(), installed);
+            assert_eq!(snapshot["features"]["runtimeCreatePermissionsV1"], true);
+            assert_eq!(
+                snapshot["featureList"].as_array().unwrap().iter().filter(|flag| *flag == name).count(),
+                1,
+            );
         }
     }
 
@@ -1953,7 +2332,31 @@ mod tests {
     }
 
     #[test]
+    fn browser_files_capabilities_leave_owner_composer_attachment_gate_off() {
+        let advertised = capabilities_resource();
+        let names = advertised["featureList"].as_array().unwrap();
+        let browser = names.iter().any(|name| name == "browser-task-files-v1");
+        let binary = names.iter().any(|name| name == "file-transfer-binary-v1");
+        // The old desktop and mobile composer both use this host feature to
+        // enable ordinary owner attachments. Browser imports have their own gate.
+        let owner_composer = names.iter().any(|name| name == "session-file-attachments-v1") && binary;
+        assert!(browser && binary);
+        assert!(!owner_composer);
+        assert_eq!(advertised["features"]["browserTaskFilesV1"], true);
+        assert_eq!(advertised["features"]["browserTaskFilesTransferDeadlineV1"], true);
+        assert!(names.iter().any(|name| name == crate::browser_relay::files::TRANSFER_DEADLINE));
+        assert!(advertised["features"].get("sessionFileAttachmentsV1").is_none());
+    }
+
+    #[test]
     fn capabilities_advertise_registry_and_features() {
+        let memory = capabilities_resource();
+        assert_eq!(memory["features"]["browserEditActionsV1"], true);
+        assert!(memory["featureList"].as_array().unwrap().iter().any(|v| v == "browser-edit-actions-v1"));
+        assert_eq!(memory["features"]["browserActionNavigationV1"], true);
+        assert!(memory["featureList"].as_array().unwrap().iter().any(|v| v == "browser-action-navigation-v1"));
+        assert_eq!(memory["features"]["memoryCreatedVersionV1"], true);
+        assert!(memory["featureList"].as_array().unwrap().iter().any(|v| v=="memory-created-version-v1"));
         // r290 P6
         let board=capabilities_resource();
         for (name,key) in [("project-board-summary-v1","projectBoardSummaryV1"),("delegation-steps-v1","delegationStepsV1"),("delegation-quiet-v1","delegationQuietV1"),("project-director-progress-v1","projectDirectorProgressV1")] {
@@ -1967,13 +2370,19 @@ mod tests {
 
         let value = capabilities_resource();
         assert_eq!(value["contractVersion"], 2);
-        assert_eq!(value["continuationWakeKinds"], json!(["after", "children"]));
+        assert_eq!(value["continuationWakeKinds"], json!(["after", "children", "command", "processExit", "file", "http"]));
+        for missing in ["command", "processExit", "file", "http"] {
+            let partial = crate::asks::continuation::runtime::WAKE_KINDS.iter().copied()
+                .filter(|kind| *kind != missing).collect::<Vec<_>>();
+            assert!(!supports_condition_wakes(&partial));
+        }
         assert_eq!(value["continuationChildKinds"], json!(["delegation"]));
         for (flag, key) in [
             ("delegation-routing-v1", "delegationRoutingV1"),
             ("delegation-tree-stop-v1", "delegationTreeStopV1"),
             ("project-run-control-v1", "projectRunControlV1"),
             ("delegation-continuation-v1", "delegationContinuationV1"),
+            ("delegation-continuation-conditions-v1", "delegationContinuationConditionsV1"),
             ("delegation-continuation-approval-v1", "delegationContinuationApprovalV1"),
             ("delegation-continuation-stall-v1", "delegationContinuationStallV1"),
             ("agent-activity-v1", "agentActivityV1"),
@@ -2053,6 +2462,7 @@ mod tests {
             "servicesPersistentApproval",
             "sessionDelete",
             "sessionDeleteEmptyOnArchive",
+            "deleteKeepsRecoveryCopy",
             "sessionFork",
             "notes",
             "sideChat",
@@ -2061,6 +2471,7 @@ mod tests {
             "profileDelete",
             "profileRename",
             "profileSwitchFamily",
+            "claudeAccountSwitch",
             "agentBusPerAgentAuth",
             "agentProjectBoundary",
             "agentExternalGrants",
@@ -2079,6 +2490,7 @@ mod tests {
             "profileImageHistoryTrim",
             "projectEvents",
             "profilePresetsV2",
+            "profileKeyCheckV2",
             "nativeR53",
             "profileSearchTool",
             "sessionLatestPlan",
@@ -2125,6 +2537,7 @@ mod tests {
             "artifacts",
             "artifactLibrary",
             "artifactAudience",
+            "artifactArchive",
             "artifactShow",
             "claudeQuotaStaleCredentials",
             "quotaAttribution",
@@ -2137,11 +2550,15 @@ mod tests {
             "browserToolSurfaceV1",
             "browserOpenStagesV1",
             "browserErrorDetailV1",
+            "browserActionEvidenceV1",
+            "browserContentReadV1",
             "browserPageLinksV1",
             "browserScriptV1",
             "skillsArchive",
             "projectCreateWorkspaceRoot",
             "profileDeleteDetachArchived",
+            "profileDeleteArchiveBatch",
+            "profileDeleteIdFence",
             "sessionFastMode",
             "freshAgentAutoPermissions",
             "notificationPresetsNoLegacy",
@@ -2165,6 +2582,7 @@ mod tests {
             "ownerDeviceNotice",
             "ownerLocalOnly",
             "deviceScope",
+            "chatScopeSessionApprovals",
             "clientRemoteClose",
             "userHome",
             "userHomePagePins",
@@ -2186,6 +2604,7 @@ mod tests {
         assert!(list.iter().any(|name| name == crate::artifacts::show::CAPABILITY));
         assert!(list.iter().any(|name| name == "browser-relay-v1"));
         assert!(list.iter().any(|name| name == "browser-idempotency-clear"));
+        assert!(list.iter().any(|name| name == crate::browser_relay::model::CLICK_DIALOG_V1));
         assert!(!list.iter().any(|name| name == "session-tasks" || name == "task-detail"));
     }
 

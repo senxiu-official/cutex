@@ -134,6 +134,23 @@ pub fn require_legacy_compatible(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub const FIXED_BATCH_ASKS: usize = 64;
+
+#[derive(Debug)]
+pub struct FixedCutoffMismatch {
+    pub persisted: DateTime<Utc>,
+    pub requested: DateTime<Utc>,
+}
+
+impl std::fmt::Display for FixedCutoffMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "requested {} differs from saved {}; changing the ask archive cutoff requires stopped reconfiguration",
+            self.requested, self.persisted)
+    }
+}
+
+impl std::error::Error for FixedCutoffMismatch {}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveReport {
@@ -255,7 +272,6 @@ fn plan_graph(
     cutoff: DateTime<Utc>,
     sidecar: &BTreeSet<String>,
 ) -> anyhow::Result<(BTreeSet<RowKey>, BTreeMap<RowKey, BTreeSet<RowKey>>)> {
-    let rows = super::store::ask_state_rows(state)?;
     let mut candidates = BTreeSet::new();
     for (id, ask) in &state.asks {
         let complete = !ask.is_open()
@@ -331,15 +347,18 @@ fn plan_graph(
         }
     }
 
+    if candidates.is_empty() {
+        return Ok((candidates, BTreeMap::new()));
+    }
+    let rows = super::store::ask_state_archive_graph_rows(state)?;
+
     // Record identities are namespaced on disk. If an imported malformed
     // store reuses an ID across kinds, fail closed instead of choosing one.
     let mut identities = BTreeMap::new();
-    for key in rows.keys().filter(|(kind, _)| {
-        matches!(
-            kind.as_str(),
-            "asks" | "answers" | "questions" | "deliveries" | "events" | "artifacts"
-        )
-    }) {
+    let keys = rows.keys().filter(|(kind, _)| {
+        matches!(kind.as_str(), "asks" | "answers" | "questions" | "deliveries" | "events")
+    }).cloned().chain(state.artifacts.keys().map(|id| ("artifacts".into(), id.clone())));
+    for key in keys {
         anyhow::ensure!(
             identities.insert(key.1.clone(), key.clone()).is_none(),
             "ambiguous ask archive identity"
@@ -347,14 +366,6 @@ fn plan_graph(
     }
     let mut edges: BTreeMap<RowKey, BTreeSet<RowKey>> = BTreeMap::new();
     for (key, bytes) in &rows {
-        if key.0 == "actions" || key.0 == "artifacts"
-            || (key.0 == "state" && matches!(key.1.as_str(), "lineage" | "routing")) {
-            // These retained indices contain historical identity/stop/audit
-            // references, not runnable work. Open asks already protect their
-            // authenticated parent chains; completed indices must not pin all
-            // closed history in hot storage forever.
-            continue;
-        }
         let value: Value = serde_json::from_slice(bytes)?;
         let targets = edges.entry(key.clone()).or_default();
         strings(&value, &mut |value| {
@@ -395,7 +406,7 @@ fn plan_graph(
     }
     let mut protected: BTreeSet<RowKey> = rows
         .keys()
-        .filter(|key| !candidates.contains(*key) && key.0 != "actions")
+        .filter(|key| !candidates.contains(*key))
         .cloned()
         .collect();
     protected.extend(sidecar.iter().map(|id| ("asks".into(), id.clone())));
@@ -413,7 +424,7 @@ fn plan_graph(
     Ok((candidates, edges))
 }
 
-fn open(path: &Path) -> anyhow::Result<Connection> {
+pub(super) fn open(path: &Path) -> anyhow::Result<Connection> {
     // Never creates a store. The ordinary, verified SQLite migration owns it.
     let db = Connection::open_with_flags(
         path,
@@ -535,6 +546,90 @@ fn bump(db: &Connection, current: i64, format: i64) -> anyhow::Result<u64> {
     Ok(u64::try_from(next)?)
 }
 
+pub(super) struct PreparedRow {
+    kind: String,
+    key: String,
+    bytes: Vec<u8>,
+    digest: String,
+    ask_group: Option<String>,
+}
+
+/// Read, validate and hash the exact committed bytes before acquiring the
+/// Ask writer fence. Publication compares the same generation again.
+pub(super) fn prepare_move(
+    path: &Path,
+    expected: u64,
+    keys: &BTreeSet<RowKey>,
+) -> anyhow::Result<Vec<PreparedRow>> {
+    prepare_rows(path, Some(expected), keys)
+}
+
+/// The rolling planner will prove these rows and their inbound references
+/// have stayed valid since planning, under the writer fence at publication.
+pub(super) fn prepare_rolling_rows(path: &Path, keys: &BTreeSet<RowKey>) -> anyhow::Result<Vec<PreparedRow>> {
+    prepare_rows(path, None, keys)
+}
+
+fn prepare_rows(
+    path: &Path,
+    expected: Option<u64>,
+    keys: &BTreeSet<RowKey>,
+) -> anyhow::Result<Vec<PreparedRow>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let tx = db.unchecked_transaction()?;
+    if let Some(expected) = expected {
+        generation(&tx, expected)?;
+    }
+    let mut statement = tx.prepare(
+        "SELECT value_json FROM hot_store_rows WHERE store='asks' AND collection=?1 AND row_key=?2",
+    )?;
+    let mut rows = Vec::with_capacity(keys.len());
+    for (kind, key) in keys {
+        anyhow::ensure!(
+            matches!(kind.as_str(), "asks" | "answers" | "questions" | "deliveries" | "events" | "artifacts"),
+            "unsupported archive collection"
+        );
+        let bytes: Vec<u8> = statement.query_row(params![kind, key], |r| r.get(0))?;
+        let value: Value = serde_json::from_slice(&bytes)?;
+        let ask_group = if kind == "asks" { Some(key.clone()) } else {
+            value.get("askId").and_then(Value::as_str).map(str::to_owned)
+        };
+        rows.push(PreparedRow { kind: kind.clone(), key: key.clone(), digest: super::sha256_hex(&bytes), bytes, ask_group });
+    }
+    drop(statement);
+    tx.commit()?;
+    Ok(rows)
+}
+
+pub(super) fn revalidate_rolling_move(
+    path: &Path,
+    from: &crate::management::v2::hot_store::ask_changes::Position,
+    keys: &BTreeSet<RowKey>,
+) -> anyhow::Result<Result<crate::management::v2::hot_store::ask_changes::Position, &'static str>> {
+    use crate::management::v2::hot_store::ask_changes::validate_recent_changes;
+    let selected: BTreeSet<_> = keys.iter().map(|(_, id)| id.as_str()).collect();
+    validate_recent_changes(path, from, |_, key, value| {
+        if selected.contains(key) {
+            return Ok(Err("selected_identity_changed"));
+        }
+        // The plan moves whole components. An outside row reaching a selected
+        // identity now must have introduced an edge absent from the plan.
+        let mut unrelated = true;
+        if let Some(value) = value {
+            let value: Value = serde_json::from_slice(value)?;
+            strings(&value, &mut |reference| unrelated &= !selected.contains(reference));
+        }
+        Ok(if unrelated { Ok(()) } else { Err("new_inbound_reference") })
+    })
+}
+
 /// Copy-verify-remove in ONE database transaction. Old binaries fail closed
 /// on format 2 until an explicit stopped-service restore has completed.
 pub fn move_rows(
@@ -544,34 +639,59 @@ pub fn move_rows(
     cutoff: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<MoveReport> {
-    move_rows_with_policy(path, expected, keys, Some(cutoff), now)
+    let rows = prepare_move(path, expected, keys)?;
+    move_prepared_rows(path, expected, &rows, Some(cutoff), now)
 }
 
-/// Rolling archive move (r273): same copy-verify-remove transaction and
-/// generation CAS, under an existing policy whose fixed cutoff is left as
-/// it is. The on-disk format is unchanged (rows in `asks_archive_rows`, the
-/// persisted cutoff untouched), so r271.x reads these rows like any other
-/// cold rows and its own startup pass keeps using its fixed cutoff.
-pub fn move_rows_rolling(
+pub(super) fn move_prepared_rows(
     path: &Path,
     expected: u64,
-    keys: &BTreeSet<RowKey>,
-    now: DateTime<Utc>,
-) -> anyhow::Result<MoveReport> {
-    move_rows_with_policy(path, expected, keys, None, now)
-}
-
-fn move_rows_with_policy(
-    path: &Path,
-    expected: u64,
-    keys: &BTreeSet<RowKey>,
+    rows: &[PreparedRow],
     cutoff: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<MoveReport> {
     let mut db = open(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    move_prepared_rows_in(tx, expected, rows, cutoff, now)
+}
+
+const INSERT_COLD: &str = "INSERT INTO asks_archive_rows(collection,row_key,value_json,sha256,archived_at,ask_group) VALUES(?1,?2,?3,?4,?5,?6)";
+const REMOVE_HOT: &str = "DELETE FROM hot_store_rows WHERE store='asks' AND collection=?1 AND row_key=?2 AND value_json=?3";
+
+pub(super) fn prepare_rolling_writer(path: &Path) -> anyhow::Result<Connection> {
+    let db = open(path)?;
+    // Older archives may be missing newer indexes. Updating those indexes is
+    // independent of selecting which hot rows may move.
+    schema(&db)?;
+    // Compile both statements (including triggers) before the authority fence.
+    drop(db.prepare_cached(INSERT_COLD)?);
+    drop(db.prepare_cached(REMOVE_HOT)?);
+    db.busy_timeout(Duration::ZERO)?;
+    Ok(db)
+}
+
+pub(super) fn commit_rolling_move(
+    db: &mut Connection,
+    expected: &crate::management::v2::hot_store::ask_changes::Position,
+    rows: &[PreparedRow],
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<MoveReport>> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if crate::management::v2::hot_store::ask_changes::verified_position(&tx)?.as_ref() != Some(expected) {
+        return Ok(None);
+    }
+    move_prepared_rows_in(tx, expected.generation, rows, None, now).map(Some)
+}
+
+fn move_prepared_rows_in(
+    tx: rusqlite::Transaction<'_>,
+    expected: u64,
+    rows: &[PreparedRow],
+    cutoff: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<MoveReport> {
     let current = generation(&tx, expected)?;
-    schema(&tx)?;
+    if cutoff.is_some() { schema(&tx)?; }
     let persisted: Option<(i64, String)> = tx
         .query_row(
             "SELECT schema_version,cutoff FROM asks_archive_meta WHERE singleton=1",
@@ -598,44 +718,21 @@ fn move_rows_with_policy(
         generation: expected,
         ..Default::default()
     };
-    for (kind, key) in keys {
-        anyhow::ensure!(
-            matches!(
-                kind.as_str(),
-                "asks" | "answers" | "questions" | "deliveries" | "events" | "artifacts"
-            ),
-            "unsupported archive collection"
-        );
-        let bytes: Vec<u8> = tx.query_row("SELECT value_json FROM hot_store_rows WHERE store='asks' AND collection=?1 AND row_key=?2",
-            params![kind,key], |r| r.get(0))?;
-        let existing: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT value_json FROM asks_archive_rows WHERE collection=?1 AND row_key=?2",
-                params![kind, key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        anyhow::ensure!(
-            existing.is_none(),
-            "ask archive identity already exists; refusing overwrite"
-        );
-        let value: Value = serde_json::from_slice(&bytes)?;
-        let ask_group = if kind == "asks" {
-            Some(key.as_str())
-        } else {
-            value.get("askId").and_then(Value::as_str)
-        };
-        tx.execute("INSERT INTO asks_archive_rows(collection,row_key,value_json,sha256,archived_at,ask_group) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![kind,key,bytes,super::sha256_hex(&bytes),super::now_rfc3339(now),ask_group])?;
-        // SQL insertion succeeded in this same transaction; original bytes
-        // remain permanent in archive, never a time-based deletion target.
-        tx.execute(
-            "DELETE FROM hot_store_rows WHERE store='asks' AND collection=?1 AND row_key=?2",
-            params![kind, key],
-        )?;
-        report.rows += 1;
-        report.bytes += bytes.len();
-        report.asks += usize::from(kind == "asks");
+    let archived_at = super::now_rfc3339(now);
+    if !rows.is_empty() {
+        // Reuse bound statements within this transaction. The caller owns
+        // the row buffers until after both publication guards are released.
+        let mut insert = tx.prepare_cached(INSERT_COLD)?;
+        let mut remove = tx.prepare_cached(REMOVE_HOT)?;
+        for row in rows {
+            insert.execute(params![row.kind, row.key, row.bytes, row.digest, archived_at, row.ask_group])
+                .context("insert ask archive identity; existing rows cannot be overwritten")?;
+            let removed = remove.execute(params![row.kind, row.key, row.bytes])?;
+            anyhow::ensure!(removed == 1, "prepared ask archive row is missing or has changed");
+            report.rows += 1;
+            report.bytes += row.bytes.len();
+            report.asks += usize::from(row.kind == "asks");
+        }
     }
     if report.rows != 0 {
         report.generation = bump(&tx, current, FORMAT_VERSION)?;
@@ -657,9 +754,24 @@ pub fn history_rows(path: &Path) -> anyhow::Result<Rows> {
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
     let tx = db.unchecked_transaction()?;
+    let result = read_history_rows(&tx, true)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// Read the verified hot generation and its cold rows in one WAL view.
+pub(super) fn verified_history_rows(path: &Path) -> anyhow::Result<Option<crate::management::v2::hot_store::LoadedRows>> {
+    use crate::management::v2::hot_store;
+    hot_store::verified_snapshot(path, "asks", |db, generation| {
+        let rows = read_history_rows(db, persisted_cutoff_in(db)?.is_some())?;
+        Ok(hot_store::LoadedRows { generation, rows, exists: true })
+    })
+}
+
+fn read_history_rows(db: &Connection, archived: bool) -> anyhow::Result<Rows> {
     let mut result = Rows::new();
     {
-        let mut query = tx.prepare(
+        let mut query = db.prepare(
             "SELECT collection,row_key,value_json FROM hot_store_rows WHERE store='asks'",
         )?;
         for row in query.query_map([], |r| {
@@ -672,8 +784,7 @@ pub fn history_rows(path: &Path) -> anyhow::Result<Rows> {
             result.insert(key, bytes);
         }
     }
-    append_archived_rows(&tx, &mut result)?;
-    tx.commit()?;
+    if archived { append_archived_rows(db, &mut result)?; }
     Ok(result)
 }
 
@@ -694,7 +805,7 @@ pub fn archived_rows(path: &Path) -> anyhow::Result<Rows> {
     Ok(result)
 }
 
-fn append_archived_rows(tx: &rusqlite::Transaction<'_>, result: &mut Rows) -> anyhow::Result<()> {
+fn append_archived_rows(tx: &Connection, result: &mut Rows) -> anyhow::Result<()> {
     if tx
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='asks_archive_rows'",
@@ -735,7 +846,9 @@ pub fn identities(path: &Path) -> anyhow::Result<Vec<RowKey>> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
-    let mut query = db.prepare("SELECT collection,row_key FROM asks_archive_rows")?;
+    let indexed=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='asks_archive_ids_v1')",[],|r|r.get::<_,bool>(0))?;
+    let hint = if indexed { "INDEXED BY asks_archive_ids_v1" } else { "" };
+    let mut query = db.prepare(&format!("SELECT collection,row_key FROM asks_archive_rows {hint}"))?;
     let rows = query
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -757,31 +870,16 @@ pub fn all_ask_ids(path: &Path) -> anyhow::Result<BTreeSet<String>> {
     Ok(result)
 }
 
-pub fn list_asks(path: &Path) -> anyhow::Result<Vec<(super::model::AskRecord, String)>> {
-    let db = Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+pub(super) fn contains_archived_artifact(db: &Connection, id: &str) -> anyhow::Result<bool> {
+    let has_archive: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='asks_archive_rows')",
+        [], |row| row.get(0),
     )?;
-    db.busy_timeout(Duration::from_secs(5))?;
-    let mut query = db.prepare(
-        "SELECT value_json,sha256,archived_at FROM asks_archive_rows WHERE collection='asks'",
-    )?;
-    let mut result = Vec::new();
-    for row in query.query_map([], |r| {
-        Ok((
-            r.get::<_, Vec<u8>>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })? {
-        let (bytes, digest, archived_at) = row?;
-        anyhow::ensure!(
-            digest == super::sha256_hex(&bytes),
-            "archived ask digest mismatch"
-        );
-        result.push((serde_json::from_slice(&bytes)?, archived_at));
-    }
-    Ok(result)
+    if !has_archive { return Ok(false); }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM asks_archive_rows WHERE collection='artifacts' AND row_key=?1)",
+        [id], |row| row.get(0),
+    )?)
 }
 
 pub fn record<T: DeserializeOwned>(path: &Path, kind: &str, id: &str) -> anyhow::Result<Option<T>> {
@@ -894,6 +992,24 @@ pub fn matching_rows(path: &Path, inputs: &[&str]) -> anyhow::Result<Rows> {
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
     let tx = db.unchecked_transaction()?;
+    let rows = matching_rows_in(&tx, path, inputs)?;
+    tx.commit()?;
+    Ok(rows)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_COLD_MATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn matching_rows_in(tx: &Connection, path: &Path, inputs: &[&str]) -> anyhow::Result<Rows> {
+    #[cfg(test)]
+    BEFORE_COLD_MATCH.with(|hook| {
+        let action = hook.borrow_mut().take();
+        if let Some(action) = action {
+            action();
+        }
+    });
     let mut matched: BTreeSet<RowKey> = BTreeSet::new();
     let mut index = None;
     {
@@ -908,7 +1024,7 @@ pub fn matching_rows(path: &Path, inputs: &[&str]) -> anyhow::Result<Rows> {
             }
             let index = match &index {
                 Some(index) => index,
-                None => index.insert(identity_index(&tx, path)?),
+                None => index.insert(identity_index(tx, path)?),
             };
             for key in index.candidates(&q) {
                 if identity_matches(input, &key.1) {
@@ -920,15 +1036,13 @@ pub fn matching_rows(path: &Path, inputs: &[&str]) -> anyhow::Result<Rows> {
     let mut seeds = VecDeque::new();
     for (kind, id) in matched {
         if kind == "artifacts" {
-            if let Some(artifact) = record_in::<super::model::ArtifactRecord>(&tx, "artifacts", &id)? {
+            if let Some(artifact) = record_in::<super::model::ArtifactRecord>(tx, "artifacts", &id)? {
                 seeds.extend(artifact.asks);
             }
         }
         seeds.push_back(id);
     }
-    let rows = connected_rows(&tx, seeds, false)?;
-    tx.commit()?;
-    Ok(rows)
+    connected_rows(tx, seeds, false)
 }
 
 fn record_in<T: DeserializeOwned>(db: &Connection, kind: &str, id: &str) -> anyhow::Result<Option<T>> {
@@ -991,7 +1105,10 @@ fn identity_index(db: &Connection, path: &Path) -> anyhow::Result<std::sync::Arc
         .transpose()?
         .unwrap_or(0);
     let mut cache = identity_index_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((cached_path, token, index)) = cache.as_mut() {
+    // A lookup pinned before a concurrent archive move can reach this mutex
+    // last. It needs its own key set and must not roll back the shared index.
+    let older = cache.as_ref().is_some_and(|(p, token, _)| p == path && token.0 > generation);
+    if let Some((cached_path, token, index)) = cache.as_mut().filter(|_| !older) {
         if cached_path.as_path() == path {
             if token.0 == generation {
                 return Ok(index.clone());
@@ -1026,7 +1143,9 @@ fn identity_index(db: &Connection, path: &Path) -> anyhow::Result<std::sync::Arc
     #[cfg(test)]
     IDENTITY_INDEX_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let index = std::sync::Arc::new(index);
-    *cache = Some((path.to_path_buf(), (generation, count, newest), index.clone()));
+    if !older {
+        *cache = Some((path.to_path_buf(), (generation, count, newest), index.clone()));
+    }
     Ok(index)
 }
 
@@ -1034,11 +1153,21 @@ pub(crate) fn identity_matches(input: &str, id: &str) -> bool {
     if input == id {
         return true;
     }
+    matches_query(&crate::short_ids::query(input), id)
+}
+
+pub(super) fn matches_query(q: &crate::short_ids::Query, id: &str) -> bool {
+    use crate::short_ids::Kind;
+    if !q.valid_hex || q.hex.is_empty() {
+        return false;
+    }
+    // Most hot artifacts are canonical art-<hex>. Typed delegation lookups
+    // can skip parsing those keys without excluding legacy or untyped IDs.
+    if id.starts_with(Kind::Artifact.prefix()) && q.kind.is_some_and(|k| k != Kind::Artifact) {
+        return false;
+    }
     let candidate = crate::short_ids::query(id);
-    let q = crate::short_ids::query(input);
-    q.valid_hex
-        && !q.hex.is_empty()
-        && q.kind.is_none_or(|kind| candidate.kind == Some(kind))
+    q.kind.is_none_or(|kind| candidate.kind == Some(kind))
         && ((!q.suffix_only && candidate.hex.starts_with(&q.hex))
             || candidate.hex.ends_with(&q.hex))
 }
@@ -1206,6 +1335,21 @@ pub fn board_closed_counts(path:&Path,start:DateTime<Utc>,end:DateTime<Utc>)->an
         let hot="SELECT row_key,json_extract(CAST(value_json AS TEXT),'$.projectId') AS project,json_extract(CAST(value_json AS TEXT),'$.closedAt') AS closed_at FROM hot_store_rows INDEXED BY asks_board_closed_time WHERE store='asks' AND collection='asks' AND json_valid(CAST(value_json AS TEXT)) AND json_extract(CAST(value_json AS TEXT),'$.closed') IS NOT NULL AND (CASE WHEN json_extract(CAST(value_json AS TEXT),'$.closedAt') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt]*' THEN julianday(json_extract(CAST(value_json AS TEXT),'$.closedAt')) ELSE NULL END)>=julianday(?1)-1.0/86400000.0 AND (CASE WHEN json_extract(CAST(value_json AS TEXT),'$.closedAt') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt]*' THEN julianday(json_extract(CAST(value_json AS TEXT),'$.closedAt')) ELSE NULL END)<=julianday(?2)+1.0/86400000.0";
         let mut query=hot.to_string();
         if cold {query.push_str(" UNION ALL SELECT row_key,json_extract(CAST(value_json AS TEXT),'$.projectId') AS project,json_extract(CAST(value_json AS TEXT),'$.closedAt') AS closed_at FROM asks_archive_rows AS cold INDEXED BY asks_archive_board_closed_time WHERE collection='asks' AND json_valid(CAST(value_json AS TEXT)) AND json_extract(CAST(value_json AS TEXT),'$.closed') IS NOT NULL AND (CASE WHEN json_extract(CAST(value_json AS TEXT),'$.closedAt') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt]*' THEN julianday(json_extract(CAST(value_json AS TEXT),'$.closedAt')) ELSE NULL END)>=julianday(?1)-1.0/86400000.0 AND (CASE WHEN json_extract(CAST(value_json AS TEXT),'$.closedAt') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt]*' THEN julianday(json_extract(CAST(value_json AS TEXT),'$.closedAt')) ELSE NULL END)<=julianday(?2)+1.0/86400000.0 AND NOT EXISTS (SELECT 1 FROM hot_store_rows AS hot WHERE hot.store='asks' AND hot.collection='asks' AND hot.row_key=cold.row_key)");}
+        if super::overview_headers::ready(db,false)? && (!cold || super::overview_headers::ready(db,true)?) {
+            // Avoid the expression-index back-lookup of every closed source
+            // record. Keep the existing UTC refinement and hot precedence.
+            let candidates = |table: &str| format!(
+                "SELECT row_key,project,closed_at FROM {table} AS candidate INDEXED BY {table}_dates WHERE project IS NOT NULL
+                 AND closed_at IS NOT NULL
+                 AND julianday(closed_at)>=julianday(?1)-1.0/86400000.0
+                 AND julianday(closed_at)<=julianday(?2)+1.0/86400000.0");
+            query=candidates(super::overview_headers::summary_table(false));
+            if cold {
+                query.push_str(" UNION ALL ");
+                query.push_str(&candidates(super::overview_headers::summary_table(true)));
+                query.push_str(" AND NOT EXISTS (SELECT 1 FROM asks_summary_hot_v1 AS hot WHERE hot.row_key=candidate.row_key)");
+            }
+        }
         let sql=format!("SELECT project,closed_at FROM ({query}) WHERE project IS NOT NULL");
         let mut stmt=db.prepare(&sql)?;
         let candidates=stmt.query_map(params![start.to_rfc3339(),end.to_rfc3339()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;

@@ -6,6 +6,8 @@
 //! therefore reparsed exactly when another writer (this or another process)
 //! replaced the file.
 
+pub(crate) mod proof;
+
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -23,7 +25,11 @@ pub struct FileStamp {
 impl FileStamp {
     /// `None` when the file does not exist or is not a regular file.
     pub fn of(path: &Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
+        Self::from_metadata(&std::fs::metadata(path).ok()?)
+    }
+
+    /// Bind a read to the opened file even if the path changes during IO.
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         if !metadata.is_file() {
             return None;
         }

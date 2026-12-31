@@ -51,8 +51,9 @@ fn seed_projects(instance: &PrivateInstance) -> PathBuf {
 fn publish(work: &std::path::Path, scope: crate::artifacts::Scope, name: &str) -> String {
     use crate::artifacts::publish::{publish, PublishRequest};
     let request = PublishRequest {
+        notify_readers: false,
         scope, path: work.join("result.md").to_string_lossy().into_owned(), base: None,
-        roots: vec![work.to_path_buf()], pa_workspace: None, name_bases: vec![work.to_path_buf()], name: Some(name.into()),
+        roots: vec![work.to_path_buf()], private_workspaces: Vec::new(), name_bases: vec![work.to_path_buf()], name: Some(name.into()),
         kind: None,
         audience: None,
         purpose: None,
@@ -77,7 +78,14 @@ fn ids(value: &Value) -> Vec<String> {
 
 #[test]
 fn owner_image_http_ingress_preserves_sends_and_scopes_forwarding() {
-    use crate::management::v2::{owner_images, user_input};
+    use crate::management::v2::{owner_images, owner_ingress, user_input};
+    // The worker registration is process-wide. Drive its passes manually
+    // in a private child, with no live daemon or native runtime.
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::access::tests::http::project_roles::owner_image_http_ingress_preserves_sends_and_scopes_forwarding",
+    ) {
+        return;
+    }
     let _lock = crate::config::paths::test_home_env_lock();
     let instance = PrivateInstance::new();
     let work = seed_projects(&instance);
@@ -92,19 +100,67 @@ fn owner_image_http_ingress_preserves_sends_and_scopes_forwarding() {
         }).unwrap();
     }
     let file = work.join("image");
-    let send = |sid: &str, tag: &str| {
+    let image_body = |tag: &str| {
         let mut body = submit_body(tag);
         body["params"]["input"] = json!([{"type":"text","text":"look"},{"type":"localImage","path":file}]);
-        let (_, result) = p2_exchange("POST", &format!("/v2/sessions/{sid}/cutex/requests"), ROOT, &body);
-        assert_eq!(any_code(&result), "test_user_input_reached", "{result}");
-        let params = user_input::parse_user_input_submit_params(&body["params"]).unwrap();
-        owner_images::message_refs(sid, &params).unwrap()
+        body
+    };
+    let submit = |sid: &str, body: &Value| {
+        p2_exchange("POST", &format!("/v2/sessions/{sid}/cutex/requests"), ROOT, body)
+    };
+    let not_admitted = |body: &Value| {
+        let id = body["params"]["clientUserMessageId"].as_str().unwrap();
+        assert!(owner_ingress::find(S_HIDDEN, id).unwrap().is_none());
+        assert!(user_input::user_input_repository().unwrap()
+            .owner_instruction_delivery(S_HIDDEN, id).unwrap().is_none());
+    };
+    const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    std::fs::write(&file, GIF).unwrap();
+    let offline = image_body("no-worker");
+    let (status, result) = submit(S_HIDDEN, &offline);
+    assert_eq!((status, any_code(&result)), (503, "owner_input_backlog_pending"), "{result}");
+    assert_eq!(result["error"]["retryable"], true);
+    not_admitted(&offline);
+
+    let reject = |tag: &str, expected: &str| {
+        let _intake = OwnerIngressFixture::enter();
+        let body = image_body(tag);
+        let (status, result) = submit(S_HIDDEN, &body);
+        assert!(status >= 400, "{result}");
+        assert_eq!(any_code(&result), expected, "{result}");
+        assert_eq!(result["error"]["retryable"], false);
+        not_admitted(&body);
     };
     std::fs::write(&file, b"BMbitmap").unwrap();
-    assert!(send(S_HIDDEN, "bmp").is_empty());
-    std::fs::File::create(&file).unwrap().set_len(8 * 1024 * 1024 + 1).unwrap();
+    reject("bmp", "attachmentUnsupportedFormat");
+    // A supported image one byte over the default intake limit.
+    let size = owner_images::MAX_IMAGE_BYTES as u64 + 1;
+    std::fs::write(&file, GIF).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(size).unwrap();
+    reject("oversize", "attachmentTooLarge");
+
+    let send = |sid: &str, tag: &str| {
+        let intake = OwnerIngressFixture::enter();
+        let body = image_body(tag);
+        let id = body["params"]["clientUserMessageId"].as_str().unwrap();
+        let (status, result) = submit(sid, &body);
+        assert_eq!(status, 200, "{result}");
+        let row = intake.dispatch(p2_context(), sid, id, &result);
+        assert_eq!(row["state"], "failed", "{row}");
+        assert_eq!(row["outcome"]["code"], "test_user_input_reached", "{row}");
+        // The registered input digest covers the frozen session copy.
+        let frozen = owner_ingress::existing_payload(sid, id, &body["params"]).unwrap().unwrap();
+        assert_ne!(frozen["input"][1]["path"], body["params"]["input"][1]["path"]);
+        let params = user_input::parse_user_input_submit_params(&frozen).unwrap();
+        owner_images::message_refs(sid, &params).unwrap()
+    };
+    // Raising only the intake limit admits this image, but still grants
+    // no forwarding reference above the independent snapshot limit.
+    let mut config = crate::config::store::load_codez_config_checked().unwrap();
+    config.attachments.max_bytes = size;
+    crate::config::store::save_codez_config(&config).unwrap();
     assert!(send(S_HIDDEN, "large").is_empty());
-    std::fs::write(&file, b"GIF89aSnapshot").unwrap();
+    std::fs::write(&file, GIF).unwrap();
     assert!(send(S_VIEW, "member").is_empty());
     let images = send(S_HIDDEN, "director");
     assert_eq!(images.len(), 1);
@@ -523,6 +579,8 @@ fn search_runtime_status(sid: &str) -> crate::app_server::manager::AppServerMana
             thread_status: None, thread_status_observed_at: None, thread_settings: None,
             thread_settings_source: None, thread_settings_complete: false, thread_settings_observed_at: None,
             runtime_workspace_roots: None, instruction_sources: None, resume_snapshot_observed_at: None,
+            same_service_context_v1: false,
+            work: Default::default(),
             event_method_counts: Default::default(), initialized_user_agent: None, last_event_at: None, last_error: None,
     }
 }

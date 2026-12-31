@@ -7,13 +7,13 @@ use crate::management::v2::input_ledger::{
     InputIntent, InputSender, NewInput, SenderKind, Strategy, Timing,
 };
 
-struct Fixture {
+pub(super) struct Fixture {
     root: PathBuf,
-    ledger: InputLedger,
+    pub(super) ledger: InputLedger,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = std::env::temp_dir().join(format!("cutex-input-settle-{}", uuid::Uuid::new_v4().simple()));
         let ledger = InputLedger::open(root.join(il::DATABASE_FILE));
         ledger.set_clock(t0());
@@ -35,7 +35,7 @@ impl Drop for Fixture {
     }
 }
 
-fn t0() -> DateTime<Utc> {
+pub(super) fn t0() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 2, 12, 0, 0).unwrap()
 }
 
@@ -65,6 +65,12 @@ fn blocked_unsent_owner_batch_retries_manually_without_inventing_uncertainty() {
 
 #[test]
 fn refused_blocked_owner_retry_restores_unsent_waiting_and_keeps_manual_recovery() {
+    // Owner retry also consults the default ingress store and delivery queue.
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::input_ledger_settle::tests::refused_blocked_owner_retry_restores_unsent_waiting_and_keeps_manual_recovery",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     f.go("blocked", Next::received().create(owner_input()));
     f.go("blocked", Next::sending());
@@ -94,7 +100,7 @@ fn sender(kind: SenderKind) -> InputSender {
     InputSender { kind, id: "sender".into(), name: "Sender".into(), host: None, cutex_session_id: None }
 }
 
-fn owner_input() -> NewInput {
+pub(super) fn owner_input() -> NewInput {
     NewInput {
         kind: InputKind::Owner,
         sender: sender(SenderKind::Owner),
@@ -399,16 +405,16 @@ fn completed_turn_starts_the_receipt_grace_and_the_deadline_checks_once() {
 
 struct NoStores;
 impl OwnerStores for NoStores {
-    fn queued(&self, _: &str, _: &str) -> bool { false }
-    fn held(&self, _: &str, _: &str) -> bool { false }
-    fn native_delivery(&self, _: &str, _: &str) -> OwnerDelivery { OwnerDelivery::None }
+    fn queued(&self, _: &str, _: &str) -> anyhow::Result<bool> { Ok(false) }
+    fn held(&self, _: &str, _: &str) -> anyhow::Result<bool> { Ok(false) }
+    fn native_delivery(&self, _: &str, _: &str) -> anyhow::Result<OwnerDelivery> { Ok(OwnerDelivery::None) }
 }
 
 struct Stores(OwnerDelivery, bool, bool);
 impl OwnerStores for Stores {
-    fn queued(&self, _: &str, _: &str) -> bool { self.1 }
-    fn held(&self, _: &str, _: &str) -> bool { self.2 }
-    fn native_delivery(&self, _: &str, _: &str) -> OwnerDelivery { self.0.clone() }
+    fn queued(&self, _: &str, _: &str) -> anyhow::Result<bool> { Ok(self.1) }
+    fn held(&self, _: &str, _: &str) -> anyhow::Result<bool> { Ok(self.2) }
+    fn native_delivery(&self, _: &str, _: &str) -> anyhow::Result<OwnerDelivery> { Ok(self.0.clone()) }
 }
 
 #[test]
@@ -528,12 +534,55 @@ fn owner_drift_follows_the_stores_after_the_grace() {
     f.go("q", Next::waiting("explicitQueue"));
     let record = f.get("q");
     let young = t0() + chrono::Duration::seconds(5);
-    assert!(owner_drift(&record, &NoStores, young).is_empty(), "never right after a write");
+    assert!(owner_drift(&record, &NoStores, young).unwrap().is_empty(), "never right after a write");
     let old = t0() + chrono::Duration::seconds(120);
-    let sent = owner_drift(&record, &Stores(OwnerDelivery::Accepted(Some("t3".into())), false, false), old);
+    let sent = owner_drift(&record, &Stores(OwnerDelivery::Accepted(Some("t3".into())), false, false), old).unwrap();
     assert_eq!(sent.iter().map(|next| next.state).collect::<Vec<_>>(), vec![InputState::Sending, InputState::Accepted]);
-    assert_eq!(owner_drift(&record, &NoStores, old)[0].reason.as_deref(), Some("ownerRemoved"));
-    assert!(owner_drift(&record, &Stores(OwnerDelivery::None, true, false), old).is_empty(), "still queued");
+    assert_eq!(owner_drift(&record, &NoStores, old).unwrap()[0].reason.as_deref(), Some("ownerRemoved"));
+    assert!(owner_drift(&record, &Stores(OwnerDelivery::None, true, false), old).unwrap().is_empty(), "still queued");
+}
+
+#[test]
+fn unavailable_owner_stores_do_not_settle_waiting_inputs() {
+    struct Unreadable(&'static str);
+    impl OwnerStores for Unreadable {
+        fn queued(&self, _: &str, _: &str) -> anyhow::Result<bool> {
+            anyhow::ensure!(self.0 != "queue", "queue unreadable");
+            Ok(false)
+        }
+        fn held(&self, _: &str, _: &str) -> anyhow::Result<bool> {
+            anyhow::ensure!(self.0 != "held", "held unreadable");
+            Ok(false)
+        }
+        fn native_delivery(&self, _: &str, _: &str) -> anyhow::Result<OwnerDelivery> {
+            anyhow::ensure!(self.0 != "delivery", "delivery unreadable");
+            Ok(OwnerDelivery::None)
+        }
+    }
+
+    let f = Fixture::new();
+    let runtime = FakeRuntime::connected(None);
+    let now = t0() + chrono::Duration::seconds(120);
+    f.go("received", Next::received().create(owner_input()));
+    f.go("held", Next::received().create(owner_input()));
+    f.go("held", Next::held("hostBusy"));
+    f.go("queued", Next::received().create(owner_input()));
+    f.go("queued", Next::waiting("explicitQueue"));
+    let retries_before = crate::management::v2::input_ledger_timing::snapshot()["deadlineReadRetries"].as_u64().unwrap();
+    for unavailable in ["queue", "held", "delivery"] {
+        let stores = Unreadable(unavailable);
+        let queued = f.get("queued");
+        let held = f.get("held");
+        assert!(owner_drift(&queued, &stores, now).is_err());
+        assert!(owner_drift(&held, &stores, now).is_err());
+        for record in [f.get("received"), held] {
+            let next = deadline_decision(&record, &runtime, &stores, now).unwrap();
+            assert_eq!((next.state, next.reason), (record.state, record.reason));
+            assert_eq!(next.deadline, Some(Some(after(now, DRIFT_EVERY))));
+        }
+    }
+    let retries_after = crate::management::v2::input_ledger_timing::snapshot()["deadlineReadRetries"].as_u64().unwrap();
+    assert!(retries_after >= retries_before + 6);
 }
 
 #[test]
@@ -664,10 +713,33 @@ fn delivery_reports_starting_while_a_start_is_pending() {
 }
 
 #[test]
+fn claude_continuation_handoff_missing_archive_preserves_retry_recovery() {
+    // Agent Bus requires the exact runner HOME for this entire operation.
+    let _home = crate::config::paths::test_home_env_lock();
+    let f = Fixture::new();
+    let id = format!("ctask-{}", uuid::Uuid::new_v4().simple());
+    let input = NewInput { kind: InputKind::SystemNotice, sender: sender(SenderKind::ClaudeTask), ..note_input() };
+    f.go(&id, Next::sending().create(input));
+    f.go(&id, Next::uncertain("outcomeUnknown"));
+    f.go(&id, Next::waiting("ownerRetry"));
+    f.go(&id, Next::sending());
+    let accepted = f.go(&id, Next::accepted()).record;
+    assert_eq!(accepted.attempt, 2);
+    f.ledger.delivery_changed("s1", &session_delivery(&facts(true, None), t0())).unwrap();
+
+    il::capture_events(|| bus_drift_one(&f.ledger, &accepted, t0() + chrono::Duration::minutes(5)));
+
+    let after = f.get(&id);
+    assert_eq!((after.state, after.reason.as_deref()), (InputState::Uncertain, Some("outcomeUnknown")));
+    assert!(after.actions.contains(&il::Action::Dismiss));
+}
+
+#[test]
 fn bus_drift_corrects_only_a_state_the_store_proves() {
     use crate::management::v2::input_ledger_bus::{BusFacts, Target};
     let f = Fixture::new();
     let facts = |state: &str, inbox: bool| BusFacts {
+        notice: None,
         native_timeline: None,
         stale_release_allowed: false, projection_failure: None,
         delivery_diagnostics: None,
@@ -755,6 +827,12 @@ fn retry_payloads_are_kept_and_compacted() {
 
 #[test]
 fn merged_owner_retry_preserves_both_texts_and_three_images_and_refuses_stale_copy() {
+    // Owner retry also consults the default ingress store and delivery queue.
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::input_ledger_settle::tests::merged_owner_retry_preserves_both_texts_and_three_images_and_refuses_stale_copy",
+    ) {
+        return;
+    }
     use crate::management::v2::{model::{PendingEvent,EventCorrelation,EventSource,CutexMessage},
         repository::EventRepository,user_input::{UserInputRepository,UserInputSubmitParams,UserInputStrategy,
             UserInputOrigin,UserInputOriginKind}};
@@ -1089,6 +1167,12 @@ fn refused_resend() -> UserInputExecutionError {
 
 #[test]
 fn a_refused_owner_resend_returns_to_retry_and_dismiss_and_says_nothing_was_sent() {
+    // Owner retry also consults the default ingress store and delivery queue.
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::input_ledger_settle::tests::a_refused_owner_resend_returns_to_retry_and_dismiss_and_says_nothing_was_sent",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let settled: [(&str, Next); 2] = [("uncertain", Next::uncertain("outcomeUnknown")), ("failed", Next::failed("notDelivered"))];
     for (id, last) in settled {
@@ -1496,4 +1580,129 @@ fn changed_generation_checks_no_progress_accepted_and_loses_sending_but_keeps_pa
         assert_eq!(f.get("paused"), paused, "paused remains entirely untouched");
         assert_eq!(runtime.calls.borrow().len(), 1, "one check for Accepted, none for Sending or paused");
     }
+}
+
+#[test]
+fn legacy_ingress_held_survives_drift_while_the_session_lane_is_busy() {
+    use crate::management::v2::{owner_ingress as ingress, session_coordination};
+    let _home = crate::profiles::lifecycle::tests::TestHome::new();
+    ingress::reset_for_test();
+    let f = Fixture::new();
+    let lane = session_coordination::session_lane("s1").unwrap();
+    let _reservation = lane.try_lock().unwrap();
+    let message = json!({"clientUserMessageId":"live", "strategy":"auto",
+        "origin":{"kind":"other","clientId":"legacy"}, "input":[{"type":"text","text":"pending"}]});
+    ingress::accept("s1", "thread", "req", &message,
+        ingress::MirrorHint { turn_running: true, legacy_held: true, offline: false }).unwrap();
+    for id in ["live", "missing"] {
+        f.go(id, Next::received().create(owner_input()));
+        f.go(id, Next::held("ownerIngress"));
+    }
+    for age in [29, 31, 59] {
+        let now = t0() + chrono::Duration::seconds(age);
+        for id in ["missing", "live"] {
+            let record = f.get(id);
+            il::capture_events(|| drift_one(&f.ledger, &record, &LiveOwnerStores, now)).0.unwrap();
+        }
+        assert_eq!(f.get("missing").state, if age < 30 { InputState::Held } else { InputState::Failed });
+        assert_eq!(f.get("live").state, InputState::Held, "age {age}");
+    }
+    let record = f.get("live");
+    let next = deadline_decision(&record, &FakeRuntime::connected(None), &LiveOwnerStores,
+        t0() + chrono::Duration::seconds(61)).unwrap();
+    assert_eq!(next.state, InputState::Held);
+    assert_eq!(next.reason.as_deref(), Some("ownerIngress"));
+    assert_eq!(ingress::open_received("s1").unwrap().len(), 1);
+}
+
+include!("receipt_mirror_test_support.rs");
+
+#[test]
+fn receipt_mirror_no_stranded_resend_while_admission_is_pending() {
+    isolated_mirror_test("receipt_mirror_no_stranded_resend_while_admission_is_pending", || {
+        use crate::management::v2::owner_ingress as ingress;
+        let f = Fixture::new();
+        let body = json!({"clientUserMessageId":"m", "strategy":"auto",
+            "origin":{"kind":"other","clientId":"client"}, "input":[{"type":"text","text":"x"}]});
+        let row = f.go("m", Next::waiting("ownerRetry").create(owner_input())).record;
+        let late = t0() + chrono::Duration::seconds(31);
+        assert!(stall_next(&row, true, late, Duration::from_secs(30)).is_some());
+        assert!(!ingress_waiting(&row));
+        ingress::accept("s1", "t", "first", &body, Default::default()).unwrap();
+        assert!(ingress_waiting(&row));
+        let other = f.go("n", Next::waiting("ownerRetry").create(owner_input())).record;
+        assert!(!ingress_waiting(&other));
+    });
+}
+
+#[test]
+fn full_refresh_resolves_sources_once_per_round_and_retries_failed_setup() {
+    use crate::asks::store::AskStore;
+
+    let mut paths = 0;
+    let mut asks = 0;
+    let mut reads = 0;
+    for round in 0..2 {
+        let known = (0..81).map(|i| format!("session-{i}")).collect();
+        visit_known(known, |session, sources| {
+            // A transient setup failure must not poison the rest of a round.
+            let path = sources.sessions.get_or_try_init(|| {
+                paths += 1;
+                if session == "session-0" { return Err(()); }
+                Ok(PathBuf::from(format!("sessions-{round}")))
+            });
+            let store = sources.asks.get_or_try_init(|| {
+                asks += 1;
+                if session == "session-0" { return Err(()); }
+                Ok(AskStore::at(format!("asks-{round}")))
+            });
+            if session == "session-0" {
+                assert!(path.is_err() && store.is_err());
+            } else {
+                assert_eq!(path.unwrap(), &PathBuf::from(format!("sessions-{round}")));
+                assert_eq!(store.unwrap().dir(), PathBuf::from(format!("asks-{round}")));
+            }
+            reads += 1;
+        });
+    }
+    assert_eq!((paths, asks, reads), (4, 4, 162));
+}
+
+#[test]
+fn full_refresh_reads_new_generation_and_pause_in_the_same_round() -> anyhow::Result<()> {
+    use crate::asks::{agent_pause, store::AskStore};
+    use crate::session::{model::CutexSessionRecord, store};
+
+    let fixture = Fixture::new();
+    let path = fixture.root.join("cutex-sessions.json");
+    let ask_dir = fixture.root.join("asks");
+    let writer = AskStore::at(&ask_dir);
+    let session = "cutex.11111111-1111-4111-8111-111111111111";
+    let mut row = CutexSessionRecord::new(
+        session.into(), None, "private".into(), "/private".into(), None,
+    )?;
+    row.runtime_generation = 3;
+    store::with_locked_session_rows(&path, |rows| {
+        rows.insert_session(session, row);
+        rows.commit().map(drop)
+    })?;
+    writer.with_state(|state| {
+        state.presence.entry(session.into()).or_default();
+    })?;
+    let sources = RefreshSources::default();
+    sources.sessions.get_or_init(|| path.clone());
+    sources.asks.get_or_init(|| AskStore::at(&ask_dir));
+    assert_eq!(sources.session_row(session).unwrap().runtime_generation, 3);
+    assert_eq!(sources.ask_facts(session), (false, None));
+
+    store::update_session_row(&path, session, |row| {
+        row.runtime_generation = 4;
+        Ok(())
+    })?.unwrap();
+    writer.with_state(|state| {
+        agent_pause::pause(state, session, "owner", None, t0());
+    })?;
+    assert_eq!(sources.session_row(session).unwrap().runtime_generation, 4);
+    assert_eq!(sources.ask_facts(session), (true, None));
+    Ok(())
 }

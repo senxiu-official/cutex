@@ -27,11 +27,11 @@ pub(crate) fn cmd_session_show(id: &str) -> anyhow::Result<()> {
     )?;
     let store = load_cutex_session_store()?;
     let key = cutex_session_key_for_user_id(&store, id)
-        .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session is not known: {id}"))?;
     let record = store
         .sessions
         .get(&key)
-        .ok_or_else(|| anyhow!("cutex session disappeared while showing: {key}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while showing: {key}"))?;
     println!("{}", serde_json::to_string_pretty(record)?);
     Ok(())
 }
@@ -101,7 +101,7 @@ pub(crate) fn cmd_session_adopt(
         AgentGroupUpdateMode::Set,
     );
     println!(
-        "{GREEN}Adopted{RESET} {BOLD}{}{RESET} as a managed cutex session",
+        "{GREEN}Adopted{RESET} {BOLD}{}{RESET} as a managed TethysUNE Core session",
         outcome.display_name
     );
     println!(
@@ -142,7 +142,7 @@ pub(crate) fn cmd_session_expose(
         AgentGroupUpdateMode::Set,
     );
     println!(
-        "{GREEN}Exposed{RESET} cutex session {BOLD}{}{RESET}",
+        "{GREEN}Exposed{RESET} TethysUNE Core session {BOLD}{}{RESET}",
         outcome.session_id
     );
     Ok(())
@@ -153,7 +153,7 @@ pub(crate) fn cmd_session_hide(id: &str) -> anyhow::Result<()> {
     let outcome = hide_cutex_session(&mut store, id)?;
     persist_cutex_session_store_and_im_record(&store, &outcome.key)?;
     println!(
-        "{YELLOW}Hid{RESET} cutex session {BOLD}{}{RESET}",
+        "{YELLOW}Hid{RESET} TethysUNE Core session {BOLD}{}{RESET}",
         outcome.session_id
     );
     Ok(())
@@ -175,12 +175,12 @@ pub(crate) fn cmd_session_unmanage(id: &str) -> anyhow::Result<()> {
     let (key, record) = {
         let store = cutex::session::store::load_cutex_session_store_shared()?;
         let key = cutex_session_key_for_user_id(&store, id)
-            .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
+            .ok_or_else(|| anyhow!("TethysUNE Core session is not known: {id}"))?;
         let record = store
             .sessions
             .get(&key)
             .cloned()
-            .ok_or_else(|| anyhow!("cutex session disappeared while unmanaging: {key}"))?;
+            .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while unmanaging: {key}"))?;
         (key, record)
     };
     let in_roster = cutex::role_revision::CutexSessionId::new(key.clone())
@@ -202,15 +202,15 @@ pub(crate) fn cmd_session_unmanage(id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
             current.durable_revision() == record.durable_revision()
                 && current.runtime_generation == record.runtime_generation,
-            "cutex session {key} changed while unmanaging; nothing was changed, retry"
+            "TethysUNE Core session {key} changed while unmanaging; nothing was changed, retry"
         );
         cutex::session::service::apply_unmanage(current)
     })?
-    .ok_or_else(|| anyhow!("cutex session disappeared while unmanaging: {key}"))?;
+    .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while unmanaging: {key}"))?;
     let store = cutex::session::store::load_cutex_session_store_shared()?;
     cutex::session::im_bridge::persist_cutex_session_im_record(&store, &key)?;
     println!(
-        "{YELLOW}Unmanaged{RESET} cutex session {BOLD}{}{RESET}; history was left untouched (the record stays; `cutex human session delete` removes it)",
+        "{YELLOW}Unmanaged{RESET} TethysUNE Core session {BOLD}{}{RESET}; history was left untouched (the record stays; `tethys-une-core human session delete` removes it)",
         record.codex_session_id.as_deref().unwrap_or(id)
     );
     Ok(())
@@ -227,17 +227,17 @@ fn unmanage_refusal(
         && !record.agent_enabled;
     if local {
         return Some(format!(
-            "{key} is already a local session (not managed); unmanage would change nothing and never removes a record. To remove it permanently: cutex human session delete {key}"
+            "{key} is already a local session (not managed); unmanage would change nothing and never removes a record. To remove it permanently: tethys-une-core human session delete {key}"
         ));
     }
     if in_roster {
         return Some(format!(
-            "{key} is a durable Agent of Agent Management; unmanage would leave it on the roster. Archive it (cutex human session retire {key}) or delete it (cutex human session delete {key})"
+            "{key} is a durable Agent of Agent Management; unmanage would leave it on the roster. Archive it (tethys-une-core human session retire {key}) or delete it (tethys-une-core human session delete {key})"
         ));
     }
     if live {
         return Some(format!(
-            "{key} has a running runtime; its Agent Bus registration would turn it back into an Agent within seconds. Stop it first (cutex human session offline {key}), then unmanage"
+            "{key} has a running runtime; its Agent Bus registration would turn it back into an Agent within seconds. Stop it first (tethys-une-core human session offline {key}), then unmanage"
         ));
     }
     None
@@ -283,7 +283,7 @@ pub(crate) fn cmd_session_groups(command: SessionGroupsCommand) -> anyhow::Resul
         AgentGroupUpdateMode::Set,
     );
     println!(
-        "{GREEN}Updated{RESET} cutex session groups for {BOLD}{session_id}{RESET}: {groups_label}",
+        "{GREEN}Updated{RESET} TethysUNE Core session groups for {BOLD}{session_id}{RESET}: {groups_label}",
         session_id = outcome.session_id
     );
     Ok(())
@@ -296,14 +296,14 @@ pub(crate) fn cmd_session_profile(command: SessionProfileCommand) -> anyhow::Res
     };
     let mut store = load_cutex_session_store()?;
     let key = cutex_session_key_for_user_id(&store, &id)
-        .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session is not known: {id}"))?;
     // Resolve the target record before touching the local profile catalog. A
     // direct CLI invocation must never stamp this host's profile name onto a
     // remote session.
     let record = store
         .sessions
         .get(&key)
-        .ok_or_else(|| anyhow!("cutex session disappeared while updating profile: {key}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while updating profile: {key}"))?;
     let current_host = current_host_name();
     if !cutex::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, &current_host) {
         anyhow::bail!(

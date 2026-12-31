@@ -69,8 +69,11 @@ Rules:
   attached TUI) and only with `decidedBy.kind == "owner"`; anything else is refused with `data.code`
   `owner_required`. Every adapter connection holds the adapter's transport token, so this is a protocol
   rule; the authority check is cutex's owner-only route below.
-- **What a grant covers.** The same thread, the same tool and the same *significant* input: for `Bash` the
-  `command` only (description, timeout and background flag do not change what the check judged); for
+- **What a grant covers.** The same thread, the same tool and the same *significant* input.
+  Bash and PowerShell bind the hook's `cwd` and the full input except description, timeout and the
+  background flag. Missing and `false` sandbox overrides are equivalent. A shell retry with no hook
+  directory cannot consume a grant. Saved approvals predating directory binding keep their original
+  one-use lifetime and match the stored input without a directory constraint. For
   other tools the whole input minus `description`. Another command, another tool or another thread is
   declined as in step 1.
 - **Once, 30 minutes.** The first matching `can_use_tool` call within 30 minutes of the grant is allowed
@@ -139,3 +142,18 @@ methods and two notifications.
 - An agent with full access runs as the owner's OS user, so it can read whatever that user can. The
   owner-only checks above stop every cutex path (agent tools, bus messages, non-owner users), not an
   agent that deliberately uses the owner's own credentials outside cutex.
+
+## Stale safety checks
+
+Management capability `safety-block-stale` adds `staleAt` and `staleReason` to a
+stored safety block. The notification stops contributing to pending and alerting
+counts and remains in history. The block keeps its `blocked` state until an owner
+decision. `superseded` and `sameCommandSucceeded` refuse a grant with
+`safety_block_stale` (HTTP 409). `turnMovedOn` and `aged` keep the exact one-use
+grant path. Set `ownerNotify.safetyBlockStaleHours` in Management settings to
+change the default of 24 hours. Updated notification levels apply to open blocks.
+
+On startup the daemon recomputes old duplicate and aged notices from stored
+blocks. An upgraded Claude adapter also checks saved turn completions when it
+reconnects. A prior tool completion needs exact tool-input evidence. New successful
+tool results supply that evidence, including on threads that already have blocks.

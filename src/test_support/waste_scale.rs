@@ -81,7 +81,7 @@ pub fn emit(case: &str, samples: &[Duration], work_units: u64, scale: serde_json
     let q = |p: f64| ms[((ms.len() - 1) as f64 * p).ceil() as usize];
     println!(
         "WASTE_SCALE {}",
-        serde_json::json!({"area":"A","case":case,"phase":std::env::var("CUTEX_SCALE_PHASE").unwrap_or_else(|_|"unspecified".into()),"scale":scale,"iterations":ms.len(),"p50_ms":q(0.5),"p95_ms":q(0.95),"p99_ms":q(0.99),"work_units":work_units})
+        serde_json::json!({"area":"A","case":case,"phase":crate::config::env::var("CUTEX_SCALE_PHASE").unwrap_or_else(|_|"unspecified".into()),"scale":scale,"iterations":ms.len(),"p50_ms":q(0.5),"p95_ms":q(0.95),"p99_ms":q(0.99),"work_units":work_units})
     );
 }
 
@@ -92,7 +92,7 @@ fn waste_scale_generate_private_home() {
     use crate::agent_management::{AgentManagementStore, ProjectAuthority, ProjectId};
     use crate::role_revision::{CutexSessionId, Rfc3339};
     let home = std::path::PathBuf::from(
-        std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private fixture runner"),
+        crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private fixture runner"),
     );
     assert!(home.join(".cutex-test-private-home").is_file());
     assert_eq!(

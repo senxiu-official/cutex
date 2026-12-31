@@ -7,8 +7,9 @@ use serde_json::{json, Value};
 use super::history::HistoryCallError;
 
 const CAPACITY: usize = 64;
+// Budget encoded turn bytes only. Persistent tree nodes and allocation overhead are extra.
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TURNS: usize = 100_000;
+pub(super) const MAX_TURNS: usize = 100_000;
 const PAGE_SIZE: usize = 100; // Codex caps at 100; Claude caps at 200.
 const TAIL_SIZE: usize = 16;
 
@@ -38,15 +39,16 @@ impl Key {
 #[derive(Debug)]
 pub struct Index {
     /// Native chronological order; metadata only, never cached item contents.
-    pub turns: Vec<Value>,
-    positions: HashMap<String, usize>,
+    pub turns: imbl::Vector<Value>,
+    // Ordinal offset and encoded size allow suffix removal without re-encoding.
+    positions: imbl::HashMap<String, (usize, usize)>,
     bytes: usize,
     pub legacy: bool,
 }
 
 impl Index {
     fn new(mut turns: Vec<Value>, legacy: bool) -> Result<Self, HistoryCallError> {
-        let mut positions = HashMap::new();
+        let mut positions = imbl::HashMap::new();
         let mut bytes = 0;
         for (i, turn) in turns.iter_mut().enumerate() {
             let id = turn
@@ -55,18 +57,19 @@ impl Index {
                 .filter(|id| !id.is_empty() && id.len() <= 4096)
                 .ok_or_else(|| invalid("history turn has no valid id"))?
                 .to_owned();
-            if positions.insert(id, i).is_some() {
-                return Err(invalid("duplicate history turn id"));
-            }
             turn["items"] = json!([]);
             turn["itemsView"] = json!("notLoaded");
-            bytes += turn.to_string().len();
+            let size = turn.to_string().len();
+            if positions.insert(id, (i, size)).is_some() {
+                return Err(invalid("duplicate history turn id"));
+            }
+            bytes += size;
             if bytes > MAX_BYTES || i >= MAX_TURNS {
                 return Err(invalid("history index exceeds its capacity"));
             }
         }
         Ok(Self {
-            turns,
+            turns: turns.into_iter().collect(),
             positions,
             bytes,
             legacy,
@@ -74,7 +77,7 @@ impl Index {
     }
 
     pub fn ordinal(&self, id: &str) -> Option<usize> {
-        self.positions.get(id).map(|i| i + 1)
+        self.positions.get(id).map(|(i, _)| i + 1)
     }
 
     pub fn ordinals(&self, turns: &[Value]) -> (Option<usize>, Option<usize>) {
@@ -188,8 +191,8 @@ pub fn cached(key: &Key) -> Option<Arc<Index>> {
     get(key).0
 }
 
-fn put(key: Key, index: Index, token: Arc<()>) -> Arc<Index> {
-    let index = Arc::new(index);
+fn put(key: Key, index: impl Into<Arc<Index>>, token: Arc<()>) -> Arc<Index> {
+    let index = index.into();
     let mut cache = cache();
     if !cache
         .entries
@@ -250,10 +253,14 @@ pub(super) fn next_cursor(page: &Value) -> Result<Option<String>, HistoryCallErr
 
 /// A whole newest page can reconcile both append and tail revert, provided all
 /// overlapping IDs still have identical relative order. No overlap => rebuild.
-fn reconcile(old: &Index, newest: &[Value], more: bool) -> Result<Option<Index>, HistoryCallError> {
+fn reconcile(
+    old: &Arc<Index>,
+    newest: &[Value],
+    more: bool,
+) -> Result<Option<Arc<Index>>, HistoryCallError> {
     let tail = Index::new(newest.to_vec(), false)?;
     if !more {
-        return Ok(Some(tail));
+        return Ok(Some(Arc::new(tail)));
     }
     let anchor = newest.iter().enumerate().find_map(|(i, t)| {
         t["id"]
@@ -283,9 +290,29 @@ fn reconcile(old: &Index, newest: &[Value], more: bool) -> Result<Option<Index>,
             break;
         }
     }
-    let mut turns = old.turns[..position].to_vec();
-    turns.extend_from_slice(newest);
-    Ok(Some(Index::new(turns, false)?))
+    if !old.legacy && position + tail.turns.len() == old.turns.len()
+        && tail.turns.iter().enumerate().all(|(i, t)| old.turns[position + i] == *t)
+    {
+        return Ok(Some(old.clone()));
+    }
+    // Both persistent collections share untouched nodes with concurrent readers.
+    let mut turns = old.turns.clone();
+    let mut positions = old.positions.clone();
+    let mut bytes = old.bytes;
+    while turns.len() > position {
+        let removed = turns.pop_back().unwrap();
+        let (_, size) = positions.remove(removed["id"].as_str().unwrap()).unwrap();
+        bytes -= size;
+    }
+    bytes += tail.bytes;
+    if bytes > MAX_BYTES || position + tail.turns.len() > MAX_TURNS {
+        return Err(invalid("history index exceeds its capacity"));
+    }
+    for (id, (offset, size)) in tail.positions {
+        positions.insert(id, (position + offset, size));
+    }
+    turns.extend(tail.turns);
+    Ok(Some(Arc::new(Index { turns, positions, bytes, legacy: false })))
 }
 
 /// Bootstrap never adds native calls: cold histories longer than the returned
@@ -298,7 +325,7 @@ pub fn observe_newest(
 ) -> Result<Option<Arc<Index>>, HistoryCallError> {
     let (old, epoch) = get(key);
     let index = if !more {
-        Some(Index::new(newest.to_vec(), false)?)
+        Some(Arc::new(Index::new(newest.to_vec(), false)?))
     } else if let Some(old) = old {
         reconcile(&old, newest, more)?
     } else {
@@ -418,6 +445,27 @@ mod tests {
                 json!({"nextCursor": (offset + data.len() < turns.len()).then(|| (offset + data.len()).to_string()), "data": data}),
             )
         }
+    }
+
+    #[test]
+    fn hot_tail_shares_prefix_and_counts_normalized_bytes() {
+        let key = key();
+        let mut all = turns(15000);
+        let old = observe_newest(&key, &all, false).unwrap().unwrap();
+        all[14999]["items"] = json!(["not cached"]);
+        let same = observe_newest(&key, &all[14984..], true).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&old, &same));
+        all[14999]["status"] = json!("interrupted");
+        all.push(json!({"id":"added"}));
+        let appended = observe_newest(&key, &all[14985..], true).unwrap().unwrap();
+        assert!(std::ptr::eq(&old.turns[4096], &appended.turns[4096]));
+        assert_eq!(old.turns[14999]["status"], "completed");
+        assert_eq!(appended.ordinal("added"), Some(15001));
+        assert_eq!(appended.bytes, Index::new(all.clone(), false).unwrap().bytes);
+        let shortened = observe_newest(&key, &all[3990..4000], true).unwrap().unwrap();
+        assert_eq!(shortened.ordinal("added"), None);
+        assert_eq!(shortened.bytes, Index::new(all[..4000].to_vec(), false).unwrap().bytes);
+        assert_eq!(shortened.turns.len(), 4000);
     }
 
     #[test]
@@ -568,8 +616,15 @@ mod tests {
 
     #[test]
     fn archived_history_indices_stay_request_owned_after_lifecycle_cleanup() {
+        use crate::config::instance::{scoped_test_selection, Selection};
+        // Other parallel fixtures can replace HOME between resolving the path
+        // and opening SQLite. Keep every lifecycle lookup on this instance.
+        let home = std::env::temp_dir().join(format!("turn-index-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&home).unwrap();
+        let _selection = scoped_test_selection(Selection::Custom(home.clone()));
         let key = key();
         let path = crate::session::store::cutex_sessions_path().unwrap();
+        assert_eq!(path.parent().unwrap().canonicalize().unwrap(), home.canonicalize().unwrap());
         let record = crate::session::model::CutexSessionRecord::new(key.session.clone(), Some(key.thread.clone()),
             crate::platform::host::current_host_name(), std::env::temp_dir().display().to_string(), None).unwrap();
         crate::session::store::with_locked_session_rows(&path, |rows| {

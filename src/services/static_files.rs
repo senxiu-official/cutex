@@ -351,7 +351,7 @@ pub(crate) fn serve_with_headers(
     if let Some((path, mut file)) = file {
         let len = file.metadata()?.len();
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {len}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n{headers}Connection: close\r\n\r\n", content_type(&path))?;
-        super::traffic::touch(&record.slug);
+        super::traffic::touch_for(record);
         if method != "HEAD" {
             let mut buffer = [0; 16384];
             let mut remaining = len;
@@ -363,7 +363,7 @@ pub(crate) fn serve_with_headers(
                 }
                 stream.write_all(&buffer[..n])?;
                 remaining -= n as u64;
-                super::traffic::touch(&record.slug);
+                super::traffic::touch_for(record);
             }
         }
     } else {

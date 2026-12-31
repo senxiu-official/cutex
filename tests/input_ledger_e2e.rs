@@ -24,6 +24,13 @@ mod fake_runtime;
 mod trace;
 #[path = "input_ledger_e2e/world.rs"]
 mod world;
+#[path = "input_ledger_e2e/owner_ingress.rs"]
+mod owner_ingress;
+#[path = "input_ledger_e2e/legacy_receipts.rs"]
+mod legacy_receipts;
+#[path = "input_ledger_e2e/owner_admission_fixture.rs"]
+mod owner_admission_fixture;
+use owner_admission_fixture as admission_fixture;
 
 use fake_runtime::{Client, FakeRuntime, Kind, NativeStatus, Script};
 use serde_json::{json, Value};
@@ -48,31 +55,61 @@ fn interrupt_many_roundtrip(kind:Kind,draft:bool,supported:bool) {
     let delivery=w.daemon.cutex(w.sid(0),"cutex/input/list",json!({})).unwrap()["delivery"].clone();
     let selection=json!({"inputIds":ids,"expectedRevs":revs,"expectedTurnId":turn,
         "expectedRuntimeGeneration":delivery["runtimeGeneration"]});
-    let result=if draft {w.submit(0,"many-draft","interrupt",json!({"interruptSend":selection}))}
-        else {w.daemon.cutex(w.sid(0),"cutex/input/interruptSend",selection.clone())};
+    let result = if draft {
+        let reply = w.submit(0, "many-draft", "interrupt", json!({"interruptSend":selection})).unwrap();
+        legacy_receipts::receipt(&reply, "many-draft");
+        legacy_receipts::draft_outcome(&w, "many-draft", supported)
+    } else {
+        legacy_receipts::interrupt(&w, selection.clone(), if supported { "handedOff" } else { "failed" })
+    };
     if !supported {
-        let error=result.unwrap_err();assert_eq!(error["body"]["error"]["code"],"interrupt_send_many_unsupported","{error}");
+        assert_eq!(result["code"], "interrupt_send_many_unsupported", "{result}");
         assert!(w.fake(0).calls_of("turn/interrupt").is_empty());assert!(w.fake(0).calls_of("turn/start").is_empty());
         w.finish(LOOSE);return;
     }
-    let result=result.unwrap();
     assert_eq!(w.fake(0).calls_of("turn/interrupt").len(),1);
-    let starts=w.fake(0).calls_of("turn/start");assert_eq!(starts.len(),1);
+    let held = if draft { result["disposition"] == "held" } else { result["outcome"] == "held" };
+    let mut expected = ids.to_vec();
+    if draft { expected.push("many-draft"); }
+    if held {
+        // The admission worker owns the whole interrupted batch while the
+        // host fence is busy. It must start the same batch without another
+        // interrupt or a second owner request.
+        for id in &expected { w.wait_state(id, "held{hostBusy}", T); }
+    } else {
+        let confirmed = if draft { result["disposition"] == "started" } else { result["outcome"] == "interrupted" };
+        assert!(confirmed, "unexpected interrupt receipt: {result}");
+        assert_eq!(w.fake(0).calls_of("turn/start").len(), 1);
+    }
+    let starts = w.fake(0).wait_call("turn/start", 1, T);
     let prefix=starts[0].params["ownerInputs"].as_array().unwrap();
     let expected_prefix=if draft {ids.to_vec()} else {ids[..2].to_vec()};
     assert_eq!(prefix.iter().map(|v|v["clientUserMessageId"].as_str().unwrap()).collect::<Vec<_>>(),expected_prefix);
     assert_eq!(starts[0].params["clientUserMessageId"],if draft {"many-draft"} else {"many-c"});
-    for id in ids {assert_eq!(w.input_record(0,id)["state"],"inContext");}
+    for id in &expected { w.wait_state(id, "inContext", T); }
     let new_turn=w.fake(0).turns().into_iter().find(|t|t["id"]!=turn).unwrap();
     let actual=new_turn["items"].as_array().unwrap().iter().filter(|i|i["type"]=="userMessage")
         .map(|i|i["clientId"].as_str().unwrap()).collect::<Vec<_>>();
-    let mut expected=ids.to_vec();if draft {expected.push("many-draft");}
     assert_eq!(actual,expected);
     if !draft {
-        let again=w.daemon.cutex(w.sid(0),"cutex/input/interruptSend",selection).unwrap();
-        assert_eq!(again["submitted"],result["submitted"]);
-        assert_eq!(w.fake(0).calls_of("turn/interrupt").len(),1);assert_eq!(w.fake(0).calls_of("turn/start").len(),1);
+        let again = legacy_receipts::interrupt(&w, selection.clone(), "handedOff");
+        assert_eq!(again["submitted"],json!(ids));
+        assert_eq!(again["interruptedTurnId"], turn);
+        assert_eq!(again["carrierInputId"], "many-c");
+        let records = again["records"].as_array().unwrap();
+        assert_eq!(records.len(), ids.len());
+        for (id, record) in ids.iter().zip(records) {
+            assert_eq!(record["inputId"], *id);
+            assert_eq!(record["state"], "inContext");
+            assert_eq!(record["turnId"], new_turn["id"]);
+            let mark = &record["details"]["interruptBatch"];
+            assert_eq!(mark["identity"], json!({"request":selection,"draftInputId":null}));
+            assert_eq!(mark["attempt"], record["attempt"]);
+            assert_eq!(mark["carrierInputId"], "many-c");
+        }
     }
+    assert_eq!(w.fake(0).calls_of("turn/interrupt").len(),1);
+    assert_eq!(w.fake(0).calls_of("turn/start").len(),1);
     w.finish(STRICT);
 }
 
@@ -280,10 +317,13 @@ fn stale_blocked_notice_private_daemon_recovery() {
                 }
             }
         }
-        let _restore = RestoreEnv(["HOME", "CUTEX_TEST_PRIVATE_HOME", "CUTEX_HOME"].into_iter()
+        let _restore = RestoreEnv(["HOME", "CUTEX_TEST_PRIVATE_HOME", "CUTEX_HOME",
+            "TETHYS_UNE_TEST_PRIVATE_HOME", "TETHYS_UNE_HOME"].into_iter()
             .map(|key| (key, std::env::var_os(key))).collect());
         std::env::set_var("HOME", &w.daemon.home.root);
         std::env::set_var("CUTEX_TEST_PRIVATE_HOME", &w.daemon.home.root);
+        std::env::remove_var("TETHYS_UNE_TEST_PRIVATE_HOME");
+        std::env::remove_var("TETHYS_UNE_HOME");
         std::env::remove_var("CUTEX_HOME");
         AskStore::open_default().unwrap()
     };
@@ -376,11 +416,14 @@ fn auto(after_ms: u64) -> Script {
     Script { auto_complete_after: Some(Duration::from_millis(after_ms)), ..Script::default() }
 }
 
-/// 2.7: submit / steer / flush results carry `input` (the request's record).
+/// The compatibility receipt identifies the input. Read its actual record
+/// separately and check the route decision before testing native delivery.
 #[track_caller]
-fn assert_result_input(result: &Result<Value, Value>, id: &str) {
-    let value = result.as_ref().unwrap_or_else(|e| panic!("{id}: request failed: {e}"));
-    assert_eq!(value["input"]["inputId"], id, "{id}: result.input missing: {value}");
+fn assert_result_input(w: &World, result: &Result<Value, Value>, id: &str, disposition: &str) {
+    let reply = result.as_ref().unwrap_or_else(|e| panic!("{id}: request failed: {e}"));
+    legacy_receipts::receipt(reply, id);
+    assert_eq!(w.input_record(0, id)["inputId"], id);
+    legacy_receipts::dispatched(w, id, disposition);
 }
 
 /// The path with Claude's `accepted[registered]` → `accepted[offered]`
@@ -649,10 +692,10 @@ fn name(s: &str, kind: Kind) -> String {
 fn s01(kind: Kind) {
     let w = World::start(&name("s01", kind), WorldSpec::new(&[kind]).script(0, auto(300)));
     let result = w.submit(0, "s01-m1", "auto", json!({}));
+    assert_result_input(&w, &result, "s01-m1", "started");
     w.fake(0).wait_call("turn/start", 1, T);
     w.wait_settled(&["s01-m1"], SETTLE);
     let t = w.finish(STRICT);
-    assert_result_input(&result, "s01-m1");
     assert_path(&t, "s01-m1", &["received", "sending", "inContext(turnStartInput)"]);
     assert_surfaces(&t, "s01-m1", &["timeline"]);
 }
@@ -674,10 +717,11 @@ fn s02(kind: Kind) {
         w.submit(0, &id, "auto", json!({})).expect("submit");
         w.wait_settled(&[&id], SETTLE);
         w.daemon.wait_active_turn(&sid, false, T);
-        ids.push(id);
+        let hint = legacy_receipts::running_at_receipt(&w, &id);
+        ids.push((id, hint));
     }
     let t = w.finish(STRICT);
-    for id in &ids {
+    for (id, running) in &ids {
         // r274.2: a direct start is created on the timeline (note a); a steer
         // or a wait the route chose first is nextUp until read. A route that
         // tried a steer while the turn was ending and then started the turn
@@ -688,6 +732,14 @@ fn s02(kind: Kind) {
             assert!(surfaces == ["timeline"] || surfaces == ["nextUp", "timeline"], "{id}: {surfaces:?}");
         } else {
             assert_surfaces(&t, id, &["nextUp", "timeline"]);
+        }
+        if *running {
+            assert_path_any(&t, id, &[
+                &["received", "held{ownerIngress}", "sending", "inContext"],
+                &["received", "held{ownerIngress}", "waiting{turnFinishing}", "sending", "inContext"],
+                &["received", "held{ownerIngress}", "sending", "accepted", "inContext"],
+            ]);
+            continue;
         }
         assert_path_any(&t, id, &[
             &["received", "sending", "inContext"],
@@ -705,12 +757,12 @@ fn s03(kind: Kind) {
     let turn = w.fake(0).begin_turn();
     w.daemon.wait_active_turn(w.sid(0), true, T);
     let result = w.submit(0, "s03-m1", "auto", json!({}));
+    assert_result_input(&w, &result, "s03-m1", "steered");
     w.fake(0).wait_call("turn/steer", 1, T);
     w.wait_settled(&["s03-m1"], SETTLE);
     w.fake(0).complete("completed");
     let t = w.finish(STRICT);
-    assert_result_input(&result, "s03-m1");
-    assert_path(&t, "s03-m1", &["received", "sending", "accepted", "inContext(clientIdEcho)"]);
+    assert_path(&t, "s03-m1", &["received", "held{ownerIngress}", "sending", "accepted", "inContext(clientIdEcho)"]);
     assert_surfaces(&t, "s03-m1", &["nextUp", "timeline"]);
     let accepted = t.records("session", "s03-m1").into_iter().find(|r| r["state"] == "accepted").unwrap();
     assert_eq!(accepted["turnId"], turn);
@@ -724,13 +776,13 @@ fn s04(kind: Kind) {
     w.fake(0).begin_turn();
     w.daemon.wait_active_turn(w.sid(0), true, T);
     let result = w.submit(0, "s04-m1", "auto", json!({}));
+    assert_result_input(&w, &result, "s04-m1", "steered");
     w.fake(0).wait_call("turn/steer", 1, T);
     w.wait_state("s04-m1", "accepted[offered]", T);
     w.fake(0).complete("completed");
     w.wait_settled(&["s04-m1"], SETTLE);
     let t = w.finish(STRICT);
-    assert_result_input(&result, "s04-m1");
-    assert_path(&t, "s04-m1", &["received", "sending", "accepted[registered]", "accepted[offered]", "inContext(contextPersisted)"]);
+    assert_path(&t, "s04-m1", &["received", "held{ownerIngress}", "sending", "accepted[registered]", "accepted[offered]", "inContext(contextPersisted)"]);
     assert_surfaces(&t, "s04-m1", &["nextUp", "timeline"]);
 }
 one!(s04_busy_claude_insertion, s04, Kind::Claude, green);
@@ -744,6 +796,7 @@ fn s05(kind: Kind) {
     w.fake(0).begin_turn();
     w.daemon.wait_active_turn(w.sid(0), true, T);
     w.submit(0, "s05-m1", "auto", json!({})).expect("submit");
+    w.wait_state("s05-m1", "waiting{turnFinishing}", T);
     std::thread::sleep(Duration::from_millis(300));
     w.fake(0).script(|s| s.refuse.clear());
     w.fake(0).complete("completed");
@@ -753,11 +806,45 @@ fn s05(kind: Kind) {
     // call; the adapter's explicit finishing refusal moves it back to
     // waiting{turnFinishing}, then it is sent again. r274.2: a steer is
     // created on nextUp and moves to the timeline when the start reads it.
-    assert_path(&t, "s05-m1", &["received", "sending", "waiting{turnFinishing}", "sending", "inContext"]);
+    assert_path(&t, "s05-m1", &["received", "held{ownerIngress}", "sending", "waiting{turnFinishing}", "sending", "inContext"]);
     assert_never(&t, "s05-m1", "accepted");
     assert_surfaces(&t, "s05-m1", &["nextUp", "timeline"]);
 }
 one!(s05_busy_claude_finishing, s05, Kind::Claude, green);
+
+#[test]
+fn owner_pin_reply_to_a_live_busy_agent_waits_for_the_turn() {
+    let mut script = auto(300);
+    script.claude_same_turn_steering = false;
+    let w = World::start("pin-live-reply",
+        WorldSpec::new(&[Kind::Claude]).bus().persistent(0).script(0, script));
+    // Management can report a connection before the Bus registers the occurrence.
+    // Wait on a read-only call through the same caller fence as owner_pin.
+    let deadline = Instant::now() + T;
+    loop {
+        let directory = w.mcp_as_agent(0, "agent_list", json!({})).unwrap();
+        if directory["agents"].is_array() {
+            break;
+        }
+        assert_eq!(directory["code"], "unauthorized", "{directory}");
+        assert!(Instant::now() < deadline, "Bus registration pending: {directory}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let pin = w.mcp_as_agent(0, "owner_pin", json!({"kind":"decide","title":"Which day?"})).unwrap();
+    let pin_id = pin["pinId"].as_str().unwrap_or_else(|| panic!("could not create decision pin: {pin}"));
+    let busy = w.fake(0).begin_turn();
+    w.daemon.wait_active_turn(w.sid(0), true, T);
+    let (status, answer) = w.daemon.http("POST", &format!("/v2/owner-pins/{pin_id}/answer"),
+        Some(&json!({"expectedRevision":1,"text":"Thursday"}))).unwrap();
+    assert_eq!(status, 200, "{answer}");
+    let revision = answer["pin"]["revision"].as_u64().unwrap();
+    let input_id = format!("owner-pin-reply-{pin_id}-r{revision}");
+    w.wait_state(&input_id, "waiting{turnRunning}", T);
+    assert_eq!(w.fake(0).complete("completed"), Some(busy));
+    w.wait_state(&input_id, "inContext", SETTLE);
+    let trace = w.finish(LOOSE);
+    assert_never(&trace, &input_id, "waiting{agentOffline}");
+}
 
 // S6 ★ busy, owner queue: nextUp waiting{explicitQueue} → inContext after the
 // turn, moved to the timeline.
@@ -766,33 +853,62 @@ fn s06(kind: Kind) {
     w.fake(0).begin_turn();
     w.daemon.wait_active_turn(w.sid(0), true, T);
     let result = w.submit(0, "s06-m1", "queue", json!({}));
+    assert_result_input(&w, &result, "s06-m1", "queued");
     w.wait_state("s06-m1", "waiting{explicitQueue}", T);
     let queue = w.recorder.read_queue_list(&w.daemon, w.sid(0)).expect("queue/list");
     assert!(queue["inputs"].as_array().is_some_and(|a| a.iter().any(|r| r["inputId"] == "s06-m1" && r["surface"] == "nextUp")), "{queue}");
     w.fake(0).complete("completed");
     w.wait_settled(&["s06-m1"], SETTLE);
     let t = w.finish(STRICT);
-    assert_result_input(&result, "s06-m1");
     assert_path(&t, "s06-m1", &["received", "waiting{explicitQueue}", "sending", "inContext"]);
     assert_surfaces(&t, "s06-m1", &["nextUp", "timeline"]);
 }
 both!(s06_busy_owner_queue, s06, green);
 
-// S7 busy, host lock held 30 s, allowHeld: held → sending → …; 60 s →
-// failed{admission_timeout}, retry keeps the id. r274.2: held and the retry
-// are nextUp until read.
-/// C2 debug-only hook: a daemon thread takes the host authority fence and
-/// keeps it for the given seconds (answers once held).
-fn hold_host_lock(w: &World, secs: u64) {
-    let (status, body) = w.daemon.http("POST", "/v2/test/hostFence/hold", Some(&json!({"seconds": secs}))).expect("hostFence/hold");
-    assert_eq!(status, 200, "hostFence/hold: {body}");
+// A healthy owner snapshot bypasses lifecycle contention. A genuinely
+// unavailable snapshot still exercises the 60 s admission deadline.
+fn idle_busy_authority(kind: Kind) {
+    admission_fixture::authority(kind);
 }
+both!(idle_busy_authority, idle_busy_authority, green);
+
+// Both legacy forms cross the ingress transaction before host admission.
+// Freeze claims, not the HTTP mirror, so the first point read is observable.
+fn submit_while_deferred(w: &World, id: &str, allow_held: bool, running: bool) {
+    let options = if allow_held { json!({"allowHeld":true,"startIfOffline":true}) } else { json!({"allowHeld":false}) };
+    owner_ingress::block_claims(w);
+    let reply = w.submit(0, id, "auto", options).expect("busy owner submit");
+    legacy_receipts::receipt(&reply, id);
+    let mut input = w.input_record(0, id);
+    if running && input["state"] == "received" {
+        // The point read can land between Received and HeldIngress.
+        w.wait_state(id, "held{ownerIngress}", T);
+        input = w.input_record(0, id);
+    }
+    assert_eq!(input["inputId"], id, "{input}");
+    assert_eq!(input["surface"], if running { "nextUp" } else { "timeline" }, "{input}");
+    assert_eq!(input["state"], if running { "held" } else { "received" }, "{input}");
+    assert_eq!(input["reason"], if running { json!("ownerIngress") } else { Value::Null }, "{input}");
+    w.wait_state(id, if running { "held{ownerIngress}" } else { "received" }, T);
+    admission_fixture::assert_unsent(w, &[id]);
+    owner_ingress::unblock(w);
+
+    let outcome = legacy_receipts::dispatched(w, id, "held");
+    assert_eq!(outcome["heldBy"], "hostBusy", "{outcome}");
+    w.wait_state(id, "held{hostBusy}", T);
+    admission_fixture::assert_queue_unpaused(w);
+    admission_fixture::assert_unsent(w, &[id]);
+}
+
 fn s07(kind: Kind) {
-    let w = World::start(&name("s07", kind), WorldSpec::new(&[kind]).script(0, auto(300)));
+    let w = admission_fixture::world(&name("s07", kind), WorldSpec::new(&[kind]).script(0, auto(300)));
     w.fake(0).begin_turn();
     w.daemon.wait_active_turn(w.sid(0), true, T);
-    hold_host_lock(&w, 30);
-    w.submit(0, "s07-m1", "auto", json!({"allowHeld": true})).expect("submit");
+    let blocked = admission_fixture::defer(&w);
+    submit_while_deferred(&w, "s07-m1", true, true);
+    std::thread::sleep(Duration::from_secs(30));
+    admission_fixture::assert_unsent(&w, &["s07-m1"]);
+    blocked.restore();
     // A steer is accepted into the running turn; Claude persists its context
     // only when that turn completes (S4), so complete it, then be busy again.
     w.wait_state("s07-m1", "accepted", Duration::from_secs(60));
@@ -801,19 +917,23 @@ fn s07(kind: Kind) {
     w.daemon.wait_active_turn(w.sid(0), false, T);
     w.fake(0).begin_turn();
     w.daemon.wait_active_turn(w.sid(0), true, T);
-    hold_host_lock(&w, 65);
-    w.submit(0, "s07-m2", "auto", json!({"allowHeld": true})).expect("submit");
+    let blocked = admission_fixture::defer(&w);
+    submit_while_deferred(&w, "s07-m2", true, true);
     w.wait_state("s07-m2", "failed{admission_timeout}", Duration::from_secs(75));
+    admission_fixture::assert_unsent(&w, &["s07-m2"]);
+    blocked.restore();
     let rev = w.trace().latest("s07-m2").unwrap()["rev"].as_u64().unwrap();
     w.daemon.cutex(w.sid(0), "cutex/input/retry", json!({"inputId": "s07-m2", "expectedRev": rev})).expect("retry");
     w.fake(0).complete("completed");
     w.wait_settled(&["s07-m2"], SETTLE);
+    w.wait_state("s07-m2", "inContext", T);
+    assert_eq!(owner_ingress::sent(&w, 0), ["s07-m1", "s07-m2"]);
     let t = w.finish(STRICT);
     // Claude adds accepted[registered] / accepted[offered] (§2.4 stages) where
     // Codex has one accepted: legal extra steps of the same state.
-    assert_path_any_collapsing_stages(&t, "s07-m1", &[&["received", "held{hostBusy}", "sending", "accepted", "inContext"], &["received", "held{hostBusy}", "sending", "inContext"]]);
+    assert_path_any_collapsing_stages(&t, "s07-m1", &[&["received", "held{ownerIngress}", "held{hostBusy}", "sending", "accepted", "inContext"], &["received", "held{ownerIngress}", "held{hostBusy}", "sending", "inContext"]]);
     let m2 = path_collapsing_stages(&t, "s07-m2");
-    assert_eq!(&m2[..3.min(m2.len())], &["received", "held{hostBusy}", "failed{admission_timeout}"], "{:?}", t.path("s07-m2"));
+    assert_eq!(&m2[..4.min(m2.len())], &["received", "held{ownerIngress}", "held{hostBusy}", "failed{admission_timeout}"], "{:?}", t.path("s07-m2"));
     assert!(m2.contains(&"waiting{ownerRetry}".to_string()));
     for id in ["s07-m1", "s07-m2"] {
         assert_surfaces(&t, id, &["nextUp", "timeline"]);
@@ -821,19 +941,80 @@ fn s07(kind: Kind) {
 }
 both!(s07_host_lock_busy_allow_held, s07, green);
 
-// Owner decision 2026-11-04: an idle send delayed by the host fence
+// Owner decision 2026-11-04: an idle send delayed by admission
 // stays on the timeline, including a second send held behind the first.
-fn idle_busy_timeline(kind: Kind) {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FirstTurnEnd { AfterSteer, Timed, RefusedSteer }
+
+fn idle_busy_timeline_case(kind: Kind, end: FirstTurnEnd) {
     for allow_held in [false, true] {
         let scenario = format!("idle-busy-{}-{allow_held}", if kind == Kind::Codex { "codex" } else { "claude" });
-        let w = World::start(&scenario, WorldSpec::new(&[kind]).bus().script(0, auto(400)));
+        let (scenario, script) = match end {
+            FirstTurnEnd::AfterSteer => (scenario, Script::default()),
+            FirstTurnEnd::Timed => (format!("{scenario}-400ms"), auto(400)),
+            FirstTurnEnd::RefusedSteer => {
+                let mut script = Script::default();
+                script.refuse.insert("idle-b".into(), json!({"code":-32009,"message":"turn is finishing","data":{"reason":"turnFinishing"}}));
+                (format!("{scenario}-refused"), script)
+            }
+        };
+        let w = admission_fixture::world(&scenario, WorldSpec::new(&[kind]).bus().script(0, script));
         w.daemon.wait_active_turn(w.sid(0), false, T);
-        hold_host_lock(&w, 5);
+        let blocked = admission_fixture::defer(&w);
         for id in ["idle-a", "idle-b"] {
-            let reply = w.submit(0, id, "auto", json!({"allowHeld": allow_held})).expect("idle busy submit");
-            assert_eq!(reply["input"]["surface"], "timeline", "{scenario} {id}: {reply}");
+            submit_while_deferred(&w, id, allow_held, false);
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        admission_fixture::assert_unsent(&w, &["idle-a", "idle-b"]);
+        blocked.restore();
+        match end {
+            FirstTurnEnd::AfterSteer => {
+                w.wait_state("idle-b", "accepted", T);
+                let first_turn = w.input_record(0, "idle-a")["turnId"].as_str().unwrap().to_owned();
+                assert_eq!(w.input_record(0, "idle-b")["turnId"], first_turn);
+                assert_eq!(w.fake(0).complete("completed"), Some(first_turn));
+            }
+            FirstTurnEnd::Timed => {} // Original 400 ms race between completion and B's steer.
+            FirstTurnEnd::RefusedSteer => {
+                w.wait_state("idle-b", "waiting{turnFinishing}", T);
+                w.fake(0).script(|s| s.refuse.clear());
+                assert!(w.fake(0).complete("completed").is_some());
+                w.fake(0).wait_call("turn/start", 2, T);
+                assert!(w.fake(0).complete("completed").is_some());
+            }
         }
         w.wait_settled(&["idle-a", "idle-b"], SETTLE);
+        for id in ["idle-a", "idle-b"] { w.wait_state(id, "inContext", T); }
+        let sent = owner_ingress::sent(&w, 0);
+        let attempts: Vec<_> = w.fake(0).calls().into_iter().filter(|c| c.owner_result.is_some()).collect();
+        assert_eq!(attempts.len(), sent.len(), "{attempts:?}");
+        let accepted: Vec<_> = attempts.iter().zip(&sent)
+            .filter(|(call, _)| matches!(call.owner_result, Some(Ok(()))))
+            .map(|(_, id)| id.as_str()).collect();
+        assert_eq!(accepted, ["idle-a", "idle-b"], "{attempts:?}");
+        if end == FirstTurnEnd::AfterSteer || sent.len() == 2 {
+            assert_ne!(end, FirstTurnEnd::RefusedSteer);
+            assert_eq!(sent, ["idle-a", "idle-b"]);
+        } else {
+            // A second B is legal only after a definite pre-enqueue steer refusal.
+            assert_eq!(sent, ["idle-a", "idle-b", "idle-b"], "{attempts:?}");
+            assert_eq!(attempts[1].method, "turn/steer");
+            let error = attempts[1].owner_result.as_ref().unwrap().as_ref().unwrap_err();
+            assert_eq!(error["code"], -32009, "{error}");
+            if end == FirstTurnEnd::Timed {
+                assert_eq!(error["message"], "no active turn", "{error}");
+            } else {
+                assert_eq!(error["data"]["reason"], "turnFinishing", "{error}");
+            }
+            assert_eq!(attempts[2].method, "turn/start");
+        }
+        // Check actual model-visible items across ALL turns, including any
+        // steer a subsequent start might otherwise have hidden.
+        let turns = w.fake(0).turns();
+        let delivered: Vec<_> = turns.iter().flat_map(|turn| turn["items"].as_array().unwrap())
+            .filter(|item| item["type"] == "userMessage")
+            .map(|item| item["clientId"].as_str().unwrap()).collect();
+        assert_eq!(delivered, ["idle-a", "idle-b"], "{turns:?}");
         let t = w.finish(STRICT);
         for id in ["idle-a", "idle-b"] { assert_surfaces(&t, id, &["timeline"]); }
         let first_send = |id: &str| t.entries.iter().position(|entry| entry.source == "session"
@@ -842,21 +1023,29 @@ fn idle_busy_timeline(kind: Kind) {
         assert!(first_send("idle-a") < first_send("idle-b"), "B cannot pass A");
     }
 }
+fn idle_busy_timeline(kind: Kind) { idle_busy_timeline_case(kind, FirstTurnEnd::AfterSteer); }
 both!(idle_busy_timeline, idle_busy_timeline, green);
+fn idle_busy_timeline_400ms(kind: Kind) { idle_busy_timeline_case(kind, FirstTurnEnd::Timed); }
+both!(idle_busy_timeline_400ms, idle_busy_timeline_400ms, green);
+fn idle_busy_timeline_refused_steer(kind: Kind) { idle_busy_timeline_case(kind, FirstTurnEnd::RefusedSteer); }
+both!(idle_busy_timeline_refused_steer, idle_busy_timeline_refused_steer, green);
 
 fn idle_busy_running_turn(kind: Kind) {
     for allow_held in [false, true] {
         let scenario = format!("running-busy-{}-{allow_held}", kind.name());
-        let w = World::start(&scenario, WorldSpec::new(&[kind]).bus().script(0, auto(400)));
+        let w = admission_fixture::world(&scenario, WorldSpec::new(&[kind]).bus().script(0, auto(400)));
         w.fake(0).begin_turn();
         w.daemon.wait_active_turn(w.sid(0), true, T);
-        hold_host_lock(&w, 5);
-        let reply = w.submit(0, "running-owner", "auto", json!({"allowHeld": allow_held})).expect("running busy submit");
-        assert_eq!(reply["input"]["surface"], "nextUp", "{scenario}: {reply}");
-        assert_eq!(reply["input"]["state"], if allow_held { "held" } else { "waiting" });
-        std::thread::sleep(Duration::from_secs(6));
+        let blocked = admission_fixture::defer(&w);
+        submit_while_deferred(&w, "running-owner", allow_held, true);
+        std::thread::sleep(Duration::from_secs(5));
+        admission_fixture::assert_unsent(&w, &["running-owner"]);
+        blocked.restore();
+        w.wait_state("running-owner", "accepted", T);
         w.fake(0).complete("completed");
         w.wait_settled(&["running-owner"], SETTLE);
+        w.wait_state("running-owner", "inContext", T);
+        assert_eq!(owner_ingress::sent(&w, 0), ["running-owner"]);
         let t = w.finish(STRICT);
         assert_surfaces(&t, "running-owner", &["nextUp", "timeline"]);
     }
@@ -864,12 +1053,11 @@ fn idle_busy_running_turn(kind: Kind) {
 both!(idle_busy_running_turn, idle_busy_running_turn, green);
 
 fn idle_busy_failure_actions(kind: Kind) {
-    let w = World::start(&name("idle-busy-failure", kind), WorldSpec::new(&[kind]).bus().script(0, auto(300)));
+    let w = admission_fixture::world(&name("idle-busy-failure", kind), WorldSpec::new(&[kind]).bus().script(0, auto(300)));
     w.daemon.wait_active_turn(w.sid(0), false, T);
-    hold_host_lock(&w, 65);
+    let blocked = admission_fixture::defer(&w);
     for id in ["idle-retry", "idle-dismiss"] {
-        let reply = w.submit(0, id, "auto", json!({"allowHeld": true})).expect("held submit");
-        assert_eq!(reply["input"]["surface"], "timeline", "{reply}");
+        submit_while_deferred(&w, id, true, false);
     }
     for id in ["idle-retry", "idle-dismiss"] {
         w.wait_state(id, "failed{admission_timeout}", Duration::from_secs(75));
@@ -880,6 +1068,8 @@ fn idle_busy_failure_actions(kind: Kind) {
         assert_eq!(row["surface"], "timeline");
         assert_eq!(row["actions"], json!(["retry", "dismiss"]));
     }
+    admission_fixture::assert_unsent(&w, &["idle-retry", "idle-dismiss"]);
+    blocked.restore();
     let failed = w.trace().latest("idle-dismiss").unwrap();
     let dismissed = w.daemon.cutex(w.sid(0), "cutex/input/dismiss", json!({"inputId": "idle-dismiss", "expectedRev": failed["rev"]})).expect("dismiss");
     assert_eq!(dismissed["records"][0]["surface"], "none", "{dismissed}");
@@ -889,12 +1079,15 @@ fn idle_busy_failure_actions(kind: Kind) {
     w.recorder.mark("idleFailureReload", reload.clone());
     assert_eq!(reload["records"][0]["surface"], "timeline");
     assert_eq!(reload["records"][1]["surface"], "none");
-    // Wait for the debug fence to release; a retry is an explicit owner action.
+    // Restoring the snapshot cannot substitute for an explicit owner retry.
     std::thread::sleep(Duration::from_secs(6));
+    assert!(owner_ingress::sent(&w, 0).is_empty());
     let failed = w.trace().latest("idle-retry").unwrap();
     let retried = w.daemon.cutex(w.sid(0), "cutex/input/retry", json!({"inputId": "idle-retry", "expectedRev": failed["rev"]})).expect("retry");
     assert_eq!(retried["record"]["surface"], "timeline", "{retried}");
     w.wait_settled(&["idle-retry", "idle-dismiss"], SETTLE);
+    w.wait_state("idle-retry", "inContext", T);
+    assert_eq!(owner_ingress::sent(&w, 0), ["idle-retry"]);
     let t = w.finish(STRICT);
     assert_surfaces(&t, "idle-retry", &["timeline"]);
     assert_surfaces(&t, "idle-dismiss", &["timeline", "none"]);
@@ -909,18 +1102,26 @@ both!(idle_busy_failure_actions, idle_busy_failure_actions, green);
 fn idle_busy_ui_daemon() {
     let dir = std::path::PathBuf::from(std::env::var_os("INPUT_LEDGER_UI_DIR").expect("INPUT_LEDGER_UI_DIR"));
     std::fs::create_dir_all(&dir).unwrap();
-    let w = World::start("idle-busy-ui", WorldSpec::new(&[Kind::Codex]).bus().script(0, auto(300)));
+    let w = admission_fixture::world("idle-busy-ui", WorldSpec::new(&[Kind::Codex]).bus().script(0, auto(300)));
     w.daemon.wait_active_turn(w.sid(0), false, T);
-    hold_host_lock(&w, 65);
+    let blocked = admission_fixture::defer(&w);
     for id in ["idle-ui-retry", "idle-ui-dismiss"] {
-        let reply = w.submit(0, id, "auto", json!({"allowHeld": true})).expect("submit");
-        assert_eq!(reply["input"]["surface"], "timeline");
+        submit_while_deferred(&w, id, true, false);
     }
+    // Match a browser's live view. Release on actual expiry, independently
+    // of the external driver's actions.
     let ready = dir.join("ready.json");
     std::fs::write(&ready, serde_json::to_vec(&json!({"port": w.daemon.port, "token": w.daemon.token, "session": w.sid(0)})).unwrap()).unwrap();
+    for id in ["idle-ui-retry", "idle-ui-dismiss"] {
+        w.wait_state(id, "failed{admission_timeout}", Duration::from_secs(75));
+    }
+    admission_fixture::assert_unsent(&w, &["idle-ui-retry", "idle-ui-dismiss"]);
+    blocked.restore();
     assert!(w.wait(Duration::from_secs(180), |_| dir.join("done").exists()), "UI driver did not finish");
     std::fs::remove_file(ready).unwrap();
     w.wait_settled(&["idle-ui-retry", "idle-ui-dismiss"], SETTLE);
+    w.wait_state("idle-ui-retry", "inContext", T);
+    assert_eq!(owner_ingress::sent(&w, 0), ["idle-ui-retry"]);
     let t = w.finish(STRICT);
     assert!(t.path("idle-ui-retry").iter().any(|label| label == "failed{admission_timeout}"));
     assert_surfaces(&t, "idle-ui-retry", &["timeline"]);
@@ -1001,8 +1202,14 @@ fn s09(kind: Kind) {
     let starts = w.fake(0).calls_of("turn/start");
     assert_eq!(starts.get(starts_before).map(|c| c.params["clientUserMessageId"].clone()), Some(json!("s09-owner")),
         "decision 1: the owner goes first (its own turn/start); s09-owner path {:?}", w.trace().path("s09-owner"));
+    let running = legacy_receipts::running_at_receipt(&w, "s09-owner");
     let t = w.finish(STRICT);
-    assert_path(&t, "s09-owner", &["received", "sending", "inContext"]);
+    if running {
+        assert_path(&t, "s09-owner", &["received", "held{ownerIngress}", "sending", "inContext"]);
+        assert_surfaces(&t, "s09-owner", &["nextUp", "timeline"]);
+    } else {
+        assert_path(&t, "s09-owner", &["received", "sending", "inContext"]);
+    }
     assert_never(&t, "s09-owner", "waiting{rideAlongAhead}");
     // r274.2 (as in S2): a route that tried a steer while the turn was
     // ending, then started the turn, shows the same path from nextUp.
@@ -1083,18 +1290,21 @@ both!(s10_idle_job_notice, s10_job, green);
 // `a_queued_claude_task_notice_wakes_the_parent`. The wake turn it starts is
 // a `delivery` turn that lists it, once its native item is in.
 fn s10_ctask(kind: Kind) {
-    let w = World::start(&name("s10c", kind), WorldSpec::new(&[kind]).bus());
+    let mut w = World::start(&name("s10c", kind), WorldSpec::new(&[kind]).bus());
     let sid = w.sid(0).to_string();
-    let fake = w.fake(0);
+    let mut completed_notices = Vec::new();
     for round in 1..=2usize {
+        let fake = w.fake(0);
         let task = format!("s10c{round}a1b2c3d4e5f6");
-        fake.emit("claude/task/updated", json!({"threadId": fake.thread, "task": {"background": true,
+        let notification = json!({"threadId": fake.thread, "task": {"background": true,
             "description": "s10c", "status": "completed", "taskId": task, "taskType": "local_agent",
             "toolUseId": "toolu_s10c", "turnId": null,
             "notifyParent": {"description": "s10c", "noticeId": task, "originTurnId": "s10c-origin",
                 "status": "completed", "summary": format!("s10c-done-{round}"), "summaryTruncated": false,
                 "taskId": task, "taskType": "local_agent", "toolUseId": "toolu_s10c",
-                "transcript": format!("claude:fixture:task:{task}")}}}));
+                "transcript": format!("claude:fixture:task:{task}")}}});
+        fake.emit("claude/task/updated", notification.clone());
+        completed_notices.push(notification);
         let notice = wait_kind(&w, 0, "systemNotice", round, T).remove(round - 1);
         let turn = wait_active(fake);
         assert!(w.wait(T, |t| t.deliveries("session").iter().any(|d| d["turn"]["turnId"] == turn.as_str()
@@ -1105,6 +1315,15 @@ fn s10_ctask(kind: Kind) {
         w.wait_settled(&[&notice], SETTLE);
         w.daemon.wait_active_turn(&sid, false, T);
     }
+    w.daemon.restart();
+    w.daemon.wait_connected(&sid, T);
+    for notification in completed_notices {
+        w.fake(0).emit("claude/task/updated", notification);
+    }
+    assert!(!w.wait(Duration::from_secs(3), |trace| {
+        w.fake(0).active_turn().is_some()
+            || ids_of_kind(trace, &sid, "systemNotice").len() > 2
+    }), "a completed task woke the parent again after restart");
     let t = w.finish(STRICT);
     let notices = ids_of_kind(&t, &sid, "systemNotice");
     assert_eq!(notices.len(), 2, "{notices:?}");
@@ -1256,12 +1475,12 @@ fn pre_turn_note_case(kind:Kind, trigger:&str, mode:&str) {
         assert_eq!(source["details"]["deliveryDiagnostics"]["waitingFor"],expected,"{source}");
         assert!(w.fake(0).calls_of("thread/externalInput/submit").iter().all(|c|c.params["message"]["id"]!=id),"skipped note never submitted");
         if let Some(reply)=owner_reply {
-            assert_eq!(reply["disposition"],"started","{reply}");
-            let skipped=&reply["passiveNotes"]["skipped"];
-            assert!(skipped.as_array().unwrap().iter().any(|n|n["inputId"]==id && n["waitingFor"]==expected),"{reply}");
+            legacy_receipts::receipt(&reply, "pre-turn-owner");
+            legacy_receipts::dispatched(&w, "pre-turn-owner", "started");
             w.wait_settled(&["pre-turn-owner"],SETTLE);
             let owner=w.input_record(0,"pre-turn-owner");
-            assert_eq!(owner["details"]["passiveNotes"]["skipped"],*skipped,"owner ledger preserves the same omissions");
+            let skipped=&owner["details"]["passiveNotes"]["skipped"];
+            assert!(skipped.as_array().unwrap().iter().any(|n|n["inputId"]==id && n["waitingFor"]==expected),"{owner}");
         }
     }
     let _=w.finish(LOOSE);
@@ -1288,6 +1507,8 @@ fn pre_turn_old_pin_owner_codex() {pre_turn_note_case(Kind::Codex,"owner","old")
 fn pre_turn_old_pin_owner_claude() {pre_turn_note_case(Kind::Claude,"owner","old");}
 #[test]
 fn pre_turn_bad_note_owner_codex() {pre_turn_note_case(Kind::Codex,"owner","bad");}
+#[test]
+fn pre_turn_bad_note_result_codex() {pre_turn_note_case(Kind::Codex,"result","bad");}
 #[test]
 fn pre_turn_bad_note_owner_claude() {pre_turn_note_case(Kind::Claude,"owner","bad");}
 #[test]
@@ -1411,7 +1632,8 @@ fn s13(kind: Kind) {
         w.fake(0).script(|s| { s.refuse_connections = false; s.initialize_delay = Duration::from_secs(12); });
     }
     // Like the desktop: owner input to an offline agent always starts it (decision 8).
-    w.submit(0, "s13-owner", "auto", json!({"startIfOffline": true})).ok();
+    let reply = w.submit(0, "s13-owner", "auto", json!({"startIfOffline": true})).expect("submit offline");
+    legacy_receipts::receipt(&reply, "s13-owner");
     w.wait_state("s13-owner", "waiting{agentOffline}", T);
     // Agent 1 tells offline agent 0.
     let mut tell = w.daemon.command(&["agent", "send", w.sid(0), "s13-tell"]);
@@ -1641,9 +1863,9 @@ fn s14(kind: Kind) {
     // waiting{delegationLease} while the ask turn runs is a product bug (C2).
     // Claude's accepted stages are legal extra steps (§2.4).
     assert_path_any_collapsing_stages(&t, "s14-owner", &[
-        &["received", "sending", "accepted", "inContext"],
-        &["received", "waiting{turnRunning}", "sending", "inContext"],
-        &["received", "waiting{turnRunning}", "sending", "accepted", "inContext"],
+        &["received", "held{ownerIngress}", "sending", "accepted", "inContext"],
+        &["received", "held{ownerIngress}", "waiting{turnRunning}", "sending", "inContext"],
+        &["received", "held{ownerIngress}", "waiting{turnRunning}", "sending", "accepted", "inContext"],
     ]);
     assert_eq!(t.path(&wake).first().map(String::as_str), Some("waiting{afterTurn}"));
 }
@@ -1713,7 +1935,10 @@ fn s17(kind: Kind) {
     let result = delegation_result(&w, 0, 1);
     w.wait_state(&result, "accepted", T);
     for i in 0..3 {
-        w.submit(0, &format!("s17-q{i}"), "queue", json!({})).expect("submit");
+        let id = format!("s17-q{i}");
+        let reply = w.submit(0, &id, "queue", json!({})).expect("submit");
+        legacy_receipts::receipt(&reply, &id);
+        legacy_receipts::dispatched(&w, &id, "queued");
     }
     w.fake(0).script(|s| { s.refuse_connections = true; s.drop_turn_completed = true; });
     w.fake(0).disconnect_all();
@@ -1840,7 +2065,7 @@ fn s19_run(kind: Kind, owner_online: bool) {
     w.fake(0).complete("completed");
     w.wait_settled(&["s19-m1"], SETTLE);
     let t = w.finish(STRICT);
-    assert_path_any(&t, "s19-m1", &[&["received", "sending", "accepted", "inContext"], &["received", "sending", "accepted", "uncertain"]]);
+    assert_path_any(&t, "s19-m1", &[&["received", "held{ownerIngress}", "sending", "accepted", "inContext"], &["received", "held{ownerIngress}", "sending", "accepted", "uncertain"]]);
 }
 fn s19(kind: Kind) {
     s19_run(kind, false)
@@ -1958,10 +2183,10 @@ fn s20c_run(kind: Kind, restart: bool) {
     let t = w.finish(STRICT);
     assert_path(&t, &result, &["waiting", "sending", "accepted", "inContext"]);
     assert_path_any_collapsing_stages(&t, "s20c-owner", &[
-        &["received", "sending", "inContext"],
-        &["received", "sending", "accepted", "inContext"],
-        &["received", "waiting", "sending", "inContext"],
-        &["received", "waiting", "sending", "accepted", "inContext"],
+        &["received", "held{ownerIngress}", "sending", "inContext"],
+        &["received", "held{ownerIngress}", "sending", "accepted", "inContext"],
+        &["received", "held{ownerIngress}", "waiting", "sending", "inContext"],
+        &["received", "held{ownerIngress}", "waiting", "sending", "accepted", "inContext"],
     ]);
     let last = delivery_of(&t, 0).expect("delivery");
     assert!(last["lease"].is_null(), "the lease is released after the turn: {last}");
@@ -2010,7 +2235,10 @@ fn s22(kind: Kind) {
     w.fake(0).begin_turn();
     w.daemon.wait_active_turn(&sid, true, T);
     for i in 0..4 {
-        w.submit(0, &format!("s22-q{i}"), "queue", json!({})).expect("submit");
+        let id = format!("s22-q{i}");
+        let reply = w.submit(0, &id, "queue", json!({})).expect("submit");
+        legacy_receipts::receipt(&reply, &id);
+        legacy_receipts::dispatched(&w, &id, "queued");
     }
     let responses = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -2020,7 +2248,11 @@ fn s22(kind: Kind) {
                 responses.lock().unwrap().push(r);
             });
         }
-        scope.spawn(|| { w.submit(0, "s22-q4", "queue", json!({})).ok(); });
+        scope.spawn(|| {
+            let reply = w.submit(0, "s22-q4", "queue", json!({})).expect("concurrent submit");
+            legacy_receipts::receipt(&reply, "s22-q4");
+            legacy_receipts::dispatched(&w, "s22-q4", "queued");
+        });
     });
     for response in responses.into_inner().unwrap() {
         let r = response.expect("queue/list");
@@ -2044,7 +2276,9 @@ fn s23_run(kind: Kind, merge_one_revision: bool) {
     w.daemon.wait_active_turn(&sid, true, T);
     let ids = ["s23-m0", "s23-m1", "s23-m2"];
     for id in ids {
-        w.submit(0, id, "queue", json!({})).expect("submit");
+        let reply = w.submit(0, id, "queue", json!({})).expect("submit");
+        legacy_receipts::receipt(&reply, id);
+        legacy_receipts::dispatched(&w, id, "queued");
     }
     let list = w.recorder.read_queue_list(&w.daemon, &sid).expect("queue/list");
     let items: Vec<Value> = ids.iter().map(|id| {
@@ -2179,12 +2413,20 @@ fn s26(kind: Kind) {
     let params = |rev: u64| json!({"inputId": "s26-m1", "expectedRev": rev, "expectedTurnId": turn,
         "expectedRuntimeGeneration": generation});
 
+    // An unnegotiated mobile client consumes the response directly. It
+    // cannot recover a subsequent failure from an interrupt receipt.
     let stale = w.daemon.cutex(&sid, "cutex/input/interruptSend", params(rev - 1)).unwrap_err();
     w.recorder.mark("interruptSendStale", stale.clone());
     assert_eq!(stale["status"], 409, "{stale}");
     assert_eq!(stale["body"]["error"]["code"], "revision_conflict", "{stale}");
     assert_eq!(stale["body"]["error"]["details"]["currentRev"], rev, "{stale}");
     assert_eq!(stale["body"]["error"]["details"]["currentTurnId"], turn, "{stale}");
+    let unchanged = w.input_record(0, "s26-m1");
+    assert_eq!(unchanged["rev"], rev, "{unchanged}");
+    assert_eq!(unchanged["state"], "accepted", "{unchanged}");
+    let current = w.recorder.read_input_list(&w.daemon, &sid).expect("input/list");
+    assert_eq!(current["delivery"]["turn"]["turnId"], turn, "{current}");
+    assert_eq!(current["delivery"]["runtimeGeneration"], generation, "{current}");
     assert!(w.fake(0).calls_of("turn/interrupt").is_empty(), "a conflict has no side effect");
 
     let result = w.daemon.cutex(&sid, "cutex/input/interruptSend", params(rev)).expect("interruptSend");
@@ -2220,7 +2462,7 @@ fn s26(kind: Kind) {
     assert_eq!(next["items"][0]["clientId"], "s26-m1", "first input of the next turn");
 
     let t = w.finish(STRICT);
-    assert_path_any_collapsing_stages(&t, "s26-m1", &[&["received", "sending", "accepted", "sending{interruptSend}", "inContext(turnStartInput)"]]);
+    assert_path_any_collapsing_stages(&t, "s26-m1", &[&["received", "held{ownerIngress}", "sending", "accepted", "sending{interruptSend}", "inContext(turnStartInput)"]]);
     assert_surfaces(&t, "s26-m1", &["nextUp", "timeline"]);
     let sending = t.records("session", "s26-m1").into_iter().find(|r| r["reason"] == "interruptSend").unwrap();
     assert_eq!(sending["details"]["interruptedTurnId"], turn, "{sending}");
@@ -2312,11 +2554,11 @@ fn s32_run(kind: Kind, retry: bool) {
     assert_eq!(sent(&w), 1, "nothing goes out twice");
     let t = w.finish(STRICT);
     if retry {
-        assert_path(&t, id, &["received", "sending", "accepted", "uncertain{runtimeLost}", "waiting{ownerRetry}", "failed{session_offline}",
+        assert_path(&t, id, &["received", "held{ownerIngress}", "sending", "accepted", "uncertain{runtimeLost}", "waiting{ownerRetry}", "failed{session_offline}",
             "waiting{ownerRetry}", "sending", "inContext(historyRead)"]);
         assert_eq!(t.surfaces(id), ["nextUp", "timeline"]);
     } else {
-        assert_path(&t, id, &["received", "sending", "accepted", "discarded{ownerDiscarded}"]);
+        assert_path(&t, id, &["received", "held{ownerIngress}", "sending", "accepted", "discarded{ownerDiscarded}"]);
     }
     // Never on the timeline before it was read.
     let unread_timeline = t.records("session", id).into_iter()
@@ -2387,6 +2629,7 @@ fn s27(kind: Kind) {
     w.daemon.wait_active_turn(&sid, true, T);
     let tool1 = fake.step().expect("tool1");
     let result = w.submit(0, "s27-m1", "auto", json!({}));
+    assert_result_input(&w, &result, "s27-m1", "steered");
     fake.wait_call("turn/steer", 1, T);
     let accepted = if kind == Kind::Claude { "accepted[registered]" } else { "accepted" };
     w.wait_state("s27-m1", accepted, T);
@@ -2425,10 +2668,9 @@ fn s27(kind: Kind) {
     assert_eq!(items, [tool1.clone(), tool2.clone(), tool3.clone(), tool4.clone(), "user:s27-m1".to_string(), tool5.clone()], "{turns:?}");
 
     let t = w.finish(STRICT);
-    assert_result_input(&result, "s27-m1");
     let expected: &[&str] = match kind {
-        Kind::Codex => &["received", "sending", "accepted", "inContext(clientIdEcho)"],
-        _ => &["received", "sending", "accepted[registered]", "accepted[offered]", "inContext(contextPersisted)"],
+        Kind::Codex => &["received", "held{ownerIngress}", "sending", "accepted", "inContext(clientIdEcho)"],
+        _ => &["received", "held{ownerIngress}", "sending", "accepted[registered]", "accepted[offered]", "inContext(contextPersisted)"],
     };
     assert_path(&t, "s27-m1", expected);
     assert_surfaces(&t, "s27-m1", &["nextUp", "timeline"]);
@@ -2609,7 +2851,7 @@ fn s28c(kind: Kind) {
     fake.complete("completed");
     w.wait_settled(&["s28c-m1"], SETTLE);
     let t = w.finish(STRICT);
-    assert_path(&t, "s28c-m1", &["received", "sending", "accepted[registered]", "accepted[offered]", "inContext(contextPersisted)"]);
+    assert_path(&t, "s28c-m1", &["received", "held{ownerIngress}", "sending", "accepted[registered]", "accepted[offered]", "inContext(contextPersisted)"]);
     assert_surfaces(&t, "s28c-m1", &["nextUp", "timeline"]);
     let echo = first_at(&t, |e| native_item_entry(e, "steer-s28c-m1")).expect("the steer echo on the stream");
     let moved = first_at(&t, |e| change_of(e, "s28c-m1", "surface", "timeline")).unwrap();
@@ -2649,7 +2891,7 @@ fn s28d(kind: Kind) {
     fake.complete("completed");
     w.wait_settled(&["s28d-m1"], SETTLE);
     let t = w.finish(STRICT);
-    assert_path(&t, "s28d-m1", &["received", "sending", "accepted[registered]", "inContext(turnStartInput)"]);
+    assert_path(&t, "s28d-m1", &["received", "held{ownerIngress}", "sending", "accepted[registered]", "inContext(turnStartInput)"]);
     assert_surfaces(&t, "s28d-m1", &["nextUp", "timeline"]);
     let first_done = first_at(&t, |e| turn_completed_entry(e, &first)).expect("the first turn ends");
     let echo = first_at(&t, |e| e.kind == "native" && e.payload["clientId"] == "s28d-m1" && e.payload["turnId"] == next.as_str())
@@ -2754,7 +2996,7 @@ fn s33(kind: Kind) {
         w.fake(0).script(|s| s.history_path = Some(path.display().to_string()));
     }
     for (index, id) in ["s33-m1", "s33-m2"].into_iter().enumerate() {
-        assert_result_input(&w.submit(0, id, "auto", json!({})), id);
+        assert_result_input(&w, &w.submit(0, id, "auto", json!({})), id, "started");
         w.fake(0).wait_call("turn/start", index + 1, T);
         w.wait_state(id, "inContext", SETTLE);
         assert!(w.wait(T, |t| t.entries.iter().filter(|e| e.source == "session" && e.kind == "native"
@@ -3944,3 +4186,7 @@ fn result_after_carrier_dismissed(kind: Kind) {
     w.finish(LOOSE);
 }
 both!(a_delegation_result_whose_carrier_was_dismissed_gets_its_own_retry, result_after_carrier_dismissed, green);
+
+#[cfg(target_os = "linux")]
+#[path = "input_ledger_e2e/inbox_rollback.rs"]
+mod inbox_rollback;

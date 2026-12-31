@@ -139,6 +139,9 @@ impl RemoteFolders {
         if dependencies.is_empty() {
             return Ok(snapshot);
         }
+        crate::platform::lock_accounting::check_slow_operation(
+            crate::platform::lock_accounting::SlowOperation::Http,
+        );
         let peers = crate::peers::store::Store::open()?;
         for (host, group) in dependencies {
             let peer = peers.get(host)?;
@@ -182,6 +185,10 @@ impl HomeWriteScope {
         let remote = RemoteFolders::read(&policy.rules, home, home)?;
         Ok(Some(Self { assistant: row.id.clone(), revision: row.revision,
             project: row.config.project_ref(project), remote }))
+    }
+
+    pub(super) fn remote_versions(&self) -> &BTreeMap<String, (Option<String>, u64)> {
+        &self.remote.versions
     }
 
     pub(crate) fn for_request(store: &Store, request: &super::DirectorRequest) -> Result<Option<Self>> {
@@ -525,6 +532,14 @@ impl Directory {
     fn revision(&self) -> String {
         crate::approvals::request_digest(&json!([self.projects, self.known]))
     }
+}
+
+pub(super) fn local_operation_roles(row: &Assistant) -> BTreeMap<String, phase1::Role> {
+    if !row.enabled { return BTreeMap::new(); }
+    let Some(rules) = row.project_rules.as_ref() else {
+        return row.config.project_ids.iter().map(|project| (project.clone(), phase1::role(row, project))).collect();
+    };
+    rules.effective_roles.clone()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1056,6 +1071,10 @@ pub(super) fn apply_self_rules(
     let directory = self_inputs(tx, row, revision, folder_revision, catalog_revision, rules)?;
     let mut candidate = row.clone();
     install(tx, &mut candidate, &directory, rules.to_vec(), false)?;
+    if let Some(session) = &row.session_id {
+        super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), row, &candidate,
+            crate::agent_bus::operation_notices::Actor::PersonalAssistant { session: session.clone() })?;
+    }
     Ok(view(&candidate, &directory))
 }
 
@@ -1071,30 +1090,122 @@ pub struct WriteRules {
     migration_digest: Option<String>,
 }
 
-impl Store {
-    // This row is a read snapshot. Remote-derived roles are never saved by this path.
-    pub(super) fn home_scope_for_read(&self, initial: Assistant) -> Result<(Assistant, project_scope::Projection)> {
+pub(crate) struct MemberEvidence {
+    initial: Assistant,
+    remote: RemoteFolders,
+}
+
+impl MemberEvidence {
+    pub(crate) fn is_bound(session: &str) -> bool {
+        super::bindings::registered(session) == Some(true)
+    }
+
+    fn read(initial: Assistant) -> Result<Self> {
         let home = &initial.config.home_instance_id;
         let remote = match &initial.project_rules {
             Some(policy) => RemoteFolders::read(&policy.rules, home, home)?,
             None => RemoteFolders::default(),
         };
-        let mut conn = self.connection()?;
-        let tx = conn.transaction()?;
-        let mut row = Self::read(&tx, &initial.id)?;
+        Ok(Self { initial, remote })
+    }
+
+    pub(crate) fn prepare(session: &str) -> Result<Option<Self>> {
+        if !Self::is_bound(session) {
+            return Ok(None);
+        }
+        let initial = Store::bound_session_for_listing(session)?;
+        initial.require_active()?;
+        require(initial.session_id.as_deref() == Some(session), "scope_changed")?;
+        initial.parity.require("memberContact")?;
+        Ok(Some(Self::read(initial)?))
+    }
+
+    pub(crate) fn local_only(session: &str) -> Result<Option<Self>> {
+        let initial = Store::bound_session_for_listing(session)?;
+        initial.require_active()?;
+        initial.parity.require("memberContact")?;
+        if initial.project_rules.as_ref().is_some_and(|rules| rules.uses_remote_folders(&initial.config.home_instance_id)) {
+            return Ok(None);
+        }
+        Ok(Some(Self::read(initial)?))
+    }
+
+    fn snapshot(&self, tx: &Connection) -> Result<(Assistant, project_scope::Projection)> {
+        let initial = &self.initial;
+        let home = &initial.config.home_instance_id;
+        let mut row = Store::read(tx, &initial.id)?;
         require(row.session_id == initial.session_id && row.revision == initial.revision && row.project_rules == initial.project_rules, "scope_changed")?;
         let scope = match &mut row.project_rules {
             Some(policy) => {
-                let folders = project_scope::state(&tx, "folders")?;
-                let projects = project_scope::state(&tx, "projects")?;
-                let (scope, roles) = remote.resolver(&policy.rules, &folders, home).materialize(&projects);
+                let folders = project_scope::state(tx, "folders")?;
+                let projects = project_scope::state(tx, "projects")?;
+                let (scope, roles) = self.remote.resolver(&policy.rules, &folders, home).materialize(&projects);
                 row.config.project_ids = scope.projects.iter().map(|project| project.project_id.clone()).collect();
                 policy.effective_roles = roles;
                 scope
             }
-            None => project_scope::projection(&tx, &row)?,
+            None => project_scope::projection(tx, &row)?,
         };
         Ok((row, scope))
+    }
+
+    pub(crate) fn projects(&self, session: &str, roster: &crate::agent_management::AgentManagementSnapshot) -> Result<BTreeMap<String, phase1::Role>> {
+        let mut conn = Store::read_only(&Store::default_root()?)?;
+        let tx = conn.transaction()?;
+        self.projects_in(&tx, session, roster)
+    }
+
+    fn projects_in(&self, tx: &Connection, session: &str, roster: &crate::agent_management::AgentManagementSnapshot) -> Result<BTreeMap<String, phase1::Role>> {
+        let (row, scope) = self.snapshot(tx)?;
+        row.require_active()?;
+        require(row.session_id.as_deref() == Some(session), "scope_changed")?;
+        row.parity.require("memberContact")?;
+        require(scope.unresolved.is_empty(), "project_scope_folder_unknown")?;
+        let private: BTreeSet<_> = project_scope::rows(tx)?.into_iter().map(|assistant| assistant.coordination_project_id).collect();
+        Ok(scope.projects.into_iter().filter(|reference| {
+            reference.instance_id == row.config.home_instance_id
+                && !private.contains(&reference.project_id)
+                && host::seat(roster, &reference.project_id).is_ok()
+        }).map(|reference| {
+            let role = if row.grants.tier == Tier::Inbox {
+                phase1::Role::Observe
+            } else {
+                phase1::role(&row, &reference.project_id)
+            };
+            (reference.project_id, role)
+        }).collect())
+    }
+
+    pub(crate) fn authorize_member(
+        &self, roster: &crate::agent_management::AgentManagementSnapshot,
+        session: &str, member: &str, project: &str,
+    ) -> Result<()> {
+        let mut conn = Store::read_only(&Store::default_root()?)?;
+        let tx = conn.transaction()?;
+        self.authorize_in(&tx, roster, session, member, project)
+    }
+
+    pub(super) fn authorize_in(
+        &self, tx: &Connection, roster: &crate::agent_management::AgentManagementSnapshot,
+        session: &str, member: &str, project: &str,
+    ) -> Result<()> {
+        require(crate::memory::project_for_session(roster, member).is_some_and(|id| id.as_str() == project)
+            && !roster.agent_by_session(member).is_some_and(|agent| agent.retired_at.is_some()), "project_outside_scope")?;
+        match self.projects_in(tx, session, roster)?.get(project) {
+            None => Err(fault("project_outside_scope")),
+            Some(phase1::Role::Observe) => Err(fault("project_observe_only")),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
+impl Store {
+    // This row is a read snapshot. Remote-derived roles are never saved by this path.
+    pub(super) fn home_scope_for_read(&self, initial: Assistant) -> Result<(Assistant, project_scope::Projection)> {
+        let evidence = MemberEvidence::read(initial)?;
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        evidence.snapshot(&tx)
     }
 
     /// Read rules and folder membership from one committed home snapshot.
@@ -1264,6 +1375,7 @@ impl Store {
         authorize: impl FnOnce(&Transaction<'_>) -> Result<()>) -> Result<Value> {
         self.guarded_action(actor, &request.action_id, "projectRules", &(id, request), authorize, |tx| {
             let mut row = Self::read(tx, id)?;
+            let before = row.clone();
             let directory = Directory::read(tx)?;
             require(request.expected_revision == row.project_rules.as_ref().map_or(0, |set| set.revision)
                 && request.expected_directory_revision == directory.folders.revision
@@ -1279,6 +1391,9 @@ impl Store {
                 draft.equivalent && draft.rules == request.rules
             } else { false };
             install(tx, &mut row, &directory, request.rules.clone(), automatic)?;
+            if actor == "owner" || actor.starts_with("owner-device/") {
+                super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &before, &row, crate::agent_bus::operation_notices::Actor::Owner)?;
+            }
             project_scope::save_state(tx, &rollback_key(id), &false)?;
             let reply = view(&row, &directory);
             Ok((id.into(), reply, json!({"revision":row.project_rules.as_ref().map(|set|set.revision),"migrationDigest":request.migration_digest})))

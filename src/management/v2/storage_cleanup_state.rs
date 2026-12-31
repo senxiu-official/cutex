@@ -90,7 +90,9 @@ pub(super) fn history(home: &Path, unfinished_only: bool) -> anyhow::Result<Vec<
     let mut statement = db.prepare(if unfinished_only {
         "SELECT value FROM cleanups WHERE state='running' OR (state='failed' AND EXISTS (SELECT 1 FROM cleanup_items i WHERE i.run_id=cleanups.id AND i.state='failed' AND json_extract(i.value,'$.retryPhase')='deleting')) ORDER BY created,id"
     } else {
-        "SELECT value FROM cleanups ORDER BY created DESC,id DESC LIMIT 50"
+        // Keep the owner's recent manual choices visible. Automatic deletion
+        // receipts remain in the audit log, including skipped homes.
+        "SELECT value FROM cleanups WHERE state != 'completed' OR COALESCE(json_extract(value,'$.previewRequest.action'),'') != 'deleted-home' ORDER BY created DESC,id DESC LIMIT 50"
     })?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()

@@ -36,7 +36,7 @@ fn query_path(base: &str, path: &str, revision: Option<&str>) -> String {
     format!("{base}{suffix}?{}", query.finish())
 }
 
-fn transfer_context() -> ManagementRequestContext {
+pub(crate) fn transfer_context() -> ManagementRequestContext {
     let mut context = p2_context();
     // Only the workspace-root callback is synthetic; authentication, access
     // checks, session resolution, file resolution and HTTP writing are real.
@@ -129,7 +129,7 @@ fn assert_content(base: &str, path: &str, bearer: &str, expected: &[u8]) {
     assert_eq!(header(&headers, "X-Cutex-File-Eof"), "true");
 }
 
-fn sessions(instance: &PrivateInstance) {
+pub(crate) fn sessions(instance: &PrivateInstance) {
     let work = instance.root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(work.join("sample.bin"), SAMPLE).unwrap();
@@ -278,6 +278,51 @@ fn transfer_http_authenticated_large_binary_roundtrip_and_stale_revision_conflic
     );
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!((status, any_code(&body)), (409, "file_changed"), "{body}");
+}
+
+#[test]
+fn browser_task_file_data_routes_require_current_browser_authority() {
+    use sha2::{Digest, Sha256};
+    let _lock = crate::config::paths::test_home_env_lock();
+    let instance = PrivateInstance::new();
+    sessions(&instance);
+    let session = "cutex.transfer-visible";
+    let headers = "X-Cutex-Browser-Request-Id: synthetic-request\r\nX-Cutex-Browser-Lease-Id: synthetic-lease\r\n";
+    let call = |method, path: &str, body: &Value, headers| {
+        let body = if method == "GET" { Vec::new() } else { serde_json::to_vec(body).unwrap() };
+        let (status, _, bytes) = exchange_with(transfer_context(), method, path, Some(ROOT),
+            body, "application/json", headers);
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let mut upload = json!({
+        "requestId": "legacy-draft", "target": {"kind":"session-attachment","sessionId":session},
+        "sha256": format!("{:x}", Sha256::digest([])), "name":"draft.txt", "bytes":0,
+        "mediaType":"text/plain"
+    });
+    let (status, draft) = call("POST", "/v2/file-transfers", &upload, "");
+    assert_eq!(status, 201, "{draft}");
+    let transfer = draft["transferId"].as_str().unwrap();
+    let (status, done) = call("POST", &format!("/v2/file-transfers/{transfer}/commit"), &json!({}), "");
+    assert_eq!(status, 200, "{done}");
+    let file = done["attachment"]["fileId"].as_str().unwrap();
+    let metadata = format!("/v2/sessions/{session}/file-attachments/{file}");
+    assert_eq!(call("GET", &metadata, &Value::Null, "").0, 200);
+    let (status, denied) = call("GET", &metadata, &Value::Null, headers);
+    assert_eq!((status, any_code(&denied)), (404, "file_transfer_not_found"));
+    let (status, invalid) = call("GET", &metadata, &Value::Null, "X-Cutex-Browser-Lease-Id: lone\r\n");
+    assert_eq!((status, any_code(&invalid)), (400, "invalid_transfer"));
+
+    let request = json!({"requestId":"download-draft","target":{"kind":"session-attachment","sessionId":session,"fileId":file}});
+    assert_eq!(call("POST", "/v2/file-downloads", &request, "").0, 201);
+    assert_eq!(call("POST", "/v2/file-downloads", &request, headers).0, 404);
+    upload["requestId"] = json!("browser-import");
+    upload["browserImport"] = json!({"requestId":"synthetic-request","leaseId":"synthetic-lease",
+        "guestId":"synthetic-guest","downloadId":"a".repeat(32)});
+    assert_eq!(call("POST", "/v2/file-transfers", &upload, "").0, 404);
+    let (status, reply) = call("POST", super::file_data::TASK_FILE_READ_PATH,
+        &json!({"fileRef":format!("cutex:file/{file}")}), "");
+    assert_eq!((status, reply["code"].as_str()), (200, Some("permission_denied")));
+    assert!(reply.get("content").is_none());
 }
 
 #[test]
@@ -591,13 +636,13 @@ fn any_code(value: &Value) -> &str {
         .and_then(Value::as_str)
         .unwrap_or("")
 }
-struct PrivateInstance {
+pub(crate) struct PrivateInstance {
     root: PathBuf,
     previous: Selection,
 }
 
 impl PrivateInstance {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let root = crate::config::paths::home_dir()
             .unwrap()
             .join(format!("access-http-{}", uuid::Uuid::new_v4()));
@@ -649,7 +694,7 @@ fn context() -> ManagementRequestContext {
         handle_user_input: |_| panic!("unexpected user input"),
         flush_user_input_queue: |_, _, _| panic!("unexpected queue flush"),
         steer_user_input_queue: |_, _, _| panic!("unexpected queue steer"),
-        interrupt_active_turn: |_, _, _| panic!("unexpected interrupt"),
+        interrupt_active_turn: |_, _, _, _| panic!("unexpected interrupt"),
         load_bootstrap_state: |_, _, _| panic!("unexpected bootstrap"),
         load_latest_plan: |_| panic!("unexpected plan"),
         // r290 P6
@@ -677,7 +722,7 @@ fn context() -> ManagementRequestContext {
     }
 }
 
-fn exchange_with(
+pub(crate) fn exchange_with(
     context: ManagementRequestContext,
     method: &str,
     path: &str,

@@ -1,5 +1,6 @@
 //! A suspended native child enters its job atomically at process creation.
 //! Until durable publication releases it, creator death closes the job and kills it.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context};
 use cutex::launch::command::LaunchCommand;
 use cutex::platform::windows_spawn::{Attributes, inheritable};
@@ -238,6 +239,71 @@ mod tests {
         }
     }
     #[test]
+    fn windows_publication_creator_fixture() {
+        let (Ok(root), Ok(claim)) = (std::env::var("CUTEX_WINDOWS_CREATOR_FIXTURE"), std::env::var("CUTEX_WINDOWS_CREATOR_CLAIM")) else { return; };
+        let root = std::path::PathBuf::from(root);
+        // The real creator lease: held by this process for the whole launch.
+        let (publication, lease_file) = lease(&claim, None).unwrap();
+        let executable = format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", std::env::var("SystemRoot").unwrap());
+        let launch = LaunchCommand::new(&executable).args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"])
+            .env("SystemRoot", std::env::var("SystemRoot").unwrap());
+        let mut child = spawn(&launch, root.to_str().unwrap(), &root.join("log"), &lease_file).unwrap();
+        child.release().unwrap();
+        let evidence = serde_json::json!({"pid":child.id(), "started":cutex::platform::process::process_started_at(child.id()).unwrap().to_rfc3339(),
+            "executable":executable, "publication":publication});
+        std::fs::write(root.join("ready"), serde_json::to_vec(&evidence).unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    /// r349 EVA blackeye-tts: a creator that exits after releasing its child
+    /// leaves the runtime running (the child holds its own job handle). The
+    /// creator lease, which the child never inherits, is then free again: that
+    /// proves the orphan, and the stop matches the receipt PID and its exact
+    /// start time and stops only the published job.
+    #[test]
+    fn windows_released_child_outlives_its_creator_and_the_free_lease_proves_it() {
+        let root = std::env::temp_dir().join(format!("cutex-creator-death-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let claim = uuid::Uuid::new_v4().to_string();
+        let mut creator = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli_app::stock_publication::windows::tests::windows_publication_creator_fixture", "--nocapture"])
+            .env("CUTEX_WINDOWS_CREATOR_FIXTURE", &root)
+            .env("CUTEX_WINDOWS_CREATOR_CLAIM", &claim)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let evidence: serde_json::Value = loop {
+            if let Ok(bytes) = std::fs::read(root.join("ready")) {
+                if let Ok(value) = serde_json::from_slice(&bytes) { break value; }
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = creator.kill(); let _ = creator.wait(); panic!("creator fixture did not publish evidence");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let pid = evidence["pid"].as_u64().unwrap() as u32;
+        let started = evidence["started"].as_str().unwrap();
+        let executable = Path::new(evidence["executable"].as_str().unwrap());
+        let publication: cutex::agent_management::StockPublication =
+            serde_json::from_value(evidence["publication"].clone()).unwrap();
+        let process = verified_process(pid, started, executable).unwrap().unwrap();
+        // A live creator holds its lease: nothing is proven, nothing stopped.
+        assert!(super::super::super::stock_lifecycle::creator_lease_free(&claim, &publication).unwrap().is_none());
+        creator.kill().unwrap(); creator.wait().unwrap();
+        // The orphan: still running after its creator died.
+        assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 300) }, WAIT_TIMEOUT);
+        let held = super::super::super::stock_lifecycle::creator_lease_free(&claim, &publication).unwrap()
+            .expect("the creator's lease is free once it exited");
+        // Strict identity: another start time (PID reuse) is refused.
+        let shifted = (chrono::DateTime::parse_from_rfc3339(started).unwrap() + chrono::Duration::microseconds(1)).to_rfc3339();
+        assert!(format!("{:#}", verified_process(pid, &shifted, executable).unwrap_err()).contains("runtime PID was reused"));
+        stop_published_job(&publication, Some(&process)).unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 0) }, WAIT_OBJECT_0);
+        drop(held);
+        drop(process);
+        std::fs::remove_file(&publication.path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn windows_publication_suspends_until_release_and_cleans_unreleased_child() {
         let root = std::env::temp_dir().join(format!("cutex-gate-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -317,7 +383,7 @@ pub fn stop_published_job(publication: &cutex::agent_management::StockPublicatio
             std::mem::size_of_val(&info) as u32, std::ptr::null_mut()) })?;
         if info.ActiveProcesses == 0 { break; }
         ensure!(std::time::Instant::now() < deadline, "runtime descendants stop timeout");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(20)));
     }
     Ok(())
 }

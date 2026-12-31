@@ -816,7 +816,18 @@ fn claude_background_commands_start_and_finish_and_runtimes_reset_running_tasks(
     assert_eq!((offline[0]["kind"].as_str(), offline[0]["state"].as_str()), (Some("subagent"), Some("unknown")));
     assert_eq!(offline[0]["stop"], Value::Null);
     super::super::schema_export::assert_valid("project-events", "backgroundItem", &offline[0]);
+
+    let completed = claude_task("cutex.a", json!({"taskId": "a1", "taskType": "local_agent", "status": "completed"}));
+    assert!(normalize(&completed, &facts, &mut pending).is_empty());
+    assert!(pending.running_tasks.is_empty());
+    assert!(normalize(&agent, &facts, &mut pending).is_empty());
+    assert_eq!(pending.running_tasks["cutex.a|a1"]["status"], "running");
+    assert!(normalize(&completed, &facts, &mut pending).is_empty());
+    assert!(normalize(&completed, &facts, &mut pending).is_empty());
+    assert!(pending.running_tasks.is_empty());
+
     // A new runtime generation forgets the old one's tasks.
+    normalize(&agent, &facts, &mut pending);
     normalize(&cutex("cutex.a", "cutex/runtime/online", json!({"status": "online"})), &facts, &mut pending);
     assert!(pending.running_tasks.is_empty());
 }

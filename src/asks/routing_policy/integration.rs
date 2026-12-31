@@ -22,13 +22,91 @@ pub use approved_review::complete_approved_review;
 /// a current Director is never substituted for the recorded controller.
 pub struct ControllerView<'a> {
     ownership: crate::director_address::ReadView<'a>,
+    assistant_route: Option<AssistantRoute>,
+}
+
+struct AssistantRoute {
+    session: String,
+    member: String,
+    project: String,
+    authorized: bool,
+    peer: Option<(String, String, crate::peers::pa_members::Proof)>,
 }
 
 impl<'a> ControllerView<'a> {
     pub fn load(authority: &'a AgentManagementSnapshot) -> Result<Self, AskError> {
         Ok(Self {
             ownership: crate::director_address::ReadView::load(authority)?,
+            assistant_route: None,
         })
+    }
+
+    pub(in crate::asks) fn bind_assistant_route(
+        &mut self,
+        authority: &AgentManagementSnapshot,
+        session: &str,
+        member: &str,
+        project: &str,
+        evidence: Option<&crate::personal_assistants::project_rules::MemberEvidence>,
+    ) -> Result<(), AskError> {
+        let authorized = if let Some(evidence) = evidence {
+            match evidence.authorize_member(authority, session, member, project) {
+                Ok(()) => !crate::agent_management::pending_forget::contains(session)
+                    && !crate::agent_management::pending_forget::contains(member)
+                    && !authority.agent_by_session(session).is_some_and(|agent| agent.retired_at.is_some()),
+                Err(failure) if failure.downcast_ref::<crate::personal_assistants::Fault>()
+                    .is_some_and(|fault| matches!(fault.0, "project_outside_scope" | "project_observe_only"
+                        | "assistant_disabled" | "assistant_not_found" | "assistant_capability_disabled")) => false,
+                Err(failure) => return Err(Directory::assistant_scope_error(failure)),
+            }
+        } else { false };
+        self.assistant_route = Some(AssistantRoute {
+            session: session.to_owned(), member: member.to_owned(), project: project.to_owned(), authorized,
+            peer: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn bind_peer_assistant_route(
+        &mut self, authority: &AgentManagementSnapshot, proof: &crate::peers::pa_members::Proof,
+        checked: Option<(&str, &str)>,
+    ) {
+        self.assistant_route = Some(AssistantRoute {
+            session: proof.sender.clone(), member: proof.target.clone(), project: proof.project.clone(),
+            authorized: checked.is_some() && proof.permits_member(authority),
+            peer: checked.map(|(id, host)| (id.to_owned(), host.to_owned(), proof.clone())),
+        });
+    }
+
+    fn verify_assistant_route(
+        &self, ask: &AskRecord, request: &RoutingRequest, root: &RootStatus, host: &str,
+    ) -> Result<RouteVerdict, AskError> {
+        request.validate().map_err(error)?;
+        root.check_request(request).map_err(error)?;
+        let route = self.assistant_route.as_ref().ok_or_else(||
+            AskError::new("routing_authority_unavailable", "Missing Personal Assistant project check"))?;
+        let source = match (&route.peer, &ask.requester) {
+            (Some((id, source, proof)), Requester::Peer { peer_id, cutex_session_id, .. })
+                if id == peer_id && cutex_session_id == &route.session
+                    && ask.peer_inbound.as_ref().is_some_and(|inbound| {
+                        let saved = &inbound.request;
+                        saved.assistant_member.as_ref() == Some(proof)
+                            && saved.requester.cutex_session_id == proof.sender && saved.target == proof.target
+                            && saved.mention_grant_id.is_none() && saved.digest() == saved.request_sha256
+                    }) => source.as_str(),
+            (None, Requester::Agent { cutex_session_id, .. })
+                if ask.peer_inbound.is_none() && cutex_session_id == &route.session
+                    && self.controlled_by(ask, &route.session)? => host,
+            _ => return Err(error(RoutingError::ScopeMismatch)),
+        };
+        if !route.authorized || ask.remote.is_some()
+            || request.project_id != route.project
+            || request.requester_ref.as_ref().is_none_or(|actor| actor.host_id() != source || actor.id() != route.session)
+            || request.target_ref.host_id() != host || request.target_ref.id() != route.member
+        {
+            return Err(error(RoutingError::ScopeMismatch));
+        }
+        Ok(RouteVerdict::Pass(RouteBasis::PersonalAssistant))
     }
 
     pub fn controller(&self, ask: &AskRecord) -> Result<Option<String>, AskError> {
@@ -170,16 +248,32 @@ fn actor_of(
     }
 }
 
+/// Local routing governs the sender's project. Keep ask.project_id as the
+/// destination (pause, inventory, delivery), and never reinterpret peer or PA
+/// evidence as a local member. Both memberships are rechecked on admission.
+pub(in crate::asks) fn routing_project(ask: &AskRecord) -> Option<&str> {
+    let destination = ask.project_id.as_deref()?;
+    if matches!(ask.requester, Requester::Agent { .. }) && ask.remote.is_none()
+        && ask.peer_inbound.is_none() && !ask.assistant_project_route
+    {
+        return Some(ask.requester_project_id.as_deref().unwrap_or(destination));
+    }
+    Some(destination)
+}
+
 fn context_of(
     snapshot: &AgentManagementSnapshot,
     ask: &AskRecord,
     host: &str,
     controllers: &ControllerView<'_>,
 ) -> Result<RoutingContext, AskError> {
-    let project = ask
-        .project_id
-        .as_deref()
-        .ok_or_else(|| error(RoutingError::ScopeMismatch))?;
+    let project = routing_project(ask).ok_or_else(|| error(RoutingError::ScopeMismatch))?;
+    if let Some(destination) = ask.project_id.as_deref().filter(|p| *p != project) {
+        trusted_context(snapshot, destination, RoutingActor::Agent {
+            reference: RoutingRef::new(host, &ask.target_cutex_session_id).map_err(error)?,
+            name: None,
+        }, host)?;
+    }
     if matches!(ask.requester, Requester::Peer { .. }) {
         // The creation adapter obtained the requester ref from a verified peer.
         // Existing peer policy validation remains mandatory on each admission.
@@ -218,10 +312,8 @@ pub fn request_and_root(
             attachments: vec![],
         },
     };
-    request.project_id = ask
-        .project_id
-        .clone()
-        .ok_or_else(|| error(RoutingError::ScopeMismatch))?;
+    request.project_id = routing_project(ask)
+        .ok_or_else(|| error(RoutingError::ScopeMismatch))?.to_owned();
     request.delegation_ref = RoutingRef::new(host, &ask.ask_id).map_err(error)?;
     request.target_ref = RoutingRef::new(host, &ask.target_cutex_session_id).map_err(error)?;
     request.requester_ref = actor_of(ask, host, controllers)?.reference().cloned();
@@ -378,6 +470,37 @@ fn requested_notice(state:&mut AskState,ctx:&RoutingContext,approval:&RoutingApp
         "resourceId":approval.id,"revision":approval.revision}));
 }
 
+/// Persist requester scope with the delegation itself, even when its agenda switch is off.
+pub(crate) fn stamp_requester_project(
+    snapshot: &AgentManagementSnapshot,
+    ask: &mut AskRecord,
+    owner_project: Option<&ProjectId>,
+) -> Result<(), AskError> {
+    if let Some(project) = owner_project {
+        if !ask.requester.is_owner() {
+            return Err(AskError::new("invalid_arguments", "Only owner delegations accept an owner project"));
+        }
+        let active = crate::agent_management::project_entry(snapshot, project)
+            .is_some_and(|(_, state)| state.lifecycle == ProjectLifecycle::Active);
+        if !active {
+            return Err(AskError::new("project_unavailable", "The selected project must be active"));
+        }
+        ask.requester_project_id = Some(project.as_str().to_owned());
+        return Ok(());
+    }
+    let Some(requester)=ask.requester.session() else { return Ok(()); };
+    let member=crate::memory::project_for_session(snapshot,requester).map(|p|p.as_str().to_owned());
+    let selected=crate::project_agendas::selection::creation_scope(requester,&ask.action_id);
+    if let (Some(actual),Some(requested))=(&member,&selected) {
+        if actual!=requested {
+            eprintln!("agenda selection disagrees with recorded requester project for {}",ask.ask_id);
+            return Err(AskError::new("agenda_forbidden","The selection belongs to another requester project."));
+        }
+    }
+    ask.requester_project_id=member.or(selected);
+    Ok(())
+}
+
 /// Shared local/peer creation hook. Ask, pending approval, notice and binding
 /// are written atomically by the surrounding candidate-state transaction.
 pub fn register_created(
@@ -389,10 +512,16 @@ pub fn register_created(
     now: DateTime<Utc>,
     controllers: &ControllerView<'_>,
 ) -> Result<RouteVerdict, AskError> {
-    if ask.project_id.is_none() {
+    if ask.project_id.is_none() && !ask.assistant_project_route {
         return Ok(RouteVerdict::Pass(RouteBasis::Open));
     }
     capture_origin(state, ask, host, peer_host, controllers)?;
+    if ask.assistant_project_route {
+        let (request, root) = request_and_root(state, ask, host, controllers)?;
+        let verdict = controllers.verify_assistant_route(ask, &request, &root, host)?;
+        ask.routing_request = Some(request);
+        return Ok(verdict);
+    }
     let ctx = context_of(snapshot, ask, host, controllers)?;
     let (request, root) = request_and_root(state, ask, host, controllers)?;
     let grant = state
@@ -451,8 +580,12 @@ pub fn check_admission(
         .get(ask_id)
         .cloned()
         .ok_or_else(|| AskError::new("ask_not_found", "No such delegation"))?;
-    if ask.project_id.is_none() {
+    if ask.project_id.is_none() && !ask.assistant_project_route {
         return Ok(RouteVerdict::Pass(RouteBasis::Open));
+    }
+    if ask.assistant_project_route {
+        let (request, root) = request_and_root(state, &ask, host, controllers)?;
+        return controllers.verify_assistant_route(&ask, &request, &root, host);
     }
     let ctx = context_of(snapshot, &ask, host, controllers)?;
     let (request, root) = request_and_root(state, &ask, host, controllers)?;
@@ -579,10 +712,13 @@ pub fn check_admission(
         state.routing.check_route(&ctx, &request, &root, auth, now)
     };
     if result == Err(RoutingError::ApprovalDenied) {
+        let denied_wake = ask.resume_pending() && ask.routing_approval_id.as_ref()
+            .and_then(|id| state.routing.approvals.get(id))
+            .is_some_and(|approval| approval.state == ApprovalState::Denied);
         let was_waiting = state.asks.get(ask_id).is_some_and(|stored|
-            matches!(stored.execution, ExecutionState::Queued | ExecutionState::PendingReview));
+            denied_wake || matches!(stored.execution, ExecutionState::Queued | ExecutionState::PendingReview));
         state.update_ask(ask_id, now, |stored| {
-            if matches!(
+            if denied_wake || matches!(
                 stored.execution,
                 ExecutionState::Queued | ExecutionState::PendingReview
             ) {
@@ -590,11 +726,17 @@ pub fn check_admission(
                 stored.closed = Some(crate::asks::model::CloseOutcome::Completed);
                 stored.closed_at = Some(crate::asks::now_rfc3339(now));
                 stored.hold = None;
+                if denied_wake {
+                    stored.resume = None;
+                    stored.awaiting = None;
+                    stored.bounded_continuation.cancel("wakeDenied");
+                }
             }
         });
         if was_waiting {
             if let Some(rejected) = state.asks.get(ask_id).cloned() {
-                crate::asks::delivery::record_state_delivery(state, &rejected, "rejected", now);
+                crate::asks::delivery::record_state_delivery(state, &rejected,
+                    if denied_wake { "wakeDenied" } else { "rejected" }, now);
             }
         }
     }
@@ -644,26 +786,122 @@ pub fn cross_host_unsupported() -> AskError {
 pub fn with_authority<T>(
     run: impl FnOnce(&AgentManagementSnapshot) -> Result<T, AskError>,
 ) -> Result<T, AskError> {
+    with_queued_authority(|| Ok(None::<()>), |directory, _| run(directory))
+        .map(|result| result.expect("unqueued authority blocks"))
+}
+
+/// Prepare the roster before joining an optional writer queue. Once a
+/// writer turn is held, only try authority. Every unsuccessful probe drops
+/// the turn before the next preparation, blocking lock or retry sleep.
+/// None is specific to losing the authority probe with a retained turn.
+/// It means the caller can wait in normal order. Never infer it from an
+/// application error: once run starts, its outcome must pass through.
+pub(in crate::asks) fn with_queued_authority<T, G>(
+    mut queue: impl FnMut() -> Result<Option<G>, AskError>,
+    run: impl FnOnce(&AgentManagementSnapshot, Option<G>) -> Result<T, AskError>,
+) -> Result<Option<T>, AskError> {
     let roster = crate::agent_management::AgentManagementStore::open_default().map_err(|e| {
         AskError::new(
             "persistence_unavailable",
             format!("routing authority: {e:#}"),
         )
     })?;
-    let _fence = roster.lock_mutations().map_err(|e| {
-        AskError::new(
-            "persistence_unavailable",
-            format!("routing authority fence: {e}"),
-        )
-    })?;
-    let snapshot = roster.directory_snapshot_shared().map_err(|e| {
-        AskError::new(
-            "persistence_unavailable",
-            format!("routing authority snapshot: {e}"),
-        )
-    })?;
-    crate::director_address::with_authority_snapshot(&snapshot, || run(&snapshot))
+    // Only preparation can be repeated. A callback may already have
+    // reserved an owner operation and must never be replayed.
+    let unavailable = |e: anyhow::Error| AskError::new(
+        "persistence_unavailable", format!("prepare routing authority: {e:#}"),
+    );
+    use crate::management::v2::control_timing::admission::{authority_scope, Phase, Reason};
+    use crate::management::v2::hot_store::ask_changes::PauseReader;
+    const ATTEMPTS: usize = 4;
+    for attempt in 0..ATTEMPTS {
+        if attempt != 0 && !crate::platform::lock_accounting::thread_holds_file_lock() {
+            std::thread::sleep(std::time::Duration::from_millis(2 * attempt as u64));
+        }
+        let prepare = Phase::AuthorityPrepare.start();
+        if attempt == 0 {
+            roster.prepare_authority_directory().map_err(unavailable)?;
+        }
+        let current = match roster.presence_directory_probe() {
+            Ok(current) => current,
+            Err(e) if PauseReader::busy(&e) => {
+                Reason::SqliteBusy.count();
+                continue;
+            }
+            Err(e) => return Err(unavailable(e)),
+        };
+        let snapshot = roster.directory_snapshot_shared().map_err(|e| unavailable(e.into()))?;
+        let fallback = (attempt + 1 == ATTEMPTS)
+            .then(|| roster.prepare_routing_fallback()).transpose().map_err(unavailable)?;
+        let Some(deleted) = crate::agent_management::pending_forget::Prepared::read()
+            .map_err(unavailable)? else {
+                Reason::PositionChanged.count();
+                continue;
+            };
+        drop(prepare);
+        #[cfg(test)]
+        before_routing_fence();
+        let turn = queue()?;
+        let wait = Phase::AuthorityLockWait.start();
+        let _fence = if turn.is_some() {
+            let Some(fence) = roster.try_lock_delivery_mutations().map_err(|e| unavailable(e.into()))? else {
+                Reason::AuthorityBusy.count();
+                return Ok(None);
+            };
+            fence
+        } else {
+            roster.lock_mutations().map_err(|e| unavailable(e.into()))?
+        };
+        drop(wait);
+        let _hold = Phase::AuthorityHold.start();
+        let _scope = authority_scope();
+        let latest;
+        let directory = match current() {
+            Ok(true) => &*snapshot,
+            Ok(false) => {
+                Reason::PositionChanged.count();
+                let Some(rebase) = fallback.as_ref() else { continue };
+                Reason::RoutingDeltaFallback.count();
+                latest = match rebase() {
+                    Ok(Some(directory)) => directory,
+                    Ok(None) => continue,
+                    Err(e) if PauseReader::busy(&e) => { Reason::SqliteBusy.count(); continue; }
+                    Err(e) => return Err(unavailable(e)),
+                };
+                &*latest
+            }
+            Err(e) if PauseReader::busy(&e) => { Reason::SqliteBusy.count(); continue; }
+            Err(e) => return Err(unavailable(e)),
+        };
+        if !deleted.current().map_err(unavailable)? {
+            Reason::PositionChanged.count();
+            continue;
+        }
+        return deleted.with_ids(|| crate::director_address::with_authority_snapshot(
+            directory, || run(directory, turn))).map(Some);
+    }
+    Reason::RoutingPreparationBusy.count();
+    Err(preparation_busy())
 }
+
+pub(crate) fn preparation_busy() -> AskError {
+    if crate::management::v2::delegations::control_queue::dispatching() {
+        return AskError::new("control_retry", "discarded control preparation");
+    }
+    AskError::new(crate::asks::pause_admission::ADMISSION_BUSY_CODE,
+        "routing authority changed or busy after bounded preparations; retry")
+        .with(json!({"reason": crate::asks::pause_admission::HOST_BUSY_REASON,
+            "retryAfterMs": crate::asks::pause_admission::ADMISSION_BUSY_RETRY_AFTER_MS,
+            "retryable": true}))
+}
+
+#[cfg(test)]
+#[path = "routing_authority_tests.rs"]
+mod routing_authority_tests;
+#[cfg(test)]
+use routing_authority_tests::before_routing_fence;
+#[cfg(test)]
+pub(crate) use routing_authority_tests::{churn_routing_directory, HELD_ROSTER};
 
 /// Ordinary creation only records a provisional routing request. It consumes
 /// no grant and performs no native work. Never wait on a lifecycle mutation
@@ -690,33 +928,20 @@ pub fn try_with_authority_for_world<T>(
     world: &dyn crate::asks::scheduler::SchedulerWorld,
     run: impl FnOnce(&AgentManagementSnapshot) -> Result<T, AskError>,
 ) -> Result<Option<T>, AskError> {
-    let roster = crate::agent_management::AgentManagementStore::open_default().map_err(|e| {
-        AskError::new(
-            "persistence_unavailable",
-            format!("routing authority: {e:#}"),
-        )
-    })?;
-    let Some(_fence) = roster.try_lock_delivery_mutations().map_err(|e| {
-        AskError::new(
-            "persistence_unavailable",
-            format!("routing authority fence: {e}"),
-        )
-    })?
-    else {
-        return Ok(None);
-    };
-    let snapshot = roster.directory_snapshot_shared().map_err(|e| {
-        AskError::new(
-            "persistence_unavailable",
-            format!("routing authority snapshot: {e}"),
-        )
-    })?;
-    #[cfg(test)]
-    if let Some(fixture) = world.routing_fixture() {
-        return crate::director_address::with_authority_snapshot(&fixture.snapshot, || run(&fixture.snapshot)).map(Some);
+    use crate::asks::pause_admission::{self, Admission};
+    let admission = pause_admission::try_with_authority(|snapshot| {
+        #[cfg(test)]
+        if let Some(fixture) = world.routing_fixture() {
+            return Ok(crate::director_address::with_authority_snapshot(&fixture.snapshot,
+                || run(&fixture.snapshot)));
+        }
+        let _ = world;
+        Ok(run(snapshot))
+    }).map_err(|e| AskError::new("persistence_unavailable", format!("routing authority: {e:#}")))?;
+    match admission {
+        Admission::Ready(result) => result.map(Some),
+        Admission::Deferred => Ok(None),
     }
-    let _ = world;
-    crate::director_address::with_authority_snapshot(&snapshot, || run(&snapshot)).map(Some)
 }
 
 /// Same production authority fence; tests may supply explicit synthetic roster
@@ -757,6 +982,7 @@ pub fn check_peer_source(
     directory: &Directory,
     caller: &str,
     host: &str,
+    member: Option<&crate::peers::pa_members::Proof>,
 ) -> Result<(), AskError> {
     let Some(project) = directory.get(caller).and_then(|a| a.project.as_deref()) else {
         return Ok(());
@@ -770,7 +996,8 @@ pub fn check_peer_source(
         },
         host,
     )?;
-    if ctx.management_authority().is_ok()
+    if member.is_some_and(|proof| proof.sender == caller)
+        || ctx.management_authority().is_ok()
         || ctx.operator_may_route
         || state.routing.policy(project).member_mode == MemberMode::Open
     {
@@ -815,7 +1042,11 @@ pub fn check_outbound_source(
             "Delegation controller is paused",
         ));
     }
-    if ctx.management_authority().is_ok()
+    if ask.remote.as_ref().and_then(|remote| remote.request.assistant_member.as_ref()).is_some_and(|proof|
+        ctx.actor.reference().is_some_and(|actor| actor.id() == proof.sender)
+            && ask.requester.session() == Some(proof.sender.as_str())
+            && ask.target_cutex_session_id == proof.target)
+        || ctx.management_authority().is_ok()
         || ctx.operator_may_route
         || state.routing.policy(&ctx.project_id).member_mode == MemberMode::Open
     {

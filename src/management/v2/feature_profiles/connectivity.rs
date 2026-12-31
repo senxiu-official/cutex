@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     io::{self, Read},
     time::{Duration, Instant},
@@ -99,7 +100,12 @@ pub(super) fn apply(body: &[u8]) -> Result<(u16, Value), Failure> {
                 api_key: record.api_key,
             }
         }
-        Input::Draft(DraftInput { draft }) => draft,
+        Input::Draft(DraftInput { draft }) => {
+            if crate::profiles::interface_urls::has_hidden_path(&draft.base_url) {
+                return Err(Failure::Invalid);
+            }
+            draft
+        }
     };
     let started = Instant::now();
     let result = settings
@@ -156,7 +162,7 @@ fn probe(
             json!({"model":profile.model,"messages":[{"role":"user","content":PROMPT}],"stream":false,"max_tokens":1}),
         ),
     };
-    let mut reply = request.send_json(body).map_err(transport_failure)?;
+    let mut reply = checked_operation!(Http, request.send_json(body)).map_err(transport_failure)?;
     let status = reply.status().as_u16();
     let mut bytes = Vec::new();
     reply

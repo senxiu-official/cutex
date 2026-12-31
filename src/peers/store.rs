@@ -40,6 +40,9 @@ pub struct Peer {
     pub host_id: String,
     pub platform: String,
     pub urls: Vec<String>,
+    /// Owner-configured, literal loopback endpoint for an external relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
     pub enabled: bool,
     pub inbound_token_sha256: String,
     pub policy: Policy,
@@ -50,6 +53,12 @@ pub struct Peer {
     pub owner_pair_epoch: Option<String>,
     #[serde(default)]
     pub owner_pair_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) owner_pair_upgrade_pending_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) own_host_undo: Option<super::own_host_undo::Undo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) own_host_revert_receipt: Option<super::own_host_undo::Receipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pa_scopes: BTreeMap<String, super::pa_scope::Projection>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -86,6 +95,8 @@ impl Peer {
         v.as_object_mut().unwrap().remove("inboundTokenSha256");
         for key in [
             "mentionGrantRevision",
+            "ownHostUndo",
+            "ownHostRevertReceipt",
             "paScopes",
             "paOutgoing",
             "paCatalog",
@@ -95,6 +106,12 @@ impl Peer {
             "allowLoopback",
         ] {
             v.as_object_mut().unwrap().remove(key);
+        }
+        if let Some(undo) = super::own_host_undo::summary(self) {
+            v["ownHostUndo"] = undo;
+        }
+        if let Some(revert) = super::own_host_undo::last_revert(self) {
+            v["ownHostLastRevert"] = revert;
         }
         v["id"] = serde_json::json!(self.peer_id);
         v["instanceId"] = serde_json::json!(self.peer_id);
@@ -135,6 +152,27 @@ pub struct Store {
     configured: bool,
 }
 impl Store {
+    pub(crate) fn forget_project_exports(&self, project: &str) -> Result<()> {
+        if !self.dir.join("peers.json").try_exists()? {
+            return Ok(());
+        }
+        self.with(|state| {
+            for peer in state.peers.values_mut() {
+                super::own_host_undo::forget_project_export(peer, project);
+                let exports = &mut peer.policy.inbound.exports;
+                let count = exports.len();
+                exports.retain(|item| {
+                    !matches!(item, super::policy::Export::Project { project: id } if id == project)
+                });
+                if exports.len() != count {
+                    peer.policy_revision = peer.policy_revision.checked_add(1)
+                        .ok_or_else(|| Error::new("revision_exhausted", 409))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn open() -> Result<Self> {
         Ok(Self {
             dir: crate::config::paths::config_dir()?.join("runtime/peers"),
@@ -147,7 +185,15 @@ impl Store {
             configured: false,
         }
     }
-    pub fn with<T>(&self, update: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+    // A caller that already owns a PA transaction must never wait on a
+    // peer writer, which may itself be waiting for the PA writer.
+    pub(crate) fn try_with_snapshot<T>(&self, read: impl FnOnce(&State) -> Result<T>) -> Result<T> {
+        let lock = self.lock_file()?;
+        FileExt::try_lock_shared(&lock).map_err(|_| Error::new("peer_store_busy", 503))?;
+        read(&self.snapshot()?)
+    }
+
+    fn lock_file(&self) -> Result<std::fs::File> {
         crate::management::client_tokens::ensure_private_dir(&self.dir)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -155,6 +201,11 @@ impl Store {
             .read(true)
             .write(true)
             .open(self.dir.join("peers.lock"))?;
+        Ok(lock)
+    }
+
+    pub fn with<T>(&self, update: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        let lock = self.lock_file()?;
         lock.lock_exclusive()?;
         let path = self.dir.join("peers.json");
         let mut state: State = match std::fs::read(&path) {
@@ -164,6 +215,9 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e.into()),
         };
+        for peer in state.peers.values_mut() {
+            peer.policy.inbound.normalize_legacy_limits();
+        }
         if state.schema != "cutex/peers/v1" {
             return Err(Error::new("peer_store_corrupt", 503));
         }
@@ -180,10 +234,12 @@ impl Store {
             if !peer.enabled || peer.user_id != OWNER_USER_ID || peer.status == "removedByPeer" {
                 peer.owner_pair_epoch = None;
                 peer.owner_pair_confirmed = false;
+                peer.owner_pair_upgrade_pending_epoch = None;
                 peer.pa_scopes.clear();
                 peer.pa_outgoing.clear();
                 peer.pa_catalog=None;
             }
+            super::own_host_undo::clear_stale(peer);
             // Older pairs used policyRevision. Preserve that value for existing grants
             // across unrelated edits, then advance independently on authority changes.
             if changed || peer.policy_revision != old.policy_revision {
@@ -213,6 +269,9 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e.into()),
         };
+        for peer in state.peers.values_mut() {
+            peer.policy.inbound.normalize_legacy_limits();
+        }
         if state.schema != "cutex/peers/v1" {
             return Err(Error::new("peer_store_corrupt", 503));
         }
@@ -274,6 +333,15 @@ impl Store {
         })
     }
     pub fn authenticate(&self, token: &str, instance: &str) -> Result<Peer> {
+        let peer = self.authenticatable(instance)?;
+        if super::token::verify(token, &peer.inbound_token_sha256) {
+            Ok(peer)
+        } else {
+            Err(Error::new("peer_credential_required", 401))
+        }
+    }
+
+    pub(super) fn authenticatable(&self, instance: &str) -> Result<Peer> {
         let s = self.snapshot()?;
         let peer = s.peers.get(instance).filter(|p| {
             crate::management::users::valid_user_id(&p.user_id)
@@ -285,7 +353,7 @@ impl Store {
                     .and_then(crate::asks::parse_time)
                     .is_none_or(|t| t > chrono::Utc::now())
         });
-        match peer.filter(|p| super::token::verify(token, &p.inbound_token_sha256)) {
+        match peer {
             Some(peer) => Ok(peer.clone()),
             _ => Err(Error::new("peer_credential_required", 401)),
         }

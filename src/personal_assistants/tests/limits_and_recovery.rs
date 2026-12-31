@@ -296,6 +296,9 @@ fn legacy_history_bindings_and_cancellations_reach_the_last_key_page() {
     let mut row = isolated("paged-template").assistant;
     let root = std::env::temp_dir().join(id("paged-legacy"));
     crate::management::client_tokens::ensure_private_dir(&root).unwrap();
+    let _instance = crate::config::instance::scoped_test_selection(
+        crate::config::instance::Selection::Custom(root.join("instance")),
+    );
     let mut legacy = Connection::open(root.join(store::DB)).unwrap();
     legacy.execute_batch(include_str!("../schema.sql")).unwrap();
     let tx = legacy.transaction().unwrap();

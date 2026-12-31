@@ -5,7 +5,10 @@
 //! (a consistent snapshot; never db + -wal + -shm byte copies); every other
 //! file is copied and verified by sha256 against the stopped home;
 //! `home-manifest.json` lists both. `runtime/artifacts` and native homes are
-//! never copied. A rollback never restores this backup over newer data by
+//! never copied. `wt/` also stays outside the snapshot. It holds complete
+//! Git checkouts and the adjoining reservation and external binding records.
+//! A rollback leaves those working copies and their metadata in place.
+//! A rollback never restores this backup over newer data by
 //! itself: only the selection files ([`SELECTION_ITEMS`]) come back, newly
 //! created stores are moved aside (never deleted).
 
@@ -17,21 +20,41 @@ use serde::{Deserialize, Serialize};
 /// Single files under the cutex home.
 pub const STATE_FILES: &[&str] = &[
     "config.json",
+    crate::config::project_workspace_root::SETTING,
     "accounts.json",
     "im-sessions.json",
     "state.json",
     "hosts.json",
     "cutex-sessions.json",
     "cutex-sessions.sqlite3",
+    // Keep approvals and the ledger together. CLI executables and scratch
+    // data stay on this host. External account homes are outside cutex.
+    #[cfg(feature = "external-subagents")]
+    crate::store::domain::EXTERNAL_SUBAGENTS.path,
     "usage-prices.json",
     "usage-prices-v2.json",
     crate::management::v2::text_rewrite::TEMPLATE_FILE,
     "profile-name-history.json",
     "instance-id",
     "runtime/agent-bus-registry.json",
+    "runtime/antigravity/setup-paths.json",
+    "runtime/antigravity/source-observation.json",
     "runtime/credential-custody.json",
     "runtime/light/deployment.json",
     "runtime/native-version-registry-v1.json",
+    "runtime/owner-variables.sqlite3",
+    "archive-location-v1.json",
+    "storage-default-directories-v1.json",
+    "runtime/profile-quota-notes/quota-notes-v1.sqlite3",
+    crate::store::domain::RESET_CREDIT_SCHEDULE.path,
+    "runtime/mention-grants/mention-grants-v1.sqlite3",
+    "runtime/name-target-pins.sqlite3",
+    "runtime/project-events/journal.sqlite3",
+    "runtime/work-modes/policy.sqlite3",
+    "runtime/model-overload-retry/state-v1.json",
+    "runtime/prompt-cache-key.json",
+    "codex-home/AGENTS.md",
+    "codex-home/AGENTS.override.md",
     "claude-permission-rules.json",
 ];
 
@@ -39,6 +62,7 @@ pub const STATE_FILES: &[&str] = &[
 pub const STATE_DIRS: &[&str] = &[
     "profiles",
     crate::management::v2::session_avatars::DIR,
+    crate::management::v2::project_icon_pictures::DIR,
     "services",
     "pan",
     "claude-accounts",
@@ -53,6 +77,9 @@ pub const STATE_DIRS: &[&str] = &[
     "runtime/agent-management",
     "runtime/management-v2",
     "runtime/director-address",
+    "runtime/member-requests",
+    "runtime/memory-history",
+    "runtime/project-agendas",
     "runtime/storage",
     "runtime/profile-link",
     "runtime/claude",
@@ -61,6 +88,7 @@ pub const STATE_DIRS: &[&str] = &[
     "personal-assistant-workspaces",
     "runtime/schedules",
     "runtime/owner-notify",
+    "runtime/operation-notices",
     "runtime/owner-pins",
     "runtime/documents",
     "runtime/owner-rotation",
@@ -84,8 +112,17 @@ pub const STATE_DIRS: &[&str] = &[
     "runtime/workflows",
     "runtime/runtime-intent",
     "runtime/quota-continue",
+    "runtime/quota-guard",
     "runtime/profile-avatars",
     "runtime/live-thread-settings",
+    "runtime/archive-migration",
+    "runtime/member-settings",
+    "runtime/profile-auto-pick",
+    "runtime/session-presentation",
+    crate::session::fork::PROVENANCE_DIR,
+    "runtime/acp-repins",
+    "runtime/acp-repin-previous",
+    "runtime/runtime-package-upgrades",
     "claude-skills",
 ];
 
@@ -279,6 +316,9 @@ mod durability_hook {
 /// root, then publish its closed bytes at the (possibly deep) final path.
 /// SQLite never opens the final destination or creates its sidecars.
 pub fn sqlite_snapshot(source: &Path, dest: &Path, scratch_root: &Path) -> anyhow::Result<()> {
+    crate::platform::lock_accounting::check_slow_operation(
+        crate::platform::lock_accounting::SlowOperation::SqliteMaintenance,
+    );
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -337,6 +377,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, home: &Path) -> anyhow::Result<()> {
             continue;
         }
         if kind.is_dir() {
+            #[cfg(windows)]
+            if plain_metadata(&path)?.is_none() { continue; }
             if SKIP_DIRS.contains(&rel(home, &path).as_str()) {
                 continue;
             }
@@ -354,6 +396,53 @@ fn top_level_metadata(path: &Path) -> anyhow::Result<Option<std::fs::Metadata>> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("inspect backup item {}", path.display())),
     }
+}
+
+// A scoped store lives among unrelated workspaces or runtime homes. Inspect
+// only direct children and named leaves, never traverse a linked ancestor.
+fn plain_metadata(path: &Path) -> anyhow::Result<Option<std::fs::Metadata>> {
+    let Some(meta) = top_level_metadata(path)? else { return Ok(None) };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return Ok(None); }
+    }
+    Ok((!meta.is_symlink()).then_some(meta))
+}
+
+fn scoped_sources(home: &Path, items: &mut Vec<String>, sources: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+    for (root, leaf) in [("projects", "memory"), ("runtime/antigravity", crate::runtime::acp_approval::SETTINGS_FILE)] {
+        let base = home.join(root);
+        if !plain_metadata(&base)?.is_some_and(|m| m.is_dir()) { continue; }
+        for entry in std::fs::read_dir(base)? {
+            let entry = entry?;
+            let Ok(key) = entry.file_name().into_string() else { continue };
+            if !super::manifest::safe_relative(&key) || !plain_metadata(&entry.path())?.is_some_and(|m| m.is_dir()) {
+                continue;
+            }
+            let path = entry.path().join(leaf);
+            let Some(meta) = plain_metadata(&path)? else { continue };
+            if leaf == "memory" && meta.is_dir() {
+                // Topics, index and companions only. In particular, do not
+                // descend into transient .revert-* or other project content.
+                let start = sources.len();
+                for file in std::fs::read_dir(&path)? {
+                    let file = file?;
+                    let Ok(name) = file.file_name().into_string() else { continue };
+                    if (name.ends_with(".md") || matches!(name.as_str(), "_areas.json" | ".memory-index-v2.json"))
+                        && super::manifest::safe_relative(&name)
+                        && plain_metadata(&file.path())?.is_some_and(|m| m.is_file()) {
+                        sources.push(file.path());
+                    }
+                }
+                if sources.len() != start { items.push(rel(home, &path)); }
+            } else if leaf != "memory" && meta.is_file() {
+                items.push(rel(home, &path));
+                sources.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn recover_stopped_sqlite(source: &Path) -> anyhow::Result<bool> {
@@ -412,20 +501,21 @@ pub fn backup_for_stopped_rollback_export(home: &Path, dest: &Path,
     backup_impl(home, dest, Some(&preflight))
 }
 
-fn backup_impl(home: &Path, dest: &Path, rollback_preflight: Option<&dyn Fn() -> anyhow::Result<()>>)
-    -> anyhow::Result<BackupManifest> {
-    ensure!(top_level_metadata(&dest.join("home-manifest.json"))?.is_none(), "backup already has a committed manifest: {}", dest.display());
-    let mut parents_to_sync = Vec::new();
-    for parent in dest.ancestors().skip(1).filter(|path| !path.as_os_str().is_empty()) {
-        parents_to_sync.push(parent.to_path_buf());
-        if top_level_metadata(parent)?.is_some() { break; }
-    }
+fn snapshot_inputs(home: &Path) -> anyhow::Result<(Vec<String>, Vec<PathBuf>)> {
     let mut items = Vec::new();
     let mut sources = Vec::new();
     for item in STATE_FILES.iter().chain(STATE_DIRS) {
+        if item.starts_with("codex-home/") && !plain_metadata(&home.join("codex-home"))?.is_some_and(|m| m.is_dir()) {
+            continue;
+        }
+        if item.starts_with("runtime/antigravity/")
+            && !plain_metadata(&home.join("runtime/antigravity"))?.is_some_and(|m| m.is_dir())
+        {
+            continue;
+        }
         let path = home.join(item);
-        let Some(meta) = top_level_metadata(&path)? else { continue };
-        if meta.is_dir() {
+        let Some(meta) = plain_metadata(&path)? else { continue };
+        if meta.is_dir() && STATE_DIRS.contains(item) {
             walk(&path, &mut sources, home)?;
         } else if meta.is_file() {
             sources.push(path);
@@ -434,6 +524,84 @@ fn backup_impl(home: &Path, dest: &Path, rollback_preflight: Option<&dyn Fn() ->
         }
         items.push(item.to_string());
     }
+    scoped_sources(home, &mut items, &mut sources)?;
+    sources.sort_unstable();
+    sources.dedup();
+    Ok((items, sources))
+}
+
+/// Count the files selected by the actual backup walk. Each volume gets one
+/// reserve even when the data root and staging area are on the same device.
+pub fn preflight_space(home: &Path, dest: &Path) -> anyhow::Result<()> {
+    let (_, sources) = snapshot_inputs(home)?;
+    require_snapshot_space(home, dest, &sources, super::stage::space::require_space)
+}
+
+fn require_snapshot_space(
+    home: &Path, dest: &Path, sources: &[PathBuf],
+    mut probe: impl FnMut(&Path, u64) -> anyhow::Result<u64>,
+) -> anyhow::Result<()> {
+    use crate::config::identity::{FileId, Root};
+    use std::collections::BTreeMap;
+    const RESERVE: u64 = 512 << 20;
+    let mut required = BTreeMap::<PathBuf, u64>::new();
+    let mut snapshot = 0u64;
+    let mut largest = 0u64;
+    let add = |total: u64, bytes: u64| total.checked_add(bytes).context("snapshot size overflow");
+    required.insert(home.to_owned(), 0);
+    for path in sources {
+        if is_sqlite_sidecar(path) { continue; }
+        let mut bytes = plain_metadata(path)?.context("backup input became unavailable")?.len();
+        let parent = path.parent().context("missing backup input directory")?;
+        let scratch = required.entry(parent.to_owned()).or_default();
+        if is_sqlite(path) {
+            // A checkpointed database can include all committed WAL pages.
+            // Hot journal recovery and a selection rewrite may also need room
+            // on the original data volume, including a nested mount.
+            for suffix in ["-wal", "-journal"] {
+                let mut name = path.as_os_str().to_owned();
+                name.push(suffix);
+                if let Some(meta) = top_level_metadata(Path::new(&name))? {
+                    ensure!(meta.is_file(), "invalid SQLite sidecar");
+                    bytes = add(bytes, meta.len())?;
+                    *scratch = add(*scratch, meta.len())?;
+                }
+            }
+            largest = largest.max(bytes);
+        }
+        if SELECTION_ITEMS.contains(&rel(home, path).as_str()) {
+            *scratch = add(*scratch, bytes)?;
+        }
+        snapshot = add(snapshot, add(bytes, 4096)?)?;
+    }
+    let output = required.entry(dest.to_owned()).or_default();
+    *output = add(*output, add(snapshot, largest)?)?;
+    let mut volumes = BTreeMap::new();
+    for (path, bytes) in required {
+        let existing = super::stage::space::existing_directory(&path)?;
+        let volume = match Root::open(existing)?.id {
+            FileId::Unix { dev, .. } => dev,
+            FileId::Windows { volume, .. } => volume,
+        };
+        let (_, total) = volumes.entry(volume).or_insert((path, RESERVE));
+        *total = add(*total, bytes)?;
+    }
+    for (path, bytes) in volumes.into_values() {
+        probe(&path, bytes)?;
+    }
+    Ok(())
+}
+
+fn backup_impl(home: &Path, dest: &Path, rollback_preflight: Option<&dyn Fn() -> anyhow::Result<()>>)
+    -> anyhow::Result<BackupManifest> {
+    ensure!(top_level_metadata(&dest.join("home-manifest.json"))?.is_none(), "backup already has a committed manifest: {}", dest.display());
+    let mut parents_to_sync = Vec::new();
+    for parent in dest.ancestors().skip(1).filter(|path| !path.as_os_str().is_empty()) {
+        parents_to_sync.push(parent.to_path_buf());
+        if top_level_metadata(parent)?.is_some() { break; }
+    }
+    let (items, sources) = snapshot_inputs(home)?;
+    require_snapshot_space(home, dest, &sources, super::stage::space::require_space)?;
     let mut recovered_sqlite_journals = Vec::new();
     if let Some(preflight) = rollback_preflight {
         let retry_preflight = match preflight() {
@@ -514,19 +682,63 @@ fn backup_impl(home: &Path, dest: &Path, rollback_preflight: Option<&dyn Fn() ->
     verify_manifest(dest, &manifest)
 }
 
+/// Re-check the selection subset against the stopped-home manifest. A
+/// missing saved selection is meaningful, so absence must match too.
+pub(super) fn verify_selection(backup: &Path, home: &Path) -> anyhow::Result<()> {
+    let manifest_path = backup.join("home-manifest.json");
+    ensure!(plain_metadata(&manifest_path)?.is_some_and(|m| m.is_file()), "missing backup manifest");
+    let manifest: BackupManifest = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
+    ensure!(manifest.schema == "cutex/upgrade-backup/v1"
+        && crate::config::identity::same_root(Path::new(&manifest.home), home)?, "backup belongs to another instance");
+    for item in SELECTION_ITEMS {
+        let path = backup.join("home").join(item);
+        let mut records = manifest.files.iter().filter(|r| r.path == *item);
+        let record = records.next();
+        ensure!(records.next().is_none(), "ambiguous selection {item}");
+        match (record, top_level_metadata(&path)?) {
+            (Some(record), Some(meta)) => {
+                ensure!(meta.is_file() && meta.len() == record.bytes
+                    && path.canonicalize()? == backup.canonicalize()?.join("home").join(item)
+                    && super::manifest::file_sha256_hex(&path)? == record.sha256, "saved selection changed: {item}");
+            }
+            (None, None) => {}
+            _ => anyhow::bail!("selection missing or unexpected: {item}"),
+        }
+    }
+    Ok(())
+}
+
+fn check_store_path(root: &Path, relative: &str) -> anyhow::Result<()> {
+    let mut path = root.to_owned();
+    for part in relative.split('/') {
+        path.push(part);
+        if top_level_metadata(&path)?.is_some() {
+            ensure!(plain_metadata(&path)?.is_some(), "linked store path {}", path.display());
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Move `home/<relative>` to `displaced/<relative>` (never deleted).
 pub fn move_aside(home: &Path, relative: &str, displaced: &Path) -> anyhow::Result<bool> {
     ensure!(super::manifest::safe_relative(relative), "unsafe store path `{relative}`");
     let source = home.join(relative);
-    if std::fs::symlink_metadata(&source).is_err() {
+    check_store_path(home, relative)?;
+    check_store_path(displaced, relative)?;
+    if top_level_metadata(&source)?.is_none() {
         return Ok(false);
     }
     let target = displaced.join(relative);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    ensure!(!target.exists(), "{} already exists", target.display());
+    ensure!(top_level_metadata(&target)?.is_none(), "{} already exists", target.display());
     std::fs::rename(&source, &target).with_context(|| format!("move {} aside", source.display()))?;
+    sync_directory(target.parent().context("missing displacement directory")?)?;
+    sync_directory(source.parent().context("missing original directory")?)?;
+    ensure!(plain_metadata(&target)?.is_some() && top_level_metadata(&source)?.is_none(), "store move not confirmed");
     Ok(true)
 }
 
@@ -536,6 +748,9 @@ pub fn restore_selection(backup: &Path, home: &Path, displaced: &Path) -> anyhow
     let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
     let mut restored = Vec::new();
     for item in SELECTION_ITEMS {
+        check_store_path(backup, &format!("home/{item}"))?;
+        check_store_path(home, item)?;
+        check_store_path(displaced, item)?;
         let saved = backup.join("home").join(item);
         let current = home.join(item);
         let saved_exists = match top_level_metadata(&saved)? {
@@ -592,8 +807,9 @@ pub fn prune(runs_dir: &Path, keep: usize) -> anyhow::Result<Vec<PathBuf>> {
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|entry| plain_metadata(&entry.path()).is_ok_and(|m| m.is_some_and(|m| m.is_dir())))
         .map(|entry| entry.path().join("backup"))
-        .filter(|path| path.is_dir())
+        .filter(|path| plain_metadata(path).is_ok_and(|m| m.is_some_and(|m| m.is_dir())))
         .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
         .collect();
     backups.sort_by(|a, b| b.0.cmp(&a.0));
@@ -604,6 +820,10 @@ pub fn prune(runs_dir: &Path, keep: usize) -> anyhow::Result<Vec<PathBuf>> {
     }
     Ok(removed)
 }
+
+#[cfg(test)]
+#[path = "backup_coverage_tests.rs"]
+mod coverage;
 
 #[cfg(test)]
 mod tests {
@@ -703,7 +923,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn temp(tag: &str) -> PathBuf {
+    pub(super) fn temp(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cutex-backup-{tag}-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -732,6 +952,9 @@ mod tests {
         // The WAL is still open here: the snapshot must include its rows.
         (home, db)
     }
+
+    #[cfg(feature = "external-subagents")]
+    include!("../external_subagents/integration/backup_test.rs");
 
     #[test]
     fn rollback_backup_contains_assistant_and_schedule_database_snapshots() {
@@ -844,6 +1067,30 @@ mod tests {
         assert_eq!(copy.query_row("SELECT sequence FROM submitted_checkpoint WHERE singleton=1",[],|r|r.get::<_,i64>(0)).unwrap(),2);
         drop(copy);drop(reader);drop(source);
         std::fs::remove_dir_all(home).unwrap();std::fs::remove_dir_all(dest).unwrap();
+    }
+
+    #[test]
+    fn backup_contains_session_fork_provenance() {
+        use crate::session::fork::{save_at, ForkOrigin, PROVENANCE_DIR};
+        let home = temp("fork-provenance");
+        let dest = temp("fork-provenance-backup");
+        let id = "cutex.602cd22c-6d30-4fb8-b274-1c1ab7fd9255";
+        let origin = ForkOrigin {
+            source_session_id: "cutex.24da4d87-ef19-4967-9557-33c098eef150".into(),
+            source_profile: Some("source".into()),
+            target_profile: Some("target".into()),
+            history_bytes: 4096,
+            cold_cache: true,
+        };
+        save_at(&home.join(PROVENANCE_DIR), id, &origin).unwrap();
+        let relative = format!("{PROVENANCE_DIR}/{}.json", id.strip_prefix("cutex.").unwrap());
+        let manifest = backup(&home, &dest).unwrap();
+        assert!(manifest.files.iter().any(|file| file.path == relative));
+        verify_manifest(&dest, &manifest).unwrap();
+        let copied: ForkOrigin = serde_json::from_slice(&std::fs::read(dest.join("home").join(&relative)).unwrap()).unwrap();
+        assert_eq!(copied, origin);
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(dest).unwrap();
     }
 
     #[test]
@@ -969,7 +1216,7 @@ mod tests {
         }
         for dir in ["services", "runtime/users", "runtime/approvals", "runtime/agent-management", "runtime/profile-avatars",
             crate::profiles::stored_keys::KEYS_DIR, crate::management::v2::feature_profiles::DIR,
-            crate::profiles::kimi_accounts::HOMES_DIR, "runtime/kimi"] {
+            crate::profiles::kimi_accounts::HOMES_DIR, "runtime/kimi", "runtime/member-requests"] {
             assert!(STATE_DIRS.contains(&dir), "{dir}");
         }
     }
@@ -1078,6 +1325,60 @@ mod tests {
         assert!(restore_selection(&backup, &home, &displaced).is_err());
         assert_eq!(std::fs::read(&current).unwrap(), b"current selection");
         assert!(!displaced.join(item).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_space_includes_wal_and_fails_before_publishing() -> anyhow::Result<()> {
+        let home = temp("space-home");
+        let dest = home.join("missing").join("backup");
+        let db = home.join("cutex-sessions.sqlite3");
+        std::fs::write(&db, vec![0; 8192])?;
+        std::fs::write(home.join("cutex-sessions.sqlite3-wal"), vec![0; 4096])?;
+        let (_, files) = snapshot_inputs(&home)?;
+        let mut calls = Vec::new();
+        let result = require_snapshot_space(&home, &dest, &files, |_, needed| {
+            calls.push(needed);
+            anyhow::bail!("injected missing capacity")
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0] >= (512 << 20) + 2 * 12288 + 4096);
+        assert!(!dest.parent().unwrap().exists());
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn selection_proof_rejects_a_missing_or_replaced_selection() {
+        let root = temp("selection-proof");
+        let home = root.join("home");
+        let dest = root.join("backup");
+        let path = home.join(SELECTION_ITEMS[0]);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"old").unwrap();
+        backup(&home, &dest).unwrap();
+        verify_selection(&dest, &home).unwrap();
+        let saved = dest.join("home").join(SELECTION_ITEMS[0]);
+        std::fs::write(&saved, b"new").unwrap();
+        assert!(verify_selection(&dest, &home).is_err());
+        std::fs::remove_file(saved).unwrap();
+        assert!(verify_selection(&dest, &home).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruning_and_displacement_never_follow_foreign_directory_links() {
+        let root = temp("linked-run");
+        let runs = root.join("runs");
+        let outside = root.join("unrelated");
+        std::fs::create_dir_all(outside.join("backup")).unwrap();
+        std::fs::create_dir(&runs).unwrap();
+        std::os::unix::fs::symlink(&outside, runs.join("other")).unwrap();
+        assert!(prune(&runs, 0).unwrap().is_empty());
+        assert!(move_aside(&runs, "other/backup", &root.join("displaced")).is_err());
+        assert!(outside.join("backup").is_dir());
         std::fs::remove_dir_all(root).unwrap();
     }
 

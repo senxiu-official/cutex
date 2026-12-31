@@ -3,6 +3,11 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+
+#[cfg(test)]
+#[path = "store_wal_tests.rs"]
+mod wal_tests;
 
 pub(super) const DB: &str = "assistants-v1.sqlite3";
 const SCHEMA: &str = include_str!("schema.sql");
@@ -84,13 +89,260 @@ pub(super) fn trim_history(tx: &Transaction<'_>, assistant: &str, owner_action: 
     Ok(())
 }
 
+// One active PA home per process. A different home or replacement file must
+// pass the entire installer again, even at the same user_version.
+#[derive(Clone, PartialEq, Eq)]
+struct Database {
+    path: PathBuf,
+    file: (u64, u64),
+}
+
+impl Database {
+    fn at(path: PathBuf) -> Result<Self> {
+        // Never open/close a second raw fd on Unix: close can release SQLite's
+        // process-wide POSIX locks on this inode.
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&path)?;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let file = crate::platform::private_fs::identity(&std::fs::File::open(&path)?)?.publication_key();
+        Ok(Self { path, file })
+    }
+}
+
+struct Schema {
+    db: Database,
+    installed: once_cell::sync::OnceCell<(i64, i64)>,
+}
+
+static SCHEMA_CACHE: Mutex<Option<Arc<Schema>>> = Mutex::new(None);
+
+impl Schema {
+    fn version(conn: &Connection) -> Result<(i64, i64)> {
+        Ok((
+            conn.pragma_query_value(None, "user_version", |r| r.get(0))?,
+            conn.pragma_query_value(None, "schema_version", |r| r.get(0))?,
+        ))
+    }
+
+    fn ensure(db: Database, conn: &mut Connection) -> Result<Arc<Self>> {
+        loop {
+            let entry = {
+                let mut slot = SCHEMA_CACHE.lock().unwrap();
+                if slot.as_ref().is_none_or(|s| s.db != db) {
+                    *slot = Some(Arc::new(Self { db: db.clone(), installed: Default::default() }));
+                }
+                slot.as_ref().unwrap().clone()
+            };
+            // No global mutex across SQLite. Failed migrations remain retryable.
+            let mut initialized_here = false;
+            let installed = entry.installed.get_or_try_init(|| {
+                Store::install_schema(conn)?;
+                initialized_here = true;
+                Self::version(conn)
+            })?;
+            // Reading after init also joins this handle to the WAL when a
+            // different opener ran the installer. Do not retain a snapshot.
+            if initialized_here || Self::version(conn)? == *installed {
+                return Ok(entry);
+            }
+            // Revalidate an in-place schema change once across racing openers.
+            let mut slot = SCHEMA_CACHE.lock().unwrap();
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &entry)) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+// The CLI owns the only long-lived strong reference. No statements or read
+// transaction stay open, so SQLite can still checkpoint and truncate the WAL.
+type Keeper = Mutex<Option<(Arc<Schema>, Connection)>>;
+static DAEMON: Mutex<Weak<Keeper>> = Mutex::new(Weak::new());
+
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
     publish_host_events: bool,
 }
+
+pub(super) fn enqueue_crosshost_notice(
+    tx: &Transaction<'_>,
+    id: &str,
+    recipient: &str,
+    message: &Value,
+    source: super::crosshost_notice::Source<'_>,
+    text: Option<&str>,
+) -> Result<()> {
+    let body = super::crosshost_notice::notice_body(id, recipient, message, source, text)?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO pa_notices(id,recipient,message,retry_at) VALUES(?1,?2,?3,?4)",
+        params![
+            id,
+            recipient,
+            message.to_string(),
+            chrono::Utc::now().timestamp()
+        ],
+    )? == 1
+    {
+        tx.execute(
+            "INSERT INTO pa_notice_data(notice,body) VALUES(?1,?2)",
+            params![id, body],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn test_notice_rows(
+    id: &str,
+    to: &str,
+    first: (&Value, super::crosshost_notice::Source<'_>, Option<&str>),
+    replay: (&Value, super::crosshost_notice::Source<'_>, Option<&str>),
+) -> (String, String) {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE pa_notices(id TEXT PRIMARY KEY,recipient TEXT,message TEXT,retry_at INTEGER);
+            CREATE TABLE pa_notice_data(notice TEXT PRIMARY KEY,body TEXT)").unwrap();
+    let tx = db.transaction().unwrap();
+    for (message, source, text) in [first, replay] {
+        enqueue_crosshost_notice(&tx, id, to, message, source, text).unwrap();
+    }
+    tx.commit().unwrap();
+    db.query_row(
+        "SELECT n.message,d.body FROM pa_notices n JOIN pa_notice_data d ON d.notice=n.id WHERE n.id=?1",
+        [id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap()
+}
+
+/// PA authorization scoped to the caller's current store operation.
+pub(super) struct GrantSnapshot<'a> {
+    pub(super) conn: &'a Connection,
+}
+
+impl GrantSnapshot<'_> {
+    pub(super) fn require(&self, caller: &project_admin::VerifiedCaller, key: &str) -> Result<Assistant> {
+        caller.revalidate()?;
+        self.require_bound(caller, key)
+    }
+
+    fn require_bound(&self, caller: &project_admin::VerifiedCaller, key: &str) -> Result<Assistant> {
+        let conn = self.conn;
+        let row = Store::by_session(conn, caller.session_id().as_str())?;
+        require(
+            row.id == caller.assistant_id() && row.session_id.as_deref() == Some(caller.session_id().as_str()),
+            "assistant_required",
+        )?;
+        row.require_active()?;
+        super::lifecycle::ensure_configurable(conn, &row.id)?;
+        require(row.runtime_transition.is_none(), "assistant_runtime_migration_pending")?;
+        row.parity.require(key)?;
+        Ok(row)
+    }
+}
+
+/// Open before taking roster authority. Each prepared pause attempt takes
+/// a fresh zero-wait reservation and keeps it through the AskStore commit.
+pub(super) struct PauseGrants(Connection);
+
+pub(super) struct PauseReservation<'a> {
+    _transaction: Transaction<'a>,
+}
+
+impl PauseGrants {
+    pub(super) fn reserve(
+        &self,
+        caller: &project_admin::VerifiedCaller,
+        key: &str,
+        roster: &crate::agent_management::AgentManagementSnapshot,
+        check: impl FnOnce(GrantSnapshot<'_>, &Assistant) -> Result<()>,
+    ) -> Result<PauseReservation<'_>> {
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        caller.revalidate_in(roster)?;
+        let grant = GrantSnapshot { conn: &tx };
+        let row = grant.require_bound(caller, key)?;
+        check(grant, &row)?;
+        Ok(PauseReservation { _transaction: tx })
+    }
+}
+
+/// Open before taking roster authority. Reserve only inside the schedule
+/// commit callback, or when revalidating a replay under the same authority.
+pub(super) struct ScheduleGrants(Connection);
+
+impl ScheduleGrants {
+    pub(super) fn reserve<T>(&self, run: impl FnOnce(GrantSnapshot<'_>) -> Result<T>) -> Result<T> {
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        run(GrantSnapshot { conn: &tx })
+    }
+}
+
+impl Store {
+    pub(super) fn schedule_grants(&self, project: bool) -> Result<ScheduleGrants> {
+        let conn = self.connection()?;
+        if project {
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+        }
+        Ok(ScheduleGrants(conn))
+    }
+}
+
+impl Store {
+    pub(super) fn pause_grants(&self) -> Result<PauseGrants> {
+        let conn = self.connection()?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(PauseGrants(conn))
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_pause_writer_available(&self) {
+        let mut conn = self.connection().unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let _writer = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+    }
+
+    pub(super) fn inspect_grant<T>(&self, run: impl FnOnce(GrantSnapshot<'_>) -> Result<T>) -> Result<T> {
+        let conn = self.connection()?;
+        run(GrantSnapshot { conn: &conn })
+    }
+
+    pub(super) fn read_grant<T>(&self, run: impl FnOnce(GrantSnapshot<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        run(GrantSnapshot { conn: &tx })
+    }
+
+    /// Keep revocation ordered against another store's commit. Nothing is
+    /// written to this database, so release the reservation by dropping it.
+    pub(super) fn reserve_grant<T>(&self, run: impl FnOnce(GrantSnapshot<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        run(GrantSnapshot { conn: &tx })
+    }
+
+    pub(super) fn commit_grant<T>(&self, run: impl FnOnce(GrantSnapshot<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = run(GrantSnapshot { conn: &tx })?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(super) fn save_test_assistant(&self, row: &Assistant) -> Result<()> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        Self::save(&tx, row)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 impl Store {
     pub(super) fn root(&self) -> &Path { &self.root }
+    pub(crate) fn bubble_pack_root(&self) -> PathBuf { self.root.join("chat-bubbles") }
     pub(crate) fn publish_events(&self) -> bool { self.publish_host_events }
     pub(super) fn publish_brief_changed(&self, id: &str) {
         if self.publish_host_events {
@@ -101,27 +353,83 @@ impl Store {
         Ok(crate::config::paths::runtime_dir()?.join("personal-assistants"))
     }
     pub fn open_default() -> Result<Self> {
-        let mut store = Self::open(&Self::default_root()?)?;
+        let keeper = DAEMON.lock().unwrap().upgrade();
+        let mut store = Self::open_in(&Self::default_root()?, keeper)?;
         store.publish_host_events = true;
         Ok(store)
     }
+    /// Queue callbacks must neither run migrations nor join a migration
+    /// already in progress. A cold cache is warmed after releasing the writer.
+    pub(super) fn ingress_store(session: &str) -> Result<Self> {
+        use crate::management::v2::user_input::QueueDependency;
+        let root = Self::default_root()?;
+        crate::management::client_tokens::ensure_private_dir(&root)?;
+        let db = Database::at(root.join(DB))?;
+        let installed = SCHEMA_CACHE.lock().unwrap().as_ref()
+            .filter(|schema| schema.db == db)
+            .and_then(|schema| schema.installed.get().copied())
+            .ok_or(QueueDependency::ColdAssistant)?;
+        let blocked = |e| QueueDependency::Writer(
+            db.path.clone(), std::time::Duration::from_secs(3),
+        ).before_write(e);
+        let conn = Self::read_only(&root).map_err(blocked)?;
+        if Schema::version(&conn).map_err(blocked)? != installed {
+            return Err(QueueDependency::ColdAssistant.into());
+        }
+        Self::by_session(&conn, session).map_err(blocked)?;
+        Ok(Self { root, publish_host_events: true })
+    }
+
+    /// Retain a warmed connection before starting background readers. On a
+    /// fresh home the first successful open_default supplies it instead.
+    #[must_use]
+    pub fn keep_daemon_wal_open() -> impl Send {
+        let keeper = Arc::new(Keeper::default());
+        *DAEMON.lock().unwrap() = Arc::downgrade(&keeper);
+        if let Err(error) = Self::present().and_then(|exists| {
+            if exists { Self::open_default()?; }
+            Ok(())
+        }) {
+            eprintln!("PA store warm-up failed, will retry on next open: {error:#}");
+        }
+        keeper
+    }
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_in(root, None)
+    }
+    fn open_in(root: &Path, keeper: Option<Arc<Keeper>>) -> Result<Self> {
         crate::management::client_tokens::ensure_private_dir(root)?;
         let store = Self {
             root: root.into(),
             publish_host_events: false,
         };
         let mut conn = store.connection()?;
+        let schema = Schema::ensure(Database::at(root.join(DB))?, &mut conn)?;
+        if let Some(keeper) = keeper {
+            let mut slot = keeper.lock().unwrap();
+            if slot.as_ref().is_none_or(|(entry, _)| entry.db != schema.db) {
+                let old = slot.replace((schema, conn));
+                drop(slot);
+                drop(old);
+            }
+        }
+        Ok(store)
+    }
+    fn install_schema(conn: &mut Connection) -> Result<()> {
+        #[cfg(test)]
+        wal_tests::INSTALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         conn.execute_batch(super::project_scope::SCHEMA)?;
         conn.execute_batch(super::project_contacts::SCHEMA)?;
-        conn.execute_batch(super::communications::SCHEMA)?;
+        super::communications::install_schema(conn)?;
+        super::message_wake::install_schema(conn)?;
+        conn.execute_batch(super::message_body::SCHEMA)?;
         conn.execute_batch(super::owner_rule_edits::SCHEMA)?;
         conn.execute_batch(super::crosshost_outbox::SCHEMA)?;
         conn.execute_batch(super::crosshost_requests::SCHEMA)?;
-        super::lifecycle::install_schema(&conn)?;
-        super::owner_settings::install_schema(&conn)?;
-        super::owner_instruction::install_schema(&conn)?;
-        super::project_admin::creation::install_schema(&conn)?;
+        super::lifecycle::install_schema(conn)?;
+        super::owner_settings::install_schema(conn)?;
+        super::owner_instruction::install_schema(conn)?;
+        super::project_admin::creation::install_schema(conn)?;
         conn.execute_batch(super::recurring_health::SCHEMA)?;
         conn.execute_batch(super::brief_submission::SCHEMA)?;
         conn.execute_batch(super::calendar_subscription::SCHEMA)?;
@@ -142,7 +450,7 @@ impl Store {
             )? {
                 conn.execute_batch(CLOSED_SCHEDULE_INDEX)?;
             }
-            return Ok(store);
+            return crate::chat_bubbles::install_schema(conn);
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -175,7 +483,7 @@ impl Store {
         tx.execute_batch(super::request_staleness::INDEX)?;
         tx.execute_batch(super::request_stop::INDEX)?;
         tx.commit()?;
-        Ok(store)
+        crate::chat_bubbles::install_schema(conn)
     }
     pub fn present() -> Result<bool> {
         Ok(Self::default_root()?.join(DB).try_exists()?)
@@ -213,12 +521,18 @@ impl Store {
         Ok(count)
     }
     pub(super) fn read_only(root: &Path) -> Result<Connection> {
+        // Alarm and authority rechecks use this opener under locks. They must
+        // fail closed rather than wait for a concurrent SQLite writer.
+        Self::read_only_with_timeout(root, std::time::Duration::ZERO)
+    }
+
+    pub(super) fn read_only_with_timeout(root: &Path, timeout: std::time::Duration) -> Result<Connection> {
         let conn =
             Connection::open_with_flags(
                 root.join(DB),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
             )?;
-        conn.busy_timeout(std::time::Duration::ZERO)?;
+        conn.busy_timeout(timeout)?;
         Ok(conn)
     }
     pub(super) fn visit_bound_sessions(root: &Path, mut visit: impl FnMut(String)) -> Result<()> {
@@ -240,9 +554,13 @@ impl Store {
         let conn = Self::read_only(&Self::default_root()?)?;
         Ok(!Self::by_session(&conn, session)?.enabled)
     }
-    pub(super) fn connection(&self) -> Result<Connection> {
+    pub(crate) fn connection(&self) -> Result<Connection> {
+        self.connection_with_timeout(std::time::Duration::from_secs(3))
+    }
+
+    pub(super) fn connection_with_timeout(&self, timeout: std::time::Duration) -> Result<Connection> {
         let conn = Connection::open(self.root.join(DB))?;
-        conn.busy_timeout(std::time::Duration::from_secs(3))?;
+        conn.busy_timeout(timeout)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(conn)
     }
@@ -265,9 +583,19 @@ impl Store {
         authorize: impl FnOnce(&Transaction<'_>) -> Result<()>,
         change: impl FnOnce(&Transaction<'_>) -> Result<(String, T, Value)>,
     ) -> Result<T> {
+        self.action_with_guard(actor, action, verb, input, |_| Ok(()), authorize, |tx, ()| change(tx))
+    }
+
+    pub(super) fn action_with_guard<T: Serialize + serde::de::DeserializeOwned, Guard>(
+        &self, actor: &str, action: &str, verb: &str, input: &impl Serialize,
+        acquire: impl FnOnce(&Connection) -> Result<Guard>,
+        authorize: impl FnOnce(&Transaction<'_>) -> Result<()>,
+        change: impl FnOnce(&Transaction<'_>, &Guard) -> Result<(String, T, Value)>,
+    ) -> Result<T> {
         bounded(action, 160)?;
         let digest = crate::approvals::request_digest(&json!([verb, input]));
         let mut conn = self.connection()?;
+        let guard = acquire(&conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         authorize(&tx)?;
         let prior = tx
@@ -321,7 +649,7 @@ impl Store {
             }
             return Ok(serde_json::from_value(value)?);
         }
-        let (assistant, reply, details) = change(&tx)?;
+        let (assistant, reply, details) = change(&tx, &guard)?;
         // This gate is in the same transaction as every owner mutation. Work
         // already accepted by a Director and explicit cancellations may finish.
         // Project-rule rollback checks for Active or Archived inside its transaction.
@@ -339,6 +667,10 @@ impl Store {
         )?;
         trim_history(&tx, &assistant, owner_action)?;
         tx.commit()?;
+        drop(guard);
+        if verb == "configure" && details["chatBubblePackRetired"] == true {
+            crate::chat_bubbles::finish_retirement(self);
+        }
         if self.publish_host_events {
             // Only new commits invalidate owner views. Event replay carries identifiers only.
             let area = match verb {
@@ -367,6 +699,9 @@ impl Store {
                     super::communications::event(self,&assistant,revision);
                 }
             }
+            if verb == "configure" && details["chatBubbleChanged"] == true {
+                crate::chat_bubbles::publish_assistant(&assistant);
+            }
             crate::management::v2::documents::publish_host_event(super::CHANGED_EVENT, event);
         }
         Ok(reply)
@@ -378,15 +713,50 @@ impl Store {
             })
             .optional()?
             .ok_or_else(|| fault("assistant_not_found"))?;
-        Ok(serde_json::from_str(&data)?)
+        Self::parse(conn, &data)
+    }
+    /// A registry body plus the additive tables it does not carry.
+    fn parse(conn: &Connection, body: &str) -> Result<Assistant> {
+        let mut row: Assistant = serde_json::from_str(body)?;
+        super::profile_access::load_excluded(conn, &mut row)?;
+        Ok(row)
     }
     pub(super) fn save(tx: &Transaction<'_>, row: &Assistant) -> Result<()> {
+        // Quota exclusions live in pa_profile_access_excluded (written only by
+        // the owner's profile access edits), so a body rewrite by any release
+        // cannot drop them.
+        let body = if row.profile_access_excluded.is_empty() {
+            serde_json::to_string(row)?
+        } else {
+            let mut body = row.clone();
+            body.profile_access_excluded.clear();
+            serde_json::to_string(&body)?
+        };
+        // Keep newer keys in the stored object. Only settings understood by
+        // this version are serialized into the replacement row.
         tx.execute(
             "INSERT INTO pa_assistants(id,session,body) VALUES(?1,?2,?3)
-            ON CONFLICT(id) DO UPDATE SET session=excluded.session, body=excluded.body",
-            params![row.id, row.session_id, serde_json::to_string(row)?],
+            ON CONFLICT(id) DO UPDATE SET
+                session=excluded.session,
+                body=json_set(excluded.body, '$.parity', json_patch(
+                    coalesce(json_extract(pa_assistants.body, '$.parity'), '{}'),
+                    json_extract(excluded.body, '$.parity')
+                ))",
+            params![row.id, row.session_id, body],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn record_bubble_upgrade(tx: &Transaction<'_>, id: &str, from: &str, to: &str, at: &str) -> Result<()> {
+        let mut row = Self::read(tx, id)?;
+        row.revision = row.revision.checked_add(1).ok_or_else(|| crate::chat_bubbles::error(409, "revision_conflict"))?;
+        Self::save(tx, &row)?;
+        tx.execute(
+            "INSERT INTO pa_audit(assistant,actor,action,verb,at,detail) VALUES (?1,'system',?2,'chatBubbleUpgrade',?3,?4)",
+            params![id, format!("chat-bubble-upgrade-{id}-{}", row.revision), at,
+                json!({"uploadedBy": "owner", "beforeSha256": from, "afterSha256": to}).to_string()],
+        )?;
+        trim_history(tx, id, true)
     }
 
     pub(super) fn runtime_configuration_audit(
@@ -437,12 +807,27 @@ impl Store {
         Self::read(&self.connection()?, id)
     }
     pub fn list(&self, after: &str, limit: usize) -> Result<Vec<Assistant>> {
+        Self::list_from(&self.connection()?, after, limit)
+    }
+
+    pub(crate) fn revoke_profile_for_cleanup(&self, id: &str, revision: u64, profile: &str, action: &str) -> Result<()> {
+        self.action("owner", action, "revokeProfileForCleanup", &(id, revision, profile), |tx| {
+            let mut row = Self::read(tx, id)?;
+            require(row.revision == revision, "revision_conflict")?;
+            if row.profile_access.as_mut().is_some_and(|policy| policy.revoke(profile)) {
+                row.revision += 1;
+                Self::save(tx, &row)?;
+            }
+            Ok((id.into(), row, json!({"revokedProfileId":profile})))
+        }).map(drop)
+    }
+
+    pub(super) fn list_from(conn: &Connection, after: &str, limit: usize) -> Result<Vec<Assistant>> {
         require((1..=100).contains(&limit), "invalid_limit")?;
-        let conn = self.connection()?;
         let mut q =
             conn.prepare("SELECT body FROM pa_assistants WHERE id>?1 ORDER BY id LIMIT ?2")?;
         let rows = q.query_map(params![after, limit as i64], |r| r.get::<_, String>(0))?;
-        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+        rows.map(|r| Self::parse(conn, &r?)).collect()
     }
     pub(super) fn by_session(conn: &Connection, session: &str) -> Result<Assistant> {
         let id: String = conn
@@ -460,7 +845,7 @@ impl Store {
         let mut query=conn.prepare("SELECT body FROM pa_assistants WHERE json_extract(body,'$.coordinationProjectId')=?1 LIMIT 2")?;
         let rows=query.query_map([project],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         require(rows.len()<=1,"binding_conflict")?;
-        rows.first().map(|s|serde_json::from_str(s).map_err(Into::into)).transpose()
+        rows.first().map(|s|Self::parse(&conn,s)).transpose()
     }
     /// Tool discovery reads the existing binding without running store migrations.
     pub(crate) fn bound_session_for_listing(session: &str) -> Result<Assistant> {
@@ -491,7 +876,7 @@ impl Store {
         cfg: Config,
         validate: impl FnOnce(&Config) -> Result<()>,
     ) -> Result<Assistant> {
-        self.begin_runtime(actor, action, cfg, None, None, None, validate)
+        self.begin_runtime(actor, action, cfg, None, None, None, None, validate)
     }
     pub fn begin_agent(
         &self, actor: &str, action: &str, cfg: Config,
@@ -506,14 +891,28 @@ impl Store {
         approval_rules:Option<super::creation_rules::Choices>,
         validate:impl FnOnce(&Config)->Result<()>,
     )->Result<Assistant> {
-        self.begin_runtime(actor, action, cfg,
-            Some(super::runtime_policy::AgentRuntime::new(mode.unwrap_or_default())), mode, approval_rules, validate)
+        self.begin_agent_with_creation_options(actor, action, cfg, mode, approval_rules, None, validate)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_agent_with_creation_options(
+        &self, actor: &str, action: &str, cfg: Config,
+        mode: Option<super::runtime_policy::PermissionMode>,
+        approval_rules: Option<super::creation_rules::Choices>,
+        project_creation: Option<super::project_admin::PreparedCreationPolicy>,
+        validate: impl FnOnce(&Config) -> Result<()>,
+    ) -> Result<Assistant> {
+        self.begin_runtime(actor, action, cfg,
+            Some(super::runtime_policy::AgentRuntime::new(mode.unwrap_or_default())),
+            mode, approval_rules, project_creation, validate)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn begin_runtime(
         &self, actor: &str, action: &str, cfg: Config,
         runtime_policy: Option<super::runtime_policy::AgentRuntime>,
         requested_mode: Option<super::runtime_policy::PermissionMode>,
         requested_rules: Option<super::creation_rules::Choices>,
+        requested_project_creation: Option<super::project_admin::PreparedCreationPolicy>,
         validate: impl FnOnce(&Config) -> Result<()>,
     ) -> Result<Assistant> {
         cfg.validate()?;
@@ -523,9 +922,13 @@ impl Store {
         // old receipt stays legacy; only a new owner creation opts into Agent.
         if let Some(mode) = requested_mode { original["permissionMode"] = json!(mode); }
         if let Some(rules)=&requested_rules { original["approvalRules"]=json!(rules); }
+        if let Some(project_creation) = &requested_project_creation {
+            original["projectCreation"] = json!(project_creation.input);
+        }
         let choices=super::creation_rules::resolved(requested_rules.as_ref())?;
         self.action(actor, action, "create", &original, |tx| {
             validate(&cfg)?;
+            let project_creation = requested_project_creation.map(|prepared| prepared.policy).transpose()?;
             let mut cfg=cfg.clone();cfg.name=cfg.name.trim().into();
             let id = id("pa");
             let coordination_project_id = format!("{id}-home");
@@ -546,10 +949,12 @@ impl Store {
                 brief: None,
                 project_scope: None,
                 project_rules: None,
-                project_creation: None,
+                project_creation,
                 auto_confirm_project_role_changes: false,
                 standalone_agents: None,
                 profile_access: None,
+                profile_access_excluded: BTreeSet::new(),
+                parity: super::parity::Settings::default(),
             };
             Self::save(tx, &row)?;
             if row.runtime_policy.is_some() {super::creation_rules::save_plan(tx,&id,&choices)?;}
@@ -647,6 +1052,7 @@ impl Store {
         if matches!(change, Update::Grants { grants } if grants.full_owner) {
             return Err(fault("full_owner_native_confirmation_required"));
         }
+        let mut profile_admission = None;
         self.action(actor, action, "configure", &(id, revision, change), |tx| {
             authorize_first(tx)?;
             super::lifecycle::ensure_configurable(tx,id)?;
@@ -657,6 +1063,12 @@ impl Store {
                 "provisioning_in_progress",
             )?;
             let prior = row.clone();
+            if let Update::ProfileAccess { policy } = change {
+                let added = policy.profile_ids.iter().filter(|id| {
+                    !prior.profile_access.as_ref().is_some_and(|old| old.contains(id))
+                }).cloned();
+                profile_admission = Some(crate::profiles::cleanup_admission::admit(added)?);
+            }
             if let Some(transition)=&prior.runtime_transition {
                 if matches!(change,Update::Runtime{policy} if prior.runtime_policy.as_ref()==Some(policy)) {
                     return Ok((id.into(),prior.clone(),json!({"resumesRuntimeAction":transition.action})));
@@ -664,6 +1076,14 @@ impl Store {
                 require(matches!(change,Update::Enabled{enabled:false}),"assistant_runtime_migration_pending")?;
             }
             change.apply(&mut row)?;
+            if matches!(change, Update::ProfileAccess { .. } | Update::ProfileAccessAll { .. }) {
+                super::profile_access::save_excluded(tx, id, &row.profile_access_excluded)?;
+            }
+            let retired_bubble_pack = if let Update::ChatBubble { chat_bubble } = change {
+                crate::chat_bubbles::set_assistant(tx, id, chat_bubble.as_ref())?
+            } else {
+                false
+            };
             if prior.project_rules.is_some() {
                 require(row.config.project_ids == prior.config.project_ids, "project_rules_upgrade_required")?;
             }
@@ -691,8 +1111,19 @@ impl Store {
             row.revision += 1;
             row.track_scope_change(&prior);
             Self::save(tx, &row)?;
+            if let Some(notice_actor) = crate::agent_bus::operation_notices::Actor::current()
+                .or((actor == "owner").then_some(crate::agent_bus::operation_notices::Actor::Owner)) {
+                super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &prior, &row, notice_actor)?;
+            }
             if let Some(intent)=intent {super::naming_host::save_prepared(tx,intent)?;}
-            Ok((id.into(), row.clone(), json!({"before":prior,"after":row})))
+            let mut details = json!({"before":prior,"after":row});
+            if matches!(change, Update::ChatBubble { .. }) {
+                details["chatBubbleChanged"] = json!(true);
+            }
+            if retired_bubble_pack {
+                details["chatBubblePackRetired"] = json!(true);
+            }
+            Ok((id.into(), row.clone(), details))
         })
     }
 
@@ -913,10 +1344,15 @@ impl Store {
             page
         };
         for (id, recipient, message, attempts, data) in rows {
-            // set_system_notice deduplicates by this durable transition id, including after a crash.
+            // Acknowledge only a confirmed obsolete notice or a durable handoff.
+            // The alarm store deduplicates by transition ID if the handoff
+            // commits before this outbox acknowledgement can be recorded.
             match data.as_deref().map(serde_json::from_str).transpose().map_err(anyhow::Error::from)
                 .and_then(|data: Option<Value>| {
-                    if super::request_notice::still_deliverable(self, &id, &recipient, &message)? {
+                    if super::message_wake::pending(&conn, data.as_ref())?
+                        && super::request_notice::still_deliverable(self, &id, &recipient, &message)?
+                        && super::request_notice::current_creation_notice(self, &message, &recipient)?
+                    {
                         send(&id, &recipient, &message, data.as_ref())?;
                     }
                     Ok(())
@@ -925,7 +1361,11 @@ impl Store {
                     conn.execute("DELETE FROM pa_notices WHERE id=?1", [id])?;
                 }
                 Err(e) => {
-                    if host::notice_recipient_gone(&recipient, u64::from(attempts) + 1) {
+                    // Keep outstanding requests for recovery even when the
+                    // Director's session is missing from the current catalog.
+                    if !super::request_notice::is_request_notice(&message)
+                        && host::notice_recipient_gone(&recipient, u64::from(attempts) + 1)
+                    {
                         if conn.execute(
                             "DELETE FROM pa_notices WHERE id=?1 AND attempts=?2",
                             params![id, attempts],
@@ -999,6 +1439,18 @@ pub enum Update {
     ProfileAccess {
         policy: super::profile_access::PolicyInput,
     },
+    /// Every local account except the listed ones (the default scope).
+    ProfileAccessAll {
+        #[serde(rename = "excludedProfileIds", default)]
+        excluded_profile_ids: BTreeSet<String>,
+    },
+    Parity {
+        parity: super::parity::Settings,
+    },
+    ChatBubble {
+        #[serde(rename = "chatBubble", deserialize_with = "crate::chat_bubbles::required_selection")]
+        chat_bubble: Option<super::ChatBubbleSelection>,
+    },
     Enabled {
         enabled: bool,
     },
@@ -1030,7 +1482,17 @@ impl Update {
                 policy.validate()?;
                 row.standalone_agents = Some(policy.clone());
             }
-            Self::ProfileAccess { policy } => row.profile_access = Some(policy.snapshot()?),
+            Self::ProfileAccess { policy } => {
+                row.profile_access = Some(policy.snapshot()?);
+                row.profile_access_excluded.clear();
+            }
+            Self::ProfileAccessAll { excluded_profile_ids } => {
+                super::profile_access::validate_excluded(excluded_profile_ids)?;
+                row.profile_access = None;
+                row.profile_access_excluded.clone_from(excluded_profile_ids);
+            }
+            Self::Parity { parity } => row.parity.clone_from(parity),
+            Self::ChatBubble { .. } => {}
             Self::Enabled { enabled } => row.enabled = *enabled,
         }
         Ok(())

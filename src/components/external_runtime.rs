@@ -2,12 +2,13 @@
 //! explicitly probe dependencies without installing packages or starting a vendor CLI.
 //! Callers serialize mutations with the component operation/upgrade lock.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -409,13 +410,17 @@ fn rg_search_basename(path: &Path) -> bool {
 }
 
 fn environment_value<'a>(env: &'a BTreeMap<OsString, OsString>, key: &str) -> Option<&'a OsString> {
-    if cfg!(windows) {
-        env.iter()
-            .find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(key))
-            .map(|(_, value)| value)
-    } else {
-        env.get(std::ffi::OsStr::new(key))
-    }
+    // Select before filtering empty values so a cleared override cannot
+    // resurrect the legacy install root, interpreter or ripgrep.
+    crate::config::env::names(key).into_iter().find_map(|name| {
+        if cfg!(windows) {
+            env.iter()
+                .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(&name))
+                .map(|(_, value)| value)
+        } else {
+            env.get(std::ffi::OsStr::new(&name))
+        }
+    })
 }
 
 fn resolve_defaults(
@@ -1224,7 +1229,7 @@ impl Exec for RealExec {
             Path::new(program).is_absolute() && executable(Path::new(program)),
             "probe program must be an absolute executable"
         );
-        let mut command = Command::new(program);
+        let mut command = crate::launch::command::external_command(program);
         command
             .args(args)
             .stdin(Stdio::null())
@@ -1235,8 +1240,8 @@ impl Exec for RealExec {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let mut child = command
-            .spawn()
+        let mut child = checked_operation!(ProcessStart, command
+            .spawn())
             .with_context(|| format!("start {program}"))?;
         let (sender, receiver) = std::sync::mpsc::channel();
         for (index, pipe) in [
@@ -1287,8 +1292,8 @@ impl Exec for RealExec {
             }
         })();
         if result.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
         }
         result
     }
@@ -1308,6 +1313,8 @@ mod tests {
 
     impl TestDir {
         fn new() -> Self {
+            // Another fixture may temporarily point TMPDIR inside its own disposable HOME.
+            let _guard = crate::config::paths::test_home_env_lock();
             let path = std::env::temp_dir()
                 .join(format!("cutex-external-runtime-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&path).unwrap();
@@ -1950,6 +1957,19 @@ mod tests {
             .unwrap()
             .contains("different filename"));
         assert!(issue.steps[0].contains("Rename"));
+    }
+
+    #[test]
+    fn runtime_overrides_use_the_new_alias_before_parsing_including_clear() {
+        for legacy in ["CUTEX_KIMI_NODE", "CUTEX_KIMI_RG", "CUTEX_DSH_INSTALL_ROOT"] {
+            let [new, old] = crate::config::env::names(legacy);
+            let mut env = BTreeMap::from([(OsString::from(&old), OsString::from("saved"))]);
+            assert_eq!(environment_value(&env, legacy).unwrap(), "saved");
+            env.insert(OsString::from(&new), OsString::from("explicit"));
+            assert_eq!(environment_value(&env, legacy).unwrap(), "explicit");
+            env.insert(OsString::from(new), OsString::new());
+            assert!(environment_value(&env, legacy).unwrap().is_empty());
+        }
     }
 
     #[test]

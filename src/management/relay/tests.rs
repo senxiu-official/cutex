@@ -20,6 +20,7 @@ fn certificate_routes_are_owner_configured_optional_and_preserved_on_renewal() {
     let initial = credentials::certificate_reply(&f.store, &record).unwrap();
     assert_eq!(initial["schema"], "cutex.relay-certificate.v1");
     assert_eq!(initial["origin"], "https://home.relay.test");
+    assert_eq!(initial["dataRoute"], "relay");
     assert!(initial.get("tailnet").is_none());
     assert_eq!(initial["certificatePem"], record.certificate_pem);
     assert_eq!(initial["deviceId"], f.device);
@@ -30,10 +31,12 @@ fn certificate_routes_are_owner_configured_optional_and_preserved_on_renewal() {
     assert_eq!(configured["origin"], initial["origin"]);
     assert_eq!(configured["serverCaSha256"], initial["serverCaSha256"]);
     assert_eq!(configured["tailnet"], json!({"dialHost":"100.64.0.2","dialPort":39482}));
+    assert_eq!(configured["dataRoute"], "relay");
     let id = round2_old_leaf(&f);
     let renewed = f.store.renew(&id, &round2_csr()).unwrap();
     assert_eq!(renewed["origin"], configured["origin"]);
     assert_eq!(renewed["tailnet"], configured["tailnet"]);
+    assert_eq!(renewed["dataRoute"], "relay");
     assert_eq!(renewed["serverCaSha256"], initial["serverCaSha256"]);
     assert_ne!(renewed["certificateId"], initial["certificateId"]);
 
@@ -82,9 +85,8 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = crate::config::paths::home_dir()
-            .unwrap()
-            .join(format!("relay-fixture-{}", uuid::Uuid::new_v4()));
+        // Concurrent TestHome fixtures replace HOME and delete their whole tree on drop.
+        let root = std::env::temp_dir().join(format!("relay-fixture-{}", uuid::Uuid::new_v4()));
         let store = Store::at(
             root.join("relay"),
             ClientTokenStore::at(root.join("tokens")),
@@ -691,6 +693,12 @@ fn review_uppercase_revocation_must_disable_the_leaf() {
 }
 #[test]
 fn review_anonymous_handshakes_must_preserve_loopback_management_capacity() {
+    // The flood fills the same process-wide handshake budget used by other TLS fixtures.
+    if crate::test_support::test_runs_in_private_home(
+        "management::relay::tests::review_anonymous_handshakes_must_preserve_loopback_management_capacity",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -1182,4 +1190,25 @@ fn relay_enrollment_admin_rejects_nonlocal_and_paired_owners() {
     }
     set_current_client_token(None);
     set_current_connection(None);
+}
+
+#[test]
+fn auth266_relay_registry_failure_is_not_certificate_revocation() {
+    let f = Fixture::new();
+    let id = fingerprint(&f.cert);
+    let token = VerifiedClientToken::test_token(&f.device);
+    set_peer(Some(RelayPeer { device_id: f.device.clone(), certificate_id: id.clone() }));
+    assert!(credentials::current_leaf(&f.store, &token).is_ok());
+    let path = f.store.dir.join("certificates.json");
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    let error = credentials::current_leaf(&f.store, &token).err().unwrap();
+    assert_eq!(error.downcast_ref::<ApiError>().unwrap().0, 503);
+    assert!(f.store.active_uncached(&id).is_err());
+    std::fs::rename(saved, path).unwrap();
+    assert!(credentials::current_leaf(&f.store, &token).is_ok());
+    f.store.revoke(&id).unwrap();
+    let error = credentials::current_leaf(&f.store, &token).err().unwrap();
+    set_peer(None);
+    assert_eq!(error.downcast_ref::<ApiError>().unwrap().0, 403);
 }

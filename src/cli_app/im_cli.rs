@@ -124,7 +124,7 @@ fn cmd_im_register(
     save_im_registry(&registry)?;
     if let Err(err) = cutex::session::service::reconcile_cutex_session_from_im_registration(&entry)
     {
-        eprintln!("\x1b[33mwarning:\x1b[0m failed to reconcile cutex session registry: {err:#}");
+        eprintln!("\x1b[33mwarning:\x1b[0m failed to reconcile TethysUNE Core session registry: {err:#}");
     }
     println!(
         "\x1b[32mRegistered\x1b[0m session \x1b[1m{}\x1b[0m name={} class={} groups={}",
@@ -181,7 +181,7 @@ fn cmd_im_unregister(session_id: &str) -> anyhow::Result<()> {
     if let Err(err) =
         cutex::session::service::reconcile_cutex_session_from_im_registration(&entry_snapshot)
     {
-        eprintln!("\x1b[33mwarning:\x1b[0m failed to reconcile cutex session registry: {err:#}");
+        eprintln!("\x1b[33mwarning:\x1b[0m failed to reconcile TethysUNE Core session registry: {err:#}");
     }
     println!("\x1b[33mUnregistered\x1b[0m session \x1b[1m{session_id}\x1b[0m from IM/workbench");
     Ok(())
@@ -210,7 +210,7 @@ fn cmd_im_list() -> anyhow::Result<()> {
             .then_with(|| a.display_name.cmp(&b.display_name))
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
-    println!("\x1b[1m\x1b[36mcutex IM coding sessions\x1b[0m");
+    println!("\x1b[1m\x1b[36mTethysUNE Core IM coding sessions\x1b[0m");
     for session in sessions {
         println!(
             "\x1b[1m{}\x1b[0m  \x1b[2msession={} visible={} class={} groups={} host={} cwd={} updated={}\x1b[0m",
@@ -333,7 +333,7 @@ fn cmd_im_groups_update(
     if let Err(err) =
         cutex::session::service::reconcile_cutex_session_from_im_registration(&entry_snapshot)
     {
-        eprintln!("\x1b[33mwarning:\x1b[0m failed to reconcile cutex session registry: {err:#}");
+        eprintln!("\x1b[33mwarning:\x1b[0m failed to reconcile TethysUNE Core session registry: {err:#}");
     }
     println!("\x1b[32mUpdated\x1b[0m IM groups for \x1b[1m{session_id}\x1b[0m: {groups_label}");
     Ok(())

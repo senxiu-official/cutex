@@ -1,16 +1,29 @@
-//! Clap command-line argument shape for cutex.
+//! Clap command-line argument shape for TethysUNE Core.
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
-/// cutex - profile launcher for cute-codex
+/// Both installed entry points use the same command in help and usage.
+pub const CORE_COMMAND: &str = "tethys-une-core";
+pub const CORE_PRODUCT: &str = "TethysUNE Core";
+
+fn cli_footer() -> &'static str {
+    static FOOTER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FOOTER.get_or_init(|| {
+        let alias = crate::upgrade::aliases::SHORT_COMMAND;
+        format!("The optional {alias} alias is installed only if the name is available.\nCLI selection order: TETHYS_UNE_CODEX_BIN (fallback CUTEX_CODEX_BIN), then cute-codex, cutex-codex, and codex.")
+    })
+}
+
+/// TethysUNE Core profile launcher for cute-codex
 #[derive(Parser, Debug)]
 #[command(
-    name = "cutex",
-    about = "Interactive session manager and profile launcher for cute-codex",
+    name = CORE_COMMAND,
+    bin_name = CORE_COMMAND,
+    about = "TethysUNE Core — interactive session manager and profile launcher for cute-codex",
     version = crate::build_info::version_line(),
     subcommand_required = false,
     arg_required_else_help = false,
-    after_help = "CLI selection order: CUTEX_CODEX_BIN override, then cute-codex, then cutex-codex, then codex."
+    after_help = cli_footer()
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -25,7 +38,7 @@ pub struct Cli {
     #[arg(long = "host")]
     pub host: bool,
 
-    /// Enable cutex inter-agent collaboration for this launch.
+    /// Enable TethysUNE Core inter-agent collaboration for this launch.
     #[arg(long = "agent", visible_alias = "collab")]
     pub agent: bool,
 
@@ -49,6 +62,7 @@ pub enum CommandKind {
         json: bool,
     },
     /// Schedule, list or cancel durable one-shot Agent messages
+    #[command(visible_alias = "alarms")]
     Alarm {
         #[command(subcommand)]
         command: AlarmCommand,
@@ -96,7 +110,7 @@ pub enum CommandKind {
         /// Force this invocation to run the selected CLI on the host.
         #[arg(long = "host")]
         host: bool,
-        /// Enable cutex inter-agent collaboration for this launch.
+        /// Enable TethysUNE Core inter-agent collaboration for this launch.
         #[arg(long = "agent", visible_alias = "collab")]
         agent: bool,
         /// Collaboration group(s) for this agent launch. Implies --agent.
@@ -234,7 +248,7 @@ pub enum CommandKind {
         command: GlobalCommand,
     },
 
-    /// Report objective per-agent token usage observed by Cutex
+    /// Report objective per-agent token usage observed by TethysUNE Core
     Usage {
         /// Time bucket used for report rows
         #[arg(long, value_enum, default_value = "day")]
@@ -266,7 +280,7 @@ pub enum CommandKind {
         command: ProxyCommand,
     },
 
-    /// Manage durable cutex sessions and cute-alden attachments
+    /// Manage durable TethysUNE Core sessions and cute-alden attachments
     #[command(visible_alias = "ss")]
     Session {
         #[command(subcommand)]
@@ -297,7 +311,7 @@ pub enum CommandKind {
         command: ManagementCommand,
     },
 
-    /// Independent cutex instances (CUTEX_HOME; docs/INSTANCES.md)
+    /// Independent TethysUNE Core instances (TETHYS_UNE_HOME or CUTEX_HOME, see docs/INSTANCES.md)
     Instance {
         #[command(subcommand)]
         command: InstanceCommand,
@@ -322,13 +336,31 @@ pub enum CommandKind {
     },
 
     /// User services of a managed install (systemd --user units on Linux,
-    /// the cutex supervisor logon task on Windows)
+    /// the TethysUNE Core supervisor logon task on Windows)
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
     },
 
-    /// List and message cutex-launched agents
+    /// Preview or remove this managed local installation
+    Uninstall {
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        apply: bool,
+        /// Also remove eligible data. Linked or external data blocks this request.
+        /// Omit this flag to uninstall the backend and keep its data.
+        #[arg(long, requires = "apply")]
+        remove_data: bool,
+        #[arg(long, requires = "apply")]
+        expect_plan: Option<String>,
+        #[arg(long, value_name = "OPERATION_ID", conflicts_with_all = ["dry_run", "apply", "remove_data", "expect_plan"])]
+        resume: Option<uuid::Uuid>,
+    },
+
+    /// List and message agents launched by TethysUNE Core
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
@@ -363,7 +395,7 @@ pub enum GlobalCommand {
         /// Clear the configured global default profile fallback
         #[arg(long = "clear-default-profile", conflicts_with = "default_profile")]
         clear_default_profile: bool,
-        /// Start the configured default profile directly when running plain `cutex`
+        /// Start the configured default profile directly when running plain `tethys-une-core`
         #[arg(long = "default-profile-direct-launch", value_name = "BOOL")]
         default_profile_direct_launch: Option<bool>,
         /// Set the global proxy URL
@@ -550,13 +582,13 @@ pub enum SessionCommand {
         list: SessionListArgs,
     },
 
-    /// List durable cutex sessions and known cute-alden sessions
+    /// List durable TethysUNE Core sessions and known cute-alden sessions
     List {
         #[command(flatten)]
         list: SessionListArgs,
     },
 
-    /// Show a durable cutex session by cutex_session_id or Codex session id
+    /// Show a durable TethysUNE Core session by cutex_session_id or Codex session id
     Show {
         /// cutex_session_id or Codex session id
         id: String,
@@ -615,11 +647,11 @@ pub enum SessionCommand {
         json: bool,
     },
 
-    /// Adopt a recent/local Codex session into durable cutex management
+    /// Adopt a recent/local Codex session into durable TethysUNE Core management
     Adopt {
         /// cutex_session_id, Codex session id, or unique thread/display name
         id: String,
-        /// Display name hint for cutex/IM surfaces
+        /// Display name hint for TethysUNE Core and IM
         #[arg(long)]
         name: Option<String>,
         /// Managed launch cwd override
@@ -658,7 +690,7 @@ pub enum SessionCommand {
         id: String,
     },
 
-    /// Remove cutex management metadata without deleting history or killing runtime
+    /// Remove TethysUNE Core management metadata without deleting history or killing runtime
     Unmanage {
         /// cutex_session_id, Codex session id, or unique thread/display name
         id: String,
@@ -688,7 +720,7 @@ pub enum SessionCommand {
         command: SessionDefaultsCommand,
     },
 
-    /// Edit the cutex-managed launch cwd for a session
+    /// Edit the launch directory managed by TethysUNE Core for a session
     Cwd {
         #[command(subcommand)]
         command: SessionCwdCommand,
@@ -740,7 +772,7 @@ pub enum SessionCommand {
         takeover: bool,
     },
 
-    /// Take over an attachable cute-alden runtime by cutex/Codex session id
+    /// Take over an attachable cute-alden runtime by TethysUNE Core or Codex session ID
     Takeover {
         /// cutex_session_id, Codex session id, or live cute-alden session name
         id: String,
@@ -770,7 +802,7 @@ pub enum SessionQuickCommand {
         id: String,
     },
 
-    /// Let cutex recommend this session only from cwd or explicit user history
+    /// Let TethysUNE Core recommend this session only from cwd or explicit user history
     Auto {
         /// cutex_session_id or Codex session id
         id: String,
@@ -893,7 +925,7 @@ pub enum SessionProfileCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum AgentCommand {
-    /// List currently registered cutex agents
+    /// List currently registered TethysUNE Core agents
     List {
         /// Only show agents in this group
         #[arg(long = "group")]
@@ -903,9 +935,9 @@ pub enum AgentCommand {
         all_groups: bool,
     },
 
-    /// Send a message to another cutex agent
+    /// Send a message to another TethysUNE Core agent
     Send {
-        /// Runtime endpoint ID, durable cutex session ID, or unique display/thread name
+        /// Runtime endpoint ID, durable TethysUNE Core session ID, or unique display/thread name
         target: String,
         /// Message to deliver
         message: String,
@@ -968,7 +1000,7 @@ pub enum AgentCommand {
         /// Bridgeboard service id to use; defaults to cutex-agent-bus
         #[arg(long)]
         service_id: Option<String>,
-        /// Local forwarded port to configure cutex against
+        /// Local forwarded port to configure TethysUNE Core against
         #[arg(long)]
         local_port: Option<u16>,
         /// Remote bus port on the owner host
@@ -980,7 +1012,7 @@ pub enum AgentCommand {
         /// Show fallback SSH command even if Bridgeboard succeeds
         #[arg(long)]
         show_ssh_fallback: bool,
-        /// Do not update local cutex config
+        /// Do not update local TethysUNE Core config
         #[arg(long)]
         no_config: bool,
     },
@@ -994,7 +1026,7 @@ pub enum AgentCommand {
         /// DEPRECATED (visible in process listings): bearer token accepted
         /// by the bus. Omit it: the bus reads `agent_bus_token` from the
         /// owner-private config.json (or --token-file / the
-        /// CUTEX_AGENT_BUS_SERVE_TOKEN environment variable).
+        /// TETHYS_UNE_AGENT_BUS_SERVE_TOKEN or CUTEX_AGENT_BUS_SERVE_TOKEN environment variable).
         #[arg(long)]
         token: Option<String>,
         /// Read the bus token from this owner-private file (first line,
@@ -1036,10 +1068,12 @@ pub enum AgentManagementCliCommand {
         #[arg(long)]
         request_file: String,
     },
+    /// Grant project Deputy access (operator = Deputy in the command name)
     GrantOperator {
         #[arg(long)]
         request_file: String,
     },
+    /// Revoke project Deputy access (operator = Deputy in the command name)
     RevokeOperator {
         #[arg(long)]
         request_file: String,
@@ -1099,7 +1133,7 @@ pub enum ImCommand {
         /// Working directory for this session
         #[arg(long)]
         cwd: Option<String>,
-        /// cutex profile for this session
+        /// TethysUNE Core profile for this session
         #[arg(long)]
         profile: Option<String>,
         /// Group(s) assigned to this session registration
@@ -1110,7 +1144,7 @@ pub enum ImCommand {
         temporary: bool,
     },
 
-    /// Register the current cutex-launched agent session in the IM/workbench registry
+    /// Register the current agent session launched by TethysUNE Core in the IM/workbench registry
     RegisterCurrent {
         /// Display name shown by IM/workbench; defaults to the live agent base name
         #[arg(long)]
@@ -1129,7 +1163,7 @@ pub enum ImCommand {
         session_id: String,
     },
 
-    /// Hide/unmanage the current cutex-launched agent session in the IM/workbench registry
+    /// Hide/unmanage the current agent session launched by TethysUNE Core in the IM/workbench registry
     UnregisterCurrent,
 
     /// List registered IM/workbench coding sessions
@@ -1231,6 +1265,9 @@ pub enum ManagementCommand {
         /// Device scope of the paired device: full (default), chat or read
         #[arg(long, value_parser = ["full", "chat", "read"])]
         scope: Option<String>,
+        /// Include configured Tailscale pairing addresses
+        #[arg(long)]
+        include_tailnet: bool,
         /// Local Management API port
         #[arg(long)]
         port: Option<u16>,
@@ -1343,7 +1380,7 @@ pub enum ManagementClientTokenCommand {
         /// Bind the token to this local user (`owner` or `u-…`). Without it
         /// the token is the owner's only for the host's first device or when
         /// `ownerRequiresApproval` is off; otherwise it is pending until the
-        /// owner assigns it (Settings → Users, or `cutex management users assign`)
+        /// owner assigns it (Settings → Users, or `tethys-une-core management users assign`)
         #[arg(long, conflicts_with = "pending")]
         user: Option<String>,
         /// Leave the token pending (unassigned) even for a first device
@@ -1391,7 +1428,7 @@ pub enum ManagementUsersCommand {
         /// `owner`, a user id, or `pending`
         user: String,
     },
-    /// Before rolling back to a cutex without users: list non-owner and
+    /// Before rolling back to a TethysUNE Core version without users: list non-owner and
     /// pending tokens and non-owner peers (they would become root / unreadable
     /// there). Exit code 1 while any remain. `--revoke` revokes those tokens.
     RollbackCheck {
@@ -1561,7 +1598,7 @@ pub enum ProfileCommand {
         /// Clear the stored default CLI args for this profile
         #[arg(long = "clear-default-cli-args", conflicts_with = "default_cli_args")]
         clear_default_cli_args: bool,
-        /// Name exposed through `cutex agent list`
+        /// Name exposed through `tethys-une-core agent list`
         #[arg(long = "agent-name", conflicts_with = "clear_agent_name")]
         agent_name: Option<String>,
         /// Clear the stored agent name and use the profile name
@@ -1620,7 +1657,7 @@ pub enum HumanCommand {
         #[command(subcommand)]
         command: ClaudeCommand,
     },
-    /// Compile a welcome animation; optionally save its editable source in Cutex settings.
+    /// Compile a welcome animation; optionally save its editable source in TethysUNE Core settings.
     StatusAnimation {
         file: std::path::PathBuf,
         #[arg(long)]
@@ -1742,6 +1779,14 @@ pub enum PeerCommand {
         label: Option<String>,
     },
     List,
+    /// Set or clear the first-choice loopback relay for an existing peer.
+    Relay {
+        peer_id: String,
+        #[arg(long, required_unless_present = "clear")]
+        url: Option<String>,
+        #[arg(long, conflicts_with = "url")]
+        clear: bool,
+    },
     Remove {
         peer_id: String,
     },
@@ -1894,7 +1939,7 @@ pub enum ClaudeAccountCommand {
         account: String,
         #[arg(long)]
         email: Option<String>,
-        /// Only print the commands (cutex / PowerShell / POSIX shell)
+        /// Only print the commands (tethys-une-core / PowerShell / POSIX shell)
         #[arg(long)]
         print: bool,
     },
@@ -1968,6 +2013,22 @@ pub enum HumanBusMessagesCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum HumanProjectCommand {
+    /// Seat an existing agent. Replacing a Director requires --yes.
+    SetDirector {
+        /// Project ID
+        project: String,
+        /// Agent name, short ID or full ID
+        agent: String,
+        #[command(flatten)]
+        options: HumanDirectorOptions,
+    },
+    /// Preview vacating the Director seat, or apply with --yes.
+    ClearDirector {
+        /// Project ID
+        project: String,
+        #[command(flatten)]
+        options: HumanDirectorOptions,
+    },
     /// Rotate a Project's Director: handoff note, successor, rebind, dispose
     /// (capability owner-rotation; omitted successor fields follow the Director)
     RotateDirector {
@@ -2008,6 +2069,22 @@ pub enum HumanProjectCommand {
     },
 }
 
+#[derive(Args, Debug)]
+pub struct HumanDirectorOptions {
+    /// Expect this Director authority epoch (default: read the current epoch)
+    #[arg(long)]
+    pub expected_epoch: Option<u64>,
+    /// Confirm replacing or clearing a Director
+    #[arg(long)]
+    pub yes: bool,
+    /// Idempotency key for the Management request
+    #[arg(long)]
+    pub action_id: Option<String>,
+    /// Replay the original JSON request object from the command output
+    #[arg(long, requires = "yes", conflicts_with_all = ["expected_epoch", "action_id"])]
+    pub replay_request: Option<std::path::PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum HumanConfigCommand {
     Show {
@@ -2043,7 +2120,7 @@ pub enum HostsCommand {
     Online { id: String, session: String },
     /// Close the remote runtime without archiving its session
     Close { id: String, session: String },
-    /// Enter the remote host's own Cutex frontend over SSH
+    /// Enter the remote host's own TethysUNE Core frontend over SSH
     Foreground { id: String, session: String },
     /// Show configured identities and connection details (no credential values)
     List,
@@ -2071,11 +2148,60 @@ pub enum AlarmCommand {
     Cancel {
         id: String,
     },
+    /// Preview or retire old queued alarms without a durable Agent Bus record
+    RetireLost {
+        /// Commit the retirement; the default is a dry run
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Explicitly request a dry run
+        #[arg(long)]
+        dry_run: bool,
+        /// Restrict the preview or retirement to alarms scheduled before this RFC 3339 time
+        #[arg(long)]
+        before: Option<chrono::DateTime<chrono::Utc>>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum InstanceCommand {
-    /// Initialize (or adopt) the instance selected by CUTEX_HOME: private
+    /// Preview refreshing a verified Linux default root after device renumbering.
+    #[cfg(target_os = "linux")]
+    RepairDevice {
+        /// Confirm the exact digest printed by the preview
+        #[arg(long, requires = "confirm_stopped")]
+        apply: Option<String>,
+        /// Confirm all writers, including manually started programs, have stopped
+        #[arg(long, requires = "apply")]
+        confirm_stopped: bool,
+    },
+    /// Preview forgetting a retained default instance after manually deleting its data.
+    ForgetMissing {
+        /// Physical path from the completed uninstall receipt
+        #[arg(long)]
+        data_dir: std::path::PathBuf,
+        /// Confirm the exact digest printed by the preview
+        #[arg(long, requires = "confirm_stopped")]
+        apply: Option<String>,
+        /// Confirm every writer, including old and manually started programs, is stopped
+        #[arg(long, requires = "apply")]
+        confirm_stopped: bool,
+    },
+    /// Preview an offline repair of the same default instance. Never moves or merges data.
+    Repair {
+        /// Existing physical data directory (canonical absolute path, not a link)
+        #[arg(long)]
+        data_dir: std::path::PathBuf,
+        /// Expected persistent ID from the original instance
+        #[arg(long)]
+        instance_id: String,
+        /// Confirm the exact digest printed by the preview
+        #[arg(long, requires = "confirm_stopped")]
+        apply: Option<String>,
+        /// Confirm all writers, including old and manually started programs, are stopped
+        #[arg(long, requires = "apply")]
+        confirm_stopped: bool,
+    },
+    /// Initialize (or adopt) the instance selected by TETHYS_UNE_HOME or CUTEX_HOME: private
     /// home, `instance` section, ports, fresh tokens
     Init {
         /// Instance name ([a-z0-9][a-z0-9-]{0,31})
@@ -2140,7 +2266,7 @@ pub enum ComponentCommand {
     },
     /// One component (or all) in detail (JSON)
     Status { name: Option<String> },
-    /// Install or update to the version the running cutex release names
+    /// Install or update to the version the running TethysUNE Core release names
     Install {
         name: String,
         /// Build / take the files from a checkout instead (origin: source)
@@ -2201,6 +2327,9 @@ pub enum ComponentIndexCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum UpgradeCommand {
+    /// Serve the detached owner kit's local maintenance checkpoint protocol.
+    #[command(hide = true)]
+    MaintenanceKit,
     /// Installed / available / staged release and the current run
     Status {
         #[arg(long)]
@@ -2213,6 +2342,16 @@ pub enum UpgradeCommand {
         release: Option<String>,
     },
     /// Activate the staged release (waits for idle agents; never interrupts a turn)
+    ///
+    /// If the runner exits during a reversible 0.3.0 to 0.3.1 program switch,
+    /// bootstrap can recover the same run automatically while following it.
+    /// Check upgrade status first. If both processes have exited and the
+    /// same switch is still pending, run this with the 0.3.1 executable.
+    ///
+    /// tethys-une-core upgrade apply 0.3.1
+    ///
+    /// Recovery rolls back to 0.3.0 even if 0.3.1 already serves requests.
+    /// Check the run's displaced/ directory for data moved aside.
     Apply {
         release: Option<String>,
         /// reload | full (only raises the computed mode)
@@ -2297,7 +2436,7 @@ pub enum StorageCommand {
         daemon_stopped: bool,
     },
     /// Build or catch up the usage ledger index (design 058 S1); with
-    /// --verify, compare it with the full ledger reader. Safe while cutex
+    /// --verify, compare it with the full ledger reader. Safe while TethysUNE Core
     /// runs (it takes the usage store lock); the kit runs it in the pause.
     UsageIndex {
         #[arg(long)]
@@ -2361,6 +2500,12 @@ pub enum StorageCommand {
         #[arg(long = "daemon-stopped")]
         daemon_stopped: bool,
     },
+    /// Remove undelivered artifact notes before rollback to a release without artifact notices
+    ArtifactNoticeRollback {
+        /// Confirm that management, Agent Bus and runtime services are stopped
+        #[arg(long)]
+        daemon_stopped: bool,
+    },
     /// Export r257 SQLite stores for a pre-r257 binary after services stop
     RollbackExport {
         /// Release that will read the exported legacy stores (for example r256)
@@ -2376,7 +2521,7 @@ pub enum StorageCommand {
 pub enum ServiceCommand {
     /// Install this build as a managed install and register the services
     Install {
-        /// Install base (default: ~/.local/share/cutex, %LOCALAPPDATA%\cutex)
+        /// Install base (existing installs retain their original location)
         #[arg(long)]
         base: Option<std::path::PathBuf>,
         /// Linux: write the units here instead of ~/.config/systemd/user (not started)
@@ -2393,14 +2538,14 @@ pub enum ServiceCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Remove the units / task (releases, state and ~/.cutex stay)
+    /// Remove the units / task (releases, state and the data directory stay)
     Uninstall {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
     /// Install record, units / supervisor state
     Status,
-    /// Windows: the supervisor the logon task starts (also usable on Linux for tests)
+    /// Windows logon task supervisor. On Unix, use the system service manager (systemd or launchd).
     #[command(hide = true)]
     Run,
 }
@@ -2481,4 +2626,53 @@ pub enum PanCommand {
     Pause { id: String },
     Resume { id: String },
     Cancel { id: String },
+}
+
+#[cfg(test)]
+mod entry_name_tests {
+    use super::*;
+    use crate::upgrade::aliases::SHORT_COMMAND;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn both_entry_points_use_the_same_public_help_and_version() {
+        for program in ["cutex", "tethys-une-core", SHORT_COMMAND, "/旧 安装/程序/cutex"] {
+            let render = |args: &[&str], kind| {
+                let error = Cli::try_parse_from(std::iter::once(program).chain(args.iter().copied()))
+                    .unwrap_err();
+                assert_eq!(error.kind(), kind);
+                assert_eq!(error.exit_code(), 0);
+                assert!(!error.use_stderr());
+                error.to_string()
+            };
+            let help = render(&["--help"], ErrorKind::DisplayHelp);
+            assert!(help.contains(CORE_PRODUCT));
+            assert!(help.contains(&format!("optional {SHORT_COMMAND} alias")));
+            assert!(!help.contains(&format!("Usage: {SHORT_COMMAND}")));
+            assert!(help.contains("Usage: tethys-une-core "));
+            assert!(help.contains("TETHYS_UNE_CODEX_BIN"));
+            assert!(help.contains("CUTEX_CODEX_BIN"));
+            assert!(help.contains("cute-codex, cutex-codex, and codex"));
+            let nested = render(&["session", "show", "--help"], ErrorKind::DisplayHelp);
+            assert!(nested.contains("Usage: tethys-une-core session show"));
+            assert!(nested.contains("cutex_session_id"));
+            let version = render(&["--version"], ErrorKind::DisplayVersion);
+            assert_eq!(version.trim(), format!("{CORE_COMMAND} {}", crate::build_info::version_line()));
+        }
+    }
+
+    #[test]
+    fn entry_selection_preserves_opaque_values_and_parse_errors() {
+        for program in ["cutex", "tethys-une-core", SHORT_COMMAND] {
+            let opaque = ["cutex", "cutex.example", "cutex:service/a", "主机 path/cutex"];
+            let cli = Cli::try_parse_from([program, "--"].into_iter().chain(opaque)).unwrap();
+            assert_eq!(cli.codex_args, opaque);
+            let error = Cli::try_parse_from([program, "session", "show", "--unknown-option"])
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.use_stderr());
+            assert!(error.to_string().contains("Usage: tethys-une-core session show"));
+        }
+    }
 }

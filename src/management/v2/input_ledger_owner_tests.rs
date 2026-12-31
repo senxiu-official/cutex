@@ -73,6 +73,27 @@ impl Drop for Fixture {
 use UserInputStrategy::{Auto, Interrupt, Queue};
 
 #[test]
+fn receipt_mirror_legacy_second_step_does_not_reopen_failure_or_stop_uncertainty() {
+    let f = Fixture::new();
+    let mut reopened = Vec::new();
+    for (id, terminal) in [
+        ("expired", Step::Failed("admission_timeout")),
+        ("parked", Step::StopUncertain),
+    ] {
+        // A legacy mirror creates received and then independently applies
+        // HeldIngress. An intervening settlement is not an owner resend.
+        f.step(id, Step::Received { surface: Surface::NextUp }, Auto);
+        assert_eq!(f.step_no_create(id, terminal).len(), 1);
+        let before = f.record(id).unwrap();
+        if !f.step_no_create(id, Step::HeldIngress).is_empty() {
+            let after = f.record(id).unwrap();
+            reopened.push((id, before.state, after.state, after.reason, after.attempt));
+        }
+    }
+    assert!(reopened.is_empty(), "late held mirror reopened: {reopened:?}");
+}
+
+#[test]
 fn idle_auto_runs_received_sending_in_context_on_the_timeline() {
     let f = Fixture::new();
     let steps = vec![
@@ -425,9 +446,12 @@ fn preview_takes_the_text_items() {
 #[test]
 fn test_hook_holds_the_host_fence_for_the_requested_seconds() {
     use std::io::Read;
-    if std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none() {
+    if crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none() {
         return;
     }
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::input_ledger_owner::tests::test_hook_holds_the_host_fence_for_the_requested_seconds",
+    ) { return; }
     let call = |body: &str| -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -465,7 +489,7 @@ fn test_hook_holds_the_host_fence_for_the_requested_seconds() {
 /// the queue, so it no longer blocks the items behind it.
 #[test]
 fn dismiss_removes_the_uncertain_owner_inputs_queue_item() {
-    if std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none() {
+    if crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none() {
         return;
     }
     let session = format!("c2-dismiss-{}", uuid::Uuid::new_v4().simple());
@@ -1080,4 +1104,214 @@ fn r47_late_actual_start_heals_original_dispatch_without_inventing_owner_retry()
     assert_eq!(healed[0].record.attempt,before.attempt);
     assert_ne!(healed[0].record.reason.as_deref(),Some("ownerRetry"));
     assert_eq!(healed[0].record.turn_id.as_deref(),Some("original-actual-start"));
+}
+
+#[test]
+fn stop_uncertainty_blocks_only_the_parked_attempt_and_never_offers_retry() {
+    use crate::management::v2::input_ledger_settle::{retryable, retry_transition_checked};
+    let f = Fixture::new();
+    for id in ["received", "parked", "native", "expired", "lost"] {
+        f.step(id, Step::Received { surface: Surface::NextUp }, Queue);
+        if id == "parked" { f.step(id, Step::Waiting("stopHold"), Queue); }
+        if id == "native" {
+            f.step(id, Step::Uncertain("outcomeUnknown"), Queue);
+            let row = f.record(id).unwrap();
+            assert!(retryable(&row));
+            assert!(row.actions.contains(&ledger::Action::Retry));
+            continue;
+        }
+        if id == "expired" { f.step(id, Step::Uncertain("outcomeUnknown"), Queue); }
+        if id == "lost" { f.step(id, Step::Failed("routeLost"), Queue); }
+        let attempt = f.record(id).unwrap().attempt;
+        f.step_no_create(id, Step::StopUncertain);
+        assert_eq!(f.record(id).unwrap().attempt, attempt);
+        let row = f.record(id).unwrap();
+        assert_eq!(row.state, InputState::Uncertain);
+        assert_eq!(row.actions, vec![ledger::Action::Dismiss]);
+        assert!(!retryable(&row));
+        let refusal = retry_transition_checked(&f.ledger, "s1", id, row.rev, &|_| panic!("no redelivery"));
+        assert!(matches!(refusal, Err(e) if e.code == "input_not_retryable"));
+        assert_eq!(f.record(id).unwrap().rev, row.rev);
+    }
+}
+
+#[test]
+fn late_legacy_held_mirror_never_reopens_settled_ingress() {
+    let f = Fixture::new();
+    for (id, settled) in [
+        ("expired", Step::Failed("admission_timeout")),
+        ("park", Step::StopUncertain),
+        ("unknown", Step::Uncertain("outcomeUnknown")),
+    ] {
+        f.step(id, Step::Received { surface: Surface::NextUp }, Auto);
+        f.step_no_create(id, settled);
+        let before = f.record(id).unwrap();
+        assert!(f.step_no_create(id, Step::HeldIngress).is_empty());
+        let after = f.record(id).unwrap();
+        assert_eq!((after.rev, after.attempt, after.state, after.actions),
+            (before.rev, before.attempt, before.state, before.actions));
+    }
+}
+
+#[test]
+fn an_unrelated_echo_pair_proceeds_while_acceptance_is_writing() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let (arrived, waiting) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (entered, other) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || accept_with_echo("pair-a", "same-id", |_| {
+            arrived.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        scope.spawn(move || accept_with_echo("pair-b", "same-id", |_| entered.send(()).unwrap()));
+        let observed = other.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        observed.expect("an unrelated session waited behind the global echo deque");
+    });
+}
+
+#[test]
+fn echo_pair_is_dropped_after_unwind_and_serializes_the_same_identity() {
+    let session = "echo-race-claim";
+    let id = "echo-race-id";
+    let (entered, later) = std::sync::mpsc::channel();
+    let (started, ready) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            accept_with_echo(session, id, |_| {
+                scope.spawn(move || {
+                    started.send(()).unwrap();
+                    let _claim = EchoPair::enter(session, id);
+                    entered.send(()).unwrap();
+                });
+                ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                assert!(later.try_recv().is_err());
+                panic!("injected failure during ledger write");
+            });
+        }));
+        assert!(result.is_err());
+        later.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    });
+}
+
+include!("receipt_mirror_test_support.rs");
+
+#[test]
+fn maintenance_handoff_updates_queue_facts_without_editing_host_busy() {
+    isolated_mirror_test("maintenance_handoff_updates_queue_facts_without_editing_host_busy", || {
+        use super::super::{owner_held, user_input};
+        let session = "handoff";
+        let id = "m";
+        let params = UserInputSubmitParams {
+            interrupt_send: None,
+            client_user_message_id: id.into(),
+            origin: user_input::UserInputOrigin {
+                kind: user_input::UserInputOriginKind::Backend,
+                client_id: "c".into(),
+            },
+            strategy: Queue,
+            input: vec![json!({"type": "text", "text": "hi"})],
+            expected_turn_id: None,
+            join_delegation: None,
+        };
+        let held = owner_held::HeldOwnerInput::new(
+            session, id, "earlier", "t", Value::Null, false, chrono::Utc::now(),
+        );
+        owner_held::hold(held.clone()).unwrap();
+        maintenance_held(session, &params, &json!({}), uuid::Uuid::new_v4());
+        let queue = user_input::user_input_repository().unwrap();
+        queue.enqueue(session, "thread", "request", &params).unwrap();
+        maintenance_handoff(session, id, &params, Handoff::Queued);
+        assert_eq!(current_record(session, id).unwrap().state, InputState::Waiting);
+        let facts = queue.source_admission(session, id).unwrap().unwrap();
+        assert_eq!(facts.reason.as_deref(), Some("agentOffline"));
+        assert_eq!(owner_held::find(session, id).unwrap(), Some(held));
+    });
+}
+
+#[test]
+fn queued_steer_refusal_after_retry_updates_only_the_queue() {
+    isolated_mirror_test("queued_steer_refusal_after_retry_updates_only_the_queue", || {
+        use super::super::{owner_held, queue_order, repository, server, user_input};
+        let ledger = ledger::tests::ledger_without_publisher();
+        let session = "steer-queue";
+        let id = "same-id";
+        let params = UserInputSubmitParams {
+            interrupt_send: None,
+            client_user_message_id: id.into(),
+            origin: user_input::UserInputOrigin {
+                kind: user_input::UserInputOriginKind::Backend,
+                client_id: "c".into(),
+            },
+            strategy: Queue,
+            input: vec![json!({"type": "text", "text": "queued"})],
+            expected_turn_id: None,
+            join_delegation: None,
+        };
+        let queue = user_input::user_input_repository().unwrap();
+        queue.enqueue(session, "thread", "enqueue", &params).unwrap();
+        let (_, mut items) = queue.list(session).unwrap();
+        let queued = items.pop().unwrap();
+        let held = owner_held::HeldOwnerInput::new(
+            session, id, "earlier", "t", Value::Null, false, chrono::Utc::now(),
+        );
+        owner_held::hold(held.clone()).unwrap();
+        maintenance_held(session, &params, &json!({}), uuid::Uuid::new_v4());
+        maintenance_handoff(session, id, &params, Handoff::Queued);
+        let request = server::ValidatedCutexRequest {
+            request_id: "steer".into(),
+            method: queue_order::STEER_METHOD.into(),
+            params: json!({"queueId":queued.queue_id, "expectedRevision":queued.revision}),
+        };
+        let mut attempts = 0;
+        let result = queue_order::dispatch(
+            repository::management_v2_repository().unwrap(), queue,
+            |command, _, _| {
+                attempts += 1;
+                if attempts == 1 { return Err(queue_order::steer_unavailable("admissionBusy")); }
+                native_sending(session, &command.params, true);
+                assert!(ledger.outbox_pending().unwrap(), "CLI cannot drain inside the retry lane");
+                owner_held::reset_for_test();
+                Err(queue_order::steer_unavailable("turnFinishing"))
+            },
+            session, &json!({"native":{"threadId":"thread"}}), &request,
+        );
+        assert_eq!(result.unwrap_err().details["reason"], "turnFinishing");
+        assert_eq!(attempts, 2);
+        assert!(!ledger.outbox_pending().unwrap(), "CLI drains before returning the refusal");
+        assert_eq!(current_record(session, id).unwrap().state, InputState::Waiting);
+        assert_eq!(queue.source_admission(session, id).unwrap().unwrap().reason.as_deref(), Some("turnFinishing"));
+        assert_eq!(queue.list(session).unwrap().1[0].revision, queued.revision);
+        // The owner-only offline fallback also operates on the ordinary queue.
+        assert_eq!(owner_held::find(session, id).unwrap().as_ref(), Some(&held));
+        owner_held::reset_for_test();
+        offline_waiting(session, id);
+        assert_eq!(current_record(session, id).unwrap().reason.as_deref(), Some("agentOffline"));
+        assert_eq!(queue.source_admission(session, id).unwrap().unwrap().reason.as_deref(), Some("agentOffline"));
+        // Even a retryable admissionBusy must stop after an unknown outcome.
+        let result = queue_order::dispatch(
+            repository::management_v2_repository().unwrap(), queue,
+            |command, _, _| {
+                attempts += 1;
+                native_sending(session, &command.params, true);
+                assert!(ledger.outbox_pending().unwrap(), "CLI cannot drain inside the retry lane");
+                ledger::record(session, id, Expect::ANY, Next::uncertain("outcomeUnknown")).unwrap();
+                let mut error = queue_order::steer_unavailable("admissionBusy");
+                error.outcome_unknown = true;
+                Err(error)
+            },
+            session, &json!({"native":{"threadId":"thread"}}), &request,
+        );
+        assert!(result.unwrap_err().outcome_unknown);
+        assert_eq!(attempts, 3);
+        assert!(!ledger.outbox_pending().unwrap(), "CLI drains before returning unknown");
+        offline_waiting(session, id);
+        assert_eq!(current_record(session, id).unwrap().state, InputState::Uncertain);
+        assert_eq!(queue.source_admission(session, id).unwrap().unwrap().reason.as_deref(), Some("agentOffline"));
+        assert_eq!(queue.list(session).unwrap().1[0].revision, queued.revision);
+        assert_eq!(owner_held::find(session, id).unwrap(), Some(held));
+    });
 }

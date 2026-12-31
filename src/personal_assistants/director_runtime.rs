@@ -123,29 +123,37 @@ fn approval_details(caller: &VerifiedCaller, plan: &Plan) -> serde_json::Value {
     json!({"kind":KIND,"assistantId":caller.assistant_id(),"plan":plan})
 }
 
-pub struct Authorization {
-    plan: Plan,
-    source: AuthoritySource,
-}
+pub struct Authorization(AuthoritySource);
 
 enum AuthoritySource {
-    Agent { caller: VerifiedCaller, approval_id: Option<String> },
+    Agent { plan: Plan, caller: VerifiedCaller, approval_id: Option<String> },
     ProjectCreation {
+        plan: Plan,
         invocation: crate::agent_management::AgentManagementInvocation,
         outbox: crate::agent_management::CreationOutbox,
     },
+    Member(super::parun::RuntimeAuthorization),
 }
 
 impl Authorization {
     pub fn invocation(&self) -> &crate::agent_management::AgentManagementInvocation {
-        match &self.source {
+        match &self.0 {
             AuthoritySource::Agent { caller, .. } => caller.invocation(),
             AuthoritySource::ProjectCreation { invocation, .. } => invocation,
+            AuthoritySource::Member(authority) => authority.invocation(),
         }
     }
 
     pub fn core_request(&self) -> Result<AgentManagementRequest> {
-        self.plan.core_request_for(&self.invocation().caller_cutex_session)
+        match &self.0 {
+            AuthoritySource::Agent { plan, .. } | AuthoritySource::ProjectCreation { plan, .. } =>
+                plan.core_request_for(&self.invocation().caller_cutex_session),
+            AuthoritySource::Member(authority) => authority.core_request(),
+        }
+    }
+
+    pub(super) fn for_member(authority: super::parun::RuntimeAuthorization) -> Self {
+        Self(AuthoritySource::Member(authority))
     }
 
     pub(crate) fn from_project_creation(
@@ -165,30 +173,31 @@ impl Authorization {
             caller_cutex_session: proposal.session_id().clone(),
             caller_runtime_agent_id: format!("published-project-creation:{}",outbox.action_id.as_str()),
         };
-        Ok(Self { plan, source: AuthoritySource::ProjectCreation { invocation, outbox } })
+        Ok(Self(AuthoritySource::ProjectCreation { plan, invocation, outbox }))
     }
 
     pub(crate) fn check(&self, snapshot: &AgentManagementSnapshot) -> Result<()> {
         use crate::approvals::{ApprovalState, ApprovalStore};
         let store = Store::open_default()?;
-        let (caller, approval_id) = match &self.source {
-            AuthoritySource::Agent { caller, approval_id } => (caller, approval_id),
-            AuthoritySource::ProjectCreation { outbox, .. } => {
+        let (plan, caller, approval_id) = match &self.0 {
+            AuthoritySource::Agent { plan, caller, approval_id } => (plan, caller, approval_id),
+            AuthoritySource::ProjectCreation { plan, outbox, .. } => {
                 require(crate::agent_management::CreationOutbox::current(snapshot, &outbox.action_id)?.as_ref() == Some(outbox),
                     "project_creation_approval_changed")?;
                 let proposal = project_admin::creation::find_for_approval(&store, &outbox.proposal_id)?;
                 proposal.verify_published_actor(&store)?;
-                return validate_seat(&self.plan, snapshot);
+                return validate_seat(plan, snapshot);
             }
+            AuthoritySource::Member(authority) => return authority.check(&store, snapshot),
         };
-        let role = validate(&store, caller, &self.plan, snapshot)?;
-        if self.plan.request.change == Change::Online || role == phase1::Role::ConfirmForYou {
+        let role = validate(&store, caller, plan, snapshot)?;
+        if plan.request.change == Change::Online || role == phase1::Role::ConfirmForYou {
             return Ok(());
         }
         let id = approval_id.as_deref().ok_or_else(|| fault("director_runtime_confirmation_required"))?;
         let card = ApprovalStore::open_default()?.get(id, chrono::Utc::now())?
             .ok_or_else(|| fault("director_runtime_confirmation_required"))?;
-        let details = approval_details(caller, &self.plan);
+        let details = approval_details(caller, plan);
         // A concurrent exact retry can reach the lifecycle fence after the
         // first call consumed its approval. The same frozen action ID replays
         // the original provider receipt.
@@ -252,9 +261,9 @@ fn run_for(
     } else {
         None
     };
-    let response = execute(Authorization {
-        plan: plan.clone(), source: AuthoritySource::Agent { caller: caller.clone(), approval_id: approval_id.clone() },
-    })?;
+    let response = execute(Authorization(AuthoritySource::Agent {
+        plan: plan.clone(), caller: caller.clone(), approval_id: approval_id.clone(),
+    }))?;
     let done = response.pointer("/outcome/status").and_then(|v| v.as_str()) == Some("complete");
     let audit_key = if done { key } else {
         format!("pa-director-result:{}", crate::approvals::request_digest(&json!([
@@ -340,7 +349,7 @@ pub(crate) fn start_for_delegation(
             "receipt":response}),
         Err(error) => {
             let (_, code) = super::error_status(&error);
-            json!({"status":"blocked","director":seat,"code":code,"detail":super::error_message(code)})
+            json!({"status":"blocked","director":seat,"code":code,"detail":super::agent_error_message(code)})
         }
     };
     Ok(Some(outcome))
@@ -361,10 +370,11 @@ mod tests {
     fn runtime_actions_bind_owner_decision_to_the_current_director() {
         const PROBE: &str = "CUTEX_PA_DIRECTOR_AUTH_TEST";
         const CASE: &str = "personal_assistants::director_runtime::tests::runtime_actions_bind_owner_decision_to_the_current_director";
-        if std::env::var_os(PROBE).is_none() {
+        if crate::config::env::var_os(PROBE).is_none() {
             let _lock = crate::config::paths::test_home_env_lock();
             let result = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", CASE, "--test-threads=1"])
+                .env_remove(crate::config::env::current_name(PROBE).as_ref())
                 .env(PROBE, "1").output().unwrap();
             assert!(result.status.success(), "{}\n{}",
                 String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));

@@ -49,6 +49,10 @@ pub struct Step {
     pub from: Option<Vec<Option<InputState>>>,
     /// And only when the record is carried by this turn.
     pub turn: Option<String>,
+    /// Claim projection can advance a queued acceptance only once.
+    pub require_pending_surface: bool,
+    /// A displayed item cannot resubmit a result returned from its batch.
+    pub require_unreturned_batch: bool,
     /// The results event (`batchId`) a scheduler fact is about. Such a fact
     /// is not ordered by the store: a record in flight in another batch (a
     /// newer attempt: any state but `waiting` between attempts) is skipped,
@@ -131,7 +135,7 @@ const ACCEPTED: Option<InputState> = Some(InputState::Accepted);
 const UNCERTAIN: Option<InputState> = Some(InputState::Uncertain);
 
 fn step(next: Next, from: &[Option<InputState>]) -> Step {
-    Step { alts: vec![next], from: Some(from.to_vec()), turn: None, batch: None }
+    Step { alts: vec![next], from: Some(from.to_vec()), turn: None, require_pending_surface: false, require_unreturned_batch: false, batch: None }
 }
 
 /// Update hold actions on an existing waiting record without deciding why
@@ -202,6 +206,17 @@ fn apply_job_with(ledger: &InputLedger, job: &Job, committed: &mut dyn FnMut(&Tr
                 continue 'steps;
             }
             if step.turn.is_some() && current.as_ref().and_then(|record| record.turn_id.as_ref()) != step.turn.as_ref() {
+                continue 'steps;
+            }
+            if step.require_pending_surface && !current.as_ref().is_some_and(|record|
+                matches!(record.surface, il::Surface::NextUp | il::Surface::PendingNotes)) {
+                continue 'steps;
+            }
+            // A return retains the sending batch on the waiting record.
+            // A new batch can show on retry, even before its submit projection.
+            if step.require_unreturned_batch && current.as_ref().is_some_and(|record|
+                record.state == InputState::Waiting && record.reason.as_deref() == Some("returned")
+                    && record.batch_id.as_deref().is_none_or(|batch| Some(batch) == step.batch.as_deref())) {
                 continue 'steps;
             }
             if other_batch(current.as_ref(), step.batch.as_deref()) {
@@ -449,6 +464,9 @@ pub fn queued_reason(state: &AskState, ask: &AskRecord) -> (&'static str, Option
         Some(LeaseHolder::Event { .. }) => "eventLease",
         Some(LeaseHolder::Owner) => "turnRunning",
         None if state.presence.get(target).is_some_and(|presence| presence.busy) => "turnRunning",
+        // A freshly queued request has no occupancy evidence yet. Report
+        // the queue itself until the scheduler assigns an actual hold.
+        None if ask.hold.is_none() => "explicitQueue",
         None => "targetBusy",
     };
     let held = |value: &Hold| Some(json!({"hold": value}));
@@ -1006,11 +1024,15 @@ pub fn returned_jobs(state: &AskState, session: &str, ids: &[String]) -> Vec<Job
 /// (invariant 8's one exception), and sent again as ordinary results.
 pub fn results_returned_unread(state: &AskState, session: &str, ids: &[String]) {
     if il::enabled() {
-        enqueue(results_jobs(state, session, ids, |input| {
-            let back = Next::waiting("returned").details(json!({il::CARRIER_UNREAD: true})).create(input.clone());
-            vec![step(back, &[SENDING, ACCEPTED, UNCERTAIN])]
-        }));
+        enqueue(returned_unread_jobs(state, session, ids));
     }
+}
+
+fn returned_unread_jobs(state: &AskState, session: &str, ids: &[String]) -> Vec<Job> {
+    results_jobs(state, session, ids, |input| {
+        let back = Next::waiting("returned").details(json!({il::CARRIER_UNREAD: true})).create(input.clone());
+        vec![step(back, &[SENDING, ACCEPTED, UNCERTAIN])]
+    })
 }
 
 /// The event's outcome cannot be reconciled (decision 3): `uncertain`.
@@ -1050,7 +1072,7 @@ pub fn results_turn_ended(store: &AskStore, session: &str, turn_id: &str, status
 /// r274.2 §9.1 for results: the Claude adapter showed results event item
 /// `native_message_id` in `turn_id` of `session` (claude-r35 emits a busy
 /// `soon` result's `external_event` item when its hook claims it). Its
-/// deliveries that were sent but not yet taken into a turn become
+/// deliveries that were sent but not yet projected in the turn become
 /// `accepted{turnId, timelineItemId}` (moved to the timeline,
 /// `details.readSignal: "nativeItem"`); `inContext` still waits for the
 /// receipt (the scheduler's status check), and an interrupted turn makes
@@ -1070,19 +1092,42 @@ pub fn shown_jobs(state: &AskState, session: &str, native_message_id: &str, turn
     let events: Vec<&EventOutboxRecord> = state
         .events
         .values()
-        .filter(|event| event.cutex_session_id == session && event.native_message_id == native_message_id && !event.acknowledged)
+        .filter(|event| event.cutex_session_id == session && event.native_message_id == native_message_id
+            && !event.acknowledged && event.turn_id.as_deref().is_none_or(|turn| turn == turn_id))
         .collect();
     let mut jobs = Vec::new();
     for event in events {
-        jobs.extend(results_jobs(state, session, &event.delivery_ids, |input| {
+        let members: Vec<_> = event.delivery_ids.iter().filter(|id| state.deliveries.get(*id)
+            .is_some_and(|row| row.state == DeliveryState::QueuedAsEvent
+                && row.event_id.as_deref() == Some(event.event_id.as_str())))
+            .cloned().collect();
+        let carried = members.iter().any(|id| state.deliveries.get(id).is_some_and(|d| d.owner_input_id.is_some()));
+        let batch = &event.event_id;
+        let mut shown_jobs = results_jobs(state, session, &members, |input| {
+            // An automatic publication can show the item before a submission
+            // projection writes sending. The exact native item proves the
+            // submit, independently of the later context receipt.
+            let mut sending = Next::sending().create(input.clone());
+            sending.batch_id = Some(batch.clone());
             let mut shown = Next::accepted().turn(turn_id).timeline_item(native_message_id)
                 .details(json!({il::READ_SIGNAL: "nativeItem"}))
                 .create(input.clone());
-            if event.delivery_ids.iter().any(|id| state.deliveries.get(id).is_some_and(|d| d.owner_input_id.is_some())) {
+            if carried {
                 shown = shown.reason("carriedByOwner");
             }
-            vec![batch_step(shown, &[SENDING], &event.event_id)]
-        }));
+            vec![
+                Step { require_unreturned_batch: true, ..batch_step(sending, &[ABSENT, WAITING], batch) },
+                // A queued steer can already be accepted with a turn, with
+                // no read signal. Promote only its exact bound turn.
+                Step { turn: Some(turn_id.to_string()), require_pending_surface: true,
+                    ..batch_step(shown.clone(), &[ACCEPTED], batch) },
+                batch_step(shown, &[SENDING], batch),
+            ]
+        });
+        for job in &mut shown_jobs {
+            job.source_version = Some(state.revision);
+        }
+        jobs.extend(shown_jobs);
     }
     jobs
 }
@@ -1099,6 +1144,8 @@ pub fn turn_ended_jobs(state: &AskState, session: &str, turn_id: &str, reason: &
             alts: vec![Next::uncertain(reason).create(input.clone())],
             from: Some(vec![ACCEPTED]),
             turn: Some(turn_id.to_string()),
+            require_pending_surface: false,
+            require_unreturned_batch: false,
             batch: None,
         }]
     });
@@ -1154,7 +1201,7 @@ pub fn lease_view_in(store: &AskStore, state: &AskState, session: &str) -> Optio
 }
 
 pub fn lease_view(store: &AskStore, session: &str) -> anyhow::Result<Option<Value>> {
-    store.project_snapshot(|state| lease_view_in(store, state, session))
+    store.lease_overview(session).map(|state| lease_view_in(store, &state, session))
 }
 
 /// A refused release: `code` is `lease_not_stale` or `lease_changed`.

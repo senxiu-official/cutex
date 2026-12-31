@@ -33,7 +33,7 @@ const CYAN: &str = "\x1b[36m";
 pub(super) fn print_profile_list(store: &AccountsStore) {
     if store.accounts.is_empty() {
         println!(
-            "No accounts configured. Use `cutex login` or `cutex add --from-auth <path> --name <name>` to add one."
+            "No accounts configured. Use `tethys-une-core login` or `tethys-une-core add --from-auth <path> --name <name>` to add one."
         );
         return;
     }

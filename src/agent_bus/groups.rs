@@ -66,9 +66,7 @@ pub fn update_agent_groups(
     mode: AgentGroupUpdateMode,
 ) -> anyhow::Result<(String, String, Vec<String>, AgentBusAgent)> {
     let agent_id = resolve_agent_target(state, target)?;
-    let mut state = state
-        .lock()
-        .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
+    let mut state = AgentBusState::roster(state, Some(&agent_id))?;
     let agent = state
         .agents
         .get_mut(&agent_id)
@@ -110,8 +108,7 @@ pub fn resolve_agent_display_name(
     state: &Arc<Mutex<AgentBusState>>,
     agent_id: &str,
 ) -> Option<String> {
-    state
-        .lock()
+    AgentBusState::roster(state, Some(agent_id))
         .ok()
         .and_then(|state| state.agents.get(agent_id).map(|agent| agent.name.clone()))
 }
@@ -120,8 +117,7 @@ pub fn agent_groups_for_id(
     state: &Arc<Mutex<AgentBusState>>,
     agent_id: &str,
 ) -> Option<Vec<String>> {
-    state
-        .lock()
+    AgentBusState::roster(state, Some(agent_id))
         .ok()
         .and_then(|state| state.agents.get(agent_id).map(|agent| agent.groups.clone()))
 }

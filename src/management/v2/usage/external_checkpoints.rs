@@ -20,12 +20,16 @@ pub(super) struct Checkpoints {
     pub needs_discovery: bool,
 }
 impl Checkpoints {
-    pub fn open(root: &Path, spec: &SourceSpec) -> anyhow::Result<Self> {
+    pub fn open(
+        root: &Path,
+        spec: &SourceSpec,
+        scan: &super::store::SourceScan<'_>,
+    ) -> anyhow::Result<(Self, ScanState)> {
         std::fs::create_dir_all(root)?;
         super::store::secure_directory(root)?;
         let db = StoreDb::open_at(&crate::store::domain::USAGE_COLLECTORS, &root.join(FILE))?;
         super::store::secure_file(&root.join(FILE))?;
-        let needs_discovery = db.write(|tx| {
+        let (needs_discovery, state) = scan.publish(|| db.write(|tx| {
             tx.sql().execute_batch(SCHEMA)?;
             // An older build purges the source directory without knowing this
             // derived database. Tie its checkpoints to an epoch inside that
@@ -40,13 +44,12 @@ impl Checkpoints {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if epoch.is_some()
-                && epoch == stored_epoch
-                && header(tx.sql(), &spec.id)?.is_some_and(|(state, _)| {
-                    state.path == spec.path.to_string_lossy() && state.version == STATE_VERSION
-                })
-            {
-                return Ok(false);
+            if epoch.is_some() && epoch == stored_epoch {
+                if let Some((state, _)) = header(tx.sql(), &spec.id)? {
+                    if state.path == spec.path.to_string_lossy() && state.version == STATE_VERSION {
+                        return Ok((false, state));
+                    }
+                }
             }
             let mut legacy = super::load_state(root, &spec.id);
             if legacy.path != spec.path.to_string_lossy() {
@@ -75,19 +78,13 @@ impl Checkpoints {
                 "INSERT INTO collector_header(source,state,files,epoch) VALUES (?1,?2,?3,?4)",
                 params![spec.id, encode(&legacy)?, count as i64, epoch],
             )?;
-            Ok(true)
-        })?;
-        Ok(Self {
+            Ok((true, legacy))
+        }))?;
+        Ok((Self {
             db,
             source: spec.id.clone(),
             needs_discovery,
-        })
-    }
-    pub fn header(&self) -> anyhow::Result<(ScanState, usize)> {
-        self.db.read(|tx| {
-            header(tx.sql(), &self.source)?
-                .ok_or_else(|| anyhow::anyhow!("collector header missing"))
-        })
+        }, state))
     }
     pub fn get(&self, path: &str) -> anyhow::Result<Option<FileState>> {
         self.db.read(|tx| {

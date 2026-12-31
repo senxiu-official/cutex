@@ -1,6 +1,7 @@
 //! Root-only usage ledger routes:
 //! - `GET /v2/usage?from=YYYY-MM-DD&to=YYYY-MM-DD&groupBy=day,profile`
 //! - `GET|PUT /v2/usage/prices` (`?library=<substring>` searches the cached library)
+//! - `GET /v2/usage/price-periods?profile=&model=`
 //! - `POST /v2/usage/prices/refresh` (fetch the library / rates now)
 //! - `GET /v2/usage/quota-history?profile=&from=&to=`
 //! - `GET /v2/usage/quota-attribution?account=<id>|profile=<name>&window=5h|7d`
@@ -35,6 +36,7 @@ use crate::management::v2::usage::UsageGroupKey;
 pub enum UsageRoute {
     Report,
     Prices,
+    PricePeriods,
     PricesRefresh,
     QuotaHistory,
     // r290 P8: available by default with the quota-attribution capability.
@@ -48,6 +50,7 @@ pub fn parse_path(path: &str) -> Option<UsageRoute> {
     match path {
         "/v2/usage" => Some(UsageRoute::Report),
         "/v2/usage/prices" => Some(UsageRoute::Prices),
+        "/v2/usage/price-periods" => Some(UsageRoute::PricePeriods),
         "/v2/usage/prices/refresh" => Some(UsageRoute::PricesRefresh),
         "/v2/usage/quota-history" => Some(UsageRoute::QuotaHistory),
         "/v2/usage/quota-attribution" => Some(UsageRoute::QuotaAttribution),
@@ -78,6 +81,7 @@ struct Params {
     to: Option<NaiveDate>,
     group_by: Option<Vec<UsageGroupKey>>,
     profile: Option<String>,
+    model: Option<String>,
     source: Option<String>,
 }
 
@@ -115,6 +119,13 @@ fn parse_params(full_path: &str, allowed: &[&str]) -> Result<Params, String> {
                     return Err("profile must be a non-empty profile ID or name".to_string());
                 }
                 params.profile = Some(value.to_string());
+            }
+            "model" => {
+                let value = value.trim();
+                if value.is_empty() || value.len() > 160 || value.chars().any(char::is_control) {
+                    return Err("model must be a non-empty model ID".to_string());
+                }
+                params.model = Some(value.to_string());
             }
             "source" => {
                 let value = value.trim();
@@ -290,7 +301,8 @@ pub(super) fn handle(
                     None
                 }
             };
-            let pricing = match usage::load_price_context(prices, profile_categories()) {
+            let (categories, billing, scheduled) = profile_usage_metadata();
+            let pricing = match usage::load_price_context(prices, categories, scheduled) {
                 Ok((context, warnings)) => {
                     price_warnings.extend(warnings);
                     Some(context)
@@ -300,7 +312,8 @@ pub(super) fn handle(
                     None
                 }
             };
-            let (labels, label_warnings) = usage_labels();
+            let (mut labels, label_warnings) = usage_labels();
+            labels.profile_billing = billing;
             let query = usage::UsageQuery {
                 from,
                 to,
@@ -324,6 +337,17 @@ pub(super) fn handle(
             result.warnings.extend(label_warnings);
             result.warnings.extend(price_warnings);
             write_json_response(stream, 200, "OK", &serde_json::to_value(result)?)
+        }
+        ("GET", UsageRoute::PricePeriods) => {
+            let params = match parse_params(&request.path, &["profile", "model"]) {
+                Ok(params) => params,
+                Err(message) => return bad_request(stream, &message),
+            };
+            let resource = match price_periods_resource(params, Utc::now()) {
+                Ok(resource) => resource,
+                Err(error) => return unavailable(stream, error),
+            };
+            write_json_response(stream, 200, "OK", &resource)
         }
         ("GET", UsageRoute::Prices) => {
             let library_query = match library_query(&request.path) {
@@ -684,22 +708,89 @@ fn current_rates() -> crate::config::usage_pricing::ExchangeRates {
     }
 }
 
-/// Effective provider category of every profile (library key prefixes).
-fn profile_categories() -> HashMap<String, crate::profiles::provider_category::ProviderCategory> {
-    crate::profiles::settings_api::load_store()
-        .map(|store| {
-            store
-                .accounts
-                .iter()
-                .map(|account| {
-                    (
-                        account.name.clone(),
-                        crate::profiles::settings_api::provider_category_of(account),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+type ProfileCategories = HashMap<String, crate::profiles::provider_category::ProviderCategory>;
+type ProfileBilling = HashMap<String, usage::UsageBillingMode>;
+
+fn price_periods_resource(params: Params, now: DateTime<Utc>) -> anyhow::Result<serde_json::Value> {
+    use usage::price_periods::{profile_provider, SCHEDULES};
+    let mut periods = Vec::new();
+    for schedule in SCHEDULES {
+        if params.model.as_deref().is_some_and(|model| !schedule.matches_model(model)) {
+            continue;
+        }
+        let Some(view) = schedule.view(now) else { continue; };
+        let mut row = serde_json::to_value(view)?;
+        row["provider"] = json!(schedule.provider);
+        if let Some(profile) = params.profile.as_deref() {
+            let Some(account) = crate::profiles::quota::find_profile(profile)? else { continue; };
+            if profile_provider(&account) != Some(schedule.provider) {
+                continue;
+            }
+            row["profileId"] = json!(account.id);
+            row["profile"] = json!(account.name);
+        }
+        periods.push(row);
+    }
+    Ok(json!({"providers":periods}))
+}
+
+type ScheduledProfiles = HashMap<String, &'static str>;
+
+fn profile_usage_metadata() -> (ProfileCategories, ProfileBilling, ScheduledProfiles) {
+    let Ok(store) = crate::profiles::settings_api::load_store() else { return Default::default(); };
+    let claude = crate::runtime::claude_accounts::load_cached();
+    let mut categories = HashMap::new();
+    let mut billing = HashMap::new();
+    let mut scheduled = HashMap::new();
+    for account in &store.accounts {
+        let category = crate::profiles::settings_api::provider_category_of(account);
+        categories.insert(account.name.clone(), category);
+        if let Some(provider) = usage::price_periods::profile_provider(account) {
+            scheduled.insert(account.id.clone(), provider);
+            scheduled.insert(account.name.clone(), provider);
+        }
+        if let Some(mode) = profile_billing(account, category, &claude) {
+            billing.insert(account.id.clone(), mode);
+            billing.insert(account.name.clone(), mode);
+        }
+    }
+    (categories, billing, scheduled)
+}
+
+fn profile_billing(
+    account: &crate::profiles::model::StoredAccount,
+    category: crate::profiles::provider_category::ProviderCategory,
+    claude: &crate::runtime::claude_accounts::ClaudeAccountsFile,
+) -> Option<usage::UsageBillingMode> {
+    use crate::profiles::{model::CliKind, provider_category::ProviderCategory, quota::{Choice, Reader}};
+    use crate::runtime::claude_accounts::ClaudeAccountKind;
+    use usage::UsageBillingMode::{Api, Subscription};
+
+    if matches!(Choice::of(account), Choice::Reader(Reader::ZhipuCodingPlan | Reader::KimiCodePlan)) {
+        return Some(Subscription);
+    }
+    match account.cli_kind {
+        CliKind::Claude => match account.claude_account.as_deref() {
+            None | Some("default") => match crate::profiles::settings_api::auth_kind(account) {
+                "claude" => Some(Subscription),
+                "apiKey" => Some(Api),
+                _ => None,
+            },
+            Some(id) => claude.find(id).map(|account| match account.kind {
+                ClaudeAccountKind::Subscription => Subscription,
+                ClaudeAccountKind::Api => Api,
+            }),
+        },
+        CliKind::Kimi | CliKind::Antigravity => Some(Subscription),
+        CliKind::Dsh => Some(Api),
+        CliKind::Codex if account.private_chatgpt_auth_file => Some(Subscription),
+        CliKind::Codex => match crate::profiles::settings_api::auth_kind(account) {
+            "chatgpt" => Some(Subscription),
+            // These providers use API keys for subscription plans as well.
+            "apiKey" if !matches!(category, ProviderCategory::Glm | ProviderCategory::Zai | ProviderCategory::Kimi) => Some(Api),
+            _ => None,
+        },
+    }
 }
 
 /// Usage totals of `profile_ids` over the last 1 / 7 / 30 local days,
@@ -709,8 +800,9 @@ pub(super) fn profile_usage_windows(profile_ids: &[String]) -> anyhow::Result<se
     let today = Local::now().date_naive();
     let first = today - Duration::days(29);
     let prices = usage::load_prices().ok().map(|loaded| loaded.table);
-    let pricing = usage::load_price_context(prices, profile_categories()).ok().map(|(context, _)| context);
-    let labels = usage::UsageLabels::default();
+    let (categories, profile_billing, scheduled) = profile_usage_metadata();
+    let pricing = usage::load_price_context(prices, categories, scheduled).ok().map(|(context, _)| context);
+    let labels = usage::UsageLabels { profile_billing, ..Default::default() };
     let queries = [1_i64, 7, 30].map(|days| usage::UsageQuery {
         from: today - Duration::days(days - 1),
         to: today,
@@ -840,6 +932,23 @@ mod tests {
         for query in ["", "window=5h", "profile=", "account=%00", "profile=a&account=b", "profile=a&profile=b", "account=a&window=1d", "account=a&window=5h&window=7d", "account=a&enabled=true"] {
             assert!(attribution_params(&format!("/v2/usage/quota-attribution?{query}")).is_err(), "{query}");
         }
+    }
+
+    #[test]
+    fn price_periods_route_accepts_profile_and_model_and_reports_the_next_boundary() {
+        assert_eq!(parse_path("/v2/usage/price-periods"), Some(UsageRoute::PricePeriods));
+        let parse = |query: &str| parse_params(query, &["profile", "model"]);
+        let params = parse("/v2/usage/price-periods?profile=DS%20Work&model=deepseek-v4-pro").unwrap();
+        assert_eq!(params.profile.as_deref(), Some("DS Work"));
+        assert!(parse("/v2/usage/price-periods?model=x&model=y").is_err());
+        let now = DateTime::parse_from_rfc3339("2026-12-11T01:02:00Z").unwrap().with_timezone(&Utc);
+        let params = parse("/v2/usage/price-periods?model=deepseek-v4-pro").unwrap();
+        assert_eq!(price_periods_resource(params, now).unwrap(), json!({"providers":[{
+            "provider":"deepseek","period":"standard","discount":1.0,
+            "until":"2026-12-11T04:00:00Z","nextOffpeakAt":"2026-12-11T04:00:00Z"
+        }]}));
+        let params = parse("/v2/usage/price-periods?model=deepseek-chat").unwrap();
+        assert_eq!(price_periods_resource(params, now).unwrap(), json!({"providers":[]}));
     }
 
     fn d(value: &str) -> NaiveDate {

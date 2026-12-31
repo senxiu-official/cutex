@@ -32,7 +32,7 @@ fn facade_answers_listings_without_the_bus() {
         response
     };
     let init = call(1, "initialize");
-    assert_eq!(init["result"]["capabilities"], json!({"tools": {}}));
+    assert_eq!(init["result"]["capabilities"], json!({"tools": {"listChanged": true}}));
     assert_eq!(call(2, "resources/list")["result"], json!({"resources": []}));
     assert_eq!(call(3, "resources/templates/list")["result"], json!({"resourceTemplates": []}));
     assert_eq!(call(4, "prompts/list")["result"], json!({"prompts": []}));

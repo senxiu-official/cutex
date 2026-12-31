@@ -42,9 +42,14 @@ MAX_ARCHIVE_BYTES = 4 << 30
 # platform -> (runner, leak policy); same runners as the cutex build job.
 PLATFORMS = {
     "linux-x64": ("ubuntu-22.04", "fail"),
-    "darwin-arm64": ("macos-15", "fail"),
     "windows-x64": ("windows-2022", "warn"),
 }
+# Platforms a component may declare that the release does not build (no cutex release build for them:
+# 0.3.0 ships the backend for Linux and Windows only). Accepted in component.json (cutex's own platform
+# check: the component may be installed there with `--from-source`), left out of the build matrix, so a
+# release never has their component-<name>-<version>-<platform> asset. cutex answers an install on such
+# a host from a signed release with component_no_platform_package.
+UNRELEASED_PLATFORMS = {"darwin-arm64"}
 NODE_COMPONENTS = {
     "dsh-runtime": ({"@deepseek-ai/dsh": "0.2.1-rc.3", "@deepseek-ai/dsh-session-format-catalog": "0.2.1-rc.3", "ws": "8.22.0"},
                     "24.9.0", "@deepseek-ai/dsh/lib/bin.js"),
@@ -97,8 +102,8 @@ def load_component(path: Path, *, needs_build_files: bool = True) -> dict:
             not all(isinstance(p, str) for p in platforms) or len(set(platforms)) != len(platforms)):
         raise ComponentError(f"{path}: platforms must be a non-empty list without duplicates")
     for p in platforms:
-        if p not in PLATFORMS:
-            raise ComponentError(f"{path}: unknown platform `{p}` (allowed: {', '.join(PLATFORMS)})")
+        if p not in PLATFORMS and p not in UNRELEASED_PLATFORMS:
+            raise ComponentError(f"{path}: unknown platform `{p}` (allowed: {', '.join([*PLATFORMS, *sorted(UNRELEASED_PLATFORMS)])})")
     for f in (("build.sh", "README.md") if needs_build_files else ()):
         if not (path.parent / f).is_file():
             raise ComponentError(f"{path.parent}: missing {f}")
@@ -138,6 +143,8 @@ def matrix(root: Path, policy: Path | None = None) -> dict:
         if c["name"] in omitted:
             continue
         for p in c["platforms"]:
+            if p not in PLATFORMS:
+                continue
             runner, leak = PLATFORMS[p]
             include.append({"name": c["name"], "version": c["version"], "platform": p,
                             "runner": runner, "leak_policy": leak})

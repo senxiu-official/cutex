@@ -1,6 +1,6 @@
 # Signed component index and desktop API v1
 
-Hosts advertise the matching component-index and external-runtime capabilities before clients use this contract. The public cutex 0.2.1 interface is additive; older hosts keep their advertised controls.
+Hosts advertise the matching component-index and external-runtime capabilities before clients use this contract. The interface is additive; older hosts keep their advertised controls.
 
 For component APIs, `managed` also includes an existing absolute base explicitly
 adopted by importing a trusted signed component kit. That component-only proof
@@ -8,8 +8,8 @@ does not create a backend install record or enable backend public updates.
 
 ## Signed wire document
 
-The public release tag `channel-components` carries `index.json` and
-`index.json.minisig`. Verify the exact downloaded JSON bytes with the existing
+The host fetches `index.json` and `index.json.minisig` from the `channel-components`
+tag of its configured release source. Verify the exact downloaded JSON bytes with the existing
 release trust set (`upgrade::keys::trusted_keys` and `minisign::verify_text`).
 There are no document-supplied keys. The JSON schema is
 `component-index-v1.schema.json`; the example is deliberately unsigned fixture
@@ -20,6 +20,16 @@ the public channel; private snapshots use a distinct named channel, such as
 the opaque channel identifier in the configured signed index. `sequence` is a positive JSON safe integer, increasing within each
 channel. `publishedAt` is UTC RFC3339, for display rather than a security clock.
 There is no expiry that disables installed components.
+
+The fixed official endpoint historically signed the public feed with a legacy
+private channel label. Only public runtime setup and a `releaseManifest` policy with
+`public-stable` at that endpoint also accept this label. Retain the actual
+signed label and its cache record. The first `public-stable` snapshot must
+advance the legacy watermark. Once present, it permanently supersedes the
+legacy label for those readers, including previously issued setup snapshots.
+Other policies, mirrors and frozen kits keep exact-label checks. The v1 ledger
+keys watermarks by label across sources. This does not change which offers
+the release manifest supplies.
 
 Each component has a unique `name`, a nullable `recommended`, and releases with
 unique `version`. Recommendation is explicit: never sort version labels or infer
@@ -95,8 +105,10 @@ pins never change. Service components retain their existing restart gate.
 Advertise `component-index-v1` only when this API is implemented. Advertise
 `external-runtime-root-v1` only with implemented cached readiness and owner
 check/configure API. Unknown gate means the desktop hides the corresponding UI.
-Handler protocol compatibility must use static code-support capabilities, not
-runtime flags which only appear after an adapter has already been installed.
+Handler protocol compatibility uses static code-support capabilities. Use
+conditional Management flags at runtime only. In particular, keep
+`asks-short-id-lookup-v1` out of component `minCapabilities`. Clients can
+check it in `GET /v2/capabilities` after the ask store is verified.
 
 Keep `GET /v2/components` and existing `managed`, `installFrom`, `operation`,
 `selected`, `available`, `versions`, `origin`, `pins` and component state semantics.
@@ -156,7 +168,7 @@ validated candidate contract in the external configuration cache. Neither path
 creates a false selected Entry. An unselected candidate with known dependency
 issues reports needsUser; a working bundled version keeps its existing state.
 Absence means no adapter candidate or selected adapter; do not infer readiness.
-Other fields retain ui-lead's draft:
+Other fields:
 
 ```ts
 interface ComponentExternal {
@@ -247,30 +259,16 @@ archive identity/SHA. Old receipts with no provenance remain readable; do not
 invent historical key IDs or sequence values. Source checkouts remain development
 origin and do not claim signed provenance.
 
-Build dsh-r3/kimi-r3 once, publish immutable platform archives and minisigs, verify
-downloads, then publish the signed index last under a serialized publisher.
-Production signatures use the established release signing procedure, not a new
-key or locally discovered credential. Published indexes bind canonical archive hashes and are verified independently from their unsigned schema examples.
+Published archives and signatures are immutable, and the signed index binds the canonical
+archive hashes.
 
 Kit consumers reuse those exact archive/signature bytes. A kit lock records
 canonical asset tag/name/size/SHA and optional verified index snapshot. Kit
 preparation checks the identity ledger; it neither repacks adapters nor bundles
-user npm prefixes. Kit activation with unready r3 keeps the working bundled default
+user npm prefixes. Kit activation with an unready adapter keeps the working bundled default
 and stages needsUser. Frozen privateKit policy is not silently replaced by a
 public poll. Removing an adapter never deletes the external user root. Existing
 agent pins and support for older bundled packages remain intact.
-
-## Required implementation evidence before capability advertisement
-
-Exercise real signed test fixtures through acceptance/cache/restart: valid,
-tamper, sidecar mismatch, wrong channel, replay, equivocation, corrupt cache,
-offline last-good cache, and two concurrent sequence commits. Exercise archive
-and external-contract mismatches; cross-source same-identity/different-bytes;
-higher-sequence yank during an install; null recommendation and old-manifest
-fallback; no session/default mutation on refresh. Verify GET has no side effects,
-gate-off compatibility, unknown future issue reasons, dependency-blocked r3
-retaining the previous bundled version, and private kit/public canonical byte equality. Use marked private
-homes and non-live ports. No real model call is required.
 
 ## External runtime response extension
 

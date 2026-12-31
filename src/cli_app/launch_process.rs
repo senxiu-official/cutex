@@ -24,6 +24,10 @@ pub(crate) fn run_codex_process(
     agent_mode: bool,
     agent_groups: Vec<String>,
 ) -> anyhow::Result<()> {
+    // This process owns direct CLI child launches that may never register a
+    // managed occurrence. Keep its admission visible until the child exits.
+    let _maintenance = cutex::maintenance::reserve_dispatch()?;
+    cutex::platform::lock_accounting::check_slow_operation(cutex::platform::lock_accounting::SlowOperation::ProcessStart);
     if account.cli_kind == CliKind::Claude {return super::claude_profile::run(account,&codex_args,agent_mode);}
     let program = cli_program(&account.cli_kind);
     let base_codex_args = combined_profile_cli_args(account, codex_args);
@@ -54,7 +58,7 @@ pub(crate) fn run_codex_process(
         if let Some(native) = effective_codex_args.get(1).filter(|arg| !arg.starts_with('-')) {
             if let Some(record) = cutex::session::store::owned_session_by_native(native)? {
                 anyhow::ensure!(effective_codex_args.len() == 2,
-                    "This Cutex session has a dedicated runtime; resume without extra native overrides or use Recent Sessions");
+                    "This TethysUNE Core session has a dedicated runtime; resume without extra native overrides or use Recent Sessions");
                 super::stock_lifecycle::online(&record.cutex_session_id, false)?;
                 return super::stock_lifecycle::attach(&record.cutex_session_id);
             }

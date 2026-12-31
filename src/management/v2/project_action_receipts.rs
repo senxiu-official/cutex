@@ -17,14 +17,12 @@ use std::net::TcpStream;
 use chrono::Utc;
 use serde_json::{json, Value};
 
-use crate::asks::{operations, store::AskStore};
 use crate::http::server::{write_json_response, SimpleHttpRequest};
 use super::request_idempotency::{request_idempotency_repository, OwnerRequestLookup};
 
 pub const FEATURE: &str = "project-action-receipts-v1";
 pub const SCHEMA: &str = "cutex.project-action-receipt.v1";
-/// Only the owner HTTP namespace of AskStore receipts is ever read here.
-const OWNER_CALLER: &str = "owner";
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
@@ -55,7 +53,7 @@ fn family(kind: &str) -> Option<Family> {
     })
 }
 
-fn valid_id(value: &str) -> bool {
+pub(super) fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.starts_with("browser:")
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
 }
@@ -111,15 +109,11 @@ fn resolve(request: &SimpleHttpRequest, action: &str, settle: bool) -> Result<Va
 }
 
 fn control(action: &str, operation: &str, entity_type: &str, entity: Option<String>, settle: bool) -> Result<Value, Failure> {
-    let store = AskStore::open_default().map_err(unavailable)?;
-    let found = if settle {
-        // No delegation/history resources are selected: this metadata-only
-        // transaction changes just the caller/action receipt under the existing lock.
-        store.with_records(&[], |s| operations::settle_none(s, OWNER_CALLER, operation, action, Utc::now())).map_err(unavailable)?
-            .map_err(|e| conflict(e.code, e.detail))?
-    } else {
-        store.inspect(|s| operations::lookup(s, OWNER_CALLER, action)).map_err(unavailable)?
-    };
+    let found = super::delegations::control_queue::project_lookup(action, operation, settle)
+        .map_err(unavailable)?.map_err(|e| conflict(e.code, e.detail))?;
+    if let Some(actual) = found["operation"].as_str().filter(|actual| *actual != operation) {
+        return Err(conflict("action_kind_mismatch", format!("actionId belongs to {actual}")));
+    }
     let result = found.get("result").filter(|r| r.is_object());
     let receipt = result.and_then(|r| r.get("receipt")).cloned();
     if let Some(receipt) = &receipt {
@@ -133,6 +127,9 @@ fn control(action: &str, operation: &str, entity_type: &str, entity: Option<Stri
         (Some("found"), Some(r)) if r["effectState"] == "committed" => "committed",
         (Some("found"), Some(r)) if r["effectState"] == "none" => "none",
         (Some("found"), _) => "unknown",
+        (Some("pending"), _) => "running",
+        (Some("failed"), _) => "none",
+        (Some("unknown"), _) if found["outcomeUnknown"] == true && found["operation"].is_string() => "unknown",
         // A reserved record without a result: its call still holds the work.
         (Some("unknown"), _) => "running",
         _ => "notFound",
@@ -148,7 +145,7 @@ fn control(action: &str, operation: &str, entity_type: &str, entity: Option<Stri
         "operation": operation, "state": state,
         "settled": result.is_some_and(|r| r["settled"] == true),
         "entity": {"type": entity_type, "id": derived.or(entity)},
-        "receipt": receipt,
+        "receipt": receipt, "error": found.get("error"),
     }))
 }
 

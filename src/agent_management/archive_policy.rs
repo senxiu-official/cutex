@@ -12,8 +12,17 @@ pub fn archive_authority_snapshot() -> Result<AgentManagementSnapshot, AgentMana
 /// Same fail-closed admission as the owned view, without copying the directory
 /// on hot runtime-controller reads.
 pub fn archive_authority_snapshot_shared() -> Result<std::sync::Arc<AgentManagementSnapshot>, AgentManagementError> {
-    let store = super::super::AgentManagementStore::open_default()
-        .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
+    let store = if let Some(root) = crate::store::observer::root() {
+        // Recheck the boundary and the private directory. Authority, lock and
+        // roster generation are read afresh even within one observer pass.
+        crate::config::paths::ensure_not_real_state(&root)
+            .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
+        super::super::AgentManagementStore::open(root.join("runtime/agent-management/v1"))
+            .map_err(|_| AgentManagementError::PersistenceUnavailable)?
+    } else {
+        super::super::AgentManagementStore::open_default()
+            .map_err(|_| AgentManagementError::PersistenceUnavailable)?
+    };
     let has_data=(store.root().join("agent-management-v1.json").try_exists()
         .map_err(|_| AgentManagementError::PersistenceUnavailable)?)
         || super::super::roster_sql::database_path(store.root()).try_exists()
@@ -34,7 +43,23 @@ pub fn ensure_agent_not_permanently_retired(record: &CutexSessionRecord) -> Resu
 
 pub fn ensure_agent_not_permanently_retired_in(state: &AgentManagementSnapshot, record: &CutexSessionRecord) -> Result<(), AgentManagementError> {
     let id = CutexSessionId::new(record.cutex_session_id.clone()).map_err(|_| AgentManagementError::InvalidStore)?;
+    ensure_agent_project_delete_inactive(state, &id)?;
     if is_permanently_retired(state, &id) { return Err(AgentManagementError::Conflict("permanent_retirement_is_not_runnable")); }
+    Ok(())
+}
+
+pub fn ensure_agent_project_delete_inactive(
+    state: &AgentManagementSnapshot,
+    id: &CutexSessionId,
+) -> Result<(), AgentManagementError> {
+    let project = if let Some(membership) = state.current_project_memberships.get(id) {
+        membership.project_id.as_ref()
+    } else {
+        state.agents.get(id).and_then(|agent| agent.project_id.as_ref())
+    };
+    if let Some(project) = project {
+        crate::management::v2::project_delete::journal::require_no_running(state, project)?;
+    }
     Ok(())
 }
 

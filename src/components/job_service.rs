@@ -30,6 +30,7 @@
 //!   that is not one of this install's versions is reported `external` and
 //!   never replaced. Linux only.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -110,7 +111,7 @@ impl Paths {
 pub fn unit_name() -> anyhow::Result<String> {
     let names = ServiceNames::for_install()?;
     Ok(match names.bus_unit.strip_suffix("-agent-bus.service") {
-        Some(prefix) if prefix != "cutex" => format!("{prefix}-job-service.service"),
+        Some(prefix) if prefix.starts_with("cutex-") => format!("{prefix}-job-service.service"),
         _ => JOB_UNIT.to_string(),
     })
 }
@@ -126,9 +127,9 @@ pub fn default_unit_dir() -> Option<PathBuf> {
         return crate::config::paths::home_dir().map(|home| home.join(".config/systemd/user"));
     }
     if cfg!(debug_assertions)
-        && std::env::var(crate::upgrade::service::TEST_SERVICE_NAME_ENV).is_ok_and(|v| !v.is_empty())
+        && crate::config::env::var(crate::upgrade::service::TEST_SERVICE_NAME_ENV).is_ok_and(|v| !v.is_empty())
     {
-        if let Some(dir) = std::env::var_os(TEST_UNIT_DIR_ENV).map(PathBuf::from).filter(|p| p.is_absolute()) {
+        if let Some(dir) = crate::config::env::var_os(TEST_UNIT_DIR_ENV).map(PathBuf::from).filter(|p| p.is_absolute()) {
             return Some(dir);
         }
     }
@@ -210,10 +211,18 @@ fn argv(binary: &Path, launcher: &Path, allowed: &[PathBuf], paths: &Paths, bus_
 /// `WorkingDirectory=` takes the path as is (no quotes; spaces are fine);
 /// `%` is a specifier in both fields.
 pub fn unit_text(argv: &[String], working_dir: &Path, after: &str) -> String {
-    let exec = argv.iter().map(|a| crate::upgrade::service::systemd_quote(a).replace('%', "%%")).collect::<Vec<_>>().join(" ");
+    // An old Job daemon authenticates with the explicit files in argv.
+    // Never supply ambient daemon or agent authority through the user manager.
+    let unset = [
+        "CUTEX_AGENT_ID", "CUTEX_AGENT_BUS_URL", "CUTEX_AGENT_BUS_TOKEN",
+        "CUTEX_AGENT_BUS_SERVE_TOKEN", "CUTEX_BUS_TOKEN", "CUTEX_MANAGEMENT_TOKEN",
+        "CUTEX_APP_SERVER_AUTH_TOKEN", "CUTEX_RUNTIME_HEARTBEAT_TOKEN",
+        "CUTEX_SERVICE_NOTIFICATION_TOKEN", "CUTEX_OBSERVER_TOKEN",
+    ].into_iter().flat_map(crate::config::env::names).collect::<Vec<_>>().join(" ");
+    let exec = argv.iter().map(|a| crate::upgrade::service::systemd_quote(a)).collect::<Vec<_>>().join(" ");
     format!(
         "{UNIT_MARKER}\n[Unit]\nDescription=cutex Job Service\nAfter={after}\n\n[Service]\nType=simple\n\
-         WorkingDirectory={}\nExecStart={exec}\nUMask=0077\nRestart=on-failure\nRestartSec=3\n\n\
+         WorkingDirectory={}\nUnsetEnvironment={unset}\nExecStart={exec}\nUMask=0077\nRestart=on-failure\nRestartSec=3\n\n\
          [Install]\nWantedBy=default.target\n",
         working_dir.display().to_string().replace('%', "%%"),
     )
@@ -254,7 +263,7 @@ impl JobService {
     fn plan_for(&self, layout: &Layout, dir: &Path, dry_run: bool) -> anyhow::Result<Plan> {
         ensure_linux()?;
         let services = if layout.install_record_path().try_exists()? {
-            ServiceNames::of(&layout.read_install()?)
+            ServiceNames::for_layout(layout)?
         } else if super::kit_layout::managed(layout, &crate::upgrade::keys::trusted_keys()) {
             // Component-only adoption must not create a backend install.json.
             ServiceNames::for_install()?
@@ -276,9 +285,14 @@ impl JobService {
         let cli = bundle.cli.ok_or_else(|| {
             upgrade_error(409, "no_launcher", "the selected runtime has no `codex` CLI, which the Job Service needs as its sandbox launcher")
         })?;
-        let launcher = verified(&cli.path)?;
-        let mut pinned = pinned_descriptors().into_iter().map(|(_, d)| d.launcher.path).collect::<Vec<_>>();
-        pinned.extend(selected.job_mcp.as_ref().map(|d| d.launcher.path.clone()));
+        // Never mint a new digest for whatever happens to occupy a saved path.
+        cli.validate().context("selected Job launcher changed")?;
+        let launcher = cli;
+        let mut pinned = Vec::new();
+        for descriptor in pinned_descriptors()?.into_iter().map(|(_, d)| d).chain(selected.job_mcp) {
+            descriptor.launcher.validate().context("pinned Job launcher changed")?;
+            pinned.push(descriptor.launcher.path);
+        }
         let allowed = allowed_launchers(layout, &launcher.path, &pinned);
         let config = crate::config::store::load_codez_config();
         let port = crate::agent_bus::service::agent_bus_port(&config);
@@ -311,30 +325,31 @@ impl JobService {
 }
 
 /// Latest runtime receipt per session that carries a `job_mcp` descriptor.
-fn pinned_descriptors() -> Vec<(String, JobMcpDescriptor)> {
+fn pinned_descriptors() -> anyhow::Result<Vec<(String, JobMcpDescriptor)>> {
     use crate::agent_management::ExplicitLaunchActionReceipt;
-    let Ok(store) = crate::session::store::load_cutex_session_store() else { return Vec::new() };
+    let store = crate::session::store::load_cutex_session_store_shared()?;
     let mut latest: std::collections::BTreeMap<String, (u64, JobMcpDescriptor)> = Default::default();
     for receipt in store.explicit_launch_receipts.values() {
         if let ExplicitLaunchActionReceipt::Runtime(r) = receipt {
             if let Some(job) = &r.review.job_mcp {
                 let id = r.review.subject.cutex_session_id.as_str().to_string();
+                if !store.sessions.contains_key(&id) { continue; }
                 if latest.get(&id).is_none_or(|(g, _)| *g <= r.expected_generation) {
                     latest.insert(id, (r.expected_generation, job.descriptor.clone()));
                 }
             }
         }
     }
-    latest.into_iter().map(|(id, (_, d))| (id, d)).collect()
+    Ok(latest.into_iter().map(|(id, (_, d))| (id, d)).collect())
 }
 
 /// A runtime launch that is between review and ready (its descriptor would
 /// go stale under a restart). Older than 10 minutes counts as abandoned.
-fn launch_in_flight() -> usize {
+fn launch_in_flight() -> anyhow::Result<usize> {
     use crate::agent_management::{ExplicitLaunchActionReceipt, StockRuntimeStage};
-    let Ok(store) = crate::session::store::load_cutex_session_store() else { return 0 };
+    let store = crate::session::store::load_cutex_session_store_shared()?;
     let cutoff = chrono::Utc::now() - chrono::Duration::minutes(10);
-    store
+    Ok(store
         .explicit_launch_receipts
         .values()
         .filter(|receipt| match receipt {
@@ -345,7 +360,7 @@ fn launch_in_flight() -> usize {
             }
             _ => false,
         })
-        .count()
+        .count())
 }
 
 /// The version a binary path belongs to (`…/components/job-service/<v>/cutex-job-service`).
@@ -719,13 +734,12 @@ fn in_use_error(agents: usize, adapters: usize) -> anyhow::Error {
 
 /// Agents (existing sessions) whose latest launch pinned a descriptor of this
 /// install's socket.
-fn pinning_agents(paths: &Paths) -> usize {
+fn pinning_agents(paths: &Paths) -> anyhow::Result<usize> {
     let socket = paths.socket.canonicalize().unwrap_or_else(|_| paths.socket.clone());
-    let sessions = crate::session::store::load_cutex_session_store().map(|s| s.sessions).unwrap_or_default();
-    pinned_descriptors()
+    Ok(pinned_descriptors()?
         .into_iter()
-        .filter(|(id, d)| sessions.contains_key(id) && (d.endpoint == socket || d.endpoint == paths.socket))
-        .count()
+        .filter(|(_, d)| d.endpoint == socket || d.endpoint == paths.socket)
+        .count())
 }
 
 impl JobService {
@@ -797,11 +811,11 @@ impl Handler for JobService {
             .with_context(|| format!("{} is neither a cutex checkout nor components/job-service", source.display()))?;
         let built = crate_dir.join("target/release").join(JOB_EXE);
         if !built.is_file() {
-            let status = std::process::Command::new("cargo")
+            let status = checked_operation!(ProcessStart, crate::launch::command::external_command("cargo")
                 .args(["build", "--release", "--locked", "--bin", JOB_EXE])
                 .current_dir(&crate_dir)
                 .stdin(std::process::Stdio::null())
-                .status()
+                .status())
                 .context("cannot run cargo")?;
             ensure!(status.success(), "cargo build of {} failed", crate_dir.display());
         }
@@ -938,7 +952,7 @@ impl Handler for JobService {
             if busy > 0 {
                 return Err(busy_error(busy, "removing the Job Service"));
             }
-            let agents = pinning_agents(&paths);
+            let agents = pinning_agents(&paths)?;
             let adapters = component_processes(ctx.layout).iter().filter(|(_, _, adapter)| *adapter).count();
             if agents > 0 || adapters > 0 {
                 return Err(in_use_error(agents, adapters));
@@ -1037,12 +1051,14 @@ impl Handler for JobService {
     }
 
     fn pins(&self, layout: &Layout) -> std::collections::BTreeMap<String, usize> {
+        self.pins_checked(layout).unwrap_or_else(|_| mapped_versions(layout))
+    }
+
+    fn pins_checked(&self, layout: &Layout) -> anyhow::Result<std::collections::BTreeMap<String, usize>> {
         let mut pins = mapped_versions(layout);
-        let sessions = crate::session::store::load_cutex_session_store().map(|s| s.sessions).unwrap_or_default();
-        let selected = crate::launch::local_deployment::LocalDeployment::selected().ok().flatten().and_then(|d| d.job_mcp);
-        let descriptors = pinned_descriptors()
+        let selected = crate::launch::local_deployment::LocalDeployment::selected()?.and_then(|d| d.job_mcp);
+        let descriptors = pinned_descriptors()?
             .into_iter()
-            .filter(|(id, _)| sessions.contains_key(id))
             .map(|(_, d)| d)
             .chain(selected);
         for descriptor in descriptors {
@@ -1050,7 +1066,7 @@ impl Handler for JobService {
                 *pins.entry(version).or_insert(0) += 1;
             }
         }
-        pins
+        Ok(pins)
     }
 
     fn restart_gate(&self, _layout: &Layout) -> Result<(), String> {
@@ -1059,7 +1075,7 @@ impl Handler for JobService {
         if !jobs.is_empty() {
             return Err(format!("{} local job(s) running or launching", jobs.len()));
         }
-        let launches = launch_in_flight();
+        let launches = launch_in_flight().map_err(|_| "cannot verify pending Job launches".to_owned())?;
         if launches > 0 {
             return Err(format!("{launches} agent launch(es) in flight"));
         }

@@ -15,7 +15,10 @@ impl PrivateHome {
         std::fs::create_dir_all(root.join("tmp")).unwrap();
         let mut previous = Vec::new();
         for (key, value) in [
-            ("CUTEX_HOME", root.join(".cutex")),
+            // A marked private HOME cannot also select an independent instance.
+            ("TETHYS_UNE_HOME", PathBuf::new()),
+            ("CUTEX_HOME", PathBuf::new()),
+            ("TETHYS_UNE_TEST_PRIVATE_HOME", root.to_path_buf()),
             ("CUTEX_TEST_PRIVATE_HOME", root.to_path_buf()),
             ("TEMP", root.join("tmp")),
             ("TMP", root.join("tmp")),
@@ -25,6 +28,9 @@ impl PrivateHome {
             previous.push((key, std::env::var_os(key)));
             unsafe { std::env::set_var(key, value) };
         }
+        let base = crate::config::identity::INSTALL_BASE_ENV;
+        previous.push((base, std::env::var_os(base)));
+        unsafe { std::env::remove_var(base) };
         Self { _home: home, previous }
     }
 }
@@ -151,6 +157,11 @@ fn metadata_and_requirement_contract() {
 
 #[test]
 fn uninstalled_status_card_surfaces_node_minimum() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::uninstalled_status_card_surfaces_node_minimum",
+    ) {
+        return;
+    }
     let _home = PrivateHome::new();
     let card = super::super::status_of(None, &[], &DshRuntime::default(), None);
     assert_eq!(card["name"], NAME);
@@ -163,6 +174,11 @@ fn uninstalled_status_card_surfaces_node_minimum() {
 
 #[test]
 fn manual_status_card_reports_the_selected_node_without_an_entry() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::manual_status_card_reports_the_selected_node_without_an_entry",
+    ) {
+        return;
+    }
     let fixture = Fixture::new();
     let node = fixture.root.join("node");
     std::fs::write(&node, "fixture").unwrap();
@@ -177,6 +193,11 @@ fn manual_status_card_reports_the_selected_node_without_an_entry() {
 
 #[test]
 fn layout_rejects_wrong_package_version_and_missing_adapter() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::layout_rejects_wrong_package_version_and_missing_adapter",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let dir = f.payload();
     check_layout(&dir).unwrap();
@@ -193,6 +214,11 @@ fn layout_rejects_wrong_package_version_and_missing_adapter() {
 
 #[test]
 fn source_install_refuses_a_tree_of_another_component_version() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::source_install_refuses_a_tree_of_another_component_version",
+    ) {
+        return;
+    }
     // Source builds must match this binary's compiled component tag, while
     // already-installed legacy versions remain independently supported.
     let f = Fixture::new();
@@ -208,6 +234,11 @@ fn source_install_refuses_a_tree_of_another_component_version() {
 
 #[test]
 fn retained_r1_install_stays_advertised_under_a_newer_binary() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::retained_r1_install_stays_advertised_under_a_newer_binary",
+    ) {
+        return;
+    }
     // A host upgraded from r266 keeps its registered dsh-r1 (source) install
     // until the r2 component is installed; its own metadata identifies it.
     let f = Fixture::new();
@@ -224,6 +255,11 @@ fn retained_r1_install_stays_advertised_under_a_newer_binary() {
 
 #[test]
 fn node_probe_uses_only_explicit_binary_and_version_argument() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::node_probe_uses_only_explicit_binary_and_version_argument",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let dir = f.payload();
     let exe = f.root.join("mock-node");
@@ -243,6 +279,11 @@ fn node_probe_uses_only_explicit_binary_and_version_argument() {
 
 #[test]
 fn source_install_is_offline_and_does_not_copy_staging_user_data() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::source_install_is_offline_and_does_not_copy_staging_user_data",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let source = f.payload();
     std::fs::write(source.join("runtime/secret-config.json"), "must stay behind").unwrap();
@@ -256,6 +297,11 @@ fn source_install_is_offline_and_does_not_copy_staging_user_data() {
 
 #[test]
 fn pins_count_saved_deployments_and_exclude_outside_runtime() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::pins_count_saved_deployments_and_exclude_outside_runtime",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let root = f.root.join("components/dsh-runtime");
     let one = root.join("dsh-r1/runtime");
@@ -275,7 +321,68 @@ fn pins_count_saved_deployments_and_exclude_outside_runtime() {
 }
 
 #[test]
+fn acp_component_versions_split_active_and_archived_agent_pins() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::acp_component_versions_split_active_and_archived_agent_pins",
+    ) {
+        return;
+    }
+    use crate::session::model::{CutexSessionArchiveState, CutexSessionRecord, CutexSessionStore};
+    let f = Fixture::new();
+    let layout = crate::upgrade::stage::fixtures::installed_layout("dev-acp-pins", 0);
+    let mut store = CutexSessionStore::default();
+    let variants = [
+        ("dsh", NAME, "dsh-r7"),
+        ("kimi", super::super::kimi_runtime::NAME, "kimi-r9"),
+        ("antigravity", crate::runtime::antigravity::COMPONENT, "antigravity-r7"),
+    ];
+    for (flavor, name, version) in variants {
+        let dir = super::super::version_dir(&layout, name, version);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("receipt.json"), "{}").unwrap();
+        let adapter = dir.join("src/server.mjs");
+        for index in 0..3 {
+            let id = format!("cutex.{flavor}-{index}");
+            let mut record = CutexSessionRecord::new(
+                id.clone(), Some(id.clone()), "test".into(), f.root.display().to_string(), None,
+            ).unwrap();
+            if index > 0 {
+                record.archive_state = CutexSessionArchiveState::Retired;
+            }
+            record.dsh_session = Some(serde_json::from_value(json!({
+                "flavor": flavor, "thread_id": id, "state_dir": f.root.join("agent-state"),
+                "node": "node", "adapter": adapter, "dsh_cli": "cli", "patch": "",
+                "install_root": f.root.join("external"), "deployment_version": version,
+            })).unwrap());
+            store.sessions.insert(id, record);
+        }
+        let repin_dir = crate::config::paths::runtime_dir().unwrap().join("acp-repins");
+        std::fs::create_dir_all(&repin_dir).unwrap();
+        std::fs::write(repin_dir.join(format!("{flavor}.json")), json!({
+            "sessionId": format!("cutex.{flavor}-0"), "requestId": "fixture",
+            "previous": version, "target": version, "requestedAt": "2026-11-04T00:00:00Z",
+            "targetPin": {"version": version, "node": "node", "adapter": adapter, "cli": "cli",
+                "install_root": f.root.join("external"), "rg": null}
+        }).to_string()).unwrap();
+    }
+    crate::session::store::save_cutex_session_store(&store).unwrap();
+    for (_, name, version) in variants {
+        let handler = super::super::handler(name).unwrap();
+        let status = super::super::status_of(Some(&layout), &[], handler.as_ref(), None);
+        assert_eq!(status["versions"][0], json!({
+            "version": version, "pinnedBy": 4, "sizeBytes": 2,
+            "activeAgentCount": 1, "archivedAgentCount": 2,
+        }), "{status}");
+    }
+}
+
+#[test]
 fn external_prefix_sessions_pin_adapter_component_without_double_counting() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::external_prefix_sessions_pin_adapter_component_without_double_counting",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let root = f.root.join("components/dsh-runtime");
     let adapter = root.join("dsh-r7/src/server.mjs");
@@ -292,8 +399,11 @@ fn external_prefix_sessions_pin_adapter_component_without_double_counting() {
 
 fn adapter_fixture(f: &Fixture, name: &str, version: &str) -> PathBuf {
     let dir = f.root.join("base/components").join(name).join(version);
-    let files = if name == NAME { ADAPTER_FILES } else { crate::components::kimi_runtime::ADAPTER_FILES };
-    for file in files {
+    let mut files = if name == NAME { ADAPTER_FILES } else { crate::components::kimi_runtime::ADAPTER_FILES }.to_vec();
+    let needs_policy = if name == NAME { super::super::adapter_round(version, "dsh-r").is_some_and(|round| round >= 7) }
+        else { super::super::adapter_round(version, "kimi-r").is_some_and(|round| round >= 9) };
+    if needs_policy { files.push("src/toolPermissions.mjs"); }
+    for file in &files {
         let path = dir.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "// adapter fixture\n").unwrap();
@@ -320,8 +430,13 @@ fn adapter_fixture(f: &Fixture, name: &str, version: &str) -> PathBuf {
 
 #[test]
 fn future_adapter_layouts_accept_without_bundled_dependencies_or_readme() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::future_adapter_layouts_accept_without_bundled_dependencies_or_readme",
+    ) {
+        return;
+    }
     let f = Fixture::new();
-    for (name, version) in [(NAME, "dsh-r7"), (crate::components::kimi_runtime::NAME, "kimi-r8")] {
+    for (name, version) in [(NAME, "dsh-r99"), (crate::components::kimi_runtime::NAME, "kimi-r99")] {
         let dir = adapter_fixture(&f, name, version);
         if name == NAME { check_layout(&dir).unwrap(); verify_payload(&dir).unwrap(); }
         else { crate::components::kimi_runtime::check_layout(&dir).unwrap(); crate::components::kimi_runtime::verify_payload(&dir).unwrap(); }
@@ -338,6 +453,11 @@ fn future_adapter_layouts_accept_without_bundled_dependencies_or_readme() {
 
 #[test]
 fn adapter_get_and_unverified_select_do_not_probe_or_replace_default() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::adapter_get_and_unverified_select_do_not_probe_or_replace_default",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let dir = adapter_fixture(&f, NAME, "dsh-r7");
     let before = b"{\"existing\":\"r2-default\"}";
@@ -356,6 +476,11 @@ fn adapter_get_and_unverified_select_do_not_probe_or_replace_default() {
 
 #[test]
 fn real_node_adapter_restore_uses_pinned_contract_and_external_prefix() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::real_node_adapter_restore_uses_pinned_contract_and_external_prefix",
+    ) {
+        return;
+    }
     // Explicit opt-in executable in private CI/drills; no install or model call.
     let Some(node) = std::env::var_os("CUTEX_TEST_EXTERNAL_NODE").map(PathBuf::from) else { return; };
     let f = Fixture::new();
@@ -399,6 +524,11 @@ fn real_node_adapter_restore_uses_pinned_contract_and_external_prefix() {
 
 #[test]
 fn full_component_get_and_capability_polling_never_start_adapter_dependencies() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::full_component_get_and_capability_polling_never_start_adapter_dependencies",
+    ) {
+        return;
+    }
     let Some(sentinel) = std::env::var_os("CUTEX_TEST_PROBE_SENTINEL").map(PathBuf::from) else { return; };
     let f = Fixture::new();
     let layout = Layout { base: f.root.join("base") };
@@ -465,6 +595,11 @@ fn full_component_get_and_capability_polling_never_start_adapter_dependencies() 
 
 #[test]
 fn dry_run_does_not_require_payload_or_run_node() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::dry_run_does_not_require_payload_or_run_node",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let exec = MockExec::new("v24.9.0");
     let layout = Layout::at(&f.root);
@@ -484,6 +619,11 @@ fn dry_run_does_not_require_payload_or_run_node() {
 
 #[test]
 fn prepare_refuses_an_unreceipted_tree_before_running_node() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::prepare_refuses_an_unreceipted_tree_before_running_node",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let dir = f.payload();
     let exe = f.root.join("node-fixture");
@@ -508,6 +648,11 @@ fn prepare_refuses_an_unreceipted_tree_before_running_node() {
 
 #[test]
 fn payload_verification_checks_required_coverage_and_detects_tampering() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::payload_verification_checks_required_coverage_and_detects_tampering",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let dir = f.payload();
     let mut files = super::super::file_hashes(&dir).unwrap();
@@ -538,6 +683,11 @@ fn payload_verification_checks_required_coverage_and_detects_tampering() {
 
 #[test]
 fn broken_payload_is_degraded_without_executing_a_binary() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::broken_payload_is_degraded_without_executing_a_binary",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let dir = f.payload();
     let exe = f.root.join("node-fixture");
@@ -553,6 +703,11 @@ fn broken_payload_is_degraded_without_executing_a_binary() {
 #[cfg(unix)]
 #[test]
 fn source_rejects_links() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::source_rejects_links",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let source = f.payload();
     std::os::unix::fs::symlink(&f.root, source.join("runtime/node_modules/escape")).unwrap();
@@ -579,6 +734,11 @@ fn select_fixture(dir: &Path) -> DshDeployment {
 
 #[test]
 fn advertised_absent_and_retained_unregistered_files_are_hidden() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::advertised_absent_and_retained_unregistered_files_are_hidden",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let layout = Layout::at(&f.root);
     assert!(!advertised_with(None));
@@ -597,6 +757,11 @@ fn advertised_absent_and_retained_unregistered_files_are_hidden() {
 
 #[test]
 fn advertised_source_install_accepts_base_metadata_with_matching_source_identity() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::advertised_source_install_accepts_base_metadata_with_matching_source_identity",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let layout = Layout::at(&f.root);
     for (version, origin, expected) in [
@@ -619,6 +784,11 @@ fn advertised_source_install_accepts_base_metadata_with_matching_source_identity
 
 #[test]
 fn advertised_registered_install_keeps_repair_card_without_node_or_internal_files() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::advertised_registered_install_keeps_repair_card_without_node_or_internal_files",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let layout = Layout::at(&f.root);
     let payload = f.payload();
@@ -643,6 +813,11 @@ fn advertised_registered_install_keeps_repair_card_without_node_or_internal_file
 
 #[test]
 fn advertised_registered_install_disappears_when_root_is_moved_or_entry_removed() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::advertised_registered_install_disappears_when_root_is_moved_or_entry_removed",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let layout = Layout::at(&f.root);
     let dir = super::super::version_dir(&layout, NAME, "dsh-r2");
@@ -673,6 +848,11 @@ fn advertised_registered_install_disappears_when_root_is_moved_or_entry_removed(
 
 #[test]
 fn advertised_rejects_invalid_component_identity_and_version_path() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::advertised_rejects_invalid_component_identity_and_version_path",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let layout = Layout::at(&f.root);
     let dir = super::super::version_dir(&layout, NAME, "dsh-r2");
@@ -689,6 +869,11 @@ fn advertised_rejects_invalid_component_identity_and_version_path() {
 
 #[test]
 fn advertised_manual_external_selection_works_without_managed_layout() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::advertised_manual_external_selection_works_without_managed_layout",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let payload = f.payload();
     select_fixture(&payload);
@@ -704,6 +889,11 @@ fn advertised_manual_external_selection_works_without_managed_layout() {
 
 #[test]
 fn advertised_manual_selection_rejects_missing_core_payload_and_untrusted_records() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::advertised_manual_selection_rejects_missing_core_payload_and_untrusted_records",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let payload = f.payload();
     let original = select_fixture(&payload);
@@ -741,6 +931,11 @@ fn advertised_manual_selection_rejects_missing_core_payload_and_untrusted_record
 
 #[test]
 fn capability_resource_refreshes_manual_presence_on_each_read() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::capability_resource_refreshes_manual_presence_on_each_read",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let check = |expected| {
         let resource = crate::management::v2::capabilities::capabilities_resource();
@@ -756,6 +951,11 @@ fn capability_resource_refreshes_manual_presence_on_each_read() {
 
 #[test]
 fn archived_durable_sessions_pin_versions_during_prune() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::archived_durable_sessions_pin_versions_during_prune",
+    ) {
+        return;
+    }
     use crate::session::model::{CutexSessionArchiveState, CutexSessionRecord, CutexSessionRuntimeBackend};
     let f = Fixture::new();
     let layout = Layout::at(&f.root);
@@ -799,6 +999,11 @@ fn archived_durable_sessions_pin_versions_during_prune() {
 
 #[test]
 fn pin_store_load_failure_refuses_prune_and_status_is_best_effort() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::dsh_runtime::tests::pin_store_load_failure_refuses_prune_and_status_is_best_effort",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     let layout = Layout::at(&f.root);
     std::fs::write(layout.install_record_path(), "{}").unwrap();

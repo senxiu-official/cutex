@@ -1,4 +1,175 @@
 struct PersonalAssistantOfflineRuntime;
+
+#[test]
+fn pa_profile_switch_restarts_on_target_or_recovers_on_original_account() {
+    use crate::agent_management::{file_sha256, ExplicitLaunchContract};
+    use crate::launch::stock::{StockBundle, VerifiedFile};
+    use crate::personal_assistants::{Config, Store, host, runtime_policy};
+    use crate::profiles::{lifecycle::{create_profile, NewProfile, NewProfileKind}, materialize, runtime_variants};
+    use crate::session::{model::CutexSessionRecord, store};
+    use crate::management::v2::{profile_switch, user_input::UserInputExecutionError};
+
+    let home = crate::profiles::lifecycle::tests::TestHome::new();
+    let session = "cutex.pa-account-switch-fixture";
+    let native = home.root().join("native");
+    std::fs::create_dir(&native).unwrap();
+    let native = native.canonicalize().unwrap();
+    let artifact = |name: &str, contents: &str| {
+        let path = native.join(name);
+        std::fs::write(&path, contents).unwrap();
+        VerifiedFile { sha256: file_sha256(&path).unwrap(), path }
+    };
+    let bundle = StockBundle {
+        version: 4,
+        upstream_commit: "fixture".into(),
+        native_patch_commit: None,
+        executable: artifact("fixture-server", "test data"),
+        cli: None,
+        code_mode_host: artifact(if cfg!(windows) { "codex-code-mode-host.exe" } else { "codex-code-mode-host" }, "test data"),
+        facade: artifact("fixture-facade", "test data"),
+        schema: artifact("schema.json", r#"{"required":["auto_review","hooks/list","mcp_tool"]}"#),
+        shared_config: artifact("config.toml", ""),
+        launch_config_sha256: None,
+    };
+    let manifest = native.join("bundle.json");
+    std::fs::write(&manifest, serde_json::to_vec(&bundle).unwrap()).unwrap();
+    let profile = |name: &str| {
+        let account = create_profile(&NewProfile {
+            name: name.into(), kind: NewProfileKind::Chatgpt, preset: None,
+            base_url: None, model: Some("fixture-model".into()), api_key: None,
+        }).unwrap();
+        let files = materialize::materialized_account_files(&account).unwrap();
+        // The launch configuration is checked, but the runtime callbacks below
+        // never spawn this bundle or use a credential or network connection.
+        std::fs::write(files.config_path, concat!(
+            "model='fixture-model'\nmodel_provider='fixture'\ncutex_provider_mode='fake'\n",
+            "[model_providers.fixture]\nname='Fixture'\nbase_url='http://127.0.0.1:9/v1'\nwire_api='responses'\n",
+            "requires_openai_auth=false\nsupports_websockets=false\n",
+        )).unwrap();
+        account
+    };
+    let old = profile("PA Original");
+    let new = profile("PA Target");
+    let refusal = profile("PA Unavailable");
+    std::fs::write(materialize::materialized_account_files(&refusal).unwrap().config_path, "[").unwrap();
+    let pa = Store::open_default().unwrap();
+    let row = pa.begin_agent("owner", "fixture-profile-switch", Config {
+        name: "PA switch fixture".into(), profile: old.name.clone(),
+        home_instance_id: "fixture-host".into(), project_ids: Default::default(),
+    }, None, |_| Ok(())).unwrap();
+    let row = pa.bind(&row.id, session).unwrap();
+    let workspace = runtime_policy::workspace(&row).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut record = CutexSessionRecord::new(session.into(), Some("fixture-thread".into()),
+        crate::platform::host::current_host_name(), workspace.to_string_lossy().into(), Some(old.name.clone())).unwrap();
+    record.creation_action = Some(format!("human-agent:personal-assistant-{}", row.id));
+    record.runtime_backend = crate::session::model::CutexSessionRuntimeBackend::Host;
+    record.explicit_launch = Some(ExplicitLaunchContract {
+        version: 2, migration_action_id: None, native_id: uuid::Uuid::new_v4().to_string(),
+        native_home: native, bundle_manifest: manifest.clone(), bundle_sha256: file_sha256(&manifest).unwrap(),
+    });
+    record.sandbox_mode = Some("workspace-write".into());
+    record.approval_policy = Some("on-request".into());
+    record.approvals_reviewer = Some("auto_review".into());
+    record.model_defaults = Some("custom-before-switch".into());
+    record.reasoning_defaults = Some("high".into());
+    record.profile_binding = Some(runtime_variants::plan(&old, Some("codex")).unwrap()
+        .binding(record.model_defaults.clone(), record.reasoning_defaults.clone(), Some("fixture-pin".into())));
+    record.runtime_pid = Some(1);
+    record.runtime_generation = 3;
+    host::check_start(&record).unwrap();
+    store::with_locked_session_rows(&store::cutex_sessions_path().unwrap(), |rows| {
+        rows.insert_session(session, record.clone());
+        rows.commit()?;
+        Ok(())
+    }).unwrap();
+    let from_snapshot = || store::shared_session_row(session).unwrap().unwrap();
+    let repository = EventRepository::open(&home.root().join("events"), crate::platform::host::current_host_name()).unwrap();
+    let mut context = safety_http_context();
+    context.mutate_session = |id, method, params| {
+        let path = store::cutex_sessions_path().unwrap();
+        store::with_locked_session_rows(&path, |rows| {
+            let row = rows.session_mut(id).unwrap();
+            let response = if method == "cutex/runtime/offline" {
+                assert_eq!(params["expectedRuntimeGeneration"], row.runtime_generation);
+                row.runtime_pid = None;
+                json!({"status":"offline","runtimeGeneration":row.runtime_generation})
+            } else {
+                assert_eq!(method, profile_switch::METHOD);
+                assert_eq!(params["expectedRevision"], row.durable_revision());
+                row.profile = params["profile"].as_str().map(str::to_owned);
+                row.model_defaults = params["model"].as_str().map(str::to_owned);
+                row.reasoning_defaults = params["reasoningEffort"].as_str().map(str::to_owned);
+                runtime_policy::prepare_profile_change(row)?;
+                let revision = row.bump_durable_revision()?;
+                json!({"revision":revision,"configuredProfile":row.profile,"model":row.model_defaults})
+            };
+            rows.commit()?;
+            Ok(response)
+        }).map_err(|e| profile_switch::assistant_profile_error(&e, "route"))
+    };
+    context.online_session = |_, id, params| {
+        let path = store::cutex_sessions_path().unwrap();
+        let failure = |e: anyhow::Error| profile_switch::assistant_profile_error(&e, "runtime");
+        let candidate = store::shared_session_row(id).map_err(failure)?.unwrap();
+        host::check_start(&candidate).map_err(failure)?;
+        if candidate.profile.as_deref() == Some("PA Target") && candidate.runtime_generation == 3 {
+            return Err(UserInputExecutionError {
+                stage: "runtime".into(), code: "fixture_start_failed".into(), message: "Injected startup failure.".into(),
+                retryable: false, details: json!({}), outcome_unknown: false,
+            });
+        }
+        store::with_locked_session_rows(&path, |rows| {
+            let row = rows.session_mut(id).unwrap();
+            assert_eq!(params["expectedRuntimeGeneration"], row.runtime_generation);
+            row.runtime_generation += 1;
+            row.runtime_pid = Some(1);
+            let response = json!({"status":"online","runtimeGeneration":row.runtime_generation});
+            rows.commit()?;
+            Ok(response)
+        }).map_err(failure)
+    };
+    let switch = |request: &str, from: &str, to: &str| {
+        let current = from_snapshot();
+        profile_switch::perform(&repository, context, None, session, &json!({
+            "revision":current.durable_revision(),
+            "runtime":{"status":"online","runtimeGeneration":current.runtime_generation},
+        }), request, from, to, false, false)
+    };
+    let failed_preflight = switch("invalid-target", &old.name, &refusal.name).unwrap_err();
+    assert_eq!(failed_preflight.code, "assistant_profile_target_unavailable");
+    assert_eq!(*from_snapshot(), record);
+    let failed_start = switch("failed-target-start", &old.name, &new.name).unwrap_err();
+    assert_eq!(failed_start.code, "assistant_profile_start_failed", "{failed_start:?}");
+    assert_eq!(failed_start.details["launchCode"], "fixture_start_failed");
+    let restored = from_snapshot();
+    assert_eq!(restored.profile, record.profile);
+    assert_eq!(restored.profile_binding, record.profile_binding);
+    assert_eq!(restored.model_defaults, record.model_defaults);
+    assert_eq!(restored.reasoning_defaults, record.reasoning_defaults);
+    assert_eq!(restored.runtime_pid, Some(1));
+    assert_eq!(restored.runtime_generation, 4);
+    assert_eq!(restored.durable_revision(), record.durable_revision() + 2);
+
+    let switched = switch("switch-forward", &old.name, &new.name).unwrap();
+    let started = from_snapshot();
+    assert_eq!(started.profile.as_deref(), Some(new.name.as_str()));
+    assert_eq!(started.profile_binding.as_ref().unwrap().profile_id, new.id);
+    assert_eq!(started.profile_binding.as_ref().unwrap().runtime_package_version.as_deref(), Some("fixture-pin"));
+    assert_eq!(started.explicit_launch, record.explicit_launch);
+    assert_eq!(started.app_server_thread_id(), record.app_server_thread_id());
+    assert_eq!(switched["runtimeRestarted"], true);
+    assert_eq!(started.runtime_generation, 5);
+    switch("switch-back", &new.name, &old.name).unwrap();
+    assert_eq!(from_snapshot().profile_binding.as_ref().unwrap().profile_id, old.id);
+
+    let mut mismatched = (*from_snapshot()).clone();
+    mismatched.profile = Some(new.name);
+    let failure = host::check_start(&mismatched).unwrap_err();
+    assert_eq!(profile_switch::assistant_profile_error(&failure, "runtime").code,
+        runtime_policy::PROFILE_BINDING_MISMATCH);
+}
+
 impl crate::agent_management::AgentArchiveRuntime for PersonalAssistantOfflineRuntime {
     fn prepare(&mut self,_:&crate::session::model::CutexSessionRecord,_:bool)->anyhow::Result<()> {Ok(())}
     fn stop_and_verify(&mut self,_:&crate::session::model::CutexSessionRecord)->anyhow::Result<()> {Ok(())}
@@ -96,10 +267,11 @@ fn personal_assistants_provision_recovers_legacy_selector_and_committed_agent_af
     // The default repository pins its first existing instance in a process.
     // Use a fresh test process so this recovery exercises one coherent home,
     // regardless of which other Management test initialized that cache first.
-    if std::env::var_os("CUTEX_PA_RECOVERY_PROBE").is_none() {
+    if crate::config::env::var_os("CUTEX_PA_RECOVERY_PROBE").is_none() {
         let _environment = crate::config::paths::test_home_env_lock();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "management::v2::server::tests::personal_assistants_provision_recovers_legacy_selector_and_committed_agent_after_profile_change", "--test-threads=1"])
+            .env_remove("TETHYS_UNE_PA_RECOVERY_PROBE")
             .env("CUTEX_PA_RECOVERY_PROBE", "1").output().unwrap();
         assert!(
             output.status.success(),
@@ -298,7 +470,8 @@ fn personal_assistants_http_owner_scope_creation_recovery_and_revoke() {
     let project = "fresh-empty-private-project";
     let project_req:HumanManagementProjectMutationRequest=serde_json::from_value(json!({
         "schema":"cutex/human-management-project-mutation/v1","action_id":AgentActionId::new("new-private-project").unwrap(),"project_id":project,
-        "operation":{"kind":"create_project","presentation":{"display_name":"Empty private test","badge_label":"T","color":"blue"}}
+        "operation":{"kind":"create_project","workspace_root":root,
+            "presentation":{"display_name":"Empty private test","badge_label":"T","color":"blue"}}
     })).unwrap();
     (ctx.execute_management_project_mutation)(
         &HumanManagementPrincipal::authenticated(),
@@ -396,6 +569,15 @@ fn personal_assistants_http_owner_scope_creation_recovery_and_revoke() {
         .unwrap()
         .is_empty());
     let before = host::with_directory(|dir| Ok((dir.project_states.len(), dir.agents.len()))).unwrap();
+    let mut profile_clash = body.clone();
+    profile_clash["config"]["name"] = json!("TEST-PROFILE");
+    let raw = send("POST", base, owner, profile_clash);
+    assert!(raw.starts_with("HTTP/1.1 409"), "{raw}");
+    let response = response_json(&raw);
+    assert_eq!(response["error"]["code"], "name_is_profile");
+    assert_eq!(response["error"]["details"]["suggestion"], "TEST-PROFILE-2");
+    assert!(Store::open_default().unwrap().list("", 10).unwrap().is_empty());
+    assert_eq!(host::with_directory(|dir| Ok((dir.project_states.len(), dir.agents.len()))).unwrap(), before);
     let mut unsupported = body.clone();
     unsupported["config"]["profile"] = json!("unsupported-profile");
     let rejected = send("POST", base, owner, unsupported);
@@ -1016,6 +1198,55 @@ fn personal_assistants_http_owner_scope_creation_recovery_and_revoke() {
     let memo=response_json(&send("POST","/v2/owner-pins",owner,pin_body.clone()));assert_eq!(memo["author"],"owner");assert_eq!(memo["detail"],pin_body["detail"]);
     assert_eq!(memo,response_json(&send("POST","/v2/owner-pins",owner,pin_body)));
     assert_eq!(tool(session,"pa_owner_notes_read",json!({}))["items"][0]["detail"],memo["detail"]);
+    assert_eq!(capabilities["features"]["paParityV1"], true);
+    patch("parity-profile-policy", json!({"kind":"profileAccess","policy":{"profileIds":[]}}));
+    let previous = get(&assistant_path)["assistant"].clone();
+    let mut parity = json!({
+        "memberContact":true, "memberRuntime":false, "memberPause":false, "memberSettings":false,
+        "memberRename":false, "agendaRead":true, "agendaWrite":false, "memoRead":true,
+        "memoWrite":false, "scheduleRead":true, "scheduleWrite":false, "upgradeRead":false
+    });
+    assert_eq!(previous["parity"], parity);
+    parity["memberContact"] = json!(false);
+    parity["memoWrite"] = json!(true);
+    let edit = json!({"actionId":"change-parity","expectedRevision":previous["revision"],
+        "change":{"kind":"parity","parity":parity}});
+    assert!(send("PATCH", &assistant_path, Some("fixture-agent"), edit.clone()).starts_with("HTTP/1.1 403"));
+    let mut parity_read_device = VerifiedClientToken::test_token("parity-read-only");
+    parity_read_device.scope = DeviceScope::Read;
+    crate::management::listeners::set_current_client_token(Some(parity_read_device));
+    let denied = send("PATCH", &assistant_path, owner, edit.clone());
+    crate::management::listeners::set_current_client_token(None);
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+    users::set_current_principal(Some(Principal::User {
+        id: "other".into(), name: "Other".into(), grant: Default::default(),
+    }));
+    let denied = send("PATCH", &assistant_path, owner, edit.clone());
+    users::set_current_principal(Some(Principal::Owner));
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+
+    let mut missing = edit.clone();
+    missing["change"]["parity"].as_object_mut().unwrap().remove("agendaRead");
+    let mut unknown = edit.clone();
+    unknown["change"]["parity"]["owner"] = json!(true);
+    let mut mistyped = edit.clone();
+    mistyped["change"]["parity"]["memberContact"] = json!(1);
+    for bad in [missing, unknown, mistyped] {
+        let invalid = send("PATCH", &assistant_path, owner, bad);
+        assert!(invalid.starts_with("HTTP/1.1 400"), "{invalid}");
+    }
+    let saved = send("PATCH", &assistant_path, owner, edit.clone());
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    let saved = response_json(&saved);
+    assert_eq!(saved, response_json(&send("PATCH", &assistant_path, owner, edit.clone())));
+    assert_eq!(saved["assistant"]["parity"], parity);
+    assert_eq!(saved["assistant"]["profileAccess"], previous["profileAccess"]);
+    assert_eq!(get(&assistant_path)["assistant"]["parity"], parity);
+    assert_eq!(get(base)["items"][0]["parity"], parity);
+    let mut stale = edit;
+    stale["actionId"] = json!("stale-parity");
+    assert!(send("PATCH", &assistant_path, owner, stale).starts_with("HTTP/1.1 409"));
+
     // r301 name-only edit leaves dynamic management selection authoritative.
     let folders=format!("{base}/project-folders");
     let synced=response_json(&send("PUT",&folders,owner,json!({"actionId":"folders-r301","expectedRevision":0,"folders":[{"id":"research","name":"Research","members":[reference]}]})));
@@ -1037,6 +1268,35 @@ fn personal_assistants_http_owner_scope_creation_recovery_and_revoke() {
     let renamed=crate::session::store::shared_session_row(session).unwrap().unwrap();
     assert_eq!(renamed.formal_agent_name.as_deref(),Some("小爱测试"));
     assert_eq!(renamed.cutex_session_id,session);
+    let before_rename = store.get(id).unwrap();
+    let raw = send("PATCH", &assistant_path, owner, json!({
+        "actionId":"rename-profile-clash", "expectedRevision":before_rename.revision,
+        "change":{"kind":"name","name":"TEST-PROFILE"},
+    }));
+    assert!(raw.starts_with("HTTP/1.1 409"), "{raw}");
+    let response = response_json(&raw);
+    assert_eq!(response["error"]["code"], "name_is_profile");
+    assert_eq!(store.get(id).unwrap(), before_rename);
+    assert!(crate::personal_assistants::naming_host::status(&store, id).unwrap().is_none());
+    assert_eq!(crate::session::store::shared_session_row(session).unwrap().unwrap().formal_agent_name.as_deref(), Some("小爱测试"));
+
+    // Seed the pre-fix state: the PA settings write committed while the
+    // bound agent and coordination project still have the previous name.
+    use crate::personal_assistants::naming::{Names, RenameIntent};
+    let rejected_name = "test-profile";
+    let previous = Names { session_name: "小爱测试".into(), project_display_name: "小爱测试".into() };
+    let desired = Names { session_name: rejected_name.into(), project_display_name: rejected_name.into() };
+    let intent = RenameIntent::plan(&before_rename, rejected_name, "old-stuck-rename", previous, desired).unwrap().unwrap();
+    store.configure_named("owner", id, "old-stuck-rename", before_rename.revision,
+        &crate::personal_assistants::Update::Name { name: rejected_name.into() }, Some(&intent), |_| Ok(())).unwrap();
+    let error = crate::personal_assistants::naming_host::reconcile_locked(
+        &store, id, &HumanManagementPrincipal::authenticated(), &ctx,
+    ).unwrap_err();
+    assert_eq!(error.downcast_ref::<crate::agent_names::NameError>().unwrap().code, "name_is_profile");
+    assert!(crate::personal_assistants::naming::pending(&store.connection().unwrap(), id).unwrap().is_none());
+    assert_eq!(crate::session::store::shared_session_row(session).unwrap().unwrap().formal_agent_name.as_deref(), Some("小爱测试"));
+    patch("repair-rejected-name", json!({"kind":"name","name":"小爱测试 已恢复"}));
+    patch("return-original-name", json!({"kind":"name","name":"小爱测试"}));
     let before_collision=store.list("",100).unwrap().len();
     let collision=response_json(&send("POST",base,owner,json!({"actionId":"collision-r301","config":{"name":"小爱测试","profile":"test-profile","homeInstanceId":crate::management::instance::instance_id(),"projectRefs":[]}})));
     assert_eq!(collision["error"]["code"],"assistant_name_collision");
@@ -1112,4 +1372,51 @@ fn personal_assistant_project_rules_preview_is_read_only_and_legacy_writes_are_f
     let stale = send("PUT", "scope-rules", json!({"actionId":"legacy-fenced","expectedRevision":0,"rules":[]}), "fixture-owner");
     assert!(stale.starts_with("HTTP/1.1 409"), "{stale}");
     assert_eq!(response_json(&stale)["error"]["code"], "project_rules_upgrade_required");
+}
+
+#[test]
+fn personal_assistant_quota_scope_edits_are_owner_only() {
+    let _home = crate::profiles::lifecycle::tests::TestHome::new();
+    let store = crate::personal_assistants::Store::open_default().unwrap();
+    let row = {
+        let _owner = crate::management::users::authenticated_owner_request(true);
+        let row = store.begin("owner", "create-quota-scope-http", crate::personal_assistants::Config {
+            name: "Quota HTTP".into(), profile: "fixture".into(), home_instance_id: crate::management::instance::instance_id(),
+            project_ids: std::collections::BTreeSet::new(),
+        }, |_| Ok(())).unwrap();
+        store.bind(&row.id, "cutex.quota-scope-http").unwrap()
+    };
+    let context = safety_http_context();
+    let path = format!("/v2/personal-assistants/{}", row.id);
+    let patch = |body: serde_json::Value, token: &str| {
+        let mut input = request(&path);
+        input.method = "PATCH".into();
+        input.headers.insert("authorization".into(), format!("Bearer {token}"));
+        input.body = serde_json::to_vec(&body).unwrap();
+        capture_http_response(|stream| handle_v2_request(stream, &input, Some("fixture-agent"),
+            Some("fixture-owner"), context.clone()))
+    };
+    let all = |action: &str| json!({"actionId":action,"expectedRevision":row.revision,
+        "change":{"kind":"profileAccessAll","excludedProfileIds":["acct-hidden"]}});
+    let explicit = json!({"actionId":"quota-explicit-agent","expectedRevision":row.revision,
+        "change":{"kind":"profileAccess","policy":{"profileIds":[]}}});
+    for (body, label) in [(all("quota-all-agent"), "profileAccessAll"), (explicit, "profileAccess")] {
+        // A non-owner credential stops at the Personal Assistant route gate.
+        let denied = patch(body.clone(), "fixture-agent");
+        assert!(denied.starts_with("HTTP/1.1 403"), "{label}: {denied}");
+        assert_eq!(response_json(&denied)["error"]["code"], "assistant_owner_required", "{label}");
+        // Past that gate, the edit itself still requires the explicit owner.
+        let mut input = request(&path);
+        input.method = "PATCH".into();
+        input.body = serde_json::to_vec(&body).unwrap();
+        let routed = capture_http_response(|stream| crate::management::v2::personal_assistants::handle(stream, &input,
+            &crate::management::control_plane::HumanManagementPrincipal::authenticated(), &context));
+        assert!(routed.starts_with("HTTP/1.1 403"), "{label}: {routed}");
+        assert_eq!(response_json(&routed)["error"]["code"], "owner_required", "{label}");
+    }
+    assert_eq!(store.get(&row.id).unwrap(), row);
+    let saved = response_json(&patch(all("quota-all-owner"), "fixture-owner"));
+    assert_eq!(saved["assistant"]["profileAccessExcluded"], json!(["acct-hidden"]), "{saved}");
+    assert!(saved["assistant"].get("profileAccess").is_none(), "{saved}");
+    assert_eq!(store.get(&row.id).unwrap().profile_access_excluded, ["acct-hidden".to_string()].into());
 }

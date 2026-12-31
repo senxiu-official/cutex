@@ -177,6 +177,12 @@ fn summary_json(summary: Summary) -> Value {
         "maxMs": ms(summary.max_ns), "meanMs": ms(mean)})
 }
 
+static DEADLINE_READ_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn note_deadline_read_retry() {
+    DEADLINE_READ_RETRIES.fetch_add(1, Relaxed);
+}
+
 /// `inputLedger` of `/v2/diagnostics/control` (and the bus's
 /// `/api/diagnostics/control`): counters since process start.
 pub fn snapshot() -> Value {
@@ -184,7 +190,8 @@ pub fn snapshot() -> Value {
         "transition": summary_json(TRANSITION.summary()),
         "lockWait": summary_json(LOCK_WAIT.summary()),
         "commit": summary_json(COMMIT.summary()),
-        "publish": summary_json(PUBLISH.summary())})
+        "publish": summary_json(PUBLISH.summary()),
+        "deadlineReadRetries": DEADLINE_READ_RETRIES.load(Relaxed)})
 }
 
 /// The field to add, or `None` while the switch is off (the response stays

@@ -1,7 +1,9 @@
 //! Design 043 A3/A4 discovery only. No removal, rename, config reads or repair writes.
 //! The cleanup engine must still fence paths/identities and check the entire tree's newest mtime.
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Metadata};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -145,6 +147,33 @@ fn old_enough(m: &Metadata, now: SystemTime, days: u32) -> bool {
         .is_some_and(|age| age > DAY.saturating_mul(days))
 }
 
+pub(super) fn session_delete_recovery(path: &Path) -> bool {
+    path.parent() == Some(Path::new("runtime/session-deletes"))
+        && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            name.split_once("Z-").is_some_and(|(stamp, id)| {
+                !id.is_empty() && chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%S%.3f").is_ok()
+            })
+        })
+}
+
+fn completed_session_delete(root: &Path, relative: &Path) -> Result<()> {
+    let path = relative.join("receipt.json");
+    let info = metadata(root, &path)?;
+    ensure!(info.is_file() && info.len() <= 64 * 1024, "invalid session deletion receipt");
+    let mut bytes = Vec::new();
+    fs::File::open(root.join(path))?.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 64 * 1024, "session deletion receipt exceeds the size limit");
+    let receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
+    ensure!(receipt["status"] == "complete", "session deletion did not complete");
+    ensure!(receipt["deletedAt"].as_str().is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok()),
+        "session deletion has no completion timestamp");
+    ensure!(receipt["cutexSessionId"].as_str().is_some_and(|id| {
+        !id.is_empty() && relative.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.split_once("Z-")).is_some_and(|(_, recorded)| recorded == id)
+    }), "session deletion receipt belongs to another session");
+    Ok(())
+}
+
 fn children(root: &Path, relative: &Path) -> Result<Vec<PathBuf>> {
     children_bounded(
         root,
@@ -183,7 +212,7 @@ fn children_bounded(
         }
     }
     let mut out = Vec::new();
-    for entry in fs::read_dir(root.join(relative))? {
+    for entry in checked_operation!(DirectoryScan, fs::read_dir(root.join(relative)))? {
         if !budget.proceed() {
             break;
         }
@@ -592,6 +621,7 @@ pub(super) fn candidates_with_deadline(
         for path in children(root, Path::new("history-repair-backups"))? {
             paths.push(path);
         }
+        paths.extend(children(root, Path::new("runtime/session-deletes"))?.into_iter().filter(|path| session_delete_recovery(path)));
         paths.extend(
             children(root, Path::new(FORK_RECEIPTS))?
                 .into_iter()
@@ -687,6 +717,11 @@ pub(super) fn candidates_with_deadline(
                             decision(&path, "eligible", "Old file in an explicitly listed diagnostic/journal/orphan directory; no write in the last 24 hours")
                         } else {
                             decision(&path, "not_file", "Only regular log files may be selected")
+                        }
+                    } else if session_delete_recovery(&path) {
+                        match completed_session_delete(root, &path) {
+                            Ok(()) => decision(&path, "eligible", "Completed session deletion recovery copy older than 14 days"),
+                            Err(error) => decision(&path, "incomplete_delete", &error.to_string()),
                         }
                     } else if path.starts_with("history-repair-backups") {
                         decision(&path, "history_health_unverified", "Preserve repair history until its owner can prove an equivalent current transcript exists")
@@ -861,7 +896,7 @@ pub(super) fn prepare_recheck(
     };
     let history_group = relative.parent() == Some(Path::new("history-repair-backups"));
     let allowed = if action == "old-backups" {
-        backup_name(relative) || history_group || fork_receipt(relative)
+        backup_name(relative) || history_group || fork_receipt(relative) || session_delete_recovery(relative)
     } else {
         is_release_log(relative) || selected_log(relative)
     };
@@ -964,6 +999,12 @@ pub(super) fn prepare_recheck(
                     "not_file",
                     "Only regular log files may be selected",
                 )
+            }
+        } else if session_delete_recovery(relative) {
+            let receipt = relative.join("receipt.json");
+            match ticket.fence(&receipt).and_then(|_| completed_session_delete(root, relative)) {
+                Ok(()) => decision(relative, "eligible", "Completed session deletion recovery copy older than 14 days"),
+                Err(error) => decision(relative, "incomplete_delete", &error.to_string()),
             }
         } else if history_group {
             decision(relative, "history_health_unverified", "Preserve unique repair history until its owner proves an equivalent transcript exists")
@@ -1168,6 +1209,34 @@ mod tests {
             )
             .unwrap()
         }
+    }
+
+    #[test]
+    fn only_completed_single_session_recoveries_enter_manual_backup_cleanup() {
+        let fixture = Fixture::new();
+        let completed = "runtime/session-deletes/20261201T113000.000Z-cutex.completed";
+        let unfinished = "runtime/session-deletes/20261201T113000.000Z-cutex.unfinished";
+        let project = "runtime/session-deletes/project-v1-fixture";
+        for (directory, id, status) in [
+            (completed, "cutex.completed", "complete"),
+            (unfinished, "cutex.unfinished", "native_refused"),
+            (project, "project", "complete"),
+        ] {
+            fs::create_dir_all(fixture.root.join(directory)).unwrap();
+            let receipt = format!("{directory}/receipt.json");
+            fs::write(fixture.root.join(&receipt), serde_json::to_vec(&serde_json::json!({
+                "status": status, "cutexSessionId": id, "deletedAt": "2026-12-01T11:30:00Z"
+            })).unwrap()).unwrap();
+            fixture.age(directory, 30);
+            fixture.age(&receipt, 30);
+        }
+        let found = candidates(&fixture.root, "old-backups", 14, fixture.now, None, &[]).unwrap();
+        assert!(found.iter().any(|item| item.relative == Path::new(completed) && item.eligible));
+        assert!(found.iter().any(|item| item.relative == Path::new(unfinished) && !item.eligible));
+        assert!(found.iter().all(|item| item.relative != Path::new(project)));
+        assert!(recheck(&fixture.root, "old-backups", Path::new(completed), 14, fixture.now, None, &[]).unwrap().eligible);
+        fs::remove_file(fixture.root.join(completed).join("receipt.json")).unwrap();
+        assert!(!recheck(&fixture.root, "old-backups", Path::new(completed), 14, fixture.now, None, &[]).unwrap().eligible);
     }
     impl Drop for Fixture {
         fn drop(&mut self) {

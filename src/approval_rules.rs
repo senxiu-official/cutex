@@ -228,10 +228,24 @@ impl std::fmt::Display for RuleError {
     }
 }
 
+fn requires_manual_owner_decision(kind: ApprovalKind) -> bool {
+    matches!(
+        kind,
+        ApprovalKind::PersonalAssistantSelfExpansion
+            | ApprovalKind::PersonalAssistantDirectorRuntime
+            | ApprovalKind::PersonalAssistantProjectCreation
+            | ApprovalKind::PersonalAssistantStandaloneBatch
+            | ApprovalKind::PersonalAssistantResetCredit
+            | ApprovalKind::PersonalAssistantProjectRoles
+            | ApprovalKind::PersonalAssistantPermanentDelete
+    )
+}
+
 fn always_high(kind: ApprovalKind) -> bool {
     matches!(
         kind,
-        ApprovalKind::PersonalAssistantSelfExpansion | ApprovalKind::PersonalAssistantDirectorRuntime | ApprovalKind::PersonalAssistantWrite
+        ApprovalKind::PersonalAssistantPermanentDelete
+            | ApprovalKind::PersonalAssistantSelfExpansion | ApprovalKind::PersonalAssistantDirectorRuntime | ApprovalKind::PersonalAssistantWrite
             | ApprovalKind::PersonalAssistantProjectCreation | ApprovalKind::PersonalAssistantStandaloneBatch
             | ApprovalKind::PersonalAssistantResetCredit | ApprovalKind::PersonalAssistantProjectRoles
             | ApprovalKind::ManagedService
@@ -258,9 +272,14 @@ fn turn_capable(kind: ApprovalKind) -> bool {
 
 pub fn risk_for(request: &ApprovalRequest) -> ApprovalRisk {
     match request.kind {
-        ApprovalKind::PersonalAssistantSelfExpansion | ApprovalKind::PersonalAssistantDirectorRuntime | ApprovalKind::PersonalAssistantWrite
-        | ApprovalKind::PersonalAssistantProjectCreation | ApprovalKind::PersonalAssistantStandaloneBatch
-        | ApprovalKind::PersonalAssistantResetCredit | ApprovalKind::PersonalAssistantProjectRoles => ApprovalRisk::High,
+        ApprovalKind::PersonalAssistantPermanentDelete
+        | ApprovalKind::PersonalAssistantSelfExpansion
+        | ApprovalKind::PersonalAssistantDirectorRuntime
+        | ApprovalKind::PersonalAssistantWrite
+        | ApprovalKind::PersonalAssistantProjectCreation
+        | ApprovalKind::PersonalAssistantStandaloneBatch
+        | ApprovalKind::PersonalAssistantResetCredit
+        | ApprovalKind::PersonalAssistantProjectRoles => ApprovalRisk::High,
         ApprovalKind::ManagedService
         | ApprovalKind::StaticRoot
         | ApprovalKind::BrowserClaim
@@ -330,10 +349,12 @@ pub fn risk_for(request: &ApprovalRequest) -> ApprovalRisk {
 }
 
 fn validate_draft(draft: &ApprovalRuleDraft) -> Result<(), RuleError> {
-    for kind in [ApprovalKind::PersonalAssistantSelfExpansion, ApprovalKind::PersonalAssistantDirectorRuntime, ApprovalKind::PersonalAssistantProjectCreation, ApprovalKind::PersonalAssistantStandaloneBatch, ApprovalKind::PersonalAssistantResetCredit, ApprovalKind::PersonalAssistantProjectRoles] {
-        if draft.kinds.contains(&kind) || draft.high_risk_kinds_explicit.contains(&kind) {
-            return Err(RuleError::Invalid("This PA action always requires an owner decision".into()));
-        }
+    if draft.kinds.iter()
+        .chain(&draft.high_risk_kinds_explicit)
+        .copied()
+        .any(requires_manual_owner_decision)
+    {
+        return Err(RuleError::Invalid("This PA action always requires an owner decision".into()));
     }
     if draft.subject.subject_type != "agent" {
         return Err(RuleError::Invalid("subject.type must be agent".into()));
@@ -669,7 +690,9 @@ pub(crate) fn browser_director_project(session: &str) -> Result<Option<String>, 
 }
 
 pub(crate) fn current_director_for(request: &ApprovalRequest) -> Option<DirectorGrant> {
-    if matches!(request.kind, ApprovalKind::PersonalAssistantSelfExpansion | ApprovalKind::PersonalAssistantDirectorRuntime | ApprovalKind::PersonalAssistantProjectCreation | ApprovalKind::PersonalAssistantStandaloneBatch | ApprovalKind::PersonalAssistantResetCredit | ApprovalKind::PersonalAssistantProjectRoles) {return None;}
+    if requires_manual_owner_decision(request.kind) {
+        return None;
+    }
     let project_id = request.project_id.as_deref()?;
     current_directors().ok()?.into_iter().find(|grant| {
         grant.session_id == request.requester_cutex_session_id && grant.project_id == project_id
@@ -1273,9 +1296,13 @@ pub(crate) fn auto_decide(
     consume: bool,
     director_grant: Option<&DirectorGrant>,
 ) -> Option<ApprovalRecord> {
-    if matches!(request.kind, ApprovalKind::PersonalAssistantSelfExpansion | ApprovalKind::PersonalAssistantDirectorRuntime | ApprovalKind::PersonalAssistantProjectCreation | ApprovalKind::PersonalAssistantStandaloneBatch | ApprovalKind::PersonalAssistantResetCredit | ApprovalKind::PersonalAssistantProjectRoles) {return None;}
+    if requires_manual_owner_decision(request.kind) {
+        return None;
+    }
     if request.kind == ApprovalKind::WorkflowRun
-        && request.details["unconfirmedSteps"].as_bool() == Some(true)
+        && (request.details["unconfirmedSteps"].as_bool() == Some(true)
+            || request.details["accountReapproval"].as_bool() == Some(true)
+            || request.details["additionalAccount"].is_string())
     {
         return None;
     }
@@ -1442,6 +1469,29 @@ mod tests {
             details,
             request_sha256: "sha".into(),
         }
+    }
+
+    #[test]
+    fn permanent_delete_rejects_automatic_rules() {
+        let kind = ApprovalKind::PersonalAssistantPermanentDelete;
+        assert!(matches!(validate_draft(&draft(kind, ExpiryMode::Revoked)), Err(RuleError::Invalid(_))));
+        let request = request(kind, json!({"operation": "schedule"}));
+        assert_eq!(risk_for(&request), ApprovalRisk::High);
+        assert!(current_director_for(&request).is_none());
+
+        let now = Utc::now();
+        let grant = DirectorGrant {
+            session_id: request.requester_cutex_session_id.clone(),
+            display_name: None,
+            project_id: request.project_id.clone().unwrap(),
+            granted_at: now.to_rfc3339(),
+        };
+        let mut store = StoreFile {
+            approval_rules: vec![director_rule(&grant, kind, None)],
+            ..Default::default()
+        };
+        assert!(auto_decide(&mut store, &request, now, true, Some(&grant)).is_none());
+        assert!(store.approvals.is_empty());
     }
 
     fn legacy_rule_list(store: &ApprovalStore, now: DateTime<Utc>) -> (u64, Vec<ApprovalRule>) {
@@ -1857,6 +1907,10 @@ mod tests {
             seq: 1,
             name: "review".into(),
             description: "Review the change".into(),
+            reason: Some("Compare independently reviewed modules".into()),
+            initiated: Some(crate::workflows::model::WorkflowInitiator::AgentProposal),
+            step_permissions: None,
+            plan_approval: None,
             phases: vec![],
             author: Author::Agent {
                 cutex_session_id: "cutex.agent".into(),
@@ -1875,6 +1929,8 @@ mod tests {
             },
             default_profile: Some("profile-a".into()),
             step_profiles: vec!["profile-a".into()],
+            account_ids: [("profile-a".into(), "id-a".into())].into(),
+            account_intent: None,
             models: vec![],
             approval_id: None,
             state: RunState::PendingApproval,
@@ -1892,13 +1948,16 @@ mod tests {
             ended_at: None,
             start_action_id: None,
             notified: false,
+            pending_notice_attempts: None,
             revision: 0,
         };
         let workflow_request = workflow_request(
             &run,
             &[ProfileFact {
+                id: "id-a".into(),
                 name: "profile-a".into(),
                 runtime: "codex".into(),
+                variant_id: None,
             }],
         );
         assert_eq!(workflow_request.details["maxAgents"], 8);
@@ -1906,8 +1965,14 @@ mod tests {
         assert!(constraint_match(&workflow_rule, &workflow_request));
         let mut uncertain = workflow_request.clone();
         uncertain.details["unconfirmedSteps"] = json!(true);
+        let mut expanded = workflow_request.clone();
+        expanded.details["additionalAccount"] = json!("another-account");
+        let mut rebound = workflow_request.clone();
+        rebound.details["accountReapproval"] = json!(true);
         store.with_store(|data| {
+            assert!(auto_decide(data, &rebound, now, true, None).is_none());
             assert!(auto_decide(data, &uncertain, now, true, None).is_none());
+            assert!(auto_decide(data, &expanded, now, true, None).is_none());
             assert!(auto_decide(data, &workflow_request, now, true, None).is_some());
         }).unwrap();
         let mut too_large = workflow_request;

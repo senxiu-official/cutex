@@ -39,7 +39,9 @@
         "busyReason": { "enum": ["activeTurn", "threadActive", null] },
         "activeTurnId": { "$ref": "#/$defs/nullableString" },
         "threadStatus": { "$ref": "#/$defs/nullableString" },
-        "repair": { "type": "boolean" }
+        "repair": { "type": "boolean" },
+        "archived": { "type": "boolean", "description": "Archived agent (listed only with ?includeArchived=true, runtime-upgrade-archived-v1): moved offline only; its run item gives up the undo record." },
+        "historyArchived": { "type": "boolean", "description": "Archived, and its Native history is in the archive location: runs skip it (code historyArchived) until it is restored." }
       }
     },
     "runItem": {
@@ -66,7 +68,8 @@
         "committedAt": { "$ref": "#/$defs/nullableString" },
         "previousContract": { "type": ["object", "null"] },
         "targetContract": { "type": ["object", "null"] },
-        "repair": { "type": "boolean" }
+        "repair": { "type": "boolean" },
+        "undoDiscarded": { "type": "boolean", "description": "The undo record was given up (archived agent or runtime-prune discardUndo); revert skips it." }
       }
     },
     "counts": {

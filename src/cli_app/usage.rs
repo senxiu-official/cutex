@@ -183,7 +183,7 @@ fn render_text(report: &UsageReport) -> String {
         .unwrap_or(5)
         .clamp(5, 38);
     let mut output = String::new();
-    output.push_str("Cutex usage (UTC)\n");
+    output.push_str("TethysUNE Core usage (UTC)\n");
     output.push_str(&format!(
         "period={} group={} range={}..{} samples={}/{}\n",
         enum_json(&report.scope.period),

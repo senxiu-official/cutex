@@ -229,6 +229,11 @@ pub(super) fn settle(
             }
         }
     }
+    let capacity = (!runtime_lost).then(|| crate::workflows::asks_bridge::capacity_delay(state, ask, record, turn)).flatten();
+    if let Some(seconds) = capacity {
+        failure.auto_requeued = true;
+        failure.resumes_at = Some(now_rfc3339(now + chrono::Duration::seconds(seconds)));
+    }
     let generation = record.runtime_generation;
     let turn_id = record.turn_id.clone();
     state.update_ask(ask_id, now, |ask| {
@@ -245,7 +250,9 @@ pub(super) fn settle(
             record.interrupt_reason = Some(InterruptReason::RuntimeRestart);
         }
         record.compaction_reminder_pending = false;
-        ask.execution = if runtime_lost {
+        ask.execution = if capacity.is_some() {
+            ExecutionState::Queued
+        } else if runtime_lost {
             ExecutionState::Interrupted
         } else {
             ExecutionState::Failed
@@ -266,6 +273,9 @@ pub(super) fn settle(
         matches!(&lease.holder, LeaseHolder::Ask { ask_id: id, attempt: n } if id == ask_id && *n == attempt)
             && lease.runtime_generation == generation && lease.turn_id == turn_id) {
         state.leases.remove(session);
+    }
+    if capacity.is_some() {
+        return true;
     }
     let ask = (*state.asks[ask_id]).clone();
     super::delivery::record_handler_failure(state, &ask, attempt, now);
@@ -348,6 +358,7 @@ mod tests {
         use crate::asks::scheduler::{reconcile_bound, TickReport};
         let (world, dir) = world("failure-exit");
         let (store, store_dir) = temp_store("failure-exit");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let now = Utc::now();
         let runtime = ExitRuntime {
             inner: FakeRuntime::idle(&[TARGET]),
@@ -443,8 +454,12 @@ mod tests {
 
     #[test]
     fn refused_turn_notifies_once_stays_open_then_explicit_continue_completes() {
+        if crate::asks::store::tests::run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("handler-failure");
         let (store, store_dir) = temp_store("handler-failure");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         let ask = store
@@ -553,6 +568,7 @@ mod tests {
         ] {
             let (world, dir) = world(label);
             let (store, store_dir) = temp_store(label);
+            let _instance = crate::asks::store::tests::private_authority(&store_dir);
             let runtime = FakeRuntime::idle(&[TARGET]);
             let now = Utc::now();
             let ask = store
@@ -626,6 +642,7 @@ mod tests {
     fn auto_requeued_quota_has_one_notice_and_no_manual_resume_advice() {
         let (world, dir) = world("auto-quota-notice");
         let (store, store_dir) = temp_store("auto-quota-notice");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let reset = now.timestamp() + 3600;
@@ -701,6 +718,7 @@ mod tests {
     fn peer_failure_keeps_the_v1_failed_answer_and_closed_contract() {
         let (world, dir) = world("peer-failure");
         let (store, store_dir) = temp_store("peer-failure");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store
@@ -717,6 +735,7 @@ mod tests {
                 let options = s.asks[&ask].options.clone();
                 s.update_ask(&ask, now, |a| {
                     a.peer_inbound = Some(crate::peers::model::Inbound {
+                        hourly_exempt: false,
                         dead_letters: vec![],
                         queued_at: None,
                         result_undeliverable: false,
@@ -724,6 +743,7 @@ mod tests {
                         last_error: None,
                         request: crate::peers::model::Create {
                             mention_grant_id: None,
+                            assistant_member: None,
                             requester: crate::peers::model::Requester {
                                 cutex_session_id: REQUESTER.into(),
                                 name: None,

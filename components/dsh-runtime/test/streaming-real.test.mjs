@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -32,15 +32,22 @@ test('real DSH streams live deltas without duplicating the committed message', {
   config: { root: '${join(home, 'sessions')}', compression: none }
 - id: session-log-deepseek
   config: { enabled: false }
+- id: permission
+  config:
+    presets:
+      cutex-agent: { sandbox: read-only, approval: ask }
+    defaultPreset: cutex-agent
 - insert:
     - id: cutex-stream-offline-llm
       name: '${mock}'
     - id: cutex-bridge
       name: '${plugin}'
+      config: { permissionPreset: cutex-agent }
 `);
   const live = [];
-  const runtime = new DshRuntime({ command: process.execPath, args: [join(install, 'node_modules/@deepseek-ai/dsh/lib/bin.js'), '--profile', 'acp', '--patch', patch],
-    cwd, env, database: join(home, 'timeline.sqlite'), sessionsRoot: join(home, 'sessions'), installRoot: resolve(install), emit: event => live.push(event) });
+  const config = { command: process.execPath, args: [join(install, 'node_modules/@deepseek-ai/dsh/lib/bin.js'), '--profile', 'acp', '--patch', patch],
+    cwd, env, database: join(home, 'timeline.sqlite'), requiredPermissionPreset: 'cutex-agent', sessionsRoot: join(home, 'sessions'), installRoot: resolve(install), emit: event => live.push(event) };
+  let runtime = new DshRuntime(config);
   t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   await runtime.initialize();
   assert.equal((await runtime.prompt('stream please')).stopReason, 'end_turn');
@@ -69,4 +76,12 @@ test('real DSH streams live deltas without duplicating the committed message', {
   const history = runtime.replay().filter(event => event.method === 'item/completed' && event.params.item.type === 'agentMessage');
   assert.equal(history.length, 2);
   assert.match(history[0].params.item.id, /^agent_message_chunk:/);
+  const id = runtime.sessionId;
+  await runtime.close();
+  runtime = new DshRuntime(config);
+  assert.equal((await runtime.initialize()).sessionId, id);
+  await runtime.close();
+  writeFileSync(patch, readFileSync(patch, 'utf8').replace('permissionPreset: cutex-agent', 'permissionPreset: missing'));
+  runtime = new DshRuntime(config);
+  await assert.rejects(runtime.initialize(), /permission preset|preset not applied|ACP exited/i);
 });

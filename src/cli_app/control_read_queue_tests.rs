@@ -156,9 +156,51 @@ fn percentile(values: &[u128], percent: usize) -> u128 {
     values[(values.len() * percent).div_ceil(100).saturating_sub(1)]
 }
 
-fn run_read_burst(readers: usize, rounds: usize) {
-    let home =
-        crate::cli_app::test_home::IsolatedTestHome::new_private("desktop-read-queue").unwrap();
+#[derive(Clone, Copy, PartialEq)]
+enum Handoff {
+    WhileQueued,
+    RaceReaders,
+}
+
+fn wait_for_handoff(session: &str, round: usize, order: Handoff) {
+    use cutex::management::v2::{owner_held, owner_ingress};
+    let id = format!("queue-control-{session}-{round}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let row = owner_ingress::find(session, &id).unwrap().unwrap();
+        if row["state"] == owner_ingress::HANDED_OFF {
+            if order == Handoff::RaceReaders && row["outcome"]["disposition"] == "held" {
+                // The ingress receipt can become visible just before its
+                // worker releases the lane. Wait for that worker to leave.
+                drop(session_input_lock(session).unwrap().lock().unwrap());
+                assert_eq!(row["outcome"]["heldBy"], "hostBusy", "{row}");
+                assert!(owner_held::find(session, &id).unwrap().is_some());
+                let submit = context().handle_user_input;
+                assert!(crate::cli_app::owner_admission::admit_one(&|command| {
+                    assert_eq!(command.params.client_user_message_id, id);
+                    let result = submit(command)?;
+                    assert_eq!(result.disposition, UserInputDisposition::Steered);
+                    Ok(result)
+                }).unwrap());
+                assert!(!owner_held::has_session(session).unwrap());
+            } else {
+                assert_eq!(row["outcome"]["disposition"], "steered", "{row}");
+            }
+            assert!(matches!(user_input_repository().unwrap().delivery(session, &id).unwrap(),
+                Some(InputDelivery::Accepted { turn_id: Some(turn), .. }) if turn == "busy-turn"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "no control handoff: {row}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn run_read_burst(test: &str, readers: usize, rounds: usize, order: Handoff) {
+    use cutex::management::v2::{contract_validation, owner_ingress};
+    // The real intake worker lives for the process lifetime. Keep the
+    // dispatcher, HTTP counters and synthetic native gate in one child.
+    if super::tests::test_runs_in_private_home(test) { return; }
+    let home = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
     let sessions: Vec<_> = (0..readers)
         .map(|_| format!("cutex.{}", Uuid::new_v4()))
         .collect();
@@ -168,7 +210,7 @@ fn run_read_burst(readers: usize, rounds: usize) {
             id.clone(),
             Some(id.trim_start_matches("cutex.").into()),
             current_host_name(),
-            home.root().display().to_string(),
+            home.display().to_string(),
             None,
         )
         .unwrap();
@@ -182,6 +224,19 @@ fn run_read_burst(readers: usize, rounds: usize) {
         .unwrap()
         .materialize_recovery_reset(&[], true)
         .unwrap();
+    contract_validation::prepare_cutex_event_validation();
+    let mut worker = context();
+    if order == Handoff::RaceReaders {
+        // http_context replaces the outer submit adapter to inject native
+        // status and I/O. Preserve its production transfer to held admission.
+        worker.handle_user_input = |command| {
+            match (context().handle_user_input)(command.clone()) {
+                Err(error) if error.code == HELD_SIGNAL => crate::cli_app::owner_admission::hold(&command),
+                result => result,
+            }
+        };
+    }
+    owner_ingress::spawn(worker).unwrap();
     let mut samples = Vec::new();
     let mut control_samples = Vec::new();
     let mut entry_samples = Vec::new();
@@ -240,6 +295,11 @@ fn run_read_burst(readers: usize, rounds: usize) {
                     json!({"requestId":Uuid::new_v4().to_string(),"method":name,"params":params}),
                 );
                 assert_eq!(response.0, 200, "control failed: {}", response.1);
+                if name == "cutex/userInput/submit" {
+                    let receipt = &response.1["cutex"]["result"];
+                    assert_eq!(receipt["disposition"], "held", "{receipt}");
+                    assert_eq!(receipt["heldBy"], "ownerIngress", "{receipt}");
+                }
                 control_samples.push(response.2);
                 assert!(
                     gate().0.lock().unwrap().held,
@@ -251,6 +311,13 @@ fn run_read_burst(readers: usize, rounds: usize) {
                 count(&queued, "heavyReadsQueuedTotal"),
                 "control entered heavy queue"
             );
+            // HTTP success is just intake. Keep the readers queued until
+            // the real worker steers and hands off the receipt. Releasing
+            // them earlier races their next session reads against the
+            // worker's zero-wait migration probe on the same SQLite store.
+            if order == Handoff::WhileQueued {
+                wait_for_handoff(&sessions[0], round, order);
+            }
             release();
             drop(release_on_failure);
             for request in requests {
@@ -270,6 +337,9 @@ fn run_read_burst(readers: usize, rounds: usize) {
                 samples.push(response.2);
             }
         });
+        if order == Handoff::RaceReaders {
+            wait_for_handoff(&sessions[0], round, order);
+        }
         let state = gate().0.lock().unwrap();
         assert!(
             !state.expired,
@@ -303,11 +373,19 @@ fn run_read_burst(readers: usize, rounds: usize) {
 
 #[test]
 fn queued_desktop_reads_leave_control_requests_runnable() {
-    run_read_burst(4, 1);
+    run_read_burst("control_read_queue_tests::queued_desktop_reads_leave_control_requests_runnable", 4, 1, Handoff::WhileQueued);
+}
+
+#[test]
+fn desktop_reads_resume_immediately_after_intake_and_race_control_handoff() {
+    run_read_burst(
+        "control_read_queue_tests::desktop_reads_resume_immediately_after_intake_and_race_control_handoff",
+        4, 1, Handoff::RaceReaders,
+    );
 }
 
 #[test]
 #[ignore = "isolated real HTTP burst; run explicitly with --nocapture --test-threads=1"]
 fn sixteen_desktop_bootstrap_history_reads_wait_without_503() {
-    run_read_burst(16, 4);
+    run_read_burst("control_read_queue_tests::sixteen_desktop_bootstrap_history_reads_wait_without_503", 16, 4, Handoff::RaceReaders);
 }

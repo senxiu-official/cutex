@@ -17,6 +17,8 @@ fn agent(status: &str) -> AgentSnapshot {
         active_turn_id: None,
         thread_status: Some("idle".into()),
         has_claim: false,
+        archived: false,
+        history_archived: false,
     }
 }
 
@@ -207,6 +209,41 @@ fn offline_agent_is_only_reviewed_and_applied() {
     assert_eq!(run.items[0].state, ItemState::Moved);
     assert_eq!((run.items[0].was_online, run.items[0].back_online), (Some(false), None));
     assert_eq!(fake.calls(), ["review:a".to_string(), format!("apply:{}-0", run.run_id)]);
+}
+
+#[test]
+fn an_archived_agent_moves_offline_and_gives_up_its_undo_record() {
+    let mut archived = agent("offline");
+    archived.archived = true;
+    let fake = Fake::with(&[("a", archived), ("b", agent("offline"))]);
+    let mut run = upgrade_run(&["a", "b"]);
+    run_upgrade(&mut run, &selected(), &fake);
+    assert_eq!(run.counts.moved, 2);
+    assert!(run.items[0].undo_discarded && !run.items[1].undo_discarded, "{:?}", run.items);
+    assert_eq!((run.items[0].was_online, run.items[0].back_online), (Some(false), None));
+    assert!(!fake.calls().iter().any(|call| call.starts_with("online:a")), "{:?}", fake.calls());
+    // Only the active agent can be reverted, so the archived agent's old package is released.
+    let plan = revert_items(&run, &HashSet::new(), &Selection::All);
+    assert_eq!(plan.items.iter().map(|item| item.cutex_session_id.as_str()).collect::<Vec<_>>(), ["b"]);
+    let row = outdated_agent_json("cutex.a", &fake.agents.borrow()["a"]);
+    assert_eq!(row["archived"], true);
+    assert_eq!(row["historyArchived"], false);
+}
+
+#[test]
+fn an_archived_agent_whose_history_was_moved_to_the_archive_location_is_skipped() {
+    // EVA private check 2026-12-26: the review refused it ("current runtime home is invalid")
+    // once the archive migration had moved its rollout; it is skipped until restored.
+    let mut moved = agent("offline");
+    moved.archived = true;
+    moved.history_archived = true;
+    let fake = Fake::with(&[("a", moved), ("b", agent("offline"))]);
+    let mut run = upgrade_run(&["a", "b"]);
+    run_upgrade(&mut run, &selected(), &fake);
+    assert_eq!((run.items[0].state, run.items[0].code.as_deref()), (ItemState::Skipped, Some("historyArchived")), "{:?}", run.items);
+    assert_eq!(run.items[1].state, ItemState::Moved);
+    assert!(!fake.calls().iter().any(|call| call == "review:a" || call == "reconcile:a" || call.starts_with("offline:a:")), "{:?}", fake.calls());
+    assert_eq!(outdated_agent_json("cutex.a", &fake.agents.borrow()["a"])["historyArchived"], true);
 }
 
 #[test]
@@ -607,11 +644,18 @@ fn routes_parse_exactly() {
 
 #[test]
 fn bodies_are_strict() {
-    assert_eq!(parse_start_body(br#"{"all": true}"#), Ok(Selection::All));
+    // Archived agents only when asked: `includeArchived` with all, or named in agentIds.
+    assert_eq!(parse_start_body(br#"{"all": true}"#), Ok((Selection::All, Archived::Exclude)));
+    assert_eq!(parse_start_body(br#"{"all": true, "includeArchived": false}"#), Ok((Selection::All, Archived::Exclude)));
+    assert_eq!(parse_start_body(br#"{"all": true, "includeArchived": true}"#), Ok((Selection::All, Archived::Include)));
     assert_eq!(
         parse_start_body(br#"{"agentIds": ["cutex.a", " cutex.b ", "cutex.a"]}"#),
-        Ok(Selection::Ids(vec!["cutex.a".into(), "cutex.b".into()]))
+        Ok((Selection::Ids(vec!["cutex.a".into(), "cutex.b".into()]), Archived::Include))
     );
+    assert_eq!(parse_overview_archived("/v2/runtime-packages"), Ok(Archived::Exclude));
+    assert_eq!(parse_overview_archived("/v2/runtime-packages?includeArchived=false"), Ok(Archived::Exclude));
+    assert_eq!(parse_overview_archived("/v2/runtime-packages?includeArchived=true"), Ok(Archived::Include));
+    assert!(parse_overview_archived("/v2/runtime-packages?includeArchived=1").is_err());
     for bad in [
         &br#"{}"#[..],
         br#""#,
@@ -624,6 +668,9 @@ fn bodies_are_strict() {
         br#"{"agentIds": [1]}"#,
         br#"{"agentIds": "cutex.a"}"#,
         br#"{"all": true, "force": true}"#,
+        br#"{"all": true, "includeArchived": "yes"}"#,
+        br#"{"agentIds": ["cutex.a"], "includeArchived": true}"#,
+        br#"{"includeArchived": true}"#,
     ] {
         assert!(parse_start_body(bad).is_err(), "{}", String::from_utf8_lossy(bad));
     }

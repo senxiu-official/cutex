@@ -160,10 +160,17 @@ pub fn apply_handover(
     Ok(applied)
 }
 
-/// `asksPaused` as clients see it: `{since, by, origin, stopHold}` or `null`.
+fn pause_id(pause: &AdmissionPause) -> String {
+    pause.pause_id.clone().unwrap_or_else(|| format!("asks:legacy:{}", pause.since))
+}
+
+fn new_pause_id() -> String { format!("asks:{}", uuid::Uuid::new_v4()) }
+
+/// `asksPaused` as clients see it, including a stable identity for exact release.
 pub fn pause_json(pause: Option<&AdmissionPause>) -> Value {
     match pause {
         Some(pause) => json!({
+            "pauseId": pause_id(pause),
             "since": pause.since,
             "by": pause.by,
             "origin": pause.origin.as_deref().unwrap_or("legacy"),
@@ -268,7 +275,7 @@ pub fn quota_reset_reopen_default(session: &str) {
     };
     match store.with_state(|state| quota_reset_reopen(state, session, Utc::now())) {
         Ok(_) => crate::management::v2::asks::publish_pending_notices(&store),
-        Err(error) => eprintln!("asks: could not reopen the gate of {session} after its usage limit reset: {error:#}"),
+        Err(error) => eprintln!("delegation: could not reopen the gate of {session} after its usage limit reset: {error:#}"),
     }
 }
 
@@ -290,7 +297,7 @@ fn clear_pause_holds(state: &mut AskState, session: &str, now: DateTime<Utc>) {
 
 fn pause_with(state: &mut AskState, session: &str, origin: &str, stop: bool, generation: Option<u64>, now: DateTime<Utc>) -> bool {
     let created = !state.pauses.contains_key(session);
-    let pause = state.pauses.entry(session.to_string()).or_insert_with(|| AdmissionPause { stop_answer_authorized: false,
+    let pause = state.pauses.entry(session.to_string()).or_insert_with(|| AdmissionPause { pause_id: Some(new_pause_id()), stop_answer_authorized: false,
         cutex_session_id: session.to_string(),
         by: PausedBy::Owner,
         since: now_rfc3339(now),
@@ -303,6 +310,7 @@ fn pause_with(state: &mut AskState, session: &str, origin: &str, stop: bool, gen
     let owner_took_over = origin == ORIGIN_OWNER_PAUSE
         && pause.origin.as_deref() != Some(ORIGIN_OWNER_PAUSE);
     if owner_took_over {
+        pause.pause_id = Some(new_pause_id());
         pause.origin = Some(ORIGIN_OWNER_PAUSE.into());
         pause.runtime_generation = None;
     }
@@ -369,6 +377,42 @@ pub fn turn_stop(state: &mut AskState, session: &str, owner_authorized: bool, no
         if owner_authorized {super::terminal_notices::Actor::Owner}
         else {super::terminal_notices::Actor::System{component:"turnStop".into()}},"ownerStopped");}
     super::waits::cancel_waits(state, session);
+    hold_stopped_queue(state, session, owner_authorized, now);
+}
+
+pub(super) struct ExactInterruptHold {
+    previous: Option<AdmissionPause>,
+    expected: AdmissionPause,
+}
+
+/// An exact owner interrupt holds queued work without granting Stop-answer authority.
+pub(super) fn hold_queue_for_exact_interrupt(
+    state: &mut AskState, session: &str, now: DateTime<Utc>,
+) -> ExactInterruptHold {
+    let previous = state.pauses.get(session).cloned();
+    hold_stopped_queue(state, session, false, now);
+    ExactInterruptHold { previous, expected: state.pauses[session].clone() }
+}
+
+fn undo_exact_interrupt_hold(
+    state: &mut AskState, session: &str, hold: &ExactInterruptHold, now: DateTime<Utc>,
+) -> bool {
+    if state.pauses.get(session) != Some(&hold.expected) {
+        return false;
+    }
+    if let Some(previous) = &hold.previous {
+        state.pauses.insert(session.to_owned(), previous.clone());
+        pause_with(state, session, previous.origin.as_deref().unwrap_or_default(),
+            previous.stop_hold, previous.runtime_generation, now);
+    } else {
+        state.pauses.remove(session);
+        clear_pause_holds(state, session, now);
+    }
+    pause_changed_notice(state, session, "interruptNotForwarded");
+    true
+}
+
+fn hold_stopped_queue(state: &mut AskState, session: &str, owner_authorized: bool, now: DateTime<Utc>) {
     // A stop supersedes a closed-gate pause: it is the owner's own hold now.
     if runtime_gate_closed(state, session) {
         if let Some(pause) = state.pauses.get_mut(session) {
@@ -380,6 +424,7 @@ pub fn turn_stop(state: &mut AskState, session: &str, owner_authorized: bool, no
     // A second Stop invalidates a result reservation prepared before it.
     if let Some(pause) = state.pauses.get_mut(session) {
         pause.stop_answer_authorized=owner_authorized;
+        pause.pause_id = Some(new_pause_id());
         let at = super::parse_time(&pause.since).filter(|since|*since>=now)
             .and_then(|since|since.checked_add_signed(chrono::Duration::nanoseconds(1))).unwrap_or(now);
         // Preserve the increment even when two Stops share a millisecond.
@@ -421,10 +466,83 @@ pub fn owner_message(state: &mut AskState, session: &str, disposition: &str, now
 /// Persist Stop provenance before native interruption. A failed write must
 /// not let a scoped user inherit a previous owner's result admission proof.
 pub fn owner_stop_default(session: &str, owner_authorized: bool) -> anyhow::Result<()> {
-    let store=AskStore::open_default()?;
-    store.with_state(|state|turn_stop(state,session,owner_authorized,Utc::now()))?;
+    owner_stop_with_pause(session, owner_authorized).map(|_| ())
+}
+
+pub struct OwnerInterruptHold {
+    queue: ExactInterruptHold,
+    causes: Vec<(String, Option<super::terminal_notices::Cause>)>,
+}
+
+/// Bind raw owner Stop to the exact active occurrence before writing admission.
+pub fn hold_queue_for_owner_interrupt(
+    session: &str,
+    status: Option<&crate::app_server::manager::AppServerManagedRuntimeStatus>,
+    thread: Option<&str>,
+    turn: Option<&str>,
+) -> anyhow::Result<Option<OwnerInterruptHold>> {
+    let Some(turn) = turn else { return Ok(None); };
+    if !crate::management::users::caller_is_explicit_owner()
+        || !status.is_some_and(|status| {
+            status.connected && thread == Some(status.thread_id.as_str())
+                && Some(turn) == status.active_turn_id.as_deref()
+        })
+    {
+        return Ok(None);
+    }
+    let (_, hold) = persist_stop(session, StopScope::ExactOwnerTurn(turn))?;
+    Ok(hold)
+}
+
+pub fn undo_owner_interrupt_hold(session: &str, hold: OwnerInterruptHold) -> anyhow::Result<()> {
+    let store = AskStore::open_default()?;
+    release_and_publish_stop(&store, session, StopRelease::Unforwarded(hold)).map(|_| ())
+}
+
+pub(super) fn undo_delegation_interrupt_hold(
+    store: &AskStore, session: &str, queue: ExactInterruptHold, now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let hold = OwnerInterruptHold { queue, causes: Vec::new() };
+    release_stop_in_store(store, session, StopRelease::Unforwarded(hold), now).map(|_| ())
+}
+
+pub(crate) fn owner_stop_with_pause(session: &str, owner_authorized: bool) -> anyhow::Result<AdmissionPause> {
+    persist_stop(session, StopScope::TurnStop { owner_authorized }).map(|(pause, _)| pause)
+}
+
+enum StopScope<'a> {
+    TurnStop { owner_authorized: bool },
+    ExactOwnerTurn(&'a str),
+}
+
+// The pause, ask holds, delivery notices and queue projection commit together.
+fn persist_stop(session: &str, scope: StopScope<'_>) -> anyhow::Result<(AdmissionPause, Option<OwnerInterruptHold>)> {
+    use super::terminal_notices::{Actor, set_cause};
+    let store = AskStore::open_default()?;
+    let result = store.with_state(|state| {
+        let now = Utc::now();
+        let hold = match scope {
+            StopScope::TurnStop { owner_authorized } => {
+                turn_stop(state, session, owner_authorized, now);
+                None
+            }
+            StopScope::ExactOwnerTurn(turn) => {
+                let causes: Vec<_> = state.asks.values().filter(|ask| {
+                    ask.target_cutex_session_id == session && ask.is_open()
+                        && matches!(ask.execution, ExecutionState::Admitted | ExecutionState::Running)
+                        && ask.current_attempt().is_some_and(|attempt| attempt.turn_id.as_deref() == Some(turn))
+                }).map(|ask| (ask.ask_id.clone(), ask.terminal_cause.clone())).collect();
+                for (id, _) in &causes {
+                    set_cause(state, id, Actor::Owner, "ownerStopped");
+                }
+                let queue = hold_queue_for_exact_interrupt(state, session, now);
+                Some(OwnerInterruptHold { queue, causes })
+            }
+        };
+        (state.pauses[session].clone(), hold)
+    })?;
     crate::management::v2::asks::publish_pending_notices(&store);
-    Ok(())
+    Ok(result)
 }
 
 /// Best-effort hook for `cutex/userInput/queue/resume`: release the stop
@@ -437,18 +555,75 @@ pub fn release_stop_hold_default(session: &str) -> bool {
     if !held {
         return false;
     }
-    match store.with_state(|state| release_stop_hold(state, session, "resumed", Utc::now())) {
-        Ok(released) => {
-            if released {
-                crate::management::v2::asks::publish_pending_notices(&store);
-            }
-            released
-        }
+    match release_and_publish_stop(&store, session, StopRelease::Resume) {
+        Ok(released) => released,
         Err(error) => {
-            eprintln!("asks: could not release the stop hold of {session}: {error:#}");
+            eprintln!("delegation: could not release the stop hold of {session}: {error:#}");
             false
         }
     }
+}
+
+/// Release the Stop written by account cleanup only while it is still the
+/// current pause. A later Stop or explicit Pause belongs to its own caller.
+pub(crate) fn release_cleanup_stop(
+    session: &str, before: Option<&AdmissionPause>, expected: &AdmissionPause,
+) -> anyhow::Result<bool> {
+    let store = AskStore::open_default()?;
+    release_and_publish_stop(&store, session, StopRelease::Cleanup { before, expected })
+        .map(|released| released && before.is_none())
+}
+
+enum StopRelease<'a> {
+    Resume,
+    Cleanup { before: Option<&'a AdmissionPause>, expected: &'a AdmissionPause },
+    Unforwarded(OwnerInterruptHold),
+}
+
+fn release_and_publish_stop(store: &AskStore, session: &str, release: StopRelease<'_>) -> anyhow::Result<bool> {
+    let released = release_stop_in_store(store, session, release, Utc::now())?;
+    if released {
+        crate::management::v2::asks::publish_pending_notices(store);
+    }
+    Ok(released)
+}
+
+fn release_stop_in_store(
+    store: &AskStore,
+    session: &str,
+    release: StopRelease<'_>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    use super::terminal_notices::Actor;
+    store.with_state(|state| match release {
+        StopRelease::Resume => release_stop_hold(state, session, "resumed", now),
+        StopRelease::Cleanup { before, expected } => {
+            if state.pauses.get(session) != Some(expected) || before.is_some_and(|pause| pause.stop_hold) {
+                return false;
+            }
+            if let Some(prior) = before.filter(|pause| pause.origin.as_deref() == Some(ORIGIN_RUNTIME_GATE)) {
+                state.pauses.insert(session.to_owned(), prior.clone());
+                pause_with(state, session, ORIGIN_RUNTIME_GATE, false, prior.runtime_generation, now);
+                pause_changed_notice(state, session, ORIGIN_RUNTIME_GATE);
+                return true;
+            }
+            release_stop_hold(state, session, "resumed", now)
+        }
+        StopRelease::Unforwarded(hold) => {
+            if !undo_exact_interrupt_hold(state, session, &hold.queue, now) {
+                return false;
+            }
+            for (id, previous) in hold.causes {
+                if let Some(ask) = state.asks.get_mut(&id).filter(|ask| ask.is_open()
+                    && ask.terminal_cause.as_ref().is_some_and(|cause|
+                        cause.actor == Actor::Owner && cause.reason == "ownerStopped"))
+                {
+                    ask.terminal_cause = previous;
+                }
+            }
+            true
+        }
+    })
 }
 
 /// A turn started on `session`'s Claude runtime: the adapter starts turns
@@ -492,13 +667,13 @@ fn runtime_gate_event_default(session: &str, retained_generation: Option<u64>) -
             crate::management::v2::asks::publish_pending_notices(&store);
             changed
         }
-        Err(error) => { eprintln!("asks: runtime gate event of {session} not recorded: {error:#}"); false }
+        Err(error) => { eprintln!("delegation: runtime gate event of {session} not recorded: {error:#}"); false }
     }
 }
 
 /// `cutex/asks/pause`: `{asksPaused, changed}`.
 pub fn owner_pause_in_store(store: &AskStore, session: &str, now: DateTime<Utc>) -> anyhow::Result<Value> {
-    store.with_state(|state| {
+    store.with_owner_pause(|state| {
         super::waits::cancel_waits(state, session);
         let changed = owner_pause(state, session, now);
         json!({"asksPaused": pause_json(state.pauses.get(session)), "changed": changed})
@@ -507,17 +682,41 @@ pub fn owner_pause_in_store(store: &AskStore, session: &str, now: DateTime<Utc>)
 
 /// `cutex/asks/resume`: `{asksPaused: null, changed}`.
 pub fn owner_resume_in_store(store: &AskStore, session: &str, now: DateTime<Utc>) -> anyhow::Result<Value> {
-    store.with_state(|state| {
+    Ok(owner_resume_checked(store,session,now,None)?.expect("unconditional resume"))
+}
+
+/// A stale identity queues no runtime commands and changes no held work.
+pub(crate) fn owner_resume_checked(store: &AskStore, session: &str, now: DateTime<Utc>, expected: Option<&str>) -> anyhow::Result<Option<Value>> {
+    let Some((changed, released_stop)) = store.with_state(|state| {
+        if expected.is_some_and(|id| !state.pauses.get(session).is_some_and(|p| pause_id(p) == id)) {
+            return None;
+        }
+        let released_stop = stop_held(state, session);
         let changed = owner_resume(state, session, "resumed", now);
-        json!({"asksPaused": Value::Null, "changed": changed})
-    })
+        if crate::management::users::caller_is_explicit_owner() {
+            super::wake::record_owner_activity(state, session, now);
+        }
+        Some((changed, released_stop && changed))
+    })? else {return Ok(None)};
+    if released_stop {
+        // An idle session won't emit another terminal notification. Schedule
+        // its usual admission pass, which advances owner and ask queues in order.
+        crate::management::v2::admission::changed(session);
+    }
+    Ok(Some(json!({"asksPaused": Value::Null, "changed": changed})))
 }
 
 /// The owner submitted a message to `session` (`disposition`: started,
-/// steered or queued): a delegation pause ends ([`owner_message`]). Cheap
-/// when there is none; never creates the store. Returns whether a pause was
-/// cleared.
+/// steered or queued). Record the owner's interaction for the wake guard,
+/// and end an eligible delegation pause. Returns whether a pause was cleared.
 pub fn owner_message_default(session: &str, disposition: &str) -> bool {
+    super::wake::note_owner_activity(session);
+    owner_message_release_pause(session, disposition)
+}
+
+/// Release the pause after an owner message whose wake marker was recorded at
+/// admission, before the runtime could act on the message.
+pub(crate) fn owner_message_release_pause(session: &str, disposition: &str) -> bool {
     let Ok(store) = AskStore::open_default() else {
         return false;
     };
@@ -529,24 +728,20 @@ pub fn owner_message_default(session: &str, disposition: &str) -> bool {
             cleared
         }
         Err(error) => {
-            eprintln!("asks: could not clear the delegation pause of {session}: {error:#}");
+            eprintln!("delegation: could not clear the delegation pause of {session}: {error:#}");
             false
         }
     }
 }
 
 fn owner_message_in_store(store: &AskStore, session: &str, disposition: &str) -> anyhow::Result<bool> {
-    // Most submissions have no pause to release. Inspect only the relevant
-    // pause, without cloning the full ask history under the shared lock.
-    // A queued message also cannot release a stop hold, so avoid an exclusive
-    // transaction (and its full-state work) for that known no-op.
-    let needs_resume = store
-        .inspect(|state| state.pauses.contains_key(session) && !(disposition == "queued" && stop_held(state, session)))?;
-    if !needs_resume {
+    // The message landed. An unavailable preview is not proof that the
+    // release is unnecessary. Recheck in the original write transaction.
+    if matches!(store.inspect_owner_controls(session, None, |state| {
+        state.pauses.contains_key(session) && !(disposition == "queued" && stop_held(state, session))
+    }), Ok(false)) {
         return Ok(false);
     }
-    // Recheck the current stop hold inside the mutation: another process may
-    // have stopped the session since the read above.
     store.with_state(|state| owner_message(state, session, disposition, Utc::now()))
 }
 
@@ -555,9 +750,9 @@ fn owner_message_in_store(store: &AskStore, session: &str, disposition: &str) ->
 pub fn owner_paused_default(session: &str) -> bool {
     AskStore::open_default()
         .ok()
-        .and_then(|store| store.inspect(|state| {
+        .and_then(|store| store.overview_session(session).ok().map(|state| {
             state.pauses.get(session).is_some_and(|pause| pause.origin.as_deref() != Some(ORIGIN_RUNTIME_GATE))
-        }).ok())
+        }))
         .unwrap_or(false)
 }
 
@@ -566,7 +761,7 @@ pub fn owner_paused_default(session: &str) -> bool {
 pub fn pause_state_default(session: &str) -> Value {
     AskStore::open_default()
         .ok()
-        .and_then(|store| store.inspect(|state| pause_json(state.pauses.get(session))).ok())
+        .and_then(|store| store.overview_session(session).ok().map(|state| pause_json(state.pauses.get(session))))
         .unwrap_or(Value::Null)
 }
 
@@ -729,6 +924,19 @@ mod tests {
     }
 
     #[test]
+    fn deferred_owner_probe_still_releases_a_stop_only_after_start() {
+        let (store, dir) = temp_store("owner-message-deferred");
+        let mut state = AskState::default();
+        owner_stop(&mut state, TARGET, Utc::now());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("asks-v1.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(store.inspect_owner_controls(TARGET, None, |_| ()).is_err());
+        assert!(owner_message_in_store(&store, TARGET, "started").unwrap());
+        assert!(!stop_held(&store.snapshot().unwrap(), TARGET));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn owner_message_probe_leaves_absent_store_absent() {
         let (store, dir) = temp_store("owner-message-absent");
         assert!(!owner_message_in_store(&store, TARGET, "started").unwrap());
@@ -753,6 +961,31 @@ mod tests {
         assert!(state.commands.iter().any(|queued| queued.command ==
             RuntimeCommand::ResumeGate { cutex_session_id: TARGET.into() }));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn interrupt_not_forwarded_publishes_the_restored_pause() {
+        for preexisting in [false, true] {
+            let mut state = AskState::default();
+            let now = Utc::now();
+            if preexisting {
+                assert!(owner_pause(&mut state, TARGET, now));
+            }
+            let previous = pause_json(state.pauses.get(TARGET));
+            let hold = hold_queue_for_exact_interrupt(&mut state, TARGET, now);
+            assert!(undo_exact_interrupt_hold(&mut state, TARGET, &hold, now));
+            let events: Vec<_> = state.notices.iter()
+                .filter(|notice| notice.method == PAUSE_CHANGED_EVENT
+                    && notice.params["reason"] == "interruptNotForwarded")
+                .collect();
+            assert_eq!(events.len(), 1);
+            let event = events[0];
+            assert_eq!(event.params["asksPaused"], previous);
+            let mut message = json!({"method":event.method,"params":event.params});
+            crate::management::v2::contract_validation::validate_cutex_event_message(&message).unwrap();
+            message["params"]["reason"] = json!("unknownInterruptReason");
+            assert!(crate::management::v2::contract_validation::validate_cutex_event_message(&message).is_err());
+        }
     }
 
     /// An explicit owner pause holds queued asks (also ones created later);
@@ -894,7 +1127,7 @@ mod tests {
         // A legacy pause (no origin) reads as `legacy`.
         state.pauses.insert(
             TARGET.into(),
-            AdmissionPause { stop_answer_authorized: false, cutex_session_id: TARGET.into(), by: PausedBy::Owner, since: "t".into(), origin: None, stop_hold: false, runtime_generation: None },
+            AdmissionPause { pause_id: None, stop_answer_authorized: false, cutex_session_id: TARGET.into(), by: PausedBy::Owner, since: "t".into(), origin: None, stop_hold: false, runtime_generation: None },
         );
         assert_eq!(pause_json(state.pauses.get(TARGET))["origin"], json!("legacy"));
     }

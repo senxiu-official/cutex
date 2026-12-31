@@ -282,6 +282,11 @@ fn kit_cli_status_reads_are_size_bounded() {
 
 #[test]
 fn kit_cli_status_probe_without_select_receipts_reports_bundled_and_writes_nothing() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::claude_runtime::tests::kit_cli_status_probe_without_select_receipts_reports_bundled_and_writes_nothing",
+    ) {
+        return;
+    }
     let _home = TestHome::new();
     let root = temp_root("kit-cli-probe");
     fake_runtime(&root);
@@ -408,14 +413,14 @@ fn write_receipt(dir: &Path, version: &str) {
     std::fs::write(dir.join(super::super::RECEIPT_FILE), serde_json::to_vec(&receipt).unwrap()).unwrap();
 }
 
-#[cfg(unix)]
-fn fake_session(id: &str, deployment: ClaudeDeployment) {
+fn fake_session(home: &TestHome, id: &str, deployment: ClaudeDeployment) {
     use crate::session::model::CutexSessionRecord;
-    let mut record = CutexSessionRecord::new(id.into(), None, "host".into(), "/tmp".into(), None).unwrap();
+    let cwd = home.root().to_str().unwrap().to_owned();
+    let mut record = CutexSessionRecord::new(id.into(), None, "host".into(), cwd, None).unwrap();
     record.claude_session = Some(crate::runtime::claude::ClaudeSession {
         deployment,
         thread_id: format!("thread-{id}"),
-        state_dir: std::env::temp_dir().join(id),
+        state_dir: home.root().join(id),
         model: "sonnet".into(),
         effort: None,
         instructions: String::new(),
@@ -437,6 +442,11 @@ fn fake_session(id: &str, deployment: ClaudeDeployment) {
 #[cfg(unix)]
 #[test]
 fn prepare_select_upgrade_pins_and_deselect() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::claude_runtime::tests::prepare_select_upgrade_pins_and_deselect",
+    ) {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let home = TestHome::new();
     let Ok(_python) = find_python(&Options::default()) else {
@@ -524,7 +534,7 @@ fn prepare_select_upgrade_pins_and_deselect() {
     std::fs::create_dir_all(&login).unwrap();
     ClaudeDeployment { claude_home: login.clone(), ..first.clone() }.install().unwrap();
     let pinned = ClaudeDeployment::selected().unwrap();
-    fake_session("cutex.pinned-on-r98", pinned.clone());
+    fake_session(&home, "cutex.pinned-on-r98", pinned.clone());
     assert_eq!(runtime.pins(&layout), BTreeMap::from([("claude-r98".to_string(), 1)]));
     runtime.prepare(&ctx(&r2, "claude-r99")).unwrap();
     assert_eq!(runtime.select(&ctx(&r2, "claude-r99")).unwrap()["selected"], true);
@@ -692,6 +702,11 @@ fn e2e_signed_install_upgrade_with_a_pinned_session_and_remove() {
 
 #[test]
 fn a_missing_python_is_a_user_step_with_steps() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::claude_runtime::tests::a_missing_python_is_a_user_step_with_steps",
+    ) {
+        return;
+    }
     let home = TestHome::new();
     let root = temp_root("python");
     let layout = Layout::at(root.join("base"));
@@ -723,6 +738,11 @@ fn a_missing_python_is_a_user_step_with_steps() {
 /// version dir, and a dry run of a version not downloaded yet is not refused.
 #[test]
 fn a_user_step_never_creates_a_version_dir_that_was_not_unpacked() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::claude_runtime::tests::a_user_step_never_creates_a_version_dir_that_was_not_unpacked",
+    ) {
+        return;
+    }
     let home = TestHome::new();
     let root = temp_root("not-unpacked");
     let layout = Layout::at(root.join("base"));
@@ -863,4 +883,40 @@ fn e2e_release_archive_prepares_with_bundled_python_and_cli_offline() {
     drop(restore_appdata);
     drop(restore_path);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn pruning_protects_pending_and_previous_bindings_and_rejects_broken_pins() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::claude_runtime::tests::pruning_protects_pending_and_previous_bindings_and_rejects_broken_pins",
+    ) {
+        return;
+    }
+    use crate::runtime::claude_pin::{PendingPin, PENDING_FILE, PREVIOUS_FILE};
+    let home = TestHome::new();
+    let root = home.root().canonicalize().unwrap().join("versions");
+    let deployment = |name: &str| ClaudeDeployment {
+        adapter_source: root.join(name),
+        claude_home: home.root().join("account"),
+        python: root.join(name).join("python"),
+        claude_cli: root.join(name).join("cli"),
+        tui_binary: root.join("manual").join("tui"),
+    };
+    let id = format!("saving-{}", uuid::Uuid::new_v4());
+    fake_session(&home, &id, deployment("current"));
+    let state = home.root().join(&id);
+    std::fs::create_dir(&state).unwrap();
+    let pin = PendingPin {
+        previous: deployment("current"), deployment: deployment("next"), requested_at: "fixture".into(),
+    };
+    std::fs::write(state.join(PENDING_FILE), serde_json::to_vec(&pin).unwrap()).unwrap();
+    std::fs::write(state.join(PREVIOUS_FILE), serde_json::to_vec(&deployment("old")).unwrap()).unwrap();
+    let pins = pins_under_checked(&root).unwrap();
+    assert_eq!(pins.len(), 4);
+    for name in ["current", "manual", "next", "old"] {
+        assert_eq!(pins[name], 1);
+    }
+    std::fs::write(state.join(PENDING_FILE), "corrupt").unwrap();
+    assert!(pins_under_checked(&root).is_err());
+    std::fs::remove_dir_all(state).unwrap();
 }

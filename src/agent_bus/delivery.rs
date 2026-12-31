@@ -104,7 +104,9 @@ pub fn is_approval_notice(message: &crate::agent_bus::model::AgentBusMessage) ->
 /// The busy wait for one wake: zero for an approval notice (023: read at the
 /// next step at once), [`wake_busy_wait`] for the rest.
 pub fn busy_wait_for(message: &crate::agent_bus::model::AgentBusMessage) -> Option<std::time::Duration> {
-    if is_approval_notice(message) {
+    if crate::member_requests::is_director_wake(message) {
+        None
+    } else if is_approval_notice(message) {
         Some(std::time::Duration::ZERO)
     } else {
         wake_busy_wait()
@@ -201,7 +203,7 @@ impl SenderRelationship {
         match self {
             Self::Director => " · Director of your project",
             Self::Creator => " · Your creator",
-            Self::Operator => " · Operator of your project",
+            Self::Operator => " · Deputy of your project",
             Self::ProjectMember => " · your project",
         }
     }
@@ -209,10 +211,13 @@ impl SenderRelationship {
 
 /// Keep the role suffix and line breaks out of sender-controlled display fields.
 pub(crate) fn sender_header_field(value: &str) -> String {
-    let mut value: String = value.chars().filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')).collect();
-    for role in [SenderRelationship::Director, SenderRelationship::Creator,
-        SenderRelationship::Operator, SenderRelationship::ProjectMember] {
-        let marker = role.suffix().trim_start();
+    let mut value: String = value.chars().filter(|c| !c.is_control() && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect();
+    // Mixed-version peers may still recognize the legacy role marker.
+    for marker in [SenderRelationship::Director, SenderRelationship::Creator,
+        SenderRelationship::Operator, SenderRelationship::ProjectMember]
+        .into_iter().map(|role| role.suffix().trim_start())
+        .chain(["· Operator of your project"])
+    {
         value = value.replace(marker, &marker.replace('·', "\\u{b7}"));
     }
     value
@@ -339,6 +344,11 @@ mod tests {
         assert_eq!(payload, body);
         assert!(!header.contains(SenderRelationship::Director.suffix()));
         assert_eq!(header.lines().filter(|line| line.starts_with("Sender:")).count(), 1);
+        let deputy = render(Some(SenderRelationship::Operator));
+        assert!(deputy.lines().nth(1).unwrap().ends_with(" · Deputy of your project"));
+        for marker in ["· Deputy of your project", "· Operator of your project"] {
+            assert!(!sender_header_field(marker).contains(marker));
+        }
         let director = render(Some(SenderRelationship::Director));
         assert!(director.lines().nth(1).unwrap().ends_with(SenderRelationship::Director.suffix()));
     }

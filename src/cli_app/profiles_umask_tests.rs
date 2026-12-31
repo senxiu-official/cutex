@@ -89,8 +89,9 @@ fn api_profile_umask_002_creates_human_agent() {
             .env(CHILD, "1")
             .env("HOME", &home)
             .env("TMPDIR", &home)
+            .env_remove("TETHYS_UNE_HOME").env_remove("CUTEX_HOME")
+            .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME")
             .env("CUTEX_TEST_PRIVATE_HOME", &home)
-            .env_remove("CUTEX_HOME")
             .env_remove("CODEX_HOME");
         // umask is process-global, so change it only in the isolated child.
         unsafe {

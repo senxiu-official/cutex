@@ -34,7 +34,7 @@ fn context() -> crate::management::server::ManagementRequestContext {
         handle_user_input: |_| panic!("unused"),
         flush_user_input_queue: |_, _, _| panic!("unused"),
         steer_user_input_queue: |_, _, _| panic!("unused"),
-        interrupt_active_turn: |_, _, _| panic!("unused"),
+        interrupt_active_turn: |_, _, _, _| panic!("unused"),
         load_bootstrap_state: |_, _, _| panic!("unused"),
         load_latest_plan: |_| panic!("unused"),
         // r290 P6
@@ -65,6 +65,20 @@ fn context() -> crate::management::server::ManagementRequestContext {
 }
 
 #[test]
+fn rotation_message_reserves_the_session_before_reading_its_snapshot() {
+    const ID: &str = "cutex.rotation-message-lane";
+    let mut context = context();
+    context.load_registry = || {
+        let lane = super::super::user_input::session_input_lock(ID)?;
+        assert!(lane.held_by_current_thread());
+        anyhow::bail!("snapshot read interrupted")
+    };
+    let error = DaemonEffects { context }.send_message(ID, "handoff", "handoff").unwrap_err();
+    assert_eq!(error.message, "snapshot read interrupted");
+    assert!(!super::super::user_input::session_input_lock(ID).unwrap().held_by_current_thread());
+}
+
+#[test]
 fn the_owner_rotation_rebind_effect_prepares_finalizes_notifies_and_hands_over() {
     use crate::management::control_plane::HumanManagementProjectMutationKind as K;
     let root = fx::provider_root("owner-route");
@@ -77,7 +91,7 @@ fn the_owner_rotation_rebind_effect_prepares_finalizes_notifies_and_hands_over()
             color: crate::agent_management::ProjectPaletteColor::Green,
             icon: None,
         },
-        workspace_root: None,
+        workspace_root: Some(std::env::temp_dir().to_string_lossy().into_owned()),
         director_cutex_session_id: Some(fx::sid("a")),
         create_workspace_root: false,
     }))
@@ -110,8 +124,8 @@ fn the_owner_rotation_rebind_effect_prepares_finalizes_notifies_and_hands_over()
         *calls.lock().unwrap(),
         vec![
             "owner-scope p1 None->Some(\"cutex.a\")".to_string(),
-            "event Some(\"cutex.a\")->Some(\"cutex.b\") cleared=false".into(),
             "handover p1 cutex.a->cutex.b trusted=false".into(),
+            "event Some(\"cutex.a\")->Some(\"cutex.b\") cleared=false".into(),
         ]
     );
     // a stale rotation (epoch fence) changes nothing and prepares nothing

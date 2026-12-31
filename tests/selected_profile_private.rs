@@ -1,6 +1,6 @@
 //! Run only through selected_profile_private.py: private tmpfs root + no network.
 #![cfg(target_os = "linux")]
-use cutex::launch::selected_profile::{Config, Projection, Route};
+use cutex::launch::selected_profile::{Config, Projection, ProviderImageBudget, Route};
 
 // Fixture profile ids (no real profile).
 const ALPHA_ID: &str = "00000000-0000-4000-8000-00000000000a";
@@ -68,7 +68,7 @@ impl Native {
             .env("CODEX_HOME", home)
             .env("PATH", "/usr/bin:/bin")
             .env("RUST_LOG", "off")
-            .args(projection.native_args(true).unwrap())
+            .args(projection.native_args(true, ProviderImageBudget::default()).unwrap())
             .arg("--disable-plugin-startup-tasks-for-tests")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -148,7 +148,7 @@ fn selected_private_files_protocol_and_secret_boundary() {
         assert_eq!(r.as_deref(), Some("max"));
         p.validate().unwrap();
         assert!(!p
-            .native_args(false)
+            .native_args(false, ProviderImageBudget::default())
             .unwrap()
             .iter()
             .any(|a| a == "--auth-file"));

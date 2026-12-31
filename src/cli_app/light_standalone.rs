@@ -96,6 +96,11 @@ pub(super) fn command(
         defaults.and_then(|d| d.reasoning.as_ref()),
     )?;
     projection = cutex::profiles::model_variants::projection_for_runtime(&projection, &bundle, &deployment.native_home)?;
+    let image_budget = if let Some(api) = &projection.api {
+        cutex::launch::selected_profile::ProviderImageBudget::from_toml(&raw, &api.provider_id)?
+    } else {
+        Default::default()
+    };
     if let Some(tui) = &projection.settings.tui {
         projection.status = Status::review(
             &files.custom_status_items_path,
@@ -107,16 +112,15 @@ pub(super) fn command(
         .env("CODEX_HOME", deployment.native_home.to_string_lossy())
         .env_remove("OPENAI_API_KEY")
         .env_remove("CODEX_INSTALL_DIR")
-        .env_remove("CUTEX_AGENT_ID")
-        .env_remove("CUTEX_RUNTIME_GENERATION")
-        .env_remove("CUTEX_AGENT_BUS_URL")
-        .env_remove("CUTEX_AGENT_BUS_TOKEN")
         .args(projection.migrated_native_args(
             true,
             &cutex::config::paths::host_codex_home_dir()?,
             &deployment.native_home,
+            image_budget,
         )?)
         .args(image_history_trim.args());
+    launch = cutex::launch::native_features::profile_owner(launch)
+        .args(cutex::launch::native_features::privacy_args());
     launch = super::stock_lifecycle::option(
         launch,
         "model_provider",
@@ -153,20 +157,23 @@ pub(super) fn command(
         projection.settings.tui.as_ref().and_then(|t| t.status_line.as_ref()), Some(&account.id))?;
     // Explicit invocation options take precedence over the selected profile.
     let mut command = launch.args(args.iter().cloned()).to_command();
+    for key in ["CUTEX_AGENT_ID", "CUTEX_RUNTIME_GENERATION", "CUTEX_AGENT_BUS_URL", "CUTEX_AGENT_BUS_TOKEN"] {
+        cutex::config::env::remove_child_env(&mut command, key);
+    }
     command.envs(cutex::config::proxy::native_proxy_envs(
         account, &cutex::config::store::load_codez_config_checked()?,
     ));
-    command.env("CUTEX_NOTIFICATION_CONTROL", std::env::current_exe()?);
-    command.env("CUTEX_SESSION_PROFILE_ID", &account.id);
-    command.env("CUTEX_SESSION_PROFILE_NAME", &account.name);
+    cutex::config::env::set_child_env(&mut command, "CUTEX_NOTIFICATION_CONTROL", std::env::current_exe()?);
+    cutex::config::env::set_child_env(&mut command, "CUTEX_SESSION_PROFILE_ID", &account.id);
+    cutex::config::env::set_child_env(&mut command, "CUTEX_SESSION_PROFILE_NAME", &account.name);
     // The helper only initializes UUIDs created after this launch, so /resume
     // within the foreground UI cannot change an old session's preference.
     if new_session {
-        command.env("CUTEX_NEW_NOTIFICATION", serde_json::to_string(&global.new_session_notification)?);
-        command.env("CUTEX_NEW_NOTIFICATION_SINCE", chrono::Utc::now().timestamp_millis().to_string());
+        cutex::config::env::set_child_env(&mut command, "CUTEX_NEW_NOTIFICATION", serde_json::to_string(&global.new_session_notification)?);
+        cutex::config::env::set_child_env(&mut command, "CUTEX_NEW_NOTIFICATION_SINCE", chrono::Utc::now().timestamp_millis().to_string());
     } else {
-        command.env_remove("CUTEX_NEW_NOTIFICATION");
-        command.env_remove("CUTEX_NEW_NOTIFICATION_SINCE");
+        cutex::config::env::remove_child_env(&mut command, "CUTEX_NEW_NOTIFICATION");
+        cutex::config::env::remove_child_env(&mut command, "CUTEX_NEW_NOTIFICATION_SINCE");
     }
     if let Some(secret) = projection.secret()? {
         secret.apply(&mut command);

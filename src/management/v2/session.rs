@@ -4,7 +4,7 @@ use std::collections::HashSet;
 #[cfg(test)]
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::Ordering;
 
 use anyhow::Context;
@@ -23,6 +23,7 @@ use crate::platform::process::process_is_running;
 use crate::session::model::CutexSessionArchiveState;
 use crate::session::model::CutexSessionRecord;
 use crate::session::model::CutexSessionRuntimeBackend;
+use crate::session::model::CutexSessionStore;
 use crate::session::model::LaunchProfileSource;
 
 use super::activity::session_activity;
@@ -44,12 +45,19 @@ pub const CUTEX_METHOD_REGISTRY_METHODS: &[&str] = &[
     "cutex/session/retire",
     "cutex/session/restore",
     "cutex/session/defaults/update",
+    super::acp_approval_api::METHOD,
+    "cutex/session/autoOnlineOnBoot/update",
     "cutex/session/memberSettings/revert",
     "cutex/session/profile/set",
     "cutex/session/profile/clear",
     "cutex/session/metadata/update",
     "cutex/session/profile/switch",
     "cutex/session/history/revert",
+    super::incoming_review::PREPARE_METHOD,
+    super::incoming_review::CONFIRM_METHOD,
+    super::incoming_review::CLOSE_METHOD,
+    super::incoming_review::ITEM_METHOD,
+    super::incoming_review::RULE_METHOD,
     "cutex/session/files/revert",
     "cutex/session/delete",
     "cutex/session/fork",
@@ -103,6 +111,7 @@ pub const CUTEX_METHOD_REGISTRY_METHODS: &[&str] = &[
     "cutex/input/retry",
     "cutex/input/interruptSend",
     "cutex/input/hold",
+    "cutex/input/skipWait",
 ];
 
 #[cfg(test)]
@@ -123,6 +132,11 @@ pub fn cutex_method_is_registered(method: &str) -> bool {
 const SESSION_PROJECTION_FILE: &str = "session-projection-state.json";
 
 static ACTIVITY_LOAD_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
+static ACTIVITY_LOAD_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn activity_load_failures() -> u64 {
+    ACTIVITY_LOAD_FAILURES.load(Ordering::Relaxed)
+}
 
 pub type RuntimeStatusLoader = fn(&str) -> anyhow::Result<Option<AppServerManagedRuntimeStatus>>;
 
@@ -187,24 +201,8 @@ pub fn session_list_resource_with_hidden(
     let store = crate::session::store::session_catalog(false)?;
     let host_id = crate::platform::host::current_host_name();
     let management = management_identity(repository)?;
-    let mut seen = HashSet::new();
-    let mut records = store
-        .sessions
-        .values()
-        .filter(|record| {
-            crate::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, &host_id)
-        })
-        .filter(|record| record.is_active())
-        .filter(|record| is_durable_management_session(record))
-        .filter(|record| seen.insert(record.cutex_session_id.clone()))
-        .collect::<Vec<_>>();
-    records.sort_by(|left, right| left.cutex_session_id.cmp(&right.cutex_session_id));
-    let projection_inputs = records
+    let projection_inputs = listed_session_rows(&store, registry, &host_id, include_hidden)
         .into_iter()
-        .filter_map(|record| {
-            let visible = session_is_visible(registry, record);
-            (visible || include_hidden).then_some((record, visible))
-        })
         .map(|(record, visible)| {
             Ok((
                 record,
@@ -213,15 +211,12 @@ pub fn session_list_resource_with_hidden(
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    // Build every row (and its fingerprint) outside the projection lock; under
-    // the lock only the small per-row projection entries are compared and
-    // updated. An unchanged listing then neither serializes nor writes the
-    // projection file.
+    // Prepare resources before reading the small persisted projection rows.
     let context = ProjectionContext::default();
     let prepared = projection_inputs
         .into_iter()
         .map(|(record, visible, runtime_status)| {
-            Ok((
+            Ok(ListingRow::Active(
                 record.cutex_session_id.clone(),
                 prepare_session_projection(
                     record,
@@ -234,9 +229,7 @@ pub fn session_list_resource_with_hidden(
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let sessions = prepared.into_iter().map(|(id, prepared)| {
-        with_projection_entry(&id, |entry| apply_session_projection(prepared, entry))
-    }).collect::<anyhow::Result<Vec<_>>>()?;
+    let sessions = finish_listing(prepared)?;
     Ok(json!({
         "contractVersion": 2,
         "hostId": host_id,
@@ -246,6 +239,127 @@ pub fn session_list_resource_with_hidden(
         "claudeRuntime": super::claude_runtime_api::host_selected_json(),
         "sessions": sessions,
     }))
+}
+
+fn listed_session_rows<'a>(
+    store: &'a CutexSessionStore, registry: &ImRegistry, host_id: &str, include_hidden: bool,
+) -> Vec<(&'a CutexSessionRecord, bool)> {
+    let mut seen = HashSet::new();
+    let mut records = store.sessions.values()
+        .filter(|record| crate::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, host_id))
+        .filter(|record| record.is_active() && is_durable_management_session(record))
+        .filter(|record| seen.insert(&record.cutex_session_id))
+        .filter_map(|record| {
+            let visible = session_is_visible(registry, record);
+            (visible || include_hidden).then_some((record, visible))
+        })
+        .collect::<Vec<_>>();
+    records.sort_by(|(left, _), (right, _)| left.cutex_session_id.cmp(&right.cutex_session_id));
+    records
+}
+
+use crate::app_server::work_state::WorkState;
+
+fn bound_observer<'a>(record: &CutexSessionRecord, status: Option<&'a AppServerManagedRuntimeStatus>)
+    -> Option<&'a AppServerManagedRuntimeStatus>
+{
+    status.filter(|s| s.connected && matches_runtime_binding(record, s))
+}
+
+fn foreground_work(record: &CutexSessionRecord, status: Option<&AppServerManagedRuntimeStatus>,
+    pause: impl FnOnce() -> Value) -> WorkState
+{
+    let Some(status) = bound_observer(record, status) else {
+        return WorkState::Unknown;
+    };
+    let state = status.work_state();
+    if state == WorkState::Held { status.work_state_for_pause(&pause()) } else { state }
+}
+
+/// The host summary only needs identity, conversation activity and liveness.
+/// It uses the same membership and runtime-state rules as the full resource.
+pub(super) fn summary_inputs(
+    registry: &ImRegistry, load_runtime_status: RuntimeStatusLoader,
+) -> anyhow::Result<Vec<Value>> {
+    // Summary already refreshes the shared snapshot for project metadata.
+    // Borrow only the persistent session map, releasing the store before
+    // activity/status IO. A damaged unrelated receipt must not hide agents.
+    let store = crate::session::store::with_cutex_session_store(|snapshot| {
+        let mut store = CutexSessionStore::default();
+        store.sessions = snapshot.sessions.clone();
+        store
+    }).or_else(|_| crate::session::store::session_catalog(false))?;
+    let host_id = crate::platform::host::current_host_name();
+    let context = ProjectionContext::default();
+    let rows = listed_session_rows(&store, registry, &host_id, false);
+    // Keep only one visible set. Concurrent callers can start cold rather
+    // than waiting on another request's I/O or runtime status callbacks.
+    static LAST: std::sync::Mutex<Option<super::session_row_store::VisibleRows<SessionActivityState>>> =
+        std::sync::Mutex::new(None);
+    let activity_repo = if rows.is_empty() { None } else {
+        runtime_dir().and_then(|root| super::activity::activity_repository(&root.join("management-v2"))).ok()
+    };
+    let previous = LAST.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let snapshot = activity_repo.as_ref().and_then(|repo| {
+        let ids = rows.iter().map(|(record, _)| record.cutex_session_id.as_str()).collect::<Vec<_>>();
+        repo.visible_rows(&ids, previous).ok()
+    });
+    let result = rows.into_iter().map(|(record, _)| {
+            let status = load_runtime_status(&record.cutex_session_id)?;
+            let RuntimeProjection { status, state, expected_stop, connection_reason } = runtime_projection(record, status)?;
+            let work = foreground_work(record, status.as_ref(), || context.pause_view(&record.cutex_session_id).0);
+            let observed = bound_observer(record, status.as_ref()).filter(|s| s.observed_foreground_turn());
+            let fallback;
+            let activity = match snapshot.as_ref().and_then(|s| s.get(&record.cutex_session_id)) {
+                Some(value) => value,
+                None => {
+                    fallback = match &activity_repo {
+                        Some(repo) => activity_best_effort(repo.get(&record.cutex_session_id)),
+                        None => load_activity_best_effort(&record.cutex_session_id),
+                    };
+                    fallback.as_ref()
+                }
+            };
+            Ok(json!({
+                "cutexSessionId": record.cutex_session_id,
+                "lifecycle": record.archive_state.label(),
+                "displayName": crate::session::metadata::cutex_session_presented_name(record),
+                "createdAt": record.created_at,
+                "activity": activity_resource(activity),
+                "runtime": {
+                    "status": state,
+                    "appServerConnected": state == "online",
+                    "connectionReason": connection_reason,
+                    "workState": work,
+                    // Private summary inputs, never serialized into SessionResource.
+                    "observedForegroundTurn": observed.is_some(),
+                    "legacyWorkingGap": observed.is_some_and(|s| s.legacy_working_gap()),
+                    "runtimeGeneration": record.runtime_generation,
+                    "activeTurnId": status.as_ref().and_then(|status| status.active_turn_id.as_deref()),
+                    "activeTurnObservedAt": status.as_ref().and_then(|status| status.active_turn_observed_at.as_deref()),
+                    "lastEventAt": status.as_ref().and_then(|status| status.last_event_at.as_deref()),
+                    "lastError": status.as_ref().filter(|_| !expected_stop).and_then(|status| status.last_error.as_deref()),
+                },
+            }))
+        })
+        .collect();
+    if let Some(snapshot) = snapshot {
+        let old = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(snapshot);
+        drop(old);
+    }
+    result
+}
+
+pub(super) fn hidden_runtime_generation(
+    id: &str, registry: &ImRegistry, load: RuntimeStatusLoader,
+) -> anyhow::Result<Option<u64>> {
+    let Some(record) = crate::session::store::shared_session_row(id)? else { return Ok(None) };
+    if record.cutex_session_id != id || session_is_visible(registry, &record)
+        || !active_session_is_eligible(&record, false, false, &crate::platform::host::current_host_name()) {
+        return Ok(None);
+    }
+    Ok(load(id)?.filter(|status| status.connected && status.runtime_generation == record.runtime_generation)
+        .map(|status| status.runtime_generation))
 }
 
 /// Eligibility-only snapshot for read routes which do not consume session
@@ -289,6 +403,18 @@ pub fn online_submit_resource(
     Ok(online_submit_snapshot(record, status.as_ref()))
 }
 
+/// Exact-ID owner requests can address hidden sessions. Snapshot only the
+/// binding, without registry, queue, runtime or history projection.
+pub(super) fn owner_ingress_resource(session: &str) -> anyhow::Result<Option<Value>> {
+    let Some(record) = crate::session::store::shared_session_row(session)? else { return Ok(None) };
+    Ok((record.cutex_session_id == session && active_session_is_eligible(
+        &record, true, false, &crate::platform::host::current_host_name(),
+    )).then(|| json!({
+        "cutexSessionId": session,
+        "native": { "threadId": record.app_server_thread_id() },
+    })))
+}
+
 fn active_session_is_eligible(record: &CutexSessionRecord, visible: bool, require_visible: bool, host: &str,) -> bool {
     crate::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, host)
         && !record.is_retired()
@@ -324,19 +450,20 @@ pub(super) fn catalog_resources(
     let context = ProjectionContext::default();
     let projects = load_agent_management_snapshot_best_effort();
     let host = crate::platform::host::current_host_name();
-    records.iter().map(|record| {
+    let rows = records.iter().map(|record| {
         if !crate::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, &host)
-            || !is_durable_management_session(record) { return Ok(Value::Null); }
+            || !is_durable_management_session(record) { return Ok(ListingRow::Ready(Value::Null)); }
         let activity = load_activity_best_effort(&record.cutex_session_id);
         if record.is_retired() {
             let mut value = retired_session_resource_value_with(record, activity.as_ref(), &context);
             annotate_retired_session_project(&mut value, record, projects.as_deref());
-            return Ok(value);
+            return Ok(ListingRow::Ready(value));
         }
         let prepared = prepare_session_projection(record, session_is_visible(registry, record),
             load(&record.cutex_session_id)?, activity.as_ref(), &management, &context)?;
-        with_projection_entry(&record.cutex_session_id, |entry| apply_session_projection(prepared, entry))
-    }).collect()
+        Ok(ListingRow::Active(record.cutex_session_id.clone(), prepared))
+    }).collect::<anyhow::Result<Vec<_>>>()?;
+    finish_listing(rows)
 }
 
 pub fn session_resource(
@@ -350,7 +477,7 @@ pub fn session_resource(
         registry,
         load_runtime_status,
         repository,
-        true,
+        SessionView::Visible,
     )
 }
 
@@ -365,7 +492,7 @@ pub fn session_resource_including_hidden(
         registry,
         load_runtime_status,
         repository,
-        false,
+        SessionView::IncludingHidden,
     )
 }
 
@@ -400,12 +527,19 @@ pub fn session_resource_including_archive(
     )?))
 }
 
-fn session_resource_with_visibility(
+pub(super) enum SessionView {
+    Visible,
+    IncludingHidden,
+    /// Only for a receipt that cannot reach a submit route.
+    RejectedIngress,
+}
+
+pub(super) fn session_resource_with_visibility(
     cutex_session_id: &str,
     registry: &ImRegistry,
     load_runtime_status: RuntimeStatusLoader,
     repository: &EventRepository,
-    require_visible: bool,
+    view: SessionView,
 ) -> anyhow::Result<Option<Value>> {
     let Some(shared_record) = crate::session::store::shared_session_row(cutex_session_id)?
     else {
@@ -413,13 +547,25 @@ fn session_resource_with_visibility(
     };
     let record = &*shared_record;
     let visible = session_is_visible(registry, record);
+    let require_visible = matches!(view, SessionView::Visible);
     if !active_session_is_eligible(record, visible, require_visible, &crate::platform::host::current_host_name(),) {
         return Ok(None);
+    }
+    let status = load_runtime_status(&record.cutex_session_id)?;
+    if matches!(view, SessionView::RejectedIngress) {
+        // Preserve live binding, generation and stop observation. There
+        // is no UI consumer of an already rejected attachment's resource.
+        let runtime = runtime_projection(record, status)?;
+        return Ok(Some(json!({
+            "cutexSessionId": record.cutex_session_id,
+            "native": { "threadId": record.app_server_thread_id() },
+            "runtime": { "appServerConnected": runtime.state == "online" },
+        })));
     }
     Ok(Some(project_session(
         record,
         visible,
-        load_runtime_status(&record.cutex_session_id)?,
+        status,
         load_activity_best_effort(&record.cutex_session_id).as_ref(),
         &management_identity(repository)?,
     )?))
@@ -570,11 +716,11 @@ fn annotate_retired_session_project(
 }
 
 /// Claude sessions: `claudeAccount {id, label, kind, isDefault}`, the Claude
-/// account the session was created on (resolved from its frozen login home;
-/// it never changes). Absent on other sessions.
+/// account currently bound to the session, resolved from its login home.
+/// Absent on other sessions.
 fn insert_claude_account(object: &mut serde_json::Map<String, Value>, record: &CutexSessionRecord) {
-    // r265 `launchBinding`: profile + variant + credential reference frozen
-    // at creation (no secret); absent on older sessions.
+    // Creation binding, updated together with a supported PA profile change.
+    // Older sessions may lack it. The credential reference contains no secret.
     if let Some(binding) = &record.profile_binding {
         object.insert("launchBinding".to_string(), binding.to_wire());
     }
@@ -583,6 +729,9 @@ fn insert_claude_account(object: &mut serde_json::Map<String, Value>, record: &C
     }
     let registry = crate::runtime::claude_accounts::load_cached();
     if let Some(account) = crate::runtime::claude_accounts::session_account_json(&registry, record) {
+        if account["kind"] == "subscription" && crate::runtime::claude::account_switch::supported(record) {
+            object.insert("claudeAccountSwitch".to_string(), Value::Bool(true));
+        }
         object.insert("claudeAccount".to_string(), account);
     }
 }
@@ -614,6 +763,7 @@ fn retired_session_resource_value_with(
     let mut value = retired_session_resource_fields(record, activity, context);
     insert_claude_account(value.as_object_mut().expect("session resource object"), record,);
     insert_claude_runtime(&mut value, record, context);
+    super::acp_approval_api::insert(&mut value, record);
     value
 }
 
@@ -654,19 +804,28 @@ fn retired_session_resource_fields(
             "local_only"
         },
         "native": { "threadId": record.app_server_thread_id() },
+        "workState": "unknown",
         "runtime": {
+            "workState": "unknown",
             "backend": runtime_backend_name(record.runtime_backend),
             "status": "offline",
+            "appServerConnected": false,
+            "connectionReason": "session_offline",
+            "pausedAtTool": false,
             "runtimeGeneration": record.runtime_generation,
             "runtimeAgentId": Value::Null,
             "pendingServerRequests": [],
         },
         "memoryInjection": record.memory_injection,
+        "autoOnlineOnBoot": record.effective_auto_online_on_boot(),
         "runtimeDefaults": runtime_defaults_resource(record),
         "activity": activity_resource(activity),
         "createdAt": record.created_at,
         "updatedAt": record.updated_at,
     });
+    if record.formal_agent_name.as_deref().is_some_and(crate::profiles::identity::has_profile_name) {
+        value["nameIsProfile"] = json!(true);
+    }
     context.archive.annotate(&mut value, record);
     annotate_agent_activity(&mut value,activity);
     annotate_continuation_capabilities(&mut value);
@@ -674,6 +833,14 @@ fn retired_session_resource_fields(
     value["pauseReasons"]=reasons;
     value["pauseReasonsAvailable"]=json!(available);
     value
+}
+
+fn paused_at_tool_boundary(pause: &Value, active_turn_id: Option<&str>) -> bool {
+    active_turn_id.is_some_and(|active| {
+        pause["phase"] == "paused" && pause["held"].as_array().is_some_and(|held| {
+            held.iter().any(|call| call["turnId"].as_str() == Some(active))
+        })
+    })
 }
 
 fn annotate_continuation_capabilities(value:&mut Value){
@@ -685,7 +852,11 @@ fn annotate_continuation_capabilities(value:&mut Value){
 
 fn annotate_agent_activity(value:&mut Value,activity:Option<&SessionActivityState>){
     let online=value.pointer("/runtime/status").and_then(Value::as_str).map(|s|s=="online");
-    let busy=value.pointer("/runtime/activeTurnId").and_then(Value::as_str).is_some();
+    let busy = match value["workState"].as_str() {
+        Some("generating" | "toolExecuting") => Some(true),
+        Some("idle" | "held") => Some(false),
+        _ => None,
+    };
     let generation=value.pointer("/runtime/runtimeGeneration").and_then(Value::as_u64);
     let fields=super::activity::agent_projection(activity,online,busy,generation,chrono::Utc::now());
     value.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
@@ -779,6 +950,7 @@ fn native_model_switch_reports_the_new_models_observed_effort() {
 pub fn runtime_defaults_resource(record: &CutexSessionRecord) -> Value {
     let mut defaults = json!({
         "memoryInjection": record.memory_injection,
+        "autoOnlineOnBoot": record.effective_auto_online_on_boot(),
         "backend": runtime_backend_name(record.runtime_backend),
         "managedCwd": record.managed_cwd,
         "permissions": record.permission_defaults,
@@ -878,15 +1050,23 @@ fn insert_task_association(
 }
 
 fn load_activity_best_effort(id: &str) -> Option<SessionActivityState> {
-    match session_activity(id) {
+    activity_best_effort(session_activity(id))
+}
+
+fn activity_best_effort(result: anyhow::Result<Option<SessionActivityState>>) -> Option<SessionActivityState> {
+    match result {
         Ok(states) => {
             ACTIVITY_LOAD_WARNING_EMITTED.store(false, Ordering::Relaxed);
             states
         }
         Err(error) => {
+            // Board cache and revert journal guards can still be live. Count
+            // every failure even if the warning is suppressed or the queue is full.
+            ACTIVITY_LOAD_FAILURES.fetch_add(1, Ordering::Relaxed);
             if !ACTIVITY_LOAD_WARNING_EMITTED.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "warning: session activity projection is unavailable; returning null activity: {error:#}"
+                crate::platform::lock_accounting::async_report(
+                    "warning: session activity projection is unavailable; returning null activity:",
+                    move || format!("{error:#}"),
                 );
             }
             None
@@ -988,10 +1168,255 @@ struct ProjectionContext {
     global_default_profile: std::cell::OnceCell<Option<String>>,
     pending_server_requests:
         std::cell::OnceCell<std::collections::HashMap<(String, u64), Vec<Value>>>,
+    controls: std::cell::OnceCell<Option<std::sync::Arc<crate::asks::store::AskState>>>,
     pause_views: std::cell::OnceCell<Option<std::collections::BTreeMap<String,(Value,Value)>>>,
+    catalog_revisions: std::cell::RefCell<std::collections::HashMap<
+        String, Option<CatalogRows>,
+    >>,
+    launched_catalogs: std::cell::RefCell<std::collections::HashMap<
+        (std::path::PathBuf, crate::role_revision::Sha256), Option<CatalogRows>,
+    >>,
+}
+
+#[derive(Default)]
+struct CatalogRows(std::collections::HashMap<String, Value>);
+
+impl CatalogRows {
+    fn read(path: &Path, expected: Option<&crate::role_revision::Sha256>) -> anyhow::Result<Self> {
+        let file = crate::launch::selected_profile::bounded_asset(&path.canonicalize()?)?;
+        anyhow::ensure!(
+            expected.is_none_or(|expected| crate::role_revision::sha256_bytes(&file) == *expected),
+            "launch catalog bytes no longer match the reviewed file"
+        );
+        let catalog: Value = serde_json::from_slice(&file)?;
+        let rows = catalog["models"].as_array().context("catalog models missing")?;
+        let mut indexed = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id = row["slug"].as_str().context("catalog model is missing its slug")?;
+            anyhow::ensure!(indexed.insert(id.to_owned(), row.clone()).is_none(), "duplicate catalog slug");
+        }
+        Ok(Self(indexed))
+    }
+
+    fn runtime_digest(&self, model: &str, settings: Option<&Value>) -> Option<crate::role_revision::Sha256> {
+        let row = self.0.get(model)?.as_object()?;
+        // Keep new Native fields in the digest by default. The selected slug
+        // is already the row key. Picker fields do not change how the active
+        // model runs. Access programs, effort and tier are projected below.
+        const EXCLUDED_FIELDS: &[&str] = &[
+            "slug", "display_name", "description", "visibility", "priority",
+            "availability_nux", "upgrade", "supported_in_api",
+            "additional_speed_tiers", "default_service_tier", "service_tiers",
+            "supported_reasoning_levels", "default_reasoning_level",
+        ];
+        let mut fields: serde_json::Map<String, Value> = row.iter()
+            .filter(|(key, _)| !EXCLUDED_FIELDS.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        // Daybreak availability is shown to the caller. Native's turn and
+        // continuation logic uses the advertised programs themselves.
+        if let Some(programs) = fields.get_mut("available_access_programs").and_then(Value::as_object_mut) {
+            programs.remove("daybreak_availability");
+            if programs.is_empty() {
+                fields.remove("available_access_programs");
+            }
+        }
+        // Preset descriptions and ordering do not affect the allowed effort set.
+        let efforts: std::collections::BTreeSet<&str> = row.get("supported_reasoning_levels")
+            .and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|preset| preset["effort"].as_str()).collect();
+        fields.insert("supported_reasoning_levels".into(), json!(efforts));
+        // Native's thread settings expose the configured effort (null means it
+        // falls back to ModelInfo). A missing observation does not prove that.
+        if settings.and_then(|value| value.get("effort")) == Some(&Value::Null) {
+            fields.insert("default_reasoning_level".into(), row.get("default_reasoning_level").cloned().unwrap_or(Value::Null));
+        }
+        // Native sends only the configured tier if ModelInfo supports it. The
+        // catalog default and legacy speed hints are picker data. Flex and the
+        // server default do not depend on the catalog for OpenAI requests.
+        if let Some(tier) = settings.and_then(|value| value["serviceTier"].as_str())
+            .filter(|tier| !matches!(*tier, "default" | "flex"))
+        {
+            let is_supported = row.get("service_tiers").and_then(Value::as_array).is_some_and(|tiers| {
+                tiers.iter().any(|entry| entry["id"].as_str() == Some(tier))
+            });
+            fields.insert("service_tiers".into(), json!(is_supported));
+        }
+        Some(crate::role_revision::sha256_bytes(&serde_json::to_vec(&fields).ok()?))
+    }
+}
+
+fn compare_catalog_model(
+    profile_id: &str,
+    model: Option<&str>,
+    settings: Option<&Value>,
+    launched: Option<&CatalogRows>,
+    current: Option<&CatalogRows>,
+) -> Value {
+    let launched_digest = model.and_then(|model| launched?.runtime_digest(model, settings));
+    let current_digest = model.and_then(|model| current?.runtime_digest(model, settings));
+    let restart_required = model.zip(launched).zip(current)
+        .filter(|_| launched_digest.is_some() || current_digest.is_some())
+        .map(|_| launched_digest != current_digest);
+    json!({
+        "profileId": profile_id,
+        "launchedSha256": launched_digest,
+        "currentSha256": current_digest,
+        "restartRequired": restart_required,
+    })
+}
+
+#[test]
+fn restart_depends_only_on_the_verified_effective_model_row() {
+    let make = |changed| CatalogRows(std::collections::HashMap::from([
+        ("a".into(), json!({"slug":"a","context_window":10})),
+        ("b".into(), json!({"slug":"b","context_window":changed})),
+    ]));
+    let launched = make(20);
+    let current = make(30);
+    let for_model = |model| compare_catalog_model("profile", model, None, Some(&launched), Some(&current));
+    let unaffected = for_model(Some("a"));
+    assert_eq!(unaffected["restartRequired"], false);
+    assert_eq!(unaffected["launchedSha256"], unaffected["currentSha256"]);
+    let changed = for_model(Some("b"));
+    assert_eq!(changed["restartRequired"], true);
+    assert_ne!(changed["launchedSha256"], changed["currentSha256"]);
+    assert!(for_model(None)["restartRequired"].is_null());
+    assert!(for_model(Some("missing"))["restartRequired"].is_null());
+    assert!(compare_catalog_model("profile", Some("b"), None, None, Some(&current))["restartRequired"].is_null());
+    let removed = compare_catalog_model("profile", Some("a"), None, Some(&launched), Some(&CatalogRows::default()));
+    assert_eq!(removed["restartRequired"], true);
+    assert!(removed["currentSha256"].is_null());
+    let added = compare_catalog_model("profile", Some("a"), None, Some(&CatalogRows::default()), Some(&current));
+    assert_eq!(added["restartRequired"], true);
+    assert!(added["launchedSha256"].is_null());
+}
+
+#[test]
+fn catalog_refresh_ignores_picker_churn_for_a_configured_thread() {
+    let catalog = |row| CatalogRows(std::collections::HashMap::from([("sol".into(), row)]));
+    let before = json!({
+        "slug": "sol", "context_window": 262144, "default_reasoning_level": "low",
+        "supported_reasoning_levels": [{"effort": "low", "description": "Old low"}, {"effort": "medium"}],
+        "display_name": "Sol", "description": "Old description", "priority": 4,
+        "available_access_programs": {"cyber": ["standard"], "daybreak_availability": "default"}, "default_service_tier": "priority",
+        "additional_speed_tiers": ["fast"], "service_tiers": [{"id": "priority"}]
+    });
+    let mut after = before.clone();
+    after["default_reasoning_level"] = json!("medium");
+    after["supported_reasoning_levels"] = json!([{"effort": "medium"}, {"effort": "low", "description": "New low"}]);
+    after["display_name"] = json!("Sol (new)");
+    after["description"] = json!("New description");
+    after["priority"] = json!(2);
+    after["available_access_programs"]["daybreak_availability"] = json!("enrollment_required");
+    after["default_service_tier"] = Value::Null;
+    after["additional_speed_tiers"] = json!([]);
+    after["service_tiers"] = json!([]);
+    after["visibility"] = json!("hide");
+    after["availability_nux"] = json!({"message": "Updated"});
+    after["upgrade"] = json!({"id": "replacement"});
+    after["supported_in_api"] = json!(false);
+
+    let launched = catalog(before);
+    let compare = |row, settings: Option<&Value>| {
+        compare_catalog_model("profile", Some("sol"), settings, Some(&launched), Some(&catalog(row)))
+    };
+    let configured = json!({"effort": "medium", "serviceTier": "default"});
+    let observed = compare(after.clone(), Some(&configured));
+    assert_eq!(observed["restartRequired"], false);
+    assert_eq!(observed["launchedSha256"], observed["currentSha256"]);
+    assert_eq!(compare(after.clone(), None)["restartRequired"], false);
+    for settings in [json!({"effort": null}), json!({"effort": "medium", "serviceTier": "priority"})] {
+        assert_eq!(compare(after.clone(), Some(&settings))["restartRequired"], true);
+    }
+    after["supported_reasoning_levels"] = json!([{"effort": "medium"}]);
+    assert_eq!(compare(after, Some(&configured))["restartRequired"], true);
+}
+
+#[test]
+fn catalog_restart_distinguishes_picker_metadata_from_runtime_fields() {
+    let row = json!({
+        "slug": "gpt-6.3-astra",
+        "priority": 1,
+        "available_access_programs": {"cyber": ["standard"], "daybreak_availability": "default"},
+        "context_window": 262144,
+        "experimental_supported_tools": ["apply_patch"],
+    });
+    let catalog = |row| CatalogRows(std::collections::HashMap::from([("gpt-6.3-astra".into(), row)]));
+    let launched = catalog(row.clone());
+    let settings = json!({"effort": null, "serviceTier": "default"});
+    for (field, value, expected) in [
+        ("priority", json!(2), false),
+        ("available_access_programs", json!({"cyber": ["standard"], "daybreak_availability": "enrollment_required"}), false),
+        ("available_access_programs", json!({"cyber": []}), true),
+        ("context_window", json!(131072), true),
+        ("experimental_supported_tools", json!([]), true),
+    ] {
+        let mut changed = row.clone();
+        changed[field] = value;
+        let current = catalog(changed);
+        let status = compare_catalog_model(
+            "profile", Some("gpt-6.3-astra"), Some(&settings), Some(&launched), Some(&current),
+        );
+        assert_eq!(status["restartRequired"], expected, "changed catalog field: {field}");
+    }
+}
+
+#[test]
+fn catalog_digest_includes_r77_and_future_runtime_fields() {
+    // These three keys are pinned to Native r77 ModelInfo (2293bed1a5).
+    let row = json!({
+        "slug": "sol",
+        "context_window": 262144,
+        "deferred_message_user_tools": false,
+        "code_mode_all_tools_schema": false,
+        "compress_skill_paths": false,
+    });
+    let catalog = |row| CatalogRows(std::collections::HashMap::from([("sol".into(), row)]));
+    let launched = catalog(row.clone());
+    for key in ["deferred_message_user_tools", "code_mode_all_tools_schema", "compress_skill_paths", "future_native_runtime_field"] {
+        let mut changed = row.clone();
+        changed[key] = json!(true);
+        let result = compare_catalog_model("profile", Some("sol"), None, Some(&launched), Some(&catalog(changed)));
+        assert_eq!(result["restartRequired"], true, "changed runtime field: {key}");
+    }
 }
 
 impl ProjectionContext {
+    fn model_catalog(&self, record: &CutexSessionRecord, runtime: &AppServerManagedRuntimeStatus) -> Option<Value> {
+        if !runtime.connected || record.explicit_launch.is_none()
+            || runtime.cutex_session_id != record.cutex_session_id
+            || record.app_server_thread_id() != Some(runtime.thread_id.as_str()) {
+            return None;
+        }
+        let path = crate::session::store::cutex_sessions_path().ok()?;
+        let receipt = crate::session::store::catalog_runtime_receipt_at(
+            &path, record, runtime.runtime_generation, &runtime.thread_id,
+        ).ok()??;
+        let configuration = &receipt.review.configuration;
+        let projection = configuration.selected_projection.as_ref()?;
+        let profile_id = &configuration.profile_id;
+        let empty = CatalogRows::default();
+        let mut launched_catalogs = self.launched_catalogs.borrow_mut();
+        let launched = match &projection.catalog {
+            Some(file) => launched_catalogs.entry((file.path.clone(), file.sha256.clone()))
+                .or_insert_with(|| CatalogRows::read(&file.path, Some(&file.sha256)).ok())
+                .as_ref(),
+            None => Some(&empty),
+        };
+        let mut revisions = self.catalog_revisions.borrow_mut();
+        let current = revisions.entry(profile_id.clone()).or_insert_with(|| {
+            let profile = crate::profiles::store::account_by_key(profile_id).ok().flatten()
+                .filter(|profile| profile.id == *profile_id)?;
+            match crate::profiles::catalog_api::current_catalog_path(&profile).ok()? {
+                Some(path) => CatalogRows::read(&path, None).ok(),
+                None => Some(CatalogRows::default()),
+            }
+        });
+        let model = runtime.image_model_for_occurrence(&runtime.thread_id, record.runtime_generation);
+        Some(compare_catalog_model(profile_id, model, runtime.thread_settings.as_ref(), launched, current.as_ref()))
+    }
+
     fn claude_display(
         &self,
         deployment: &crate::runtime::claude::ClaudeDeployment,
@@ -1003,11 +1428,18 @@ impl ProjectionContext {
             .clone()
     }
 
+    // Lease, agent and project pause facts belong to the same list request.
+    fn controls(&self) -> anyhow::Result<&crate::asks::store::AskState> {
+        self.controls.get_or_init(|| crate::asks::store::AskStore::open_default()
+            .and_then(|store| store.overview(crate::asks::overview::Scope::Controls)).ok())
+            .as_deref().ok_or_else(|| anyhow::anyhow!("session controls unavailable"))
+    }
+
     fn auto_retry(&self, record: &CutexSessionRecord, active_turn: Option<&str>,) -> Option<super::model_overload_retry::AutoRetry> {
         let (retry, leases) = self.overload_retry.get_or_init(|| { (|| -> anyhow::Result<_> {
             let store = super::model_overload_retry::Store::open_default()?;
             if store.is_disabled() { return Ok(None); }
-            let leases = crate::asks::store::AskStore::open_default()?.project_snapshot(|asks| asks.leases.clone())?;
+            let leases = self.controls()?.leases.clone();
             Ok(Some((store.snapshot()?, leases)))
         })().ok().flatten()
             }).as_ref()?;
@@ -1017,16 +1449,14 @@ impl ProjectionContext {
     fn pause_view(&self,session:&str)->(Value,Value,bool){
         let views=self.pause_views.get_or_init(||( || -> anyhow::Result<_> {
             let roster=crate::memory::load_agent_management_directory()?;
-            let store=crate::asks::store::AskStore::open_default()?;
-            store.project_snapshot(|state|{
+            self.controls().map(|state|{
                 let projects=crate::asks::project_control::project_snapshot(state,&roster);
                 let ids=state.presence.keys().chain(state.pauses.keys()).cloned().chain(
                     projects.projects.values().flat_map(|p|p.members.iter().cloned())).collect::<std::collections::BTreeSet<_>>();
+                let mut processes = Default::default();
                 ids.into_iter().map(|id|{
                     let individual=state.presence.get(&id).and_then(|p|p.agent_pause.as_ref());
-                    let mut reasons=crate::asks::project_control::reasons_in(&projects,&id);
-                    if let Some(p)=individual {reasons.push(json!({"kind":"agent","requestedAt":p.requested_at,"phase":p.phase}));}
-                    if let Some(p)=state.pauses.get(&id){reasons.push(json!({"kind":"asks","since":p.since}));}
+                    let reasons=crate::asks::agent_pause::reasons(state,&projects,&id,&mut processes);
                     (id,(crate::asks::agent_pause::view(individual),json!(reasons)))
                 }).collect()
             })
@@ -1123,6 +1553,76 @@ fn session_fingerprint_base(value: &Value) -> anyhow::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
+enum ListingRow {
+    Active(String, PreparedSessionProjection),
+    Ready(Value),
+}
+
+type ProjectionRepository = super::session_row_store::Repository<SessionProjectionEntry>;
+
+fn finish_listing(rows: Vec<ListingRow>) -> anyhow::Result<Vec<Value>> {
+    if rows.iter().all(|row| matches!(row, ListingRow::Ready(_))) {
+        return Ok(rows.into_iter().map(|row| match row {
+            ListingRow::Ready(value) => value,
+            ListingRow::Active(..) => unreachable!(),
+        }).collect());
+    }
+    let repo = projection_repository(&runtime_dir()?.join("management-v2"))?;
+    finish_listing_with(&repo, rows)
+}
+
+fn finish_listing_with(repo: &ProjectionRepository, rows: Vec<ListingRow>) -> anyhow::Result<Vec<Value>> {
+    let mut output = Vec::with_capacity(rows.len());
+    let mut rows = rows.into_iter();
+    while !rows.as_slice().is_empty() {
+        let batch = &rows.as_slice()[..rows.len().min(128)];
+        let count = batch.len();
+        let ids = batch.iter().filter_map(|row| match row {
+            ListingRow::Active(id, _) => Some(id.as_str()),
+            ListingRow::Ready(_) => None,
+        }).collect::<Vec<_>>();
+        let mut observed = repo.listing_entries(&ids)?;
+        for row in rows.by_ref().take(count) {
+            output.push(match row {
+                ListingRow::Ready(value) => value,
+                ListingRow::Active(id, prepared) => {
+                    finish_active(repo, &id, prepared, observed.remove(&id))?
+                }
+            });
+        }
+    }
+    Ok(output)
+}
+
+fn finish_active(
+    repo: &ProjectionRepository,
+    id: &str,
+    prepared: PreparedSessionProjection,
+    observed: Option<SessionProjectionEntry>,
+) -> anyhow::Result<Value> {
+    if let Some(entry) = observed {
+        if entry.focus.updated_at.is_some()
+            && entry.fingerprint == projection_fingerprint(prepared.fingerprint_base, &entry.focus)?
+        {
+            return attach_focus(prepared.value, &entry.focus);
+        }
+    }
+    // The read snapshot is over. Re-evaluate against the current focus and
+    // revision under the writer, even if the row was absent on preflight.
+    repo.update(id, |deleted, row| {
+        anyhow::ensure!(!deleted, "deleted session projection");
+        apply_session_projection(prepared, row.get_or_insert_with(Default::default))
+    })
+}
+
+fn projection_fingerprint(base: [u8; 32], focus: &FocusState) -> anyhow::Result<String> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(base);
+    serde_json::to_writer(HashWriter(&mut hasher), focus)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 /// Adds the persisted per-session projection state to a prepared row: the
 /// focus, and the projection revision that moves when the fingerprint does.
 /// Runs under the projection lock, so it only hashes the small focus state.
@@ -1130,16 +1630,8 @@ fn apply_session_projection(
     prepared: PreparedSessionProjection,
     entry: &mut SessionProjectionEntry,
 ) -> anyhow::Result<Value> {
-    use sha2::Digest;
-    let PreparedSessionProjection {
-        mut value,
-        fingerprint_base,
-    } = prepared;
     ensure_focus_timestamp(&mut entry.focus);
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(fingerprint_base);
-    serde_json::to_writer(HashWriter(&mut hasher), &entry.focus)?;
-    let fingerprint = format!("{:x}", hasher.finalize());
+    let fingerprint = projection_fingerprint(prepared.fingerprint_base, &entry.focus)?;
     if !entry.fingerprint.is_empty() && entry.fingerprint != fingerprint {
         entry.revision = entry
             .revision
@@ -1150,11 +1642,73 @@ fn apply_session_projection(
     if entry.fingerprint != fingerprint {
         entry.fingerprint = fingerprint;
     }
+    attach_focus(prepared.value, &entry.focus)
+}
+
+fn attach_focus(mut value: Value, focus: &FocusState) -> anyhow::Result<Value> {
     value
         .as_object_mut()
         .expect("session resource object")
-        .insert("focus".to_string(), serde_json::to_value(&entry.focus)?);
+        .insert("focus".to_string(), serde_json::to_value(focus)?);
     Ok(value)
+}
+
+fn matches_runtime_binding(record: &CutexSessionRecord, status: &AppServerManagedRuntimeStatus) -> bool {
+    status.cutex_session_id == record.cutex_session_id
+        && status.runtime_generation == record.runtime_generation
+        && !status.thread_id.trim().is_empty()
+        && record.app_server_thread_id() == Some(status.thread_id.as_str())
+}
+
+/// Reason for a successfully loaded observation. A failed lookup must be
+/// propagated by the caller. This snapshot grants no permission to reconnect.
+pub fn runtime_connection_reason(
+    record: &CutexSessionRecord,
+    status: Option<&AppServerManagedRuntimeStatus>,
+) -> Option<&'static str> {
+    use crate::session::runtime_stop::{self, StopState};
+    if bound_observer(record, status).is_some() {
+        return None;
+    }
+    Some(match runtime_stop::state(&record.cutex_session_id, record.runtime_generation) {
+        Some(StopState::Closing) => "runtime_closing",
+        Some(StopState::Offline) => "runtime_stopped",
+        _ => match status {
+            None => "session_offline",
+            Some(s) if !matches_runtime_binding(record, s) => "runtime_binding_mismatch",
+            Some(_) => "runtime_disconnected",
+        },
+    })
+}
+
+struct RuntimeProjection {
+    status: Option<AppServerManagedRuntimeStatus>,
+    state: &'static str,
+    expected_stop: bool,
+    connection_reason: Option<&'static str>,
+}
+
+fn runtime_projection(
+    record: &CutexSessionRecord,
+    status: Option<AppServerManagedRuntimeStatus>,
+) -> anyhow::Result<RuntimeProjection> {
+    let connection_reason = runtime_connection_reason(record, status.as_ref());
+    // Never export another observer's turn, error, or settings under this identity.
+    let status = status.filter(|s| matches_runtime_binding(record, s))
+        .map(|mut s| { s.mask_disconnected_turn(); s });
+    let expected_stop = matches!(connection_reason, Some("runtime_closing" | "runtime_stopped"));
+    let state = match connection_reason {
+        None => "online",
+        Some("runtime_closing") => {
+            super::native_events::observe_stop_from_snapshot(&record.cutex_session_id,
+                record.runtime_generation, runtime_backend_name(record.runtime_backend),
+                status.as_ref().and_then(|s| s.last_error.as_deref()),)?;
+            "closing"
+        }
+        Some("runtime_disconnected") if status.as_ref().is_some_and(|s| s.last_error.is_some()) => "error",
+        _ => "offline",
+    };
+    Ok(RuntimeProjection { status, state, expected_stop, connection_reason })
 }
 
 fn prepare_session_projection(
@@ -1165,38 +1719,15 @@ fn prepare_session_projection(
     management: &Value,
     context: &ProjectionContext,
 ) -> anyhow::Result<PreparedSessionProjection> {
-    // A late observer from an earlier runtime cannot change the current row.
-    let runtime_status = runtime_status.filter(|status| status.runtime_generation == record.runtime_generation)
-        .map(|mut status| { status.mask_disconnected_turn(); status });
+    let inventory = (record.runtime_backend == CutexSessionRuntimeBackend::ClaudeSubscription).then(|| {
+        crate::app_server::background_work::claude_inventory_resource(
+            runtime_status.as_ref(), &record.cutex_session_id, record.app_server_thread_id().unwrap_or_default(),
+            record.runtime_generation)
+    });
+    let RuntimeProjection { status: runtime_status, state: runtime_state, expected_stop, connection_reason }
+        = runtime_projection(record, runtime_status)?;
     let backend = runtime_backend_name(record.runtime_backend);
-    let app_server_connected = runtime_status
-        .as_ref()
-        .is_some_and(|status| status.connected);
-    let stop_state = (!app_server_connected).then(|| {
-        crate::session::runtime_stop::state(&record.cutex_session_id, record.runtime_generation)
-        }).flatten();
-    if stop_state == Some(crate::session::runtime_stop::StopState::Closing) {
-        super::native_events::observe_stop_from_snapshot(&record.cutex_session_id,
-            record.runtime_generation, backend,
-            runtime_status.as_ref().and_then(|status| status.last_error.as_deref()),)?;
-    }
-    let expected_stop = matches!(stop_state, Some(crate::session::runtime_stop::StopState::Closing
-        | crate::session::runtime_stop::StopState::Offline));
-    let runtime_state = if app_server_connected {
-        "online"
-    } else if stop_state == Some(crate::session::runtime_stop::StopState::Closing) {
-        "closing"
-    } else if stop_state == Some(crate::session::runtime_stop::StopState::Offline) {
-        "offline"
-    } else if runtime_status
-        .as_ref()
-        .and_then(|status| status.last_error.as_ref())
-        .is_some()
-    {
-        "error"
-    } else {
-        "offline"
-    };
+    let app_server_connected = runtime_state == "online";
     let mut schema = record
         .app_server_runtime
         .as_ref()
@@ -1271,6 +1802,11 @@ fn prepare_session_projection(
         })
     });
     let (agent_pause,pause_reasons,pause_reasons_available)=context.pause_view(&record.cutex_session_id);
+    let work = foreground_work(record, runtime_status.as_ref(), || agent_pause.clone());
+    let paused_at_tool = app_server_connected && paused_at_tool_boundary(
+        &agent_pause,
+        runtime_status.as_ref().and_then(|status| status.active_turn_id.as_deref()),
+    );
     let mut value = json!({
         "contractVersion": 2,
         "cutexSessionId": record.cutex_session_id,
@@ -1318,12 +1854,19 @@ fn prepare_session_projection(
             "pendingServerRequests": context.pending_server_requests(&record.cutex_session_id, record.runtime_generation),
         },
         "memoryInjection": record.memory_injection,
+        "autoOnlineOnBoot": record.effective_auto_online_on_boot(),
         "runtimeDefaults": runtime_defaults_resource(record),
         "activity": activity_resource(activity),
         "management": management,
         "createdAt": record.created_at,
         "updatedAt": record.updated_at,
     });
+    value["runtime"]["effectiveModel"] = json!(runtime_status.as_ref().and_then(|status| {
+        if status.cutex_session_id != record.cutex_session_id { return None; }
+        status.image_model_for_occurrence(record.app_server_thread_id()?, record.runtime_generation)
+    }));
+    value["runtime"]["modelCatalog"] = runtime_status.as_ref()
+        .and_then(|status| context.model_catalog(record, status)).unwrap_or(Value::Null);
     if record.runtime_backend == CutexSessionRuntimeBackend::Host && record.reasoning_resolution.is_some() {
         if let Some(settings) = runtime_status.as_ref().filter(|status| status.connected)
             .and_then(|status| status.thread_settings.as_ref())
@@ -1331,11 +1874,22 @@ fn prepare_session_projection(
             apply_live_native_reasoning(&mut value["runtimeDefaults"]["reasoningResolution"], settings);
         }
     }
+    value["runtime"]["connectionReason"] = json!(connection_reason);
     value["runtime"]["claudeDiagnostics"] = json!(runtime_status.as_ref().filter(|status| status.connected)
         .and_then(|status| status.claude_diagnostics.as_ref()));
-    value["runtime"]["backgroundWork"] = json!(runtime_status.as_ref().filter(|status| status.connected).and_then(|status| status.background_work.clone()));
-    value["runtime"]["turnState"] = json!(if !app_server_connected { "unknown" }
-        else if runtime_status.as_ref().is_some_and(|s| s.active_turn_id.is_some()) { "running" } else { "idle" });
+    let work_summary = bound_observer(record, runtime_status.as_ref()).and_then(|s| s.background_work.as_ref());
+    value["runtime"]["backgroundWork"] = json!(work_summary.filter(|w| w.running
+        || inventory.as_ref().is_none_or(|i| i["activeTasks"].is_u64())));
+    if let Some(inventory) = inventory {
+        value["runtime"]["backgroundInventory"] = inventory;
+    }
+    value["workState"] = json!(work);
+    value["runtime"]["workState"] = json!(work);
+    value["runtime"]["turnState"] = json!(match work {
+        WorkState::Generating | WorkState::ToolExecuting => "running",
+        WorkState::Held | WorkState::Idle => "idle",
+        WorkState::Unknown => "unknown",
+    });
     // Presentation metadata (Management `cutex/session/metadata/update`).
     // `displayName` above already prefers `displayNameOverride`.
     let presentation = value.as_object_mut().expect("session resource object");
@@ -1343,6 +1897,9 @@ fn prepare_session_projection(
         "formalAgentName".to_string(),
         json!(record.formal_agent_name),
     );
+    if record.formal_agent_name.as_deref().is_some_and(crate::profiles::identity::has_profile_name) {
+        presentation.insert("nameIsProfile".to_string(), json!(true));
+    }
     presentation.insert(
         "displayNameOverride".to_string(),
         json!(record.display_name_override),
@@ -1357,8 +1914,23 @@ fn prepare_session_projection(
     presentation.insert("badge".to_string(), json!(record.badge));
     insert_claude_account(presentation, record);
     insert_claude_runtime(&mut value, record, context);
+    value["runtime"]["pausedAtTool"] = Value::Bool(paused_at_tool);
+    if matches!(connection_reason, Some("session_offline" | "runtime_disconnected")) && record.is_active() {
+        if let Some(code) = super::input_ledger_wake::owner_queue_error_code(record) {
+            value["runtime"]["ownerQueueReconnectError"] = json!(code);
+        }
+    }
+    super::acp_approval_api::insert(&mut value, record);
     context.archive.annotate(&mut value, record);
     annotate_agent_activity(&mut value,activity);
+    if let Some(observed) = bound_observer(record, runtime_status.as_ref())
+        .filter(|s| s.observed_foreground_turn() && (work.busy()
+            || (work == WorkState::Unknown && s.short_work_gap())))
+    {
+        // Keep the same timestamp through brief inter-item gaps. A prior turn
+        // in the activity journal must not lend its timestamp to a new one.
+        value["busySince"] = json!(observed.active_turn_observed_at);
+    }
     annotate_continuation_capabilities(&mut value);
     value["pauseReasons"]=pause_reasons;
     value["pauseReasonsAvailable"]=json!(pause_reasons_available);
@@ -1488,6 +2060,420 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn projection_listing_reads_warm_batches_during_writer_reservation() {
+        let root = std::env::temp_dir().join(format!("listing-{}", Uuid::new_v4()));
+        let repo = projection_repository(&root).unwrap();
+        let rows = |size| {
+            let mut rows = vec![ListingRow::Ready(Value::Null)];
+            rows.extend((0..size).map(|n| ListingRow::Active(format!("id-{n}"), PreparedSessionProjection {
+                value: json!({"n":n}), fingerprint_base: [n as u8; 32],
+            })));
+            rows.insert(67.min(rows.len()), ListingRow::Ready(json!({"archived":true})));
+            rows
+        };
+        let expected = finish_listing_with(&repo, rows(200)).unwrap();
+        assert_eq!(expected[0], Value::Null);
+        assert_eq!(expected[67]["archived"], true);
+        assert_eq!(expected[201]["n"], 199);
+        let peer = rusqlite::Connection::open(root.join("session-projection.sqlite3")).unwrap();
+        peer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for (size, statements) in [(1, 1), (100, 1), (200, 2)] {
+            let (warm, counts) = crate::store::metrics::measure(|| {
+                finish_listing_with(&repo, rows(size)).unwrap()
+            });
+            if size == 200 { assert_eq!(warm, expected); }
+            assert_eq!(counts.rows_visited, size as u64);
+            assert_eq!(counts.sql_statements, statements);
+            assert_eq!(counts.bytes_written, 0);
+        }
+        peer.execute_batch("ROLLBACK").unwrap();
+        drop(peer);
+        drop(repo);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn projection_listing_initializes_legacy_focus_and_respects_revision_limit() {
+        let root = std::env::temp_dir().join(format!("listing-{}", Uuid::new_v4()));
+        let repo = projection_repository(&root).unwrap();
+        repo.update("a", |_, row| {
+            *row = Some(SessionProjectionEntry {
+                revision: crate::management::v2::model::MAX_SAFE_SEQUENCE,
+                ..Default::default()
+            });
+            Ok(())
+        }).unwrap();
+        let list = |n| finish_listing_with(&repo, vec![ListingRow::Active(
+            "a".into(), PreparedSessionProjection { value: json!({}), fingerprint_base: [n; 32] },
+        )]);
+        let initial = list(1).unwrap();
+        let current = repo.get("a").unwrap().unwrap();
+        assert!(current.focus.updated_at.is_some());
+        assert_eq!(list(1).unwrap(), initial);
+        assert!(list(2).is_err());
+        assert_eq!(repo.get("a").unwrap().unwrap(), current);
+        drop(repo);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn projection_listing_rechecks_focus_and_deletion_on_a_changed_row() {
+        let root = std::env::temp_dir().join(format!("listing-{}", Uuid::new_v4()));
+        let repo = projection_repository(&root).unwrap();
+        let prepared = |n| PreparedSessionProjection { value: json!({}), fingerprint_base: [n; 32] };
+        finish_listing_with(&repo, vec![ListingRow::Active("a".into(), prepared(1))]).unwrap();
+        let prior = repo.get("a").unwrap();
+        let peer = projection_repository(&root).unwrap();
+        peer.update("a", |_, row| {
+            let focus = &mut row.as_mut().unwrap().focus;
+            focus.owner = "mobile".into();
+            focus.revision += 1;
+            Ok(())
+        }).unwrap();
+        let value = finish_active(&repo, "a", prepared(2), prior).unwrap();
+        assert_eq!(value["focus"]["owner"], "mobile");
+        assert_eq!(value["focus"]["revision"], 2);
+        assert_eq!(repo.get("a").unwrap().unwrap().revision, 2);
+        let prior = repo.get("a").unwrap();
+        peer.forget("a").unwrap();
+        assert!(finish_active(&repo, "a", prepared(3), prior).is_err());
+        assert!(finish_listing_with(&repo, vec![ListingRow::Active("a".into(), prepared(2))]).is_err());
+        assert!(repo.get("a").unwrap().is_none());
+        drop(peer);
+        drop(repo);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn b31_unknown_gaps_keep_one_attention_turn_without_claiming_idle() {
+        use std::sync::{Arc, Mutex};
+        use crate::app_server::manager::observe_test_notification;
+        thread_local! {
+            static SNAPSHOT: std::cell::RefCell<Option<AppServerManagedRuntimeStatus>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let _home = IsolatedTestHome::new("cutex-b31-continuity").unwrap();
+        let (mut record, mut s) = online_submit_fixture();
+        record.registration_class = AgentRegistrationClass::Persistent;
+        record.host_id = crate::platform::host::current_host_name();
+        record.exposed_to_backend = true;
+        let mut store = crate::session::store::load_cutex_session_store().unwrap();
+        store.sessions.insert(record.cutex_session_id.clone(), record.clone());
+        crate::session::store::save_cutex_session_store(&store).unwrap();
+        s.active_turn_id = None;
+        let status = Arc::new(Mutex::new(s));
+        let row = || {
+            SNAPSHOT.with(|v| *v.borrow_mut() = Some(status.lock().unwrap().clone()));
+            let rows = summary_inputs(&ImRegistry::default(), |_| Ok(SNAPSHOT.with(|v| v.borrow().clone()))).unwrap();
+            let input = rows.iter().find(|v| v["cutexSessionId"] == record.cutex_session_id).unwrap();
+            super::super::summary::agent_row(input, None, &[], None).unwrap()
+        };
+        let mut attention = vec![];
+        for (method, mut params, expected, legacy) in [
+            ("turn/started", json!({"turn":{"id":"t"}}), "unknown", "working"),
+            ("item/reasoning/textDelta", json!({"delta":"x"}), "generating", "working"),
+            ("item/completed", json!({"item":{"type":"reasoning","id":"r"}}), "unknown", "working"),
+            ("thread/status/changed", json!({"status":{"type":"active"}}), "unknown", "working"),
+            ("item/started", json!({"item":{"type":"commandExecution","id":"c","processId":"p"}}), "toolExecuting", "working"),
+            ("item/completed", json!({"item":{"type":"commandExecution","id":"c"}}), "unknown", "working"),
+            ("turn/completed", json!({"turn":{"id":"t","status":"completed"}}), "idle", "idle"),
+        ] {
+            params["threadId"] = json!("online-submit-thread");
+            params["turnId"] = json!("t");
+            observe_test_notification(&status, method, params);
+            let projected = row();
+            assert_eq!(projected["workState"], expected, "{method}");
+            assert_eq!(projected["status"], legacy, "{method}");
+            attention.push(projected["attentionRunning"].clone());
+        }
+        assert_eq!(attention[0]["turnId"], "t");
+        assert!(attention[..6].iter().all(|entry| entry == &attention[0]));
+        assert!(attention[6].is_null());
+
+        // Real Claude commands have neither a process ID nor output deltas.
+        // Only legacy summary.status may bridge this gap.
+        let notify = |method, mut params: Value| {
+            params["threadId"] = json!("online-submit-thread");
+            params["turnId"] = json!("next");
+            observe_test_notification(&status, method, params);
+        };
+        notify("turn/started", json!({"turn":{"id":"next"}}));
+        for item in [
+            json!({"id":"bash","type":"commandExecution","status":"inProgress","processId":null}),
+            json!({"id":"search","type":"webSearch","query":"q"}),
+        ] {
+            notify("item/started", json!({"item":item}));
+            let projected = row();
+            assert_eq!(projected["workState"], "unknown");
+            assert_eq!(projected["status"], "working");
+            assert!(!status.lock().unwrap().short_work_gap());
+            let snapshot = status.lock().unwrap().clone();
+            status.lock().unwrap().connected = false;
+            assert_ne!(row()["status"], "working");
+            *status.lock().unwrap() = snapshot.clone();
+            status.lock().unwrap().runtime_generation += 1;
+            assert_ne!(row()["status"], "working");
+            *status.lock().unwrap() = snapshot;
+            notify("item/completed", json!({"item":item}));
+            let projected = row();
+            assert_eq!(projected["workState"], "unknown");
+            assert_eq!(projected["status"], "working");
+            assert!(!status.lock().unwrap().short_work_gap());
+        }
+        for name in ["AskUserQuestion", "Agent", "Task"] {
+            let item = json!({"id":name,"type":"dynamicToolCall","namespace":"claude",
+                "tool":name,"status":"inProgress"});
+            for method in ["item/started", "item/completed"] {
+                notify(method, json!({"item":item}));
+                let projected = row();
+                assert_eq!(projected["workState"], "unknown");
+                assert_eq!(projected["status"], if name == "AskUserQuestion" { "unknown" } else { "working" });
+            }
+        }
+        notify("item/started", json!({"item":{"id":"open","type":"commandExecution",
+            "status":"inProgress","processId":null}}));
+        assert_eq!(row()["status"], "working");
+        notify("turn/completed", json!({"turn":{"id":"next","status":"completed"}}));
+        assert_eq!(row()["status"], "idle");
+        assert!(row()["attentionRunning"].is_null());
+        assert!(!status.lock().unwrap().legacy_working_gap());
+    }
+
+    #[test]
+    fn b31_unknown_activity_is_not_idle_with_prior_conversation() {
+        let activity = SessionActivityState {
+            runtime_generation: Some(7),
+            last_turn_started_at: Some("2026-12-27T00:00:00Z".into()),
+            last_conversation_at: Some("2026-12-27T00:00:00Z".into()),
+            ..Default::default()
+        };
+        let mut value = json!({"workState":"unknown","runtime":{
+            "status":"online","runtimeGeneration":7,"activeTurnId":"stale"}});
+        annotate_agent_activity(&mut value, Some(&activity));
+        assert_eq!(value["activityStatus"], "unknown");
+        assert!(value["busySince"].is_null());
+    }
+
+    #[test]
+    fn short_gap_preserves_busy_since_only_on_its_own_live_binding() {
+        use crate::app_server::manager::observe_test_notification;
+        let _home = crate::config::paths::test_home_env_lock();
+        let (record, mut s) = online_submit_fixture();
+        s.active_turn_id = None;
+        let status = std::sync::Arc::new(std::sync::Mutex::new(s));
+        let context = ProjectionContext::default();
+        let project = |s| prepare_session_projection(&record, true, Some(s), None, &json!({}), &context)
+            .unwrap().value;
+        let notify = |method, mut params: Value| {
+            params["threadId"] = json!("online-submit-thread");
+            params["turnId"] = json!("t");
+            observe_test_notification(&status, method, params);
+        };
+        notify("turn/started", json!({"turn":{"id":"t"}}));
+        let snapshot = || status.lock().unwrap().clone();
+        assert!(project(snapshot())["busySince"].is_null());
+        notify("item/agentMessage/delta", json!({"delta":"x"}));
+        let busy = project(snapshot());
+        assert!(busy["busySince"].is_string());
+        assert_eq!(busy["activityStatus"], "busy");
+        notify("item/completed", json!({"item":{"type":"agentMessage","id":"i"}}));
+        let gap = project(snapshot());
+        assert_eq!(gap["activityStatus"], "unknown");
+        assert_eq!(gap["workState"], "unknown");
+        assert_eq!(gap["busySince"], busy["busySince"]);
+        let mut disconnected = snapshot();
+        disconnected.connected = false;
+        let mut stale = snapshot();
+        stale.runtime_generation += 1;
+        let mut other_thread = snapshot();
+        other_thread.thread_id = "child".into();
+        for unbound in [disconnected, stale, other_thread] {
+            assert!(bound_observer(&record, Some(&unbound)).is_none());
+            let projected = project(unbound);
+            assert!(projected["busySince"].is_null());
+            assert_eq!(projected["workState"], "unknown");
+        }
+        notify("turn/completed", json!({"turn":{"id":"t","status":"completed"}}));
+        assert!(project(snapshot())["busySince"].is_null());
+    }
+
+    #[test]
+    fn b3_inventory_unread_and_disconnected_are_not_zero_work_proofs() {
+        let _home = crate::config::paths::test_home_env_lock();
+        let (mut record, mut status) = online_submit_fixture();
+        record.runtime_backend = CutexSessionRuntimeBackend::ClaudeSubscription;
+        status.background_work = Some(Default::default());
+        let context = ProjectionContext::default();
+        let project = |s| prepare_session_projection(&record, true, Some(s), None, &json!({}), &context)
+            .unwrap().value["runtime"]["backgroundInventory"].clone();
+        assert_eq!(project(status.clone())["state"], "unread");
+        assert!(project(status.clone())["activeTasks"].is_null());
+        status.connected = false;
+        assert_eq!(project(status.clone())["state"], "disconnected");
+        status.connected = true;
+        status.runtime_generation += 1;
+        assert_eq!(project(status)["state"], "stale");
+    }
+
+    #[test]
+    fn foreground_projection_never_accepts_stale_identity_or_persisted_pause_alone() {
+        let _home = crate::config::paths::test_home_env_lock();
+        let (record, mut status) = online_submit_fixture();
+        let context = ProjectionContext::default();
+        let pause = json!({"phase":"paused","at":"toolBoundary","toolGate":true,
+            "held":[{"turnId":"busy-turn","callId":"waiting"}]});
+        context.pause_views.set(Some([(record.cutex_session_id.clone(), (pause, json!([])))].into())).unwrap();
+        status.thread_status = Some(json!({"type":"active"}));
+        let project = |s| prepare_session_projection(&record, true, Some(s), None, &json!({}), &context)
+            .unwrap().value;
+        let resource = project(status.clone());
+        assert_eq!(resource["runtime"]["turnState"], "unknown");
+        assert_eq!(resource["runtime"]["workState"], "unknown");
+        assert_eq!(resource["workState"], "unknown");
+        status.runtime_generation += 1;
+        assert_eq!(project(status)["workState"], "unknown");
+    }
+
+    #[test]
+    fn owner_queue_reconnect_requires_a_successful_same_occurrence_observation() {
+        let _home = crate::config::paths::test_home_env_lock();
+        use super::super::input_ledger_wake::owner_queue_disconnected as candidate;
+        let (mut record, mut status) = online_submit_fixture();
+        record.cutex_session_id = format!("cutex.reconnect-{}", Uuid::new_v4());
+        status.cutex_session_id = record.cutex_session_id.clone();
+        assert!(!candidate(&record, Ok(Some(status.clone()))).unwrap());
+        status.connected = false;
+        assert!(candidate(&record, Ok(Some(status.clone()))).unwrap());
+        assert!(candidate(&record, Ok(None)).unwrap());
+        assert!(candidate(&record, Err(anyhow::anyhow!("observer unavailable"))).is_err(),
+            "a failed observation is not proof of disconnection");
+        for field in ["generation", "thread", "session"] {
+            let mut wrong = status.clone();
+            match field {
+                "generation" => wrong.runtime_generation += 1,
+                "thread" => wrong.thread_id.push('x'),
+                _ => wrong.cutex_session_id.push('x'),
+            }
+            assert!(!candidate(&record, Ok(Some(wrong))).unwrap(), "{field}");
+        }
+    }
+
+    #[test]
+    fn owner_queue_reconnect_failure_is_scoped_to_the_disconnected_occurrence() {
+        use super::super::input_ledger_wake::{OwnerQueueError, owner_queue_error};
+        let _home = crate::config::paths::test_home_env_lock();
+        let (mut record, mut status) = online_submit_fixture();
+        record.cutex_session_id = format!("cutex.wake-error-{}", Uuid::new_v4());
+        status.cutex_session_id = record.cutex_session_id.clone();
+        let project = |record: &CutexSessionRecord, status| {
+            prepare_session_projection(record, true, status, None, &json!({}), &ProjectionContext::default())
+                .unwrap().value["runtime"]["ownerQueueReconnectError"].clone()
+        };
+        owner_queue_error(&record, Some(OwnerQueueError::Observation));
+        assert_eq!(project(&record, None), "owner_queue_observation_unavailable");
+        owner_queue_error(&record, Some(OwnerQueueError::Reconnect));
+        assert!(project(&record, Some(status.clone())).is_null());
+        status.connected = false;
+        assert_eq!(project(&record, Some(status.clone())), "owner_queue_reconnect_failed");
+        status.thread_id.push('x');
+        assert!(project(&record, Some(status)).is_null());
+        let mut newer = record.clone();
+        newer.runtime_generation += 1;
+        assert!(project(&newer, None).is_null());
+        owner_queue_error(&record, None);
+        assert!(project(&record, None).is_null());
+        owner_queue_error(&record, Some(OwnerQueueError::Reconnect));
+        let stop = crate::session::runtime_stop::RequestedStop::begin(&record.cutex_session_id, 7).unwrap();
+        assert!(project(&record, None).is_null());
+        stop.finish(true).unwrap();
+        assert!(project(&record, None).is_null());
+        let path = crate::session::runtime_stop::path(&record.cutex_session_id, 7).unwrap();
+        std::fs::write(path, b"invalid stop receipt").unwrap();
+        assert!(super::super::input_ledger_wake::owner_queue_disconnected(&record, Ok(None)).is_err());
+        owner_queue_error(&record, None);
+    }
+
+    #[test]
+    fn owner_queue_reconnect_never_overrides_a_requested_runtime_stop() {
+        let _home = crate::config::paths::test_home_env_lock();
+        use super::super::input_ledger_wake::owner_queue_disconnected as candidate;
+        let (mut record, _) = online_submit_fixture();
+        record.cutex_session_id = format!("cutex.stop-wake-{}", Uuid::new_v4());
+        let stop = crate::session::runtime_stop::RequestedStop::begin(&record.cutex_session_id, 7).unwrap();
+        let closing = candidate(&record, Ok(None)).unwrap();
+        stop.finish(true).unwrap();
+        assert!(!closing, "a closing session was selected for reconnect");
+        assert!(!candidate(&record, Ok(None)).unwrap(), "a stopped session was selected for reconnect");
+        record.runtime_generation += 1;
+        assert!(candidate(&record, Ok(None)).unwrap());
+    }
+
+    #[test]
+    fn paused_at_tool_requires_a_held_call_of_the_current_turn() {
+        let _home = crate::config::paths::test_home_env_lock();
+        let (record, status) = online_submit_fixture();
+        for (phase, held, connected, expected) in [
+            ("paused", "busy-turn", true, true),
+            ("paused", "older-turn", true, false),
+            ("pausing", "busy-turn", true, false),
+            ("paused", "busy-turn", false, false),
+        ] {
+            let context = ProjectionContext::default();
+            let pause = json!({"phase": phase, "held": [{"turnId": held}]});
+            context.pause_views.set(Some([(record.cutex_session_id.clone(), (pause, json!([])))].into())).unwrap();
+            let mut snapshot = status.clone();
+            snapshot.connected = connected;
+            let resource = prepare_session_projection(&record, true, Some(snapshot), None, &json!({}), &context)
+                .unwrap().value;
+            assert_eq!(resource["runtime"]["pausedAtTool"], expected);
+            if connected {
+                assert_eq!(resource["runtime"]["activeTurnId"], "busy-turn");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_interrupt_hold_requires_owner_and_the_exact_active_target() {
+        const NAME: &str = "management::v2::session::tests::raw_interrupt_hold_requires_owner_and_the_exact_active_target";
+        if crate::test_support::test_runs_in_private_home(NAME) { return; }
+        use crate::asks::control::{hold_queue_for_owner_interrupt, stop_held, undo_owner_interrupt_hold};
+        use crate::management::users::{Principal, authenticated_owner_request, set_current_principal};
+        let (record, status) = online_submit_fixture();
+        let id = &record.cutex_session_id;
+        let thread = status.thread_id.as_str();
+        assert!(hold_queue_for_owner_interrupt(id, Some(&status), Some(thread), Some("busy-turn")).unwrap().is_none());
+        let _owner = authenticated_owner_request(true);
+        set_current_principal(Some(Principal::User { id: "shared".into(), name: "Shared".into(), grant: Default::default() }));
+        assert!(hold_queue_for_owner_interrupt(id, Some(&status), Some(thread), Some("busy-turn")).unwrap().is_none());
+        set_current_principal(None);
+        assert!(hold_queue_for_owner_interrupt(id, Some(&status), Some("side-thread"), Some("busy-turn")).unwrap().is_none());
+        assert!(hold_queue_for_owner_interrupt(id, Some(&status), Some(thread), Some("older-turn")).unwrap().is_none());
+        let store = crate::asks::store::AskStore::open_default().unwrap();
+        let now = chrono::Utc::now();
+        let ask_id = store.with_state(|state| {
+            use crate::asks::{model::{AttemptRecord, ExecutionState}, store::tests::new_ask};
+            let mut request = new_ask("raw-stop-actor", "running work");
+            request.target_cutex_session_id = id.to_owned();
+            let ask_id = state.create_ask(request, now).unwrap().0.ask_id;
+            let mut attempt = AttemptRecord::submitting(1, "input".into(), 7, now.to_rfc3339());
+            attempt.turn_id = Some("busy-turn".into());
+            state.update_ask(&ask_id, now, |ask| {
+                ask.execution = ExecutionState::Running;
+                ask.attempts.push(attempt);
+            });
+            ask_id
+        }).unwrap();
+        let hold = hold_queue_for_owner_interrupt(id, Some(&status), Some(thread), Some("busy-turn")).unwrap().unwrap();
+        store.inspect(|state| {
+            assert!(stop_held(state, id) && !state.pauses[id].stop_answer_authorized);
+            assert_eq!(state.asks[&ask_id].terminal_cause.as_ref().unwrap().actor,
+                crate::asks::terminal_notices::Actor::Owner);
+        }).unwrap();
+        undo_owner_interrupt_hold(id, hold).unwrap();
+        assert!(store.inspect(|state| !stop_held(state, id) && state.asks[&ask_id].terminal_cause.is_none()).unwrap());
+    }
+
     fn online_submit_fixture() -> (CutexSessionRecord, AppServerManagedRuntimeStatus) {
         let mut record = CutexSessionRecord::from_codex_session_id("online-submit-thread").unwrap();
         record.runtime_generation = 7;
@@ -1501,10 +2487,103 @@ mod tests {
             active_turn_observed_at: None, thread_status: None, thread_status_observed_at: None,
             thread_settings: None, thread_settings_source: None, thread_settings_complete: false,
             thread_settings_observed_at: None, runtime_workspace_roots: None, instruction_sources: None,
-            resume_snapshot_observed_at: None, event_method_counts: HashMap::new(),
+            resume_snapshot_observed_at: None, work: Default::default(), event_method_counts: HashMap::new(),
+            same_service_context_v1: false,
             initialized_user_agent: None, last_event_at: None, last_error: None,
         };
         (record, status)
+    }
+
+    #[test]
+    fn b34_wrong_binding_cannot_publish_a_live_turn() {
+        let _home = crate::config::paths::test_home_env_lock();
+        let (record, status) = online_submit_fixture();
+        let mut other_thread = status.clone();
+        other_thread.thread_id = "other".into();
+        let mut other_session = status.clone();
+        other_session.cutex_session_id = "other".into();
+        let mut other_generation = status;
+        other_generation.runtime_generation += 1;
+        for mut s in [other_thread, other_session, other_generation] {
+            s.last_error = Some("private mismatched runtime".into());
+            let value = prepare_session_projection(&record, true, Some(s), None,
+                &json!({}), &ProjectionContext::default()).unwrap().value;
+            assert_eq!(value["runtime"]["appServerConnected"], false);
+            assert_eq!(value["runtime"]["connectionReason"], "runtime_binding_mismatch");
+            assert!(value["runtime"]["activeTurnId"].is_null());
+            assert!(value["runtime"]["lastError"].is_null());
+            assert_eq!(value["workState"], "unknown");
+            assert_eq!(value["runtime"]["turnState"], "unknown");
+            assert_eq!(value["activityStatus"], "offline");
+        }
+    }
+
+    #[test]
+    fn b34_absent_and_disconnected_have_distinct_reasons_for_idle_and_turn() {
+        let _home = crate::config::paths::test_home_env_lock();
+        let (record, mut status) = online_submit_fixture();
+        let project = |s| prepare_session_projection(&record, true, s, None,
+            &json!({}), &ProjectionContext::default()).unwrap().value;
+        assert_eq!(project(None)["runtime"]["connectionReason"], "session_offline");
+        for active in [false,true] {
+            status.active_turn_id = active.then(|| "stale".into());
+            status.connected = false;
+            status.last_error = active.then(|| "private disconnect detail".into());
+            let value = project(Some(status.clone()));
+            assert_eq!(value["runtime"]["connectionReason"], "runtime_disconnected");
+            assert_eq!(value["runtime"]["status"], if active {"error"} else {"offline"});
+            assert!(value["runtime"]["activeTurnId"].is_null());
+            assert_eq!(value["activityStatus"], "offline");
+            assert_eq!(value["workState"], "unknown");
+            assert!(value["busySince"].is_null());
+            let row = super::super::summary::agent_row(&value, None, &[], None).unwrap();
+            assert_eq!(row["status"], "offline");
+            assert_eq!(row["connectionReason"], "runtime_disconnected");
+            assert!(!row.to_string().contains("private disconnect detail"));
+        }
+        status.connected = true;
+        status.last_error = Some("request_outcome_unknown".into());
+        let online = project(Some(status));
+        assert_eq!(online["runtime"]["status"], "online");
+        assert_eq!(online["runtime"].get("connectionReason"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn b34_claude_agent_and_task_cards_only_bridge_the_legacy_display() {
+        use crate::app_server::manager::observe_test_notification;
+        let _home = crate::config::paths::test_home_env_lock();
+        for name in ["Agent","Task","AskUserQuestion"] {
+            let (_,mut s) = online_submit_fixture();
+            s.active_turn_id = None;
+            let status = std::sync::Arc::new(std::sync::Mutex::new(s));
+            let notify = |method, mut params: Value| {
+                params["threadId"] = json!("online-submit-thread");
+                params["turnId"] = json!("t");
+                observe_test_notification(&status, method, params);
+            };
+            notify("turn/started", json!({"turn":{"id":"t"}}));
+            let item = json!({"id":"own","type":"dynamicToolCall","tool":name,
+                "namespace":"claude","status":"inProgress"});
+            for method in ["item/started","item/completed"] {
+                notify(method,json!({"item":item}));
+                let s = status.lock().unwrap();
+                assert_eq!(s.work_state(), WorkState::Unknown);
+                assert_eq!(s.legacy_working_gap(), name != "AskUserQuestion", "{name} {method}");
+                assert!(!s.short_work_gap());
+            }
+            if name != "AskUserQuestion" {
+                notify("item/started", json!({"item":item}));
+                let mut disconnected = status.lock().unwrap().clone();
+                disconnected.connected = false;
+                assert!(!disconnected.legacy_working_gap());
+                notify("claude/toolGate/changed", json!({"held":true,"waiting":[
+                    {"threadId":"online-submit-thread","turnId":"t","callId":"own","tool":name}
+                ]}));
+                let s = status.lock().unwrap();
+                assert_eq!(s.work_state(), WorkState::Held);
+                assert!(!s.legacy_working_gap());
+            }
+        }
     }
 
     #[test]
@@ -1538,11 +2617,12 @@ mod tests {
             &json!({}), &ProjectionContext::default(),).unwrap().value
         };
         assert_eq!(project(status.clone())["runtime"]["status"], "error");
-        assert_eq!(project(status.clone())["runtime"]["continuationWakeKinds"], json!(["after", "children"]));
+        assert_eq!(project(status.clone())["runtime"]["continuationWakeKinds"],
+            json!(["after", "children", "command", "processExit", "file", "http"]));
         assert_eq!(project(status.clone())["runtime"]["continuationChildKinds"], json!(["delegation"]));
         let stop = RequestedStop::begin(&record.cutex_session_id, 7).unwrap();
         assert_eq!(project(status.clone())["runtime"]["status"], "closing");
-        assert_eq!(project(status.clone())["runtime"]["status"], "closing");
+        assert_eq!(project(status.clone())["runtime"]["connectionReason"], "runtime_closing");
         stop.finish(true).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -1557,6 +2637,7 @@ mod tests {
         }
         let value = project(status.clone());
         assert_eq!(value["runtime"]["status"], "offline");
+        assert_eq!(value["runtime"]["connectionReason"], "runtime_stopped");
         assert!(value["runtime"]["lastError"].is_null());
         status.runtime_generation = 6;
         status.connected = true;
@@ -1765,6 +2846,7 @@ mod tests {
             runtime_defaults_resource(&record),
             json!({
                 "memoryInjection": true,
+                "autoOnlineOnBoot": false,
                 "backend": "host_foreground",
                 "managedCwd": null,
                 "permissions": "full-access",
@@ -1818,7 +2900,9 @@ mod tests {
             runtime_workspace_roots: Some(json!(["/workspace", "/shared"])),
             instruction_sources: Some(json!(["/workspace/AGENTS.md"])),
             resume_snapshot_observed_at: Some("2026-07-24T00:00:00Z".to_string()),
+            work: Default::default(),
             event_method_counts: HashMap::new(),
+            same_service_context_v1: false,
             initialized_user_agent: Some("test-client".to_string()),
             last_event_at: Some("2026-07-24T00:00:00Z".to_string()),
             last_error: None,
@@ -1914,6 +2998,8 @@ mod tests {
             resource.pointer("/runtime/threadSettingsSource"),
             Some(&json!("thread/settings/updated"))
         );
+        assert_eq!(resource["runtime"]["effectiveModel"], "gpt-test");
+        assert!(resource["runtime"]["modelCatalog"].is_null());
         assert_eq!(
             resource.pointer("/runtime/threadSettingsComplete"),
             Some(&json!(true))
@@ -2107,6 +3193,12 @@ mod tests {
 
     #[test]
     fn profile_projection_distinguishes_durable_intent_global_fallback_and_unavailable_launch() {
+        // IsolatedTestHome changes HOME and removes that directory on drop.
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::session::tests::profile_projection_distinguishes_durable_intent_global_fallback_and_unavailable_launch",
+        ) {
+            return;
+        }
         let isolated_home = IsolatedTestHome::new("cutex-profile-projection-test")
             .expect("create isolated test HOME");
         let isolated_root = isolated_home.root().to_path_buf();
@@ -2150,8 +3242,12 @@ mod tests {
             json!({ "profile": Value::Null, "source": "unavailable" })
         );
         assert!(
-            isolated_home.root().join(".cutex/config.json").is_file(),
-            "the test config must stay inside the isolated HOME"
+            isolated_root.join(crate::config::identity::DATA_NAME).join("config.json").is_file(),
+            "fresh profile settings must stay inside the isolated HOME"
+        );
+        assert!(
+            !isolated_root.join(crate::config::identity::LEGACY_DATA_NAME).join("config.json").exists(),
+            "a fresh HOME must not gain a second configuration under the legacy root"
         );
         drop(isolated_home);
         // HOME is read after the guard is gone, so another test may already hold it; it must
@@ -2187,6 +3283,80 @@ mod tests {
 
     fn no_runtime_status(_id: &str) -> anyhow::Result<Option<AppServerManagedRuntimeStatus>> {
         Ok(None)
+    }
+
+    #[test]
+    fn activity_warning_does_not_block_board_cache() {
+        check_activity_warning(true);
+    }
+
+    #[test]
+    fn activity_warning_does_not_block_revert_journal() {
+        check_activity_warning(false);
+    }
+
+    fn check_activity_warning(board: bool) {
+        use std::{process::Command, sync::mpsc, time::Duration};
+        // Isolate process-wide warning state and stderr from parallel tests.
+        const CHILD: &str = "CUTEX_ACTIVITY_WARNING_CHILD";
+        if crate::config::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env_remove(crate::config::env::current_name(CHILD).as_ref())
+                .env(CHILD, "1")
+                .output().unwrap();
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            assert_eq!(log.matches("warning: session activity projection is unavailable").count(), 2, "{log}");
+            assert!(log.contains("unsupported session store version"), "{log}");
+            assert!(log.contains("after recovery"), "{log}");
+            return;
+        }
+
+        let home = IsolatedTestHome::new("activity-warning").unwrap();
+        let mut record = CutexSessionRecord::from_codex_session_id("018a0000-0000-7000-8000-00000000a001").unwrap();
+        record.registration_class = AgentRegistrationClass::Persistent;
+        let id = record.cutex_session_id.clone();
+        let mut store = crate::session::store::load_cutex_session_store().unwrap();
+        store.sessions.insert(id.clone(), record);
+        crate::session::store::save_cutex_session_store(&store).unwrap();
+        let events = EventRepository::open(home.root().join("events"), crate::platform::host::current_host_name()).unwrap();
+        let registry = ImRegistry::default();
+        let root = runtime_dir().unwrap().join("management-v2");
+        crate::management::client_tokens::ensure_private_dir(&root).unwrap();
+        fs::write(root.join("session-activity-state.json"), br#"{"version":9,"sessions":{}}"#).unwrap();
+
+        let (ready, started) = mpsc::channel();
+        let (release, finish) = mpsc::channel();
+        let blocker = std::thread::spawn(move || {
+            let _stderr = std::io::stderr().lock();
+            ready.send(()).unwrap();
+            finish.recv_timeout(Duration::from_secs(3))
+        });
+        started.recv().unwrap();
+        if board {
+            let body = super::super::board::cold_cache_read(|| {
+                session_list_resource_with_hidden(&registry, no_runtime_status, &events, true)
+            }).unwrap();
+            assert_eq!(body["sessions"][0]["cutexSessionId"], id);
+        } else {
+            let _journal = crate::files_revert::journal::try_lock(&home.root().join("file-reverts")).unwrap();
+            let row = session_resource_including_hidden(&id, &registry, no_runtime_status, &events).unwrap().unwrap();
+            assert_eq!(row["cutexSessionId"], id);
+        }
+        let _ = release.send(());
+        blocker.join().unwrap().expect("activity projection waited for stderr");
+        assert!(load_activity_best_effort(&id).is_none());
+        assert!(activity_best_effort(Ok(None)).is_none());
+        assert!(activity_best_effort(Err(anyhow::anyhow!("after recovery"))).is_none());
+        assert_eq!(super::super::control_timing::snapshot()["sessionActivityLoadFailures"], 3);
+        // A FIFO marker lets the child exit only after both warnings reached stderr.
+        let (sent, flushed) = mpsc::channel();
+        crate::platform::lock_accounting::async_report("flushed", move || {
+            sent.send(()).unwrap();
+            String::new()
+        });
+        flushed.recv_timeout(Duration::from_secs(3)).unwrap();
     }
 
     #[test]
@@ -2237,8 +3407,20 @@ mod tests {
 
         // An `expose_to_im: false` persistent agent is listed for the owner
         // like any other agent; an unexposed local-only session is not.
+        let summary = summary_inputs(&registry, no_runtime_status).expect("summary inputs");
+        assert!(!runtime_dir().unwrap().join("management-v2/session-projection.sqlite3").exists());
         let ordinary = session_list_resource(&registry, no_runtime_status, &repository)
             .expect("ordinary list");
+        let ordinary_rows = ordinary["sessions"].as_array().unwrap();
+        assert_eq!(summary.len(), ordinary_rows.len());
+        for (summary, full) in summary.iter().zip(ordinary_rows) {
+            for key in ["cutexSessionId", "lifecycle", "displayName", "createdAt", "activity"] {
+                assert_eq!(summary[key], full[key], "{key}");
+            }
+            for key in ["status", "appServerConnected", "connectionReason", "runtimeGeneration", "activeTurnId", "activeTurnObservedAt", "lastEventAt", "lastError"] {
+                assert_eq!(summary["runtime"][key], full["runtime"][key], "runtime.{key}");
+            }
+        }
         let mut expected = vec![hidden_id.clone(), shown.cutex_session_id.clone()];
         expected.sort();
         assert_eq!(ids(&ordinary), expected);
@@ -2284,6 +3466,11 @@ mod tests {
     /// change shows on the next listing.
     #[test]
     fn unchanged_listings_skip_projection_writes_and_see_config_changes() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::session::tests::unchanged_listings_skip_projection_writes_and_see_config_changes",
+        ) {
+            return;
+        }
         let isolated_home =
             IsolatedTestHome::new("cutex-list-projection-test").expect("create isolated test HOME");
         let mut store = crate::session::store::load_cutex_session_store().expect("empty store");

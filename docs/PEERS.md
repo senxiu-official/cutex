@@ -192,6 +192,24 @@ untrusted `claimedCaps` for display, not the approval baseline. Approval binds
 peer identity, policy revision, claimed/assumed capabilities and target facts.
 The API emits `accept`; P0's input spelling `asks` remains an accepted alias.
 
+Inbound delegations and tells have separate rolling-hour counters. Both use
+`inbound.asksPerHour` per authenticated peer and sender session. An accepted
+delegation counts even if it closes immediately. Replaying the same accepted
+create does not consume a second unit. A current Director attested by the
+confirmed owner pair is exempt from the hourly counter. The ordinary
+delegation API has no owner relay or assistant-to-assistant contact route.
+An assistant's member permission alone gives no exemption. Older peers
+without attestations retain existing authorization and ordinary metering.
+
+`inbound.maxOpenAsks` covers all open delegations from the authenticated
+peer, including hourly-exempt ones. Both refusals report HTTP 429
+`peer_rate_limited` with `details.rateLimit`. The hourly refusal has
+`kind=asksPerHour`, `scope=peerSender`, a sender ID and recovery time.
+When both limits apply, the open limit takes precedence. Its
+`kind=maxOpenAsks`, `scope=peer` response includes the count, limit and
+receiver-side settings location. It has no sender ID or time fields because
+a delegation must close before that slot becomes available.
+
 GET/PATCH `/v2/settings` provides the `peers` section below. Peer-setting writes
 are loopback-only. Successful pairing enables peers.
 
@@ -377,12 +395,49 @@ false (the declaration may be stale).
 The receiver authenticates the peer, requires global and peer enable, and
 applies `validate_inbound` like an incoming ask: unknown/unexported targets →
 403 `recipient_outside_boundary`, `inbound.accept:false` → 403
-`peer_asks_disabled`. Tells count against `inbound.asksPerHour` separately
-from asks (429 `peer_rate_limited`). Receipts in
+`peer_asks_disabled`. The receiver counts successful tells separately from
+asks, per authenticated host and sender session in a rolling hour.
+`inbound.asksPerHour` defaults to 60. A full counter returns 429
+`peer_rate_limited` with `details.rateLimit` and `details.retryAfterSecs`.
+Receipts in
 `runtime/peers/tell-receipts.json` (created on first use, file-locked, 7 days,
 at most 2000 per peer) dedupe by `(peer, tellId)`: the same request answers
 from its receipt with `deduplicated:true`, other content is 409
-`idempotency_conflict`. A failed local enqueue (503) stores no receipt.
+`idempotency_conflict`. For ordinary tells, eviction from the 2000 full
+responses atomically retains the digest and committed delivery outcome
+without the repeated request IDs. Up to 32,768 such proofs per peer cover
+the remainder of the original seven days. Admission reserves space for
+unfinished sends. At capacity, new ordinary sends return 503
+`receiptPending` before enqueue until space becomes available. Replays
+and recovery of reserved sends still work. Upgrades cannot reconstruct
+proofs already evicted by earlier versions. A failed local enqueue (503)
+stores no receipt.
+Hourly counters survive receipt eviction. Old receipts still deduplicate
+after upgrade. They lack sender attribution, so counters start with new deliveries.
+Each peer can have up to 4096 active metered senders in the rolling hour.
+At capacity, only new metered identities receive 429 `peer_sender_capacity`.
+The retry delay estimates when the first slot will be free if that sender
+remains idle. Active counters stay intact and exempt deliveries need no slot.
+
+The receiving owner's Management API exposes both counters via
+`GET /v2/peers/{peerId}/tell-rate-limit?senderSessionId={id}`. Omit the
+sender for up to 200 active senders sorted by descending tell count and
+ascending session ID. Pass `nextCursor` as `?cursor=` while `truncated`
+is true. Each page reads live counts. Each counter reports its limit, count,
+retry delay in seconds, UTC reset time when full and receiver-side policy
+field. Adjust these fields via `PATCH /v2/peers/{peerId}` on the receiver.
+
+Verified Directors, verified owner relays and authorized assistant-to-assistant
+communications are exempt from both counters. Other assistant messages,
+including ordinary project contacts and mention grants, are metered.
+An assistant relaying a current owner instruction supplies `ownerSource`
+from `pa_owner_instruction_read`. The sender verifies owner provenance,
+current runtime, thread and turn before sending. An invalid explicit source
+returns `invalid_owner_source` locally. Source IDs stay on the sending host.
+For ordinary tell routes, only a short-lived attestation from the confirmed
+owner pair affects metering. Names, text, claimed roles and wake depth alone
+give no exemption. Missing or invalid wire evidence leaves normal authorization
+and metering in effect. Exempt deliveries add no list entries.
 
 Delivery is an ordinary passive note on the receiver's Agent Bus with sender
 `name@<receiver's label for the peer>`, control type `cutex.peer.tell.v1`
@@ -426,11 +481,18 @@ its agent. The receiving host decides, per peer:
   delivered and no receipt is written. The sender's tool result is
   `wake_not_allowed` (`status:"no_write"`, `reason`) and says a note
   (`wake:false`) or `agent_delegate` is still possible.
-- No hop counting, loop control or per-agent cooldown. Wakes per peer and hour
-  are capped by `inbound.tellWakesPerHour` (default 60), counted from the
-  receipts of delivered wakes; past the cap the wake is delivered as a note and
-  the answer carries `wakeDowngraded: true, reason: "rate_limited"`. Wakes also
-  count against `inbound.asksPerHour` like any tell (429 beyond it).
+- Each delivered wake consumes one tell and one wake for that sender.
+  `inbound.tellWakesPerHour` defaults to 60 in a rolling hour. When the
+  wake counter is full but tell capacity remains, a note consumes one tell
+  and the answer includes `wakeRateLimit`, `retryAfterSecs`,
+  `wakeDowngraded: true`, `wakeDowngradedReason: "rate_limited"`,
+  and the compatibility field `reason: "rate_limited"`. Older receivers
+  may enforce host-wide limits and omit counter details.
+- The paired host supplies sender session IDs. Enabling `tellWake` for a
+  non-owner peer lets that peer wake eligible agents from multiple sender
+  sessions, each with a separate allowance. There is no aggregate host
+  wake cap. Leave `tellWake` disabled for peers you do not trust to identify
+  their senders reliably.
 
 Wire: optional hello feature `tells.v2` (advertised with `tells.v1`, never
 required). A wake is `{schemaVersion:2, ..., wake:true}`; notes stay
@@ -441,7 +503,7 @@ host's version does not support cross-host wake"; an older receiver's 400
 includes `wake` only when true (receipts of older notes still match), so a note
 and a wake with the same `tellId` are 409 `idempotency_conflict`; a replay
 answers from the receipt and never wakes twice. Response: `deliveryKind`
-`"wake"` | `"note"`, plus `wakeDowngraded` / `reason` when downgraded; the
+`"wake"` | `"note"`, plus `wakeDowngraded`, `wakeDowngradedReason` and `reason` when downgraded; the
 tool result carries the same fields and a detail that says what happened.
 `agent_list.otherHosts[].tellWake` says whether the peer negotiated `tells.v2`
 (its version supports wake, not that its policy allows it).
@@ -455,8 +517,9 @@ gains `Wake: <name>@<host>, an agent on another host, started this turn with
 this message (...)`; a downgraded note gains a `Delivery:` line saying it
 was sent as a wake but arrived as a note, and its facts carry
 `wakeDowngraded: "rate_limited"`. The recipient owner's message entries and
-events show `deliveryKind: "wake"` for a wake and `wakeDowngraded: true` on a
-downgraded note; a wake is not counted in `pendingNotes`.
+events show `deliveryKind: "wake"` for a wake and `wakeDowngraded: true` on
+a downgraded note. History, snapshots and structured message views also show
+`wakeDowngradedReason: "rate_limited"`. The pending-note count includes downgraded notes.
 
 Rollback: an older binary ignores `tell-receipts.json` and its hello lacks
 `tells.v1`. Queued peer-tell notes not yet delivered stay in the bus store;
@@ -576,7 +639,7 @@ Additional codes include `peer_credential_required`, `remote_credential_refused`
 | PATCH `/v2/peers/{id}` | partial `{label,urls,enabled,policy}` → `{peer}`; 1–8 URLs |
 | GET `/v2/peers/{id}/inflight` | `{asks:[owner views]}` for open outgoing/incoming asks; use before delete confirmation |
 | DELETE `/v2/peers/{id}` | best-effort remote unpair, local removal/ask cleanup → `{removed:true}` |
-| GET `/v2/peers/{id}/agents` | refreshed directory or last cached directory on failure |
+| GET `/v2/peers/{id}/agents` | refreshed directory or a `stale` cache response on a refresh failure |
 | GET `/v2/peers/{id}/audit?limit=N` | `{entries:[...]}`, newest first, current audit file only; default 100, maximum 1000 |
 | POST `/peer/v1/pair` | code-authenticated exchange; reserved `targetUserId` selects the receiving binding |
 | GET `/peer/v1/hello` | IDs, label, platform, protocol, features, build |
@@ -589,6 +652,12 @@ Additional codes include `peer_credential_required`, `remote_credential_refused`
 | GET `/peer/v1/asks/{askId}` | snapshot for owning peer |
 | POST `/peer/v1/asks/{askId}/ops` | `{opId,op:stop\|close,outcome?,reason?}` → snapshot |
 | POST `/peer/v1/events` | `{fromInstanceId,events:[{eventId,askId,revision,snapshot}]}` → `{acked:[eventId]}` |
+
+An exported agent's directory row may include `presentation` with a profile badge color (`badgeColor`), a provider
+category (`providerCategory`), and, only for confirmed same-owner pairings, an account display name
+(`accountDisplayName`). Ordinary pairings omit the name even when bound to the local owner. Receivers validate these optional
+fields before caching. A failed Management refresh marks the cached response `stale` and drops its `presentation` fields.
+When the pairing is disabled or the remote host declines directory access, Management returns an empty directory.
 
 Peer list entries include `id`, `peerId`, `instanceId` (the same instance ID),
 `label`, `hostId`, `platform`, `userId`, `urls`, `enabled`, `protocol`, `state`,
@@ -604,6 +673,16 @@ worker-observed view changes, including outbox counts and stable `outboxOldestAt
 
 Ask owner views/summaries add `hops`, `lateAnswer`, `resultUndeliverable` and
 `remote:{peerId,label,targetName,syncState,lastError,interruptReason,remoteState}`.
+While the receiver's inbound limit holds an undelivered delegation, `lastError`
+is `peer_rate_limited`. `remote.rateLimit` then has the receiver's
+`{kind,scope,peerId,limit,count,retryAfterSecs,resetAt,receivedAt,settingsPath,settingsField}`.
+`kind` is `asksPerHour` (scope `peerSender`, with `senderSessionId` and
+`windowSecs`) or `maxOpenAsks` (scope `peer`, `resetAt` null, `retryAfterSecs`
+can be null). `peerId` is the sending host's ID in the receiver's records.
+`crossHost.peer` names the receiver. The field is absent for older receivers and
+after delivery, closing or a different error. It does not change the retry
+schedule. When every earlier attempt was also refused this way, `crossHost`
+reports `queuedAtSource` with a null reason.
 Incoming requesters expose `kind:"peer"`, `peerId`, sanitized `name`/`label`,
 remote `cutexSessionId` and `claimedCaps`. Private peer inbox/outbox data and
 credentials are omitted. Schema exports are `peers`, `asks`, `cutex-methods-v2`.

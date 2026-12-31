@@ -31,6 +31,8 @@ else:raise SystemExit('unexpected gh command: '+repr(a))
   subprocess.run(['minisign','-S','-s',str(self.key),'-m',str(self.remote/self.name),'-t','original published signature'],check=True,capture_output=True)
  def run_case(self):
   src=SCRIPT.read_text();verify=src[src.index('verify_release() {'):src.index('finish_release() {')]
+  # verify_release checks each signature's file: name (sig_names; names_ok exempts native archives).
+  names=src[src.index('sig_names() {'):src.index('# Both projects, one signing pass')]
   start=src.index('  if [ -n "$native_version" ]; then\n    ensure_release');end=src.index('\n  # Components before the channel',start);block=src[start:end]
   prefix='''set -euo pipefail
 dir="$WORK";repo=example/cutex;native_version=0.167.0-r60;pub="$(sed -n 2p "$PUBKEY")"
@@ -40,7 +42,7 @@ do_gh() { gh "$@"; }
 finish_release() { local tag="$1";shift 2;verify_release "$tag" "$@"; }
 '''
   env={**os.environ,'WORK':str(self.work),'PUBKEY':str(self.pub),'FAKE_ASSETS':str(self.remote),'FAKE_CALLS':str(self.calls),'PATH':str(self.bin)+':'+os.environ['PATH']}
-  return subprocess.run(['bash','-c',prefix+verify+'\n'+block],env=env,capture_output=True,text=True)
+  return subprocess.run(['bash','-c',prefix+names+verify+'\n'+block],env=env,capture_output=True,text=True)
  def test_existing_payload_and_original_signature_are_untouched(self):
   self.existing();before={p.name:p.read_bytes() for p in self.remote.iterdir()};self.assertNotEqual(before[self.name+'.minisig'],Path(str(self.archive)+'.minisig').read_bytes())
   r=self.run_case();self.assertEqual(r.returncode,0,r.stderr);self.assertFalse(self.calls.exists());self.assertEqual(before,{p.name:p.read_bytes() for p in self.remote.iterdir()})

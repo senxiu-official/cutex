@@ -1,4 +1,5 @@
 //! Profile-owned HTTP quota reader. UI consumers receive only normalized display data.
+use crate::platform::lock_accounting::checked_operation;
 use super::model::{AccountsStore, StoredAccount};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -873,7 +874,7 @@ fn fetch_json_via(
         let value = if c.auth == Auth::ProfileApiKey { format!("Bearer {key}") } else { key.to_string() };
         req = req.header("Authorization", &value);
     }
-    let mut response = req.call().map_err(|e| {
+    let mut response = checked_operation!(Http, req.call()).map_err(|e| {
         if let Some(message) = crate::config::proxy_outbound::proxy_error_message(&e) {
             return anyhow::anyhow!("Quota endpoint unavailable: {message}");
         }
@@ -1355,7 +1356,7 @@ pub fn update_config(
 
 pub fn for_thread(thread: &str) -> anyhow::Result<Option<Display>> {
     let store = accounts()?;
-    let selected = std::env::var("CUTEX_SESSION_PROFILE_ID")
+    let selected = crate::config::env::var("CUTEX_SESSION_PROFILE_ID")
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| {

@@ -24,8 +24,9 @@
 //! a lost / corrupt ledger can be replaced with a new epoch (§2.12) without
 //! touching other stores.
 //!
-//! Lock rule (§2.1 invariant 6, §2.13): the ledger mutex is a LEAF lock. While
-//! it is held this module only coordinates and accesses its own database file; it never
+//! Lock rule (§2.1 invariant 6, §2.13): the ledger is a LEAF. The cache
+//! mutexes only transfer idle handles. During a ledger operation this module
+//! accesses its own database and the owner disposition store; it never
 //! takes a session lane, the host authority fence, the AskStore lock, or does
 //! runtime / network IO. Callers may hold any of those when they call in
 //! (lane → ledger is the allowed order). Debug builds panic when a thread that
@@ -35,6 +36,9 @@
 //! Every new behaviour stays behind the internal switch
 //! `management.inputLedger.enabled` (config.json, default off; [`enabled`]).
 
+use crate::management::v2::control_timing::http::input::Step as InputStep;
+use crate::platform::lock_accounting::checked_operation;
+use crate::platform::lock_accounting::runtime::{Deferred, Immediate, Timed, Wait};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -205,7 +209,9 @@ pub const STRATEGIES: &[&str] = &["auto", "queue", "interrupt"];
 pub const DELIVERY_MODES: &[&str] = &["after_turn", "soon", "passive", "interrupt"];
 pub const TIMINGS: &[&str] = &["afterTurn", "nextStep", "passive"];
 
-pub const HELD_REASONS: &[&str] = &["hostBusy"];
+/// `ownerIngress` (owner-ingress-v1): a received owner input of an older
+/// `allowHeld` client waiting for the ingress dispatcher while a turn runs.
+pub const HELD_REASONS: &[&str] = &["hostBusy", "ownerIngress"];
 /// `sending` usually carries no reason; `interruptSend`: the owner's
 /// `cutex/input/interruptSend` interrupts the running turn to send it first.
 pub const SENDING_REASONS: &[&str] = &["interruptSend"];
@@ -552,6 +558,7 @@ pub struct Transition {
 #[derive(Debug)]
 pub enum LedgerError {
     NotFound,
+    FileReplaced,
     Conflict { current_rev: u64 },
     ForbiddenEdge { from: Option<InputState>, to: InputState },
     InvalidReason { state: InputState, reason: Option<String> },
@@ -565,6 +572,9 @@ impl std::fmt::Display for LedgerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound => f.write_str("input record not found"),
+            Self::FileReplaced => f.write_str(
+                "input ledger file replaced or unavailable; restart the affected daemon and refresh input state"
+            ),
             Self::Conflict { current_rev } => write!(f, "input record revision conflict (current rev {current_rev})"),
             Self::ForbiddenEdge { from, to } => write!(f, "input state {} -> {to} is not allowed", from.map_or("(new)", InputState::as_str)),
             Self::InvalidReason { state, reason } => write!(f, "reason {reason:?} is not valid for state {state}"),
@@ -614,6 +624,11 @@ fn carrier_unread_return(kind: InputKind, to: &Next) -> bool {
 pub fn edge_allowed(kind: InputKind, from: Option<InputState>, to: &Next) -> bool {
     use InputState::*;
     let owner = kind == InputKind::Owner;
+    if kind == InputKind::SystemNotice && to.state == InContext
+        && to.evidence == Some(Evidence::ContextPersisted) && to.surface == Some(Surface::None)
+        && to.details.as_ref().is_some_and(|details| details["continuationHandoff"] == true) {
+        return matches!(from, None | Some(Received | Held | Waiting | Sending | Accepted | Uncertain));
+    }
     let Some(from) = from else {
         return matches!(to.state, Received | Held | Waiting | Sending | Rejected | Failed);
     };
@@ -667,7 +682,12 @@ pub fn edge_allowed(kind: InputKind, from: Option<InputState>, to: &Next) -> boo
         (Accepted | Uncertain, Waiting) if carrier_unread_return(kind, to) => true,
         // r274.2 §9.4: the owner discards a failed message of theirs.
         (Failed, Discarded) => owner && to.reason.as_deref() == Some("ownerDiscarded"),
-        // The owner's resend / retry, same id.
+        // The independent ingress store can discover Stop custody after
+        // the ledger deadline. Correct the same attempt without a retry.
+        (Failed | Received | Held, Uncertain) if owner && to.reason.as_deref() == Some("outcomeUnknown")
+            && to.details.as_ref().is_some_and(|d| d["stopParking"]["retryBlocked"] == true
+                && d["stopParking"]["attempt"].as_u64().is_some()) => true,
+        // The owner resends with the same ID.
         (Uncertain | Failed, Waiting) => to.reason.as_deref() == Some("ownerRetry"),
         _ => false,
     }
@@ -892,16 +912,25 @@ pub fn owner_batch_retry_blocked(record: &InputRecord) -> bool {
         && record.details["interruptBatch"]["attempt"].as_u64() == Some(record.attempt)
 }
 
+pub(super) fn stop_retry_blocked(record: &InputRecord) -> bool {
+    record.kind == InputKind::Owner && record.state == InputState::Uncertain
+        && record.details["stopParking"]["retryBlocked"] == true
+        && record.details["stopParking"]["attempt"].as_u64() == Some(record.attempt)
+}
+
 /// The owner actions of the full record, including retained batch custody.
 pub fn record_actions(record: &InputRecord, delivery: Option<&Value>) -> Vec<Action> {
     if bus_timeline_retry_blocked(record) {
         return vec![Action::Dismiss];
     }
-    if owner_batch_retry_blocked(record) {
+    if owner_batch_retry_blocked(record) || stop_retry_blocked(record) {
         return vec![Action::Dismiss];
     }
     if owner_stuck(record) || owner_batch_blocked(record) {
         return vec![Action::Retry, Action::Dismiss];
+    }
+    if is_maintenance_hold(record) {
+        return Vec::new();
     }
     let mut actions = actions_with_delivery(record.kind, record.state, record.reason.as_deref(), record.turn_id.as_deref(), shown_to_agent(record), delivery);
     if record.state == InputState::Waiting && record.reason.as_deref() == Some("staleHeld")
@@ -1025,11 +1054,19 @@ impl Deadlines {
 /// §2.3 "after the deadline" column: what an expired record becomes. The
 /// settle code (C5) runs the bounded reconcile (§2.10) before applying the
 /// `accepted` outcome; `None` means nothing is due.
+pub(super) fn is_maintenance_hold(record: &InputRecord) -> bool {
+    record.state == InputState::Held
+        && record.kind == InputKind::Owner
+        && record.reason.as_deref() == Some("hostBusy")
+        && record.details["maintenanceOperationId"].is_string()
+}
+
 pub fn deadline_next(record: &InputRecord) -> Option<Next> {
     let owner = record.kind == InputKind::Owner;
     match record.state {
         InputState::Received if owner => Some(Next::failed("routeLost")),
         InputState::Received => Some(Next::waiting("autoRetry")),
+        InputState::Held if is_maintenance_hold(record) => None,
         InputState::Held => Some(Next::failed("admission_timeout")),
         InputState::Sending => Some(Next::uncertain("outcomeUnknown")),
         InputState::Accepted => Some(Next::uncertain("receiptTimeout")),
@@ -1052,6 +1089,27 @@ fn validate_id(label: &str, value: &str) -> Result<(), LedgerError> {
         return Err(LedgerError::Invalid(format!("{label} must be a non-empty id without control characters")));
     }
     Ok(())
+}
+
+// Count committed owner state edges, never a projection refresh, duplicate
+// write or rolled-back batch. Uncertain is not a definite failure.
+fn owner_outcome(record: &InputRecord, now: DateTime<Utc>) {
+    use super::control_timing::admission::{Phase, Reason};
+    let (reason, phase) = match record.state {
+        InputState::InContext => (Reason::InContext, Some(Phase::OwnerToContext)),
+        InputState::Failed => (Reason::Failed, Some(Phase::OwnerToFailure)),
+        InputState::Rejected => (Reason::Rejected, Some(Phase::OwnerToRejection)),
+        InputState::Uncertain => (Reason::Uncertain, None),
+        InputState::Discarded => (Reason::Discarded, None),
+        InputState::Superseded => (Reason::Superseded, None),
+        _ => return,
+    };
+    reason.count();
+    if let (Some(phase), Ok(start)) = (phase, DateTime::parse_from_rfc3339(&record.created_at)) {
+        if let Ok(duration) = now.signed_duration_since(start).to_std() {
+            phase.observe(duration);
+        }
+    }
 }
 
 fn timestamp(at: DateTime<Utc>) -> String {
@@ -1240,12 +1298,18 @@ fn apply(
         // The next attempt is another native item (a new event id).
         record.timeline_item_id = None;
     }
+    let notice = record.details.get("notice").cloned();
     let passive_notes=record.details.get("passiveNotes").cloned();
     let interrupt_batch=record.details.get("interruptBatch").cloned();
     if let Some(details) = &next.details {
         record.details = details.clone();
     } else if state_changed {
         record.details = json!({});
+    }
+    // Notice facts describe the input, independent of its delivery stage.
+    if let Some(notice) = notice.filter(|_| record.details.get("notice").is_none()) {
+        if !record.details.is_object() { record.details = json!({}); }
+        record.details["notice"] = notice;
     }
     // Admission omissions are audit facts of this trigger, also returned in
     // its response. Progress/receipts do not erase them or prove the note read.
@@ -1379,16 +1443,80 @@ pub fn assert_ledger_lock_not_held(what: &str) {
     }
 }
 
+// The process cache protects ownership transfer only. A checked-out writer
+// always owns .write.lock. A WAL reader may run concurrently with that writer
+// or another snapshot, and never borrows the writer's SQLite handle.
+struct Connections {
+    epoch: String,
+    retired: std::sync::atomic::AtomicBool,
+    // Fields drop in declaration order. Close the read-only cache first so
+    // the last writable handle can checkpoint and remove its WAL on close.
+    reader: Mutex<Option<Connection>>,
+    writer: Mutex<Option<Connection>>,
+}
+
+impl Connections {
+    // A caller may already hold an old revision or an outbox acknowledgement.
+    // Refuse the old instance permanently instead of replaying on a new file.
+    fn retire(&self) -> LedgerError {
+        self.retired.store(true, std::sync::atomic::Ordering::Release);
+        LedgerError::FileReplaced
+    }
+
+    fn check_active(&self) -> Result<(), LedgerError> {
+        if self.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(LedgerError::FileReplaced);
+        }
+        Ok(())
+    }
+
+    fn check_binding(&self, db: &Connection) -> Result<(), LedgerError> {
+        #[cfg(unix)]
+        {
+            // Ask SQLite's own VFS to compare the open inode with its path.
+            // Opening a second raw fd here could discard SQLite's POSIX locks.
+            let mut moved = 0;
+            db.file_control(rusqlite::DEFAULT_NAME, rusqlite::FileControl::HasMoved(&mut moved))?;
+            if moved != 0 {
+                return Err(self.retire());
+            }
+        }
+        // The bundled Windows VFS does not share DELETE on the database.
+        // Also reject a changed generation on platforms without HAS_MOVED.
+        #[cfg(not(unix))]
+        if file_epoch(db)? != self.epoch {
+            return Err(self.retire());
+        }
+        self.check_active()
+    }
+}
+
+fn connection_slot(slot: &Mutex<Option<Connection>>) -> Timed<MutexGuard<'_, Option<Connection>>> {
+    let _detail = InputStep::LedgerConnectionWait.enter();
+    let wait = Wait::start();
+    wait.guard(slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), "ledger_connection")
+}
+
 struct LedgerGuard<'a> {
-    connection: MutexGuard<'a, Option<Connection>>,
+    slot: &'a Mutex<Option<Connection>>,
+    connection: Option<Connection>,
     /// Cooperating writers queue outside SQLite's bounded busy handler.
-    writer: Option<std::fs::File>,
+    writer: Option<Timed<std::fs::File>>,
     disposition: Option<super::input_disposal::Guard>,
+    // The debug lock-order marker belongs to the checking-out thread.
+    _thread: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for LedgerGuard<'_> {
     fn drop(&mut self) {
-        // Closing this operation's handle releases its cross-process lock.
+        // Return the writer before releasing its file lock. With concurrent
+        // reads keep one idle handle and close overflow outside the mutex.
+        {
+            let mut slot = connection_slot(self.slot);
+            if slot.is_none() {
+                *slot = self.connection.take();
+            }
+        }
         drop(self.writer.take());
         drop(self.disposition.take());
         LEDGER_LOCK_HELD.with(|held| held.set(false));
@@ -1482,19 +1610,19 @@ struct SessionRow {
 
 pub struct InputLedger {
     path: PathBuf,
-    connection: Mutex<Option<Connection>>,
+    connections: OnceLock<Connections>,
     deadlines: Deadlines,
     /// Whether writes put their events into the outbox (see [`Outbox`]).
     outbox: Outbox,
     /// Where a drain appends the events (the event journal).
     sink: fn(&str, String, Value) -> anyhow::Result<()>,
-    /// The in-process publisher: whoever holds it may try the cross-process
-    /// publish lock file (the handle lives here, opened lazily).
-    publisher: Mutex<Option<std::fs::File>>,
+    /// A publisher checks out this slot before trying the inter-process
+    /// file lock. The mutex is never held at the sink or while opening it.
+    publisher: Mutex<Option<PublishFile>>,
     /// A publisher of this process found [`Self::publisher`] busy: the
     /// holder drains again after releasing it (no lost wakeup).
     rerun: std::sync::atomic::AtomicBool,
-    sweeper: OnceLock<()>,
+    sweeper: OnceLock<Option<std::sync::mpsc::SyncSender<()>>>,
     #[cfg(test)]
     clock: Mutex<Option<DateTime<Utc>>>,
     #[cfg(test)]
@@ -1537,11 +1665,11 @@ impl InputLedger {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            connection: Mutex::new(None),
+            connections: OnceLock::new(),
             deadlines: Deadlines::default(),
             outbox: Outbox::Off,
             sink: append_now,
-            publisher: Mutex::new(None),
+            publisher: Mutex::new(Some(PublishFile(None))),
             rerun: std::sync::atomic::AtomicBool::new(false),
             sweeper: OnceLock::new(),
             #[cfg(test)]
@@ -1617,25 +1745,65 @@ impl InputLedger {
         self.lock_connection(true)
     }
 
+    fn connections(&self) -> Result<&Connections, LedgerError> {
+        if let Some(ready) = self.connections.get() {
+            return Ok(ready);
+        }
+        // Recovery (including the epoch marker and migrations) must be
+        // serialized across old and new processes. No disposition fence or
+        // cache mutex is held. Publish only after success; failures retry.
+        let _writer = self.writer_lock()?;
+        if let Some(ready) = self.connections.get() {
+            return Ok(ready);
+        }
+        let _detail = InputStep::LedgerOpen.enter();
+        let (db, epoch) = open_watched(&self.path)?;
+        let ready = Connections {
+            epoch,
+            retired: std::sync::atomic::AtomicBool::new(false),
+            reader: Mutex::new(None),
+            writer: Mutex::new(Some(db)),
+        };
+        Ok(self.connections.get_or_init(|| ready))
+    }
+
     fn lock_connection(&self, writing: bool) -> Result<LedgerGuard<'_>, LedgerError> {
         if cfg!(debug_assertions) && thread_holds_ledger_lock() {
             panic!("054 lock protocol: the input ledger lock is not reentrant");
         }
-        let disposition=if writing {Some(super::input_disposal::Guard::open_notifying(&self.path,false,|| {
-            #[cfg(test)]
-            if let Some(waiting)=self.writer_waiting.lock().unwrap().take(){let _=waiting.send(());}
-        }).map_err(LedgerError::Storage)?)} else {None};
-        let connection = self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ready = self.connections()?;
+        ready.check_active()?;
+        let (slot, connection, writer, disposition) = if writing {
+            let (writer, disposition) = self.writer_fences(true)?;
+            let cached = connection_slot(&ready.writer).take();
+            // A replaced directory may also have a different writer lock.
+            let db = cached.ok_or_else(|| ready.retire())?;
+            (&ready.writer, db, Some(writer), disposition)
+        } else {
+            let cached = connection_slot(&ready.reader).take();
+            let db = match cached {
+                Some(db) => db,
+                None => {
+                    let _detail = InputStep::LedgerOpen.enter();
+                    let db = Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    db.busy_timeout(Duration::from_secs(2))?;
+                    // Never read a newly replaced file alongside the old writer.
+                    if file_epoch(&db)? != ready.epoch {
+                        return Err(ready.retire());
+                    }
+                    db
+                }
+            };
+            (&ready.reader, db, None, None)
+        };
         LEDGER_LOCK_HELD.with(|held| held.set(true));
-        let mut guard = LedgerGuard { connection, writer: None, disposition };
-        // Opening a connection also initializes schema and the epoch marker.
-        // Serialize that first use; established read connections stay WAL readers.
-        if writing || guard.connection.is_none() {
-            guard.writer = Some(self.writer_lock()?);
-        }
-        if guard.connection.is_none() {
-            *guard.connection = Some(open_watched(&self.path)?);
-        }
+        let guard = LedgerGuard {
+            slot, connection: Some(connection), writer, disposition,
+            _thread: std::marker::PhantomData,
+        };
+        // Validate after the writer queue, before any user callback or SQL
+        // mutation. Guard drop returns the handle even on an I/O error.
+        ready.check_binding(guard.connection.as_ref().expect("checked out"))?;
         Ok(guard)
     }
 
@@ -1645,27 +1813,53 @@ impl InputLedger {
         self.path.with_file_name(name)
     }
 
-    fn writer_lock(&self) -> anyhow::Result<std::fs::File> {
+    fn writer_lock(&self) -> anyhow::Result<Timed<std::fs::File>> {
+        self.writer_fences(false).map(|(writer, _)| writer)
+    }
+
+    fn writer_fences(&self, writing: bool) -> anyhow::Result<(Timed<std::fs::File>, Option<super::input_disposal::Guard>)> {
+        #[cfg(test)]
+        TEST_WRITER_LOCKS.set(TEST_WRITER_LOCKS.get()+1);
         let path = self.writer_lock_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
-        match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => {}
-            Err(error) if crate::platform::file_lock::lock_contended(&error) => {
-                #[cfg(test)]
-                if let Some(waiting) = self.writer_waiting.lock().unwrap().take() {
-                    let _ = waiting.send(());
-                }
-                // No SQL transaction is held while waiting. This is separate
-                // from the publication try-lock; appends still run outside the
-                // ledger lock and never wait on a publisher.
-                fs2::FileExt::lock_exclusive(&file)?;
+        loop {
+            let mut detail = InputStep::LedgerOpen.enter();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
             }
-            Err(error) => return Err(error.into()),
+            let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
+            detail.next(InputStep::LedgerWriteWait);
+            let disposition = if writing {
+                Some(super::input_disposal::Guard::open_notifying(&self.path, false, || {
+                    #[cfg(test)]
+                    if let Some(waiting) = self.writer_waiting.lock().unwrap().take() {
+                        let _ = waiting.send(());
+                    }
+                })?)
+            } else {
+                None
+            };
+            let wait = Wait::start();
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok((wait.guard(file, "ledger_writer"), disposition)),
+                Err(error) if crate::platform::file_lock::lock_contended(&error) => {
+                    // A different process may be migrating or recovering.
+                    // Wait without blocking owner decisions. Always reacquire
+                    // in disposition -> writer order and reload decisions.
+                    drop(disposition);
+                    #[cfg(test)]
+                    if let Some(waiting) = self.writer_waiting.lock().unwrap().take() {
+                        let _ = waiting.send(());
+                    }
+                    fs2::FileExt::lock_exclusive(&file)?;
+                    let file = wait.guard(file, "ledger_writer");
+                    if !writing {
+                        return Ok((file, None));
+                    }
+                    drop(file);
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        Ok(file)
     }
 
     /// The only writer. One immediate transaction: read the row, check
@@ -1781,14 +1975,34 @@ impl InputLedger {
         })
     }
 
+    /// A fresh ingress receipt may supersede only the exact owner failure
+    /// observed before intake, even if a rebuilt file reused its revision.
+    pub(super) fn mirror_resend(&self, session: &str, id: &str, epoch: &str, rev: u64)
+        -> Result<Transition, LedgerError>
+    {
+        self.write_one_in_epoch(session, id, Expect::rev(rev), Some(epoch), |current, delivery, now| {
+            let old = current.filter(|r| r.kind == InputKind::Owner && r.state == InputState::Failed)
+                .ok_or(LedgerError::Conflict { current_rev: current.map_or(0, |r| r.rev) })?;
+            apply(session, id, Some(old), &Next::waiting("ownerRetry"), now, &self.deadlines, delivery)
+        })
+    }
+
     /// One record's write as one immediate transaction: read the row, check
     /// `expect`, let `next_record` compute the record, upsert it and bump the
     /// session's `stateRevision` when something observable changed.
     fn write_one(
+        &self, session: &str, input_id: &str, expect: Expect,
+        next_record: impl FnOnce(Option<&InputRecord>, Option<&Value>, DateTime<Utc>) -> Result<InputRecord, LedgerError>,
+    ) -> Result<Transition, LedgerError> {
+        self.write_one_in_epoch(session, input_id, expect, None, next_record)
+    }
+
+    fn write_one_in_epoch(
         &self,
         session: &str,
         input_id: &str,
         expect: Expect,
+        expected_epoch: Option<&str>,
         next_record: impl FnOnce(Option<&InputRecord>, Option<&Value>, DateTime<Utc>) -> Result<InputRecord, LedgerError>,
     ) -> Result<Transition, LedgerError> {
         validate_id("cutexSessionId", session)?;
@@ -1802,8 +2016,10 @@ impl InputLedger {
         drop(lock_wait);
         let decision=guard.disposition.as_ref().expect("write fence").get(session,input_id).map_err(LedgerError::Storage)?;
         let LedgerGuard {connection,disposition,..}=&mut guard;
-        let connection = connection.as_mut().expect("opened under lock");
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let connection = connection.as_mut().expect("checked out");
+        let mut detail = InputStep::LedgerBegin.enter();
+        let tx = Immediate::begin(connection, "ledger_immediate")?;
+        detail.next(InputStep::LedgerTransaction);
         let current = read_record(&tx, session, input_id)?;
         let current_rev = current.as_ref().map_or(0, |record| record.rev);
         if let Some(expected) = expect.rev.filter(|_|decision.is_none()) {
@@ -1812,6 +2028,9 @@ impl InputLedger {
             }
         }
         let session_row = session_row(&tx, session)?;
+        if expected_epoch.is_some_and(|epoch| session_row.as_ref().is_none_or(|row| row.epoch != epoch)) {
+            return Err(LedgerError::Conflict { current_rev });
+        }
         let delivery = parse_delivery(session_row.as_ref())?;
         let mut record=if let Some(decision)=&decision {
             let candidate=match &current {Some(record)=>record.clone(),None=>next_record(None,delivery.as_ref(),now)?};
@@ -1846,6 +2065,10 @@ impl InputLedger {
                 &state_changed_params(session, &row.epoch, state_revision, &record), now)?;
         }
         commit_timed(tx, outbox)?;
+        drop(guard);
+        if record.kind == InputKind::Owner && current.as_ref().is_none_or(|r| r.state != record.state) {
+            owner_outcome(&record, self.now());
+        }
         Ok(Transition { record, changed: true, created: current.is_none(), ledger_epoch: row.epoch, state_revision, outboxed: outbox })
     }
 
@@ -1912,12 +2135,14 @@ impl InputLedger {
                 Ok(Some(decision))=>Some(Ok((id.clone(),decision))),Ok(None)=>None,Err(error)=>Some(Err(LedgerError::Storage(error)))
             }).collect::<Result<_,_>>()?;
         let LedgerGuard {connection,disposition,..}=&mut guard;
-        let connection = connection.as_mut().expect("opened under lock");
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let connection = connection.as_mut().expect("checked out");
+        let mut detail = InputStep::LedgerBegin.enter();
+        let tx = Immediate::begin(connection, "ledger_immediate")?;
+        detail.next(InputStep::LedgerTransaction);
         let session_row = session_row(&tx, session)?;
         let stored_delivery = parse_delivery(session_row.as_ref())?;
         let delivery_changed = new_delivery.is_some_and(|new| {
-            stored_delivery.as_ref().is_none_or(|stored| comparable_delivery(stored) != comparable_delivery(new))
+            stored_delivery.as_ref().is_none_or(|stored| !same_delivery(stored,new))
         });
         let delivery = new_delivery.or(stored_delivery.as_ref());
         let mut applied = Vec::with_capacity(items.len());
@@ -1974,7 +2199,11 @@ impl InputLedger {
             }
         }
         let mut out = Vec::with_capacity(applied.len());
+        let mut owner_edges = Vec::new();
         for (input_id, current, mut record, changed) in applied {
+            if changed && record.kind == InputKind::Owner && current.as_ref().is_none_or(|r| r.state != record.state) {
+                owner_edges.push(out.len());
+            }
             if !changed {
                 out.push(Transition {
                     record: current.expect("unchanged implies existing"),
@@ -2002,6 +2231,10 @@ impl InputLedger {
             refreshed = refresh_actions(&tx, disposition.as_ref().expect("write fence"), session, &row.epoch, delivery, state_revision, now, outbox, &skip, seq, true)?;
         }
         commit_timed(tx, outbox)?;
+        drop(guard);
+        for index in owner_edges {
+            owner_outcome(&out[index].record, self.now());
+        }
         let change = change.map(|(delivery, changed)| DeliveryChange {
             delivery,
             changed,
@@ -2034,8 +2267,9 @@ impl InputLedger {
         if input_ids.len() > MAX_GET_IDS {
             return Err(LedgerError::Invalid(format!("at most {MAX_GET_IDS} inputIds")));
         }
+        let _detail = InputStep::LedgerRead.enter();
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let (epoch, revision) = self.session_head(&tx, session)?;
         let mut records = Vec::new();
@@ -2072,11 +2306,16 @@ impl InputLedger {
         }
         let cutoff = self.now().timestamp_millis()
             .saturating_sub(i64::try_from(query.include_settled_secs.saturating_mul(1000)).unwrap_or(i64::MAX));
+        let _detail = InputStep::LedgerRead.enter();
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let (epoch, revision) = self.session_head(&tx, session)?;
-        let delivery = parse_delivery(session_row(&tx, session)?.as_ref())?;
+        let session_row = session_row(&tx, session)?;
+        let (epoch, revision) = match session_row.as_ref() {
+            Some(row) => (row.epoch.clone(), row.state_revision),
+            None => (file_epoch(&tx)?, 0),
+        };
+        let delivery = parse_delivery(session_row.as_ref())?;
         let mut records = Vec::new();
         {
             let mut open = tx.prepare_cached(
@@ -2098,7 +2337,7 @@ impl InputLedger {
     /// Records whose last change is newer than `revision`.
     pub fn since(&self, session: &str, revision: u64, limit: usize) -> Result<SinceResult, LedgerError> {
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let row = session_row(&tx, session)?;
         let (epoch, head, floor) = match &row {
@@ -2140,7 +2379,7 @@ impl InputLedger {
         &self, now: DateTime<Utc>, limit: usize, sessions: &[&str],
     ) -> Result<Vec<DueInput>, LedgerError> {
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         let mut sql = String::from(
             "SELECT session, input_id, state, rev, deadline_ms FROM input_ledger
              WHERE deadline_ms IS NOT NULL AND deadline_ms <= ?1",
@@ -2171,7 +2410,7 @@ impl InputLedger {
     }
 
     pub(crate) fn absolute_due(&self,now:DateTime<Utc>,limit:usize)->Result<Vec<DueInput>,LedgerError> {
-        let mut guard=self.lock()?;let connection=guard.connection.as_mut().expect("opened under lock");
+        let mut guard=self.lock()?;let connection=guard.connection.as_mut().expect("checked out");
         let mut query=connection.prepare_cached("SELECT session,input_id,state,rev,observation_deadline_ms FROM input_ledger WHERE observation_deadline_ms IS NOT NULL AND observation_deadline_ms<=?1 AND state IN ('received','sending') AND surface IN ('nextUp','pendingNotes') ORDER BY observation_deadline_ms LIMIT ?2")?;
         let rows=query.query_map(params![now.timestamp_millis(),i64::try_from(limit).unwrap_or(i64::MAX)],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?)))?;
         let mut due=Vec::new();
@@ -2181,8 +2420,8 @@ impl InputLedger {
         }Ok(due)
     }
     fn unbudgeted(&self,limit:usize)->Result<Vec<InputRecord>,LedgerError> {
-        let mut guard=self.lock()?;let connection=guard.connection.as_mut().expect("opened under lock");
-        let mut query=connection.prepare_cached("SELECT record_json FROM input_ledger WHERE observation_deadline_ms IS NULL AND state IN ('received','sending') AND surface IN ('nextUp','pendingNotes') ORDER BY updated_revision LIMIT ?1")?;
+        let mut guard=self.lock()?;let connection=guard.connection.as_mut().expect("checked out");
+        let mut query=connection.prepare_cached(UNBUDGETED_OBSERVATIONS)?;
         let rows=query.query_map([i64::try_from(limit).unwrap_or(i64::MAX)],|row|row.get::<_,String>(0))?;
         let mut records=Vec::new();for row in rows {records.push(decode_record(&row?)?);}Ok(records)
     }
@@ -2196,29 +2435,34 @@ impl InputLedger {
             .saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
         let mut guard = self.lock_write()?;
         let LedgerGuard {connection,disposition,..}=&mut guard;
-        let connection = connection.as_mut().expect("opened under lock");
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let victims: Vec<(String, String, i64)> = {
+        let connection = connection.as_mut().expect("checked out");
+        let mut detail = InputStep::LedgerBegin.enter();
+        let tx = Immediate::begin(connection, "ledger_immediate")?;
+        detail.next(InputStep::LedgerTransaction);
+        let mut victims = Vec::new();
+        {
             let mut statement = tx.prepare_cached(
-                "SELECT session, input_id, updated_revision FROM input_ledger
-                 WHERE terminal = 1 AND updated_at_ms < ?1 LIMIT ?2",
+                "SELECT session, input_id, updated_revision, record_json FROM input_ledger
+                 WHERE terminal = 1 AND updated_at_ms < ?1 ORDER BY updated_at_ms LIMIT ?2",
             )?;
-            let rows = statement.query_map(
-                params![cutoff, i64::try_from(limit).unwrap_or(i64::MAX)],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let mut floors = std::collections::BTreeMap::<String, i64>::new();
-        for (session, input_id, revision) in &victims {
-            if let Some(record)=read_record(&tx,session,input_id)? {
-                if matches!(record.state,InputState::Discarded|InputState::Superseded|InputState::Rejected) {
-                    disposition.as_mut().expect("write fence").request(session,input_id,now).map_err(LedgerError::Storage)?;
-                }
+            let mut rows = statement.query(params![cutoff, i64::try_from(limit).unwrap_or(i64::MAX)])?;
+            while let Some(row) = rows.next()? {
+                let record = decode_record(&row.get::<_, String>(3)?)?;
+                let dispose = matches!(record.state, InputState::Discarded | InputState::Superseded | InputState::Rejected);
+                victims.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, dispose));
             }
-            tx.execute("DELETE FROM input_ledger WHERE session = ?1 AND input_id = ?2", params![session, input_id])?;
-            let floor = floors.entry(session.clone()).or_insert(0);
-            *floor = (*floor).max(*revision);
+        }
+        let decisions: Vec<_> = victims.iter().filter(|v| v.3)
+            .map(|v| (v.0.as_str(), v.1.as_str())).collect();
+        disposition.as_mut().expect("write fence").request_batch(&decisions, now).map_err(LedgerError::Storage)?;
+        let mut floors = std::collections::BTreeMap::<String, i64>::new();
+        {
+            let mut delete = tx.prepare_cached("DELETE FROM input_ledger WHERE session = ?1 AND input_id = ?2")?;
+            for (session, input_id, revision, _) in &victims {
+                delete.execute(params![session, input_id])?;
+                let floor = floors.entry(session.clone()).or_insert(0);
+                *floor = (*floor).max(*revision);
+            }
         }
         for (session, floor) in floors {
             tx.execute(
@@ -2244,8 +2488,10 @@ impl InputLedger {
         let outbox = self.outbox_on();
         let mut guard = self.lock_write()?;
         let LedgerGuard {connection,disposition,..}=&mut guard;
-        let connection = connection.as_mut().expect("opened under lock");
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let connection = connection.as_mut().expect("checked out");
+        let mut detail = InputStep::LedgerBegin.enter();
+        let tx = Immediate::begin(connection, "ledger_immediate")?;
+        detail.next(InputStep::LedgerTransaction);
         let unchanged = |ledger_epoch: String, state_revision: u64, delivery: Value| DeliveryChange {
             delivery, changed: false, ledger_epoch, state_revision, outboxed: false, records: Vec::new(),
         };
@@ -2278,6 +2524,16 @@ impl InputLedger {
         if !delivery.is_object() {
             return Err(LedgerError::Invalid("delivery must be an object".into()));
         }
+        // No state transition: a single fresh WAL read is the linearization
+        // point. Release this guard before entering the normal disposition ->
+        // ledger lock order. The writer rechecks after any concurrent update.
+        {
+            let guard=self.lock()?;
+            let db=guard.connection.as_ref().expect("checked out");
+            if let Some(row)=session_row(db,session)? {
+                if let Some(change)=unchanged_delivery(&row,delivery)? {return Ok(change);}
+            }
+        }
         let now = self.now();
         let outbox = self.outbox_on();
         // 054 S25 timing (switch on only): the whole write incl. outbox rows.
@@ -2286,21 +2542,15 @@ impl InputLedger {
         let mut guard = self.lock_write()?;
         drop(lock_wait);
         let LedgerGuard {connection,disposition,..}=&mut guard;
-        let connection = connection.as_mut().expect("opened under lock");
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let connection = connection.as_mut().expect("checked out");
+        let mut detail = InputStep::LedgerBegin.enter();
+        let tx = Immediate::begin(connection, "ledger_immediate")?;
+        detail.next(InputStep::LedgerTransaction);
         let row = match session_row(&tx, session)? {
             Some(row) => row,
             None => SessionRow { state_revision: 0, epoch: file_epoch(&tx)?, compacted_through: 0, delivery: None },
         };
-        if let Some(stored) = parse_delivery(Some(&row))? {
-            if comparable_delivery(&stored) == comparable_delivery(delivery) {
-                drop(tx);
-                return Ok(DeliveryChange {
-                    delivery: stored, changed: false, ledger_epoch: row.epoch, state_revision: row.state_revision, outboxed: false,
-                    records: Vec::new(),
-                });
-            }
-        }
+        if let Some(change)=unchanged_delivery(&row,delivery)? {return Ok(change);}
         let state_revision = row.state_revision.checked_add(1)
             .filter(|revision| *revision <= super::model::MAX_SAFE_SEQUENCE)
             .ok_or_else(|| LedgerError::Storage(anyhow::anyhow!("session stateRevision exhausted")))?;
@@ -2325,6 +2575,23 @@ impl InputLedger {
 fn new_epoch() -> String {
     format!("le-{}", uuid::Uuid::new_v4().simple())
 }
+
+// A malformed historical row must neither break index creation nor silently
+// disappear from a revert. The sentinel BLOB cannot be a JSON turn ID and
+// forces typed decoding (and thus an error) for that session only.
+const TURN_RECORDS: &str = "SELECT record_json FROM input_ledger INDEXED BY input_ledger_turn
+    WHERE session=?1 AND (CASE WHEN json_valid(record_json)
+        THEN json_extract(record_json,'$.turnId') ELSE X'00' END)
+        IN (SELECT value FROM json_each(?2) UNION ALL SELECT X'00')
+    ORDER BY input_id";
+
+const UNSETTLED_PAGE: &str = "SELECT record_json FROM input_ledger INDEXED BY input_ledger_unsettled
+    WHERE (session,input_id) > (?1,?2) AND terminal=0 AND state<>'uncertain'
+    ORDER BY session,input_id LIMIT ?3";
+
+const UNBUDGETED_OBSERVATIONS: &str = "SELECT record_json FROM input_ledger WHERE observation_deadline_ms IS NULL
+    AND state IN ('received','sending') AND surface IN ('nextUp','pendingNotes')
+    ORDER BY updated_revision LIMIT ?1";
 
 fn open_database(path: &Path) -> anyhow::Result<Connection> {
     use anyhow::Context;
@@ -2365,7 +2632,12 @@ fn open_database(path: &Path) -> anyhow::Result<Connection> {
            record_json TEXT NOT NULL,
            PRIMARY KEY (session, input_id)
          ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS input_ledger_turn ON input_ledger(session,
+             CASE WHEN json_valid(record_json) THEN json_extract(record_json,'$.turnId') ELSE X'00' END,
+             input_id);
          CREATE INDEX IF NOT EXISTS input_ledger_by_revision ON input_ledger(session, updated_revision);
+         CREATE INDEX IF NOT EXISTS input_ledger_unsettled ON input_ledger(session,input_id)
+             WHERE terminal=0 AND state<>'uncertain';
          CREATE INDEX IF NOT EXISTS input_ledger_open ON input_ledger(session, terminal, updated_at_ms);
          CREATE INDEX IF NOT EXISTS input_ledger_deadline ON input_ledger(deadline_ms) WHERE deadline_ms IS NOT NULL;
          CREATE TABLE IF NOT EXISTS input_ledger_losses (
@@ -2383,6 +2655,8 @@ fn open_database(path: &Path) -> anyhow::Result<Connection> {
            created_at_ms INTEGER NOT NULL,
            PRIMARY KEY (session, input_id)
          );
+         CREATE INDEX IF NOT EXISTS input_ledger_payload_age ON input_ledger_payloads(created_at_ms);
+         CREATE INDEX IF NOT EXISTS input_ledger_settled_age ON input_ledger(updated_at_ms) WHERE terminal=1;
          CREATE TABLE IF NOT EXISTS input_ledger_outbox (
            session TEXT NOT NULL,
            state_revision INTEGER NOT NULL,
@@ -2401,6 +2675,20 @@ fn open_database(path: &Path) -> anyhow::Result<Connection> {
     };
     if !has_observation {db.execute_batch("ALTER TABLE input_ledger ADD COLUMN observation_deadline_ms INTEGER;")?;}
     db.execute_batch("DROP INDEX IF EXISTS input_ledger_observation; CREATE INDEX IF NOT EXISTS input_ledger_transport_observation ON input_ledger(observation_deadline_ms) WHERE observation_deadline_ms IS NOT NULL AND state IN ('received','sending');")?;
+    // The expiry worker also repairs pre-deadline rows at every tick. Keep
+    // that pass proportional to rows needing repair, including on upgrade.
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS input_ledger_unbudgeted_observation
+         ON input_ledger(updated_revision)
+         WHERE observation_deadline_ms IS NULL AND state IN ('received','sending')
+           AND surface IN ('nextUp','pendingNotes');",
+    )?;
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS input_ledger_owner_context_turn
+         ON input_ledger(session, json_extract(record_json,'$.turnId'))
+         WHERE state IN ('accepted','inContext') AND json_valid(record_json)
+            AND json_extract(record_json,'$.kind')='owner';",
+    )?;
     let version: Option<i64> = db
         .query_row("SELECT format_version FROM input_ledger_meta WHERE singleton = 1", [], |row| row.get(0))
         .optional()?;
@@ -2439,7 +2727,7 @@ fn looks_corrupt(error: &anyhow::Error) -> bool {
 /// [`open_database`], plus: a corrupt file is moved aside (`.corrupt-<ms>`)
 /// and a new one created; a loss (missing / corrupt / other epoch while the
 /// marker exists) is recorded in `input_ledger_losses`; the marker is updated.
-fn open_watched(path: &Path) -> anyhow::Result<Connection> {
+fn open_watched(path: &Path) -> anyhow::Result<(Connection, String)> {
     let marker = epoch_marker(path);
     let side_files = |path: &Path| ["-wal", "-shm"].map(|suffix| {
         let mut side = path.as_os_str().to_os_string();
@@ -2475,7 +2763,7 @@ fn open_watched(path: &Path) -> anyhow::Result<Connection> {
     if std::fs::read_to_string(&marker).ok().as_deref().map(str::trim) != Some(epoch.as_str()) {
         std::fs::write(&marker, &epoch)?;
     }
-    Ok(opened)
+    Ok((opened, epoch))
 }
 
 /// A recorded ledger loss (§2.12) not yet handled by the settle code.
@@ -2490,14 +2778,14 @@ impl InputLedger {
     /// The file epoch (opens the ledger, which also records a loss).
     pub fn epoch(&self) -> Result<String, LedgerError> {
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         file_epoch(connection)
     }
 
     /// Losses not yet rebuilt and announced.
     pub fn pending_losses(&self) -> Result<Vec<LedgerLoss>, LedgerError> {
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         let mut statement = connection.prepare_cached(
             "SELECT id, previous_epoch, epoch FROM input_ledger_losses WHERE handled = 0 ORDER BY id",
         )?;
@@ -2507,23 +2795,20 @@ impl InputLedger {
 
     pub fn loss_handled(&self, id: i64) -> Result<(), LedgerError> {
         let mut guard = self.lock_write()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         connection.execute("UPDATE input_ledger_losses SET handled = 1 WHERE id = ?1", [id])?;
         Ok(())
     }
 
     /// Unsettled records (not terminal and not `uncertain`) of every
     /// session after `after` (`(session, inputId)`, exclusive) in key order,
-    /// at most `limit` (primary-key range scan: the reconcile / drift passes
+    /// at most `limit` (partial-index range scan: the reconcile / drift passes
     /// page through with a cursor, never the whole table at once).
     pub fn unsettled_page(&self, after: Option<&(String, String)>, limit: usize) -> Result<Vec<InputRecord>, LedgerError> {
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         let (session, input) = after.cloned().unwrap_or_default();
-        let mut statement = connection.prepare_cached(
-            "SELECT record_json FROM input_ledger WHERE (session > ?1 OR (session = ?1 AND input_id > ?2))
-               AND terminal = 0 AND state <> 'uncertain' ORDER BY session, input_id LIMIT ?3",
-        )?;
+        let mut statement = connection.prepare_cached(UNSETTLED_PAGE)?;
         let rows = statement.query_map(
             params![session, input, i64::try_from(limit).unwrap_or(i64::MAX)],
             |row| row.get::<_, String>(0),
@@ -2535,6 +2820,25 @@ impl InputLedger {
         Ok(records)
     }
 
+    /// Background settlement only needs unsettled source records. Keep the
+    /// session head, recent terminal history and client diagnostics out of this read.
+    pub(super) fn unsettled_for_session(&self, session: &str) -> Result<Vec<InputRecord>, LedgerError> {
+        let _detail = InputStep::LedgerRead.enter();
+        let guard = self.lock()?;
+        let db = guard.connection.as_ref().expect("checked out");
+        let mut statement = db.prepare_cached(
+            "SELECT record_json FROM input_ledger WHERE session=?1 AND terminal=0 AND state<>'uncertain'",
+        )?;
+        let mut records = Vec::new();
+        for row in statement.query_map([session], |row| row.get::<_, String>(0))? {
+            records.push(decode_record(&row?)?);
+        }
+        drop(statement);
+        drop(guard);
+        records.sort_by_key(|record| record.state_revision);
+        Ok(records)
+    }
+
     /// `inContext` timeline records of every session after `after`
     /// (`(session, inputId)`, exclusive) in key order, at most `limit`
     /// (primary-key range scan, like [`Self::unsettled_page`]). The caller
@@ -2542,7 +2846,7 @@ impl InputLedger {
     /// last row returned.
     pub fn in_context_page(&self, after: Option<&(String, String)>, limit: usize) -> Result<Vec<InputRecord>, LedgerError> {
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         let (session, input) = after.cloned().unwrap_or_default();
         let mut statement = connection.prepare_cached(
             "SELECT record_json FROM input_ledger WHERE (session > ?1 OR (session = ?1 AND input_id > ?2))
@@ -2559,27 +2863,78 @@ impl InputLedger {
         Ok(records)
     }
 
-    /// Every record of `session` bound to one of `turn_ids` (`turnId`
-    /// exactly equal), in key order, any state (r274.2 §9.6: the records a
-    /// history revert retracts). A scan of the session's key range.
-    pub fn turn_records(&self, session: &str, turn_ids: &[String]) -> Result<Vec<InputRecord>, LedgerError> {
-        let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
-        let mut statement = connection.prepare_cached(
-            "SELECT record_json FROM input_ledger WHERE session = ?1 AND json_extract(record_json, '$.turnId') = ?2
-               ORDER BY input_id",
+    /// SessionDelivery needs only the current turn's records in the
+    /// ten-minute list window. Filter before decoding actions and details.
+    /// Both branches use the normal session/terminal index. A single
+    /// statement sees one snapshot and read-now diagnostics are not needed.
+    pub(super) fn current_turn_inputs(&self, session: &str, turn: &str) -> Result<Vec<InputRecord>, LedgerError> {
+        let cutoff = self.now().timestamp_millis().saturating_sub(600_000);
+        let guard = self.lock()?;
+        let db = guard.connection.as_ref().expect("checked out");
+        let mut query = db.prepare_cached(
+            "SELECT record_json FROM input_ledger WHERE session=?1 AND terminal=0
+              AND json_extract(record_json,'$.turnId')=?2
+             UNION ALL
+             SELECT record_json FROM input_ledger WHERE session=?1 AND terminal=1 AND updated_at_ms>=?3
+              AND json_extract(record_json,'$.turnId')=?2",
         )?;
         let mut records = Vec::new();
-        for turn in turn_ids.iter().filter(|turn| !turn.is_empty()) {
-            for row in statement.query_map(params![session, turn], |row| row.get::<_, String>(0))? {
-                let record = decode_record(&row?)?;
-                if !records.iter().any(|known: &InputRecord| known.input_id == record.input_id) {
-                    records.push(record);
-                }
+        for row in query.query_map(params![session, turn, cutoff], |row| row.get::<_, String>(0))? {
+            records.push(decode_record(&row?)?);
+        }
+        drop(query);
+        drop(guard);
+        records.sort_by_key(|record| record.state_revision);
+        Ok(records)
+    }
+
+    /// Every record of `session` bound to one of `turn_ids` (`turnId`
+    /// exactly equal), in key order, any state (r274.2 §9.6: the records a
+    /// history revert retracts). A single snapshot and indexed IN seeks.
+    pub fn turn_records(&self, session: &str, turn_ids: &[String]) -> Result<Vec<InputRecord>, LedgerError> {
+        let ids: std::collections::BTreeSet<_> = turn_ids.iter().filter(|id| !id.is_empty()).collect();
+        if ids.is_empty() { return Ok(Vec::new()); }
+        let encoded = serde_json::to_string(&ids)?;
+        let mut guard = self.lock()?;
+        let connection = guard.connection.as_mut().expect("checked out");
+        let mut statement = connection.prepare_cached(TURN_RECORDS)?;
+        let mut records = Vec::new();
+        for row in statement.query_map(params![session, encoded], |row| row.get::<_, String>(0))? {
+            records.push(decode_record(&row?)?);
+        }
+        Ok(records)
+    }
+
+    /// Attention looks up only specified turns or lease input keys. It doesn't
+    /// decode records or scan a session's ledger.
+    pub(super) fn owner_turn_evidence(
+        &self,
+        turns: &std::collections::BTreeMap<(String, String), std::collections::BTreeSet<String>>,
+    ) -> Result<Vec<(String, String)>, LedgerError> {
+        // Keep all evidence in one snapshot even if a local writer commits.
+        let mut guard = self.lock()?;
+        let db = Deferred::begin(guard.connection.as_mut().expect("checked out"), "ledger_deferred")?;
+        let mut by_turn = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM input_ledger INDEXED BY input_ledger_owner_context_turn WHERE session=?1 AND json_extract(record_json,'$.turnId')=?2
+               AND state IN ('accepted','inContext') AND json_valid(record_json)
+               AND json_extract(record_json,'$.kind')='owner')",
+        )?;
+        let mut by_input = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM input_ledger WHERE session=?1 AND input_id=?2 AND json_valid(record_json)
+               AND json_extract(record_json,'$.turnId')=?3 AND json_extract(record_json,'$.kind')='owner')",
+        )?;
+        let mut confirmed = Vec::new();
+        for ((session, turn), lease_ids) in turns {
+            let mut owner: bool = by_turn.query_row(params![session, turn], |row| row.get(0))?;
+            for input in lease_ids {
+                if owner { break; }
+                owner = by_input.query_row(params![session, input, turn], |row| row.get(0))?;
+            }
+            if owner {
+                confirmed.push((session.clone(), turn.clone()));
             }
         }
-        records.sort_by(|a, b| a.input_id.cmp(&b.input_id));
-        Ok(records)
+        Ok(confirmed)
     }
 
     /// Keep what `cutex/input/retry` needs to send an input again (the
@@ -2588,19 +2943,22 @@ impl InputLedger {
         validate_id("cutexSessionId", session)?;
         validate_id("inputId", input_id)?;
         let now = self.now();
+        let _detail = InputStep::LedgerPayloadWrite.enter();
+        let payload = serde_json::to_string(payload)?;
         let mut guard = self.lock_write()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         connection.execute(
             "INSERT INTO input_ledger_payloads (session, input_id, payload_json, created_at_ms) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(session, input_id) DO UPDATE SET payload_json = excluded.payload_json, created_at_ms = excluded.created_at_ms",
-            params![session, input_id, serde_json::to_string(payload)?, now.timestamp_millis()],
+            params![session, input_id, payload, now.timestamp_millis()],
         )?;
         Ok(())
     }
 
     pub fn payload(&self, session: &str, input_id: &str) -> Result<Option<Value>, LedgerError> {
+        let _detail = InputStep::LedgerPayloadRead.enter();
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         let text: Option<String> = connection
             .prepare_cached("SELECT payload_json FROM input_ledger_payloads WHERE session = ?1 AND input_id = ?2")?
             .query_row(params![session, input_id], |row| row.get(0))
@@ -2617,10 +2975,12 @@ impl InputLedger {
         validate_id("cutexSessionId", session)?;
         validate_id("inputId", input_id)?;
         let now = self.now();
+        let _detail = InputStep::LedgerPayloadWrite.enter();
+        let payload = serde_json::to_string(payload)?;
         let mut guard = self.lock_write()?;
-        guard.connection.as_mut().expect("opened under lock").execute(
+        guard.connection.as_mut().expect("checked out").execute(
             "INSERT OR IGNORE INTO input_ledger_payloads (session,input_id,payload_json,created_at_ms) VALUES (?1,?2,?3,?4)",
-            params![session,input_id,serde_json::to_string(payload)?,now.timestamp_millis()],
+            params![session,input_id,payload,now.timestamp_millis()],
         )?;
         Ok(())
     }
@@ -2629,7 +2989,7 @@ impl InputLedger {
     pub fn compact_payloads(&self, now: DateTime<Utc>, retention: Duration, limit: usize) -> Result<usize, LedgerError> {
         let cutoff = now.timestamp_millis().saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
         let mut guard = self.lock_write()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         Ok(connection.execute(
             // A record that can still go out keeps its text, however old:
             // not settled, or `uncertain` / `failed` with a retry on offer.
@@ -2643,6 +3003,32 @@ impl InputLedger {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_WRITER_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn unchanged_delivery(
+    row: &SessionRow,
+    delivery: &Value,
+) -> Result<Option<DeliveryChange>, LedgerError> {
+    let Some(stored) = parse_delivery(Some(row))? else {
+        return Ok(None);
+    };
+    if !same_delivery(&stored, delivery) {
+        return Ok(None);
+    }
+    Ok(Some(DeliveryChange {
+        delivery: stored,
+        changed: false,
+        ledger_epoch: row.epoch.clone(),
+        state_revision: row.state_revision,
+        outboxed: false,
+        records: Vec::new(),
+    }))
+}
+
 fn parse_delivery(row: Option<&SessionRow>) -> Result<Option<Value>, LedgerError> {
     Ok(match row.and_then(|row| row.delivery.as_deref()) {
         Some(text) => Some(serde_json::from_str(text)?),
@@ -2650,14 +3036,18 @@ fn parse_delivery(row: Option<&SessionRow>) -> Result<Option<Value>, LedgerError
     })
 }
 
-/// A delivery without its `stateRevision` / `observedAt` (what "changed" means).
-fn comparable_delivery(value: &Value) -> Value {
-    let mut value = value.clone();
-    if let Some(object) = value.as_object_mut() {
-        object.remove("stateRevision");
-        object.remove("observedAt");
-    }
-    value
+/// Compare without cloning nested lease/turn objects. Missing fields and
+/// explicit null remain distinct except for observation-only metadata.
+fn same_delivery(a: &Value, b: &Value) -> bool {
+    let (Some(left), Some(right)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    let ignore = |key: &str| matches!(key, "stateRevision" | "observedAt");
+    left.iter()
+        .all(|(key, val)| ignore(key) || right.get(key) == Some(val))
+        && right
+            .keys()
+            .all(|key| ignore(key) || left.contains_key(key))
 }
 
 /// Store `delivery` as the session's at `state_revision` (outbox seq 0).
@@ -2766,6 +3156,8 @@ fn session_row(connection: &Connection, session: &str) -> Result<Option<SessionR
 // 057 controls are derived, not durable enum values: exact r275 must be
 // able to decode every record written here. Non-owner actions need no delivery.
 fn decode_record(json: &str) -> serde_json::Result<InputRecord> {
+    #[cfg(test)]
+    TEST_DECODED.set(TEST_DECODED.get() + 1);
     let mut record: InputRecord = serde_json::from_str(json)?;
     if record.kind != InputKind::Owner {
         project_bus_retry_diagnostic(&mut record);
@@ -2781,6 +3173,33 @@ fn stored_record_json(record: &InputRecord) -> serde_json::Result<String> {
     let mut stored = record.clone();
     stored.actions.retain(|action| !matches!(action, Action::Hold | Action::ReleaseHold));
     serde_json::to_string(&stored)
+}
+
+/// Re-receipt only. Never queue intake behind the process ledger writer or
+/// its disposition fence. Read the epoch and owner revision in one snapshot.
+pub(super) fn prior_owner_failure(session: &str, id: &str) -> anyhow::Result<Option<(String, u64)>> {
+    let ledger = default_ledger()?;
+    if !ledger.path().try_exists()? {
+        if let Some(ready) = ledger.connections.get() {
+            return Err(ready.retire().into());
+        }
+        return Ok(None);
+    }
+    let mut db = Connection::open_with_flags(ledger.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::ZERO)?;
+    let tx = Deferred::begin(&mut db, "ledger_deferred")?;
+    if let Some(ready) = ledger.connections.get() {
+        ready.check_active()?;
+        if file_epoch(&tx)? != ready.epoch {
+            return Err(ready.retire().into());
+        }
+    }
+    let Some(record) = read_record(&tx, session, id)? else { return Ok(None) };
+    anyhow::ensure!(record.kind == InputKind::Owner && record.state == InputState::Failed
+        && super::input_ledger_settle::retryable(&record),
+        "the previous owner attempt is not a confirmed failure");
+    let row = session_row(&tx, session)?.ok_or_else(|| anyhow::anyhow!("missing ledger session"))?;
+    Ok(Some((row.epoch, record.rev)))
 }
 
 fn read_record(connection: &Connection, session: &str, input_id: &str) -> Result<Option<InputRecord>, LedgerError> {
@@ -2874,7 +3293,7 @@ pub(crate) fn expire_observations(ledger:&InputLedger,now:DateTime<Utc>,limit:us
 
 pub fn next_deadline(ledger: &InputLedger) -> Result<Option<DateTime<Utc>>, LedgerError> {
     let mut guard = ledger.lock()?;
-    let connection = guard.connection.as_mut().expect("opened under lock");
+    let connection = guard.connection.as_mut().expect("checked out");
     let at: Option<i64> = connection
         .query_row("SELECT MIN(deadline_ms) FROM input_ledger WHERE deadline_ms IS NOT NULL", [], |row| row.get(0))?;
     Ok(at.and_then(|ms| Utc.timestamp_millis_opt(ms).single()))
@@ -2975,16 +3394,18 @@ fn append(session: &str, event: Value) -> anyhow::Result<()> {
 // revision: a committed revision always has its event row, the outbox has no
 // holes. Publishing is a drain:
 //
-// - One drainer at a time across processes: a writer, after its commit,
-//   TRIES (never waits; 051, it may hold a session lane) the in-process
+// - After a durable commit Management nudges its sweeper over a coalescing
+//   channel. Standalone producers keep their direct post-commit drain.
+//   One drainer at a time across processes: the drainer TRIES the in-process
 //   publisher mutex and then the publish lock file next to the ledger
 //   (`<ledger>.publish.lock`, fs2 `LockFileEx` / `flock`, released by the OS
 //   when its process dies). A writer that fails either returns at once.
 // - The holder reads rows in (session, state_revision, seq) order in a short
 //   read, appends them to the event journal with NO ledger lock or SQLite
 //   transaction held, deletes the appended rows in a short write
-//   transaction, releases the publish lock, then checks the outbox again and
-//   repeats while it is not empty. A writer that failed the file try-lock
+//   transaction and releases the publish lock after at most one batch.
+//   If rows remain, resume after the last session, wrapping at the end.
+//   Order within each session remains unchanged. A writer that failed the file try-lock
 //   had committed its row before trying, so the holder's re-check after the
 //   release sees it (no lost wakeup); within the process, the `rerun` flag
 //   covers a writer that found the mutex busy.
@@ -3011,6 +3432,18 @@ fn append(session: &str, event: Value) -> anyhow::Result<()> {
 // new epoch with an empty outbox; the settle code rebuilds and sends
 // `cutex/stream/reset`, and clients read `cutex/input/list` in full on the
 // epoch change anyway.
+
+// Whole background drains can cover many sessions. Keep their costs
+// off request-local timing, and expose no session or message keys.
+static PUBLISH_ELAPSED: OnceLock<super::control_timing::Histogram> = OnceLock::new();
+static PUBLISH_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn publisher_counts() -> Value {
+    json!({
+        "drains": PUBLISH_ELAPSED.get_or_init(Default::default).snapshot(),
+        "failures": PUBLISH_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
+    })
+}
 
 /// Rows one drain round reads (and at most appends twice after a crash).
 const DRAIN_BATCH: usize = 64;
@@ -3045,6 +3478,20 @@ struct OutboxRow {
     attempts: i64,
 }
 
+struct PublishFile(Option<std::fs::File>);
+
+struct PublishPermit<'a> {
+    owner: &'a Mutex<Option<PublishFile>>,
+    file: Option<std::fs::File>,
+}
+
+impl Drop for PublishPermit<'_> {
+    fn drop(&mut self) {
+        let wait = Wait::start();
+        *wait.guard(self.owner.lock().unwrap_or_else(|e| e.into_inner()), "ledger_publisher") = Some(PublishFile(self.file.take()));
+    }
+}
+
 /// Releases the publish lock file when a drain ends or unwinds.
 struct PublishLockGuard<'a>(&'a std::fs::File);
 
@@ -3064,18 +3511,29 @@ impl InputLedger {
     /// Whether the outbox holds rows (one probe).
     pub(crate) fn outbox_pending(&self) -> Result<bool, LedgerError> {
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
+        let connection = guard.connection.as_mut().expect("checked out");
         Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM input_ledger_outbox)", [], |row| row.get(0))?)
     }
 
-    fn outbox_head(&self) -> Result<Vec<OutboxRow>, LedgerError> {
+    fn outbox_head(&self, after: Option<&str>) -> Result<Vec<OutboxRow>, LedgerError> {
         let mut guard = self.lock()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
-        let mut statement = connection.prepare_cached(
+        let connection = guard.connection.as_mut().expect("checked out");
+        // Bounded range scan over the primary key. A continuing producer
+        // in the first session must not hide all the later sessions.
+        let sql = if after.is_some() {
+            "SELECT session, state_revision, seq, method, params_json, attempts FROM input_ledger_outbox WHERE session > ?2
+             ORDER BY session, state_revision, seq LIMIT ?1"
+        } else {
             "SELECT session, state_revision, seq, method, params_json, attempts FROM input_ledger_outbox
-             ORDER BY session, state_revision, seq LIMIT ?1",
-        )?;
-        let rows = statement.query_map([DRAIN_BATCH as i64], |row| Ok(OutboxRow {
+             ORDER BY session, state_revision, seq LIMIT ?1"
+        };
+        let mut statement = connection.prepare_cached(sql)?;
+        let limit = DRAIN_BATCH as i64;
+        let bind: &[&dyn rusqlite::ToSql] = match &after {
+            Some(session) => &[&limit, session],
+            None => &[&limit],
+        };
+        let rows = statement.query_map(bind, |row| Ok(OutboxRow {
             session: row.get(0)?,
             state_revision: row.get(1)?,
             seq: row.get(2)?,
@@ -3088,10 +3546,13 @@ impl InputLedger {
 
     /// Delete the appended rows; count a failed append on `failed` (dropped
     /// after [`MAX_APPEND_ATTEMPTS`]).
-    fn outbox_done(&self, appended: &[&OutboxRow], failed: Option<&OutboxRow>) -> Result<(), LedgerError> {
+    fn outbox_done(&self, appended: &[&OutboxRow], failed: Option<&OutboxRow>) -> Result<bool, LedgerError> {
+        let mut dropped = false;
         let mut guard = self.lock_write()?;
-        let connection = guard.connection.as_mut().expect("opened under lock");
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let connection = guard.connection.as_mut().expect("checked out");
+        let mut detail = InputStep::LedgerBegin.enter();
+        let tx = Immediate::begin(connection, "ledger_immediate")?;
+        detail.next(InputStep::LedgerTransaction);
         {
             let mut delete = tx.prepare_cached(
                 "DELETE FROM input_ledger_outbox WHERE session = ?1 AND state_revision = ?2 AND seq = ?3",
@@ -3101,11 +3562,7 @@ impl InputLedger {
             }
             if let Some(row) = failed {
                 if row.attempts + 1 >= MAX_APPEND_ATTEMPTS {
-                    eprintln!(
-                        "cutex input ledger: dropping {} {}@{} after {MAX_APPEND_ATTEMPTS} failed appends",
-                        row.method, row.session, row.state_revision
-                    );
-                    delete.execute(params![row.session, row.state_revision, row.seq])?;
+                    dropped = delete.execute(params![row.session, row.state_revision, row.seq])? != 0;
                 } else {
                     tx.execute(
                         "UPDATE input_ledger_outbox SET attempts = attempts + 1
@@ -3115,59 +3572,77 @@ impl InputLedger {
                 }
             }
         }
+        detail.next(InputStep::LedgerCommit);
         tx.commit()?;
-        Ok(())
+        Ok(dropped)
     }
 
-    /// One hold of the publish lock: rounds until the outbox is empty or an
-    /// append fails. Appends run with no ledger lock held.
-    fn drain_rounds(&self) -> anyhow::Result<usize> {
-        let mut published = 0;
-        loop {
-            let rows = self.outbox_head()?;
-            if rows.is_empty() {
-                return Ok(published);
-            }
-            let mut appended = Vec::with_capacity(rows.len());
-            let mut failed = None;
-            for row in &rows {
-                let result = serde_json::from_str::<Value>(&row.params_json)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|params| (self.sink)(&row.session, row.method.clone(), params));
-                match result {
-                    Ok(()) => appended.push(row),
-                    Err(error) => {
-                        failed = Some((row, error));
-                        break;
-                    }
+    /// One bounded hold of the cross-process publisher. Read and delete
+    /// are separate transactions, with no ledger lock held at the sink.
+    fn drain_batch(&self, after: Option<&str>) -> anyhow::Result<(usize, Option<String>)> {
+        let mut detail = InputStep::OutboxRead.enter();
+        let mut rows = self.outbox_head(after)?;
+        if rows.is_empty() && after.is_some() {
+            rows = self.outbox_head(None)?;
+        }
+        if rows.is_empty() { return Ok((0, None)); }
+        let mut appended = Vec::with_capacity(rows.len());
+        let mut failed = None;
+        for row in &rows {
+            let _detail = InputStep::OutboxAppend.enter();
+            let result = serde_json::from_str::<Value>(&row.params_json)
+                .map_err(anyhow::Error::from)
+                .and_then(|params| (self.sink)(&row.session, row.method.clone(), params));
+            match result {
+                Ok(()) => appended.push(row),
+                Err(error) => {
+                    failed = Some((row, error));
+                    break;
                 }
             }
-            published += appended.len();
-            self.outbox_done(&appended, failed.as_ref().map(|(row, _)| *row))?;
-            if let Some((row, error)) = failed {
-                return Err(error.context(format!("publish {} {}@{}", row.method, row.session, row.state_revision)));
-            }
         }
+        detail.next(InputStep::OutboxAck);
+        let dropped = self.outbox_done(&appended, failed.as_ref().map(|(row, _)| *row))?;
+        if let Some((row, error)) = failed {
+            if dropped {
+                // Preserve the sink error for the publisher's existing error
+                // channel. Synchronous callers may themselves hold other locks.
+                return Err(error.context(format!(
+                    "dropped {} {}@{} after {MAX_APPEND_ATTEMPTS} failed appends",
+                    row.method, row.session, row.state_revision
+                )));
+            }
+            return Err(error.context(format!("publish {} {}@{}", row.method, row.session, row.state_revision)));
+        }
+        Ok((appended.len(), rows.last().map(|row| row.session.clone())))
     }
 
     /// Publish what the outbox holds, unless another publisher (of any
     /// process) is at it. Never waits for one. Returns how many events this
     /// call appended.
     pub(crate) fn drain_outbox(&self) -> anyhow::Result<usize> {
+        let _detail = InputStep::PublishLock.enter();
         use std::sync::atomic::Ordering::SeqCst;
         assert_ledger_lock_not_held("the input ledger publish lock");
         let mut published = 0;
+        let mut after: Option<String> = None;
         loop {
             // Announce first, then try: a holder that releases after this
             // store sees it and drains again.
             self.rerun.store(true, SeqCst);
+            let wait = Wait::start();
             let mut holder = match self.publisher.try_lock() {
-                Ok(holder) => holder,
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Ok(holder) => wait.guard(holder, "ledger_publisher"),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => wait.guard(poisoned.into_inner(), "ledger_publisher"),
                 Err(std::sync::TryLockError::WouldBlock) => return Ok(published),
             };
+            let Some(PublishFile(file)) = holder.take() else { return Ok(published) };
+            drop(holder);
+            let mut permit = PublishPermit { owner: &self.publisher, file };
             self.rerun.store(false, SeqCst);
-            if holder.is_none() {
+            if permit.file.is_none() {
+                #[cfg(test)]
+                tests::observe_cold_publish();
                 let path = self.publish_lock_path();
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -3175,21 +3650,25 @@ impl InputLedger {
                 let file = std::fs::OpenOptions::new()
                     .create(true).truncate(false).read(true).write(true)
                     .open(path)?;
-                *holder = Some(file);
+                permit.file = Some(file);
             }
-            let file = holder.as_ref().expect("opened above");
+            let file = permit.file.as_ref().expect("opened above");
+            let wait = Wait::start();
             let outcome = match fs2::FileExt::try_lock_exclusive(file) {
                 Ok(()) => {
-                    let _locked = PublishLockGuard(file);
-                    Some(self.drain_rounds())
+                    let _locked = wait.guard(PublishLockGuard(file), "ledger_publish");
+                    Some(self.drain_batch(after.as_deref()))
                 }
                 // Another process drains; it checks again after releasing.
                 Err(error) if crate::platform::file_lock::lock_contended(&error) => None,
                 Err(error) => Some(Err(error.into())),
             };
-            drop(holder);
+            drop(permit);
             match outcome {
-                Some(Ok(count)) => published += count,
+                Some(Ok((count, cursor))) => {
+                    published += count;
+                    after = cursor;
+                }
                 // Left for the sweeper.
                 Some(Err(error)) => return Err(error),
                 None if self.rerun.load(SeqCst) => continue,
@@ -3203,30 +3682,60 @@ impl InputLedger {
         }
     }
 
-    /// Drain now (the writers' trigger after a commit) and make sure this
-    /// process's backstop sweeper runs.
+    /// The event is already durable. One pending nudge covers arbitrarily
+    /// many commits. A nudge during the drain remains queued until it exits.
     fn publish_outbox(&'static self) -> anyhow::Result<()> {
+        use std::sync::mpsc::TrySendError;
         self.ensure_sweeper();
+        if let Some(Some(tx)) = self.sweeper.get() {
+            match tx.try_send(()) {
+                Ok(()) | Err(TrySendError::Full(())) => return Ok(()),
+                Err(TrySendError::Disconnected(())) => {}
+            }
+        }
+        self.publish_synchronously()
+    }
+
+    fn publish_synchronously(&self) -> anyhow::Result<()> {
+        // A single nudge covers every already committed row, including
+        // native callbacks, diagnostic attachments and all retry attempts.
+        if STEER_DRAIN.with(|pending| {
+            if pending.get().is_none() { return false; }
+            pending.set(Some(true));
+            true
+        }) {
+            return Ok(());
+        }
         self.drain_outbox().map(|_| ())
     }
 
-    /// The `cutex-input-publish` backstop: every [`SWEEP_EVERY`], while the
-    /// outbox is on and holds rows (left by a crashed holder, or by an
-    /// append that failed), drain it.
     pub(crate) fn ensure_sweeper(&'static self) {
         self.sweeper.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let spawned = std::thread::Builder::new().name("cutex-input-publish".into()).spawn(move || loop {
-                std::thread::sleep(SWEEP_EVERY);
-                if !self.outbox_on() || !self.outbox_pending().unwrap_or(false) {
-                    continue;
+                use std::sync::mpsc::RecvTimeoutError;
+                match checked_operation!(RetrySleep, rx.recv_timeout(SWEEP_EVERY)) {
+                    Ok(()) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if !self.outbox_on() || !self.outbox_pending().unwrap_or(false) {
+                            continue;
+                        }
+                    }
                 }
+                let started = Instant::now();
                 if let Err(error) = self.drain_outbox() {
+                    PUBLISH_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     eprintln!("cutex input ledger: publish sweep: {error:#}");
                 }
+                PUBLISH_ELAPSED.get_or_init(Default::default)
+                    .record(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
             });
             if let Err(error) = spawned {
                 eprintln!("cutex input ledger: publish sweeper not started: {error}");
+                return None;
             }
+            Some(tx)
         });
     }
 }
@@ -3244,16 +3753,64 @@ fn append_now(session: &str, method: String, params: Value) -> anyhow::Result<()
     Ok(())
 }
 
+thread_local! {
+    // Native queue handlers also publish through shared ledger APIs.
+    // None outside STEER, Some(drain required) inside its outermost call.
+    static STEER_DRAIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Surround the complete operation, including durable receipt settlement.
+/// Only the synchronous fallback is delayed. A working Management publisher
+/// still receives its normal nonblocking nudge during the operation.
+pub(super) fn with_steer_publication<T>(session: &str, steer: bool, operation: impl FnOnce() -> T) -> T {
+    if !steer || STEER_DRAIN.with(|pending| pending.get().is_some()) {
+        return operation();
+    }
+    // Unwinding must reset the thread-local without performing IO. Durable
+    // rows survive for the next sweeper even if the lane was poisoned.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { STEER_DRAIN.with(|pending| pending.set(None)); }
+    }
+    STEER_DRAIN.with(|pending| pending.set(Some(false)));
+    let reset = Reset;
+    let result = operation();
+    let requested = STEER_DRAIN.with(|pending| pending.get() == Some(true));
+    drop(reset);
+    if requested {
+        let _timing = timing::span(timing::Op::Publish, true);
+        let drained = default_ledger().and_then(|ledger| {
+            anyhow::ensure!(!super::session_coordination::thread_holds_lane()
+                && !super::control_timing::admission::under_authority()
+                && !crate::platform::lock_accounting::thread_holds_file_lock(),
+                "outer reservation still held, leaving durable rows for recovery");
+            ledger.drain_outbox()
+        });
+        if let Err(error) = drained {
+            PUBLISH_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("cutex input ledger: publish queue steer {session}: {error:#}");
+        }
+    }
+    result
+}
+
 /// Drain the process ledger's outbox (the event is already in it).
 fn publish_outboxed() -> anyhow::Result<()> {
     let _timing = timing::span(timing::Op::Publish, true);
-    default_ledger()?.publish_outbox()
+    let ledger = default_ledger()?;
+    if super::owner_ingress::running() {
+        ledger.publish_outbox()
+    } else {
+        // A short-lived CLI or another producer can exit immediately.
+        ledger.ensure_sweeper();
+        ledger.publish_synchronously()
+    }
 }
 
 /// Publish the one durable `cutex/input/stateChanged` of a changed
 /// transition (no-op when `changed` is false). With the switch on it was
-/// written to the outbox with the transition, so this drains the outbox (or
-/// leaves it to whoever drains already). Call after the ledger lock is
+/// written to the outbox with the transition, so this schedules publication.
+/// Call after the ledger lock is
 /// released; never while holding the host fence.
 pub fn publish(transition: &Transition) -> anyhow::Result<()> {
     if !transition.changed {
@@ -3282,7 +3839,8 @@ pub fn publish_delivery(session: &str, change: &DeliveryChange) -> anyhow::Resul
 }
 
 /// `COMMIT` of a ledger write, timed while the write is outboxed (054 S25).
-fn commit_timed(tx: rusqlite::Transaction<'_>, timed: bool) -> rusqlite::Result<()> {
+fn commit_timed(tx: Immediate<'_>, timed: bool) -> rusqlite::Result<()> {
+    let _detail = InputStep::LedgerCommit.enter();
     let _commit = timing::span(timing::Op::Commit, timed);
     tx.commit()
 }
@@ -3393,7 +3951,7 @@ pub fn record(session: &str, input_id: &str, expect: Expect, next: Next) -> Opti
 // `cutex/input/lease/release`, HTTP)
 
 pub fn is_method(method: &str) -> bool {
-    matches!(method, GET_METHOD | LIST_METHOD | DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD | super::input_disposal::METHOD)
+    matches!(method, GET_METHOD | LIST_METHOD | DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD | super::input_disposal::METHOD | super::input_ledger_wake::METHOD)
 }
 
 /// Unread tracking that can be disposed by logical identity. Native read evidence
@@ -3430,8 +3988,9 @@ fn dismiss_one_with(
         json!({"inputId": input_id, "code": code, "message": message, "currentRev": current})
     };
     // Persist first, independently of the source lane and the projected rev.
-    // expectedRev remains a compatibility field; an owner decision is not
-    // invalidated by a late receipt or another metadata update.
+    // Dismiss permanently covers this session's entire message ID, including
+    // a newer receipt not yet projected. Only dismiss ignores expectedRev.
+    // Retry must still match the failed attempt and cannot affect a newer one.
     let _ = (expected_rev, settle);
     super::input_disposal::request_at(&ledger.path,session,input_id,ledger.now())
         .map_err(|error|failure("event_persistence_unavailable",error.to_string(),None))?;
@@ -3481,6 +4040,7 @@ fn disabled_error() -> super::user_input::UserInputExecutionError {
 pub(super) fn ledger_error(error: LedgerError) -> super::user_input::UserInputExecutionError {
     match error {
         LedgerError::Invalid(message) => route_error("invalid_request", message, false),
+        LedgerError::FileReplaced => route_error("event_persistence_unavailable", error.to_string(), false),
         other => route_error("event_persistence_unavailable", other.to_string(), true),
     }
 }
@@ -3499,6 +4059,59 @@ pub(super) fn dispatch(
     })
 }
 
+fn get_with_ingress(ledger: &InputLedger, session: &str, ids: &[String]) -> Result<GetResult, LedgerError> {
+    let mut result = ledger.get(session, ids)?;
+    let pending = |id: &str| super::owner_ingress::pending_identity(session, id).map_err(LedgerError::Storage);
+    // A receipt can complete while its first GET is repairing a missing
+    // projection. Re-read even if the worker found the intake already closed.
+    let mut refresh = !result.missing.is_empty();
+    for id in &result.missing {
+        super::owner_ingress::repair_mirror(session, id);
+    }
+    for record in &result.records {
+        // A legacy auto submit on a running turn is mirrored in two steps.
+        // Join that projection before returning the intermediate Received.
+        let possible_held = record.state == InputState::Received && record.surface == Surface::NextUp
+            && record.intent.strategy == Some(Strategy::Auto);
+        if record.kind == InputKind::Owner && (record.state == InputState::Failed || possible_held)
+            && pending(&record.input_id)? {
+            super::owner_ingress::repair_mirror(session, &record.input_id);
+            refresh = true;
+        }
+    }
+    if refresh {
+        result = ledger.get(session, ids)?;
+        // Do not let a failed ledger write suggest the owner should submit
+        // an already durable identity again. The read is safe to repeat.
+        let failed = result.records.iter()
+            .filter(|r| r.kind == InputKind::Owner && r.state == InputState::Failed)
+            .map(|r| &r.input_id);
+        for id in result.missing.iter().chain(failed) {
+            if pending(id)? {
+                return Err(LedgerError::Storage(anyhow::anyhow!("owner receipt projection pending")));
+            }
+        }
+    }
+    Ok(result)
+}
+
+// A standalone interrupt is a command over existing records. Its status
+// belongs to the owner's request, never to any selected message identity.
+fn interrupt_status(
+    session: &str, params: &Value, owner: bool,
+) -> Result<Value, super::user_input::UserInputExecutionError> {
+    if !owner || !crate::management::users::caller_is_owner()
+        || crate::management::listeners::current_client_token().is_some_and(|t| !t.scope.is_full())
+    {
+        return Err(route_error("owner_required", "interrupt status requires the owner's credential".into(), false));
+    }
+    let request = params["interruptRequestId"].as_str()
+        .filter(|id| !id.trim().is_empty() && id.chars().count() <= 256)
+        .filter(|_| params.as_object().is_some_and(|p| p.len() == 1))
+        .ok_or_else(|| route_error("invalid_request", "provide only interruptRequestId".into(), false))?;
+    super::owner_ingress::interrupt_status(session, request)
+}
+
 fn dispatch_with_redrive(
     cutex_session_id: &str, method: &str, params: &Value, owner: bool,
     redrive: impl FnOnce() -> anyhow::Result<()>,
@@ -3513,19 +4126,23 @@ fn dispatch_with_redrive(
     if !enabled() {
         return Err(disabled_error());
     }
-    if matches!(method, DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD) && !owner {
+    if matches!(method, DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD | super::input_ledger_wake::METHOD) && !owner {
         return Err(route_error("owner_required", format!("{method} is the owner's (Management root credential)"), false));
     }
     let object = params.as_object().ok_or_else(|| route_error("invalid_request", "params must be an object".into(), false))?;
+    if method == GET_METHOD && object.contains_key("interruptRequestId") {
+        return interrupt_status(cutex_session_id, params, owner);
+    }
     let ledger = default_ledger().map_err(|error| ledger_error(LedgerError::Storage(error)))?;
     match method {
+        super::input_ledger_wake::METHOD => super::input_ledger_wake::skip_wait(ledger, cutex_session_id, params),
         GET_METHOD => {
             if object.keys().any(|key| key != "inputIds") {
                 return Err(route_error("invalid_request", "cutex/input/get accepts only inputIds".into(), false));
             }
             let ids = parse_ids(object.get("inputIds"))
                 .map_err(|message| route_error("invalid_request", message, false))?;
-            let result = ledger.get(cutex_session_id, &ids).map_err(ledger_error)?;
+            let result = get_with_ingress(ledger, cutex_session_id, &ids).map_err(ledger_error)?;
             Ok(serde_json::to_value(result).expect("serializable"))
         }
         LIST_METHOD => {
@@ -3701,7 +4318,7 @@ pub fn handle(
     }
     let ledger = default_ledger()?;
     let result = match &route.input_id {
-        Some(id) => ledger.get(&route.cutex_session_id, std::slice::from_ref(id)).map(|result| serde_json::to_value(result).expect("serializable")),
+        Some(id) => get_with_ingress(ledger, &route.cutex_session_id, std::slice::from_ref(id)).map(|result| serde_json::to_value(result).expect("serializable")),
         None => match parse_list_query(since.as_ref(), settled.as_ref()) {
             Ok(query) => ledger.list(&route.cutex_session_id, query).map(|result| serde_json::to_value(result).expect("serializable")),
             Err(message) => return write_v2_error(stream, 400, "Bad Request", "invalid_request", &message, false, json!({})),
@@ -3722,4 +4339,4 @@ pub const EXPORTED_SCHEMA: super::schema_export::ExportedSchema = super::schema_
 
 #[cfg(test)]
 #[path = "input_ledger_tests.rs"]
-mod tests;
+pub(super) mod tests;

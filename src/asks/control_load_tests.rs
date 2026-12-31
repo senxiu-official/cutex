@@ -759,6 +759,12 @@ fn run_load(rounds: usize) -> anyhow::Result<LoadReport> {
 
 #[test]
 fn control_busy_streaming_delegations_are_exactly_once_and_ordered() {
+    // The scheduler and concurrent tool calls all use the same default stores.
+    if crate::test_support::test_runs_in_private_home(
+        "asks::control_load_tests::control_busy_streaming_delegations_are_exactly_once_and_ordered",
+    ) {
+        return;
+    }
     let report = run_load(1).unwrap();
     assert_eq!(report.requests, WORKERS);
     assert!(report.native_events >= WORKERS);

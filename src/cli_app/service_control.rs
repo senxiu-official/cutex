@@ -1,4 +1,5 @@
 //! Explicit Human service operations. Never invoked by runtime discovery.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context};
 use std::process::Command;
 
@@ -15,41 +16,32 @@ impl Service {
     fn unit(self) -> &'static str {
         match self { Self::Bus => "cutex-agent-bus.service", Self::Management => "cutex-management-api.service" }
     }
-    /// The unit a managed install recorded (`install.json`; drill names in
-    /// debug end-to-end tests), else the standard name.
     #[cfg(target_os = "linux")]
-    fn managed_unit(self) -> String {
-        let names = supervisor::managed_layout()
-            .and_then(|layout| layout.read_install().ok())
-            .map(|record| cutex::upgrade::service::ServiceNames::of(&record));
-        match (self, names) {
-            (Self::Bus, Some(names)) => names.bus_unit,
-            (Self::Management, Some(names)) => names.management_unit,
-            _ => self.unit().to_string(),
+    fn managed_unit(self, layout: Option<&cutex::upgrade::layout::Layout>) -> anyhow::Result<String> {
+        let Some(layout) = layout else { return Ok(self.unit().to_string()); };
+        let record = layout.read_install()?;
+        ensure!(record.os == "linux" && record.service_manager == cutex::upgrade::service_manager::SYSTEMD,
+            "installation is not managed by systemd");
+        if let Some(dir) = record.unit_dir.as_deref() {
+            ensure!(Some(std::path::PathBuf::from(dir)) == cutex::upgrade::service::default_unit_dir(),
+                "staged services have no user manager authority");
         }
+        let names = cutex::upgrade::service::ServiceNames::checked(&record)?;
+        Ok(match self { Self::Bus => names.bus_unit, Self::Management => names.management_unit })
     }
-}
-
-/// A managed install's bus unit written before r248 has no `KillMode`, so
-/// stopping it kills the agent runtimes in its cgroup: patch it first
-/// (`upgrade::service::keep_bus_children`) and reload, as the upgrade runner does.
-#[cfg(target_os = "linux")]
-fn keep_bus_children_before_stop(unit: &str) -> anyhow::Result<()> {
-    let Some(record) = supervisor::managed_layout().and_then(|layout| layout.read_install().ok()) else { return Ok(()) };
-    let Some(dir) = record.unit_dir.map(std::path::PathBuf::from).or_else(cutex::upgrade::service::default_unit_dir) else {
-        return Ok(());
-    };
-    if cutex::upgrade::service::keep_bus_children(&dir, unit)? {
-        let status = Command::new("systemctl").args(["--user", "daemon-reload"]).status().context("Cannot run systemctl --user")?;
-        ensure!(status.success(), "systemctl --user daemon-reload failed after patching {unit}");
-    }
-    Ok(())
 }
 
 pub(super) fn run(service: Service, action: Action) -> anyhow::Result<String> {
     // These controls operate the default instance's machine-wide services.
     cutex::config::instance::refuse_in_instance("Service controls")?;
     if action == Action::Status { return run_inner(service, action); }
+    #[cfg(target_os = "linux")]
+    let _operation = {
+        let layout = supervisor::managed_layout().context("cannot prove ownership of an unmanaged service")?;
+        service.managed_unit(Some(&layout))?;
+        cutex::upgrade::service_identity::verify(&layout, &cutex::upgrade::service::RealExec)?;
+        cutex::upgrade::state::OperationLock::try_acquire(&layout)?.context("upgrade already in progress")?
+    };
     let root = cutex::config::paths::runtime_dir()?.join("services");
     std::fs::create_dir_all(&root)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
@@ -62,39 +54,59 @@ fn run_inner(service: Service, action: Action) -> anyhow::Result<String> {
     #[cfg(target_os = "linux")]
     {
         let verb = match action { Action::Status => "show", Action::Start => "start", Action::Stop => "stop", Action::Restart => "restart" };
-        if matches!(service, Service::Bus) && matches!(action, Action::Stop | Action::Restart) {
-            keep_bus_children_before_stop(&service.managed_unit())?;
+        let layout = supervisor::managed_layout();
+        let unit = service.managed_unit(layout.as_ref())?;
+        if action != Action::Status {
+            let layout = layout.as_ref().context("service installation unavailable")?;
+            let exec = &cutex::upgrade::service::RealExec;
+            let group = cutex::upgrade::service_identity::verify(layout, exec)?;
+            let group = if matches!(service, Service::Bus) && matches!(action, Action::Stop | Action::Restart) {
+                cutex::upgrade::service_identity::prepare_stop(&group, exec)?
+            } else { group };
+            let expected = match service {
+                Service::Bus => &group.names().bus_unit,
+                Service::Management => &group.names().management_unit,
+            };
+            ensure!(&unit == expected, "service identity changed");
+            cutex::upgrade::service_identity::recheck(&group, exec)?;
         }
         let mut command = Command::new("systemctl");
-        command.args(["--user", verb, &service.managed_unit()]);
+        command.args(["--user", verb, &unit]);
         if action == Action::Status {
             command.args(["--property=LoadState,ActiveState,SubState,MainPID", "--no-pager"]);
         }
-        let output = command.output().context("Cannot run systemctl --user")?;
+        let output = checked_operation!(ProcessStart, command.output()).context("Cannot run systemctl --user")?;
         ensure!(output.status.success(), "{}: {}", service.name(), String::from_utf8_lossy(&output.stderr));
         if action != Action::Status { return run_inner(service, Action::Status); }
         Ok(format!("{}\n{}", service.name(), String::from_utf8_lossy(&output.stdout).trim()))
     }
     #[cfg(windows)]
     {
+        ensure!(cutex::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none(), "real Windows controllers unavailable in a private test home");
         let timeout = std::time::Duration::from_secs(120);
         let config = cutex::config::store::load_codez_config_checked()?;
         let configured = config.windows_service_controller
             .as_deref().filter(|value| !value.trim().is_empty());
-        // The per-user runtime-host (HKCU Run key) is the Windows lifecycle
-        // authority. TethysUNE's controller stays a fallback only when it is
-        // configured explicitly and no runtime-host is published.
-        if std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none() {
-            if let Some(endpoint) = runtime_host::endpoint()? {
-                return runtime_host::run(&endpoint, service, action, timeout);
-            }
+        let layout = supervisor::managed_layout();
+        let private = cutex::upgrade::supervisor::task::private_host_present()?;
+        ensure!(layout.is_none() || (!private && configured.is_none()), "conflicting Windows service controllers");
+        if private || configured.is_some() {
+            cutex::upgrade::supervisor::task::require_no_public_task(&cutex::upgrade::service::RealExec)?;
+        }
+        if private {
+            let endpoint = runtime_host::endpoint()?.context("private runtime-host is offline")?;
+            return runtime_host::run(&endpoint, service, action, timeout);
         }
         if let Some(executable) = configured {
             let logs = cutex::config::paths::runtime_dir()?.join("services");
             return controller::run(executable, &logs, service, action, timeout);
         }
-        // A managed install (`cutex service install`): its supervisor task.
-        if let Some(layout) = supervisor::managed_layout() {
+        if let Some(layout) = layout {
+            let _operation = if action == Action::Status { None } else {
+                let names = cutex::upgrade::service::ServiceNames::checked(&layout.read_install()?)?;
+                cutex::upgrade::supervisor::task::verify(&layout,&names.task_name,&cutex::upgrade::service::RealExec)?;
+                Some(cutex::upgrade::state::OperationLock::try_acquire(&layout)?.context("upgrade already in progress")?)
+            };
             return supervisor::run(&layout, service, action, timeout);
         }
         anyhow::bail!(
@@ -117,3 +129,41 @@ mod supervisor;
 #[cfg(any(windows, test))]
 #[path = "runtime_host_controller.rs"]
 mod runtime_host;
+
+
+#[cfg(all(test,target_os = "linux"))]
+mod tests {
+    use super::*;
+    use cutex::upgrade::service::{BUS_UNIT, MANAGEMENT_UNIT, NEW_BUS_UNIT, NEW_MANAGEMENT_UNIT};
+
+    #[test]
+    fn reads_the_recorded_family_and_rejects_foreign_or_staged_units() {
+        let dir = std::env::temp_dir().join(format!("service-family-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let layout = cutex::upgrade::layout::Layout::at(&dir);
+        let write = |record: &serde_json::Value| std::fs::write(layout.install_record_path(), record.to_string()).unwrap();
+        let mut record = serde_json::json!({
+            "schema":"cutex/install/v1", "os":"linux", "serviceManager":"systemd",
+            "channel":"release", "createdAt":"2026-10-16T00:00:00Z", "activeRelease":"r1"
+        });
+        write(&record);
+        assert_eq!(Service::Bus.managed_unit(Some(&layout)).unwrap(), BUS_UNIT);
+        assert_eq!(Service::Management.managed_unit(Some(&layout)).unwrap(), MANAGEMENT_UNIT);
+        record["busUnit"] = NEW_BUS_UNIT.into();
+        write(&record);
+        assert!(Service::Bus.managed_unit(Some(&layout)).is_err());
+        record["managementUnit"] = NEW_MANAGEMENT_UNIT.into();
+        write(&record);
+        assert_eq!(Service::Bus.managed_unit(Some(&layout)).unwrap(), NEW_BUS_UNIT);
+        assert_eq!(Service::Management.managed_unit(Some(&layout)).unwrap(), NEW_MANAGEMENT_UNIT);
+        record["unitDir"] = serde_json::json!(dir);
+        write(&record);
+        assert!(Service::Management.managed_unit(Some(&layout)).is_err());
+        record["busUnit"] = "other.service".into();
+        record["unitDir"] = serde_json::Value::Null;
+        write(&record);
+        assert!(Service::Management.managed_unit(Some(&layout)).is_err());
+        assert!(!layout.upgrade_dir().exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

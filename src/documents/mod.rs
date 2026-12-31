@@ -183,6 +183,16 @@ impl DocumentStore {
     /// Store a document. Same bytes share one blob; every call is its own
     /// record (readers and lifetime follow the source).
     pub fn put(&self, new: NewDocument, quota_bytes: u64, now: DateTime<Utc>) -> Result<DocumentRecord, DocumentError> {
+        self.put_inner(new, quota_bytes, now, false)
+    }
+
+    /// Two bridges can both miss a spill before freezing. Recheck under
+    /// the document writer without nesting Bus locks.
+    pub(crate) fn put_bus_spill(&self, new: NewDocument, quota_bytes: u64, now: DateTime<Utc>) -> Result<DocumentRecord, DocumentError> {
+        self.put_inner(new, quota_bytes, now, true)
+    }
+
+    fn put_inner(&self, new: NewDocument, quota_bytes: u64, now: DateTime<Utc>, reuse: bool) -> Result<DocumentRecord, DocumentError> {
         if new.bytes.len() > MAX_DOCUMENT_BYTES {
             return Err(DocumentError::TooLarge { bytes: new.bytes.len() });
         }
@@ -204,6 +214,19 @@ impl DocumentStore {
         if !path.exists() {
             crate::management::client_tokens::ensure_private_dir(path.parent().context("blob dir")?)?;
             crate::config::atomic::write_private_bytes_atomic(&path, &new.bytes)?;
+        }
+        if reuse {
+            let mut query = transaction.prepare(&format!(
+                "{SELECT} WHERE source_kind=?1 AND source_id=?2 AND sha256=?3 ORDER BY created_at DESC"
+            ))?;
+            for row in query.query_map(params![new.source.kind, new.source.id, sha256], record_of)? {
+                let existing = row?;
+                if existing.source == new.source && existing.readers == new.readers
+                    && existing.media_type == new.media_type && existing.bytes == new.bytes.len()
+                {
+                    return Ok(existing);
+                }
+            }
         }
         let record = DocumentRecord {
             document_id: format!("doc-{}", uuid::Uuid::new_v4().simple()),
@@ -318,13 +341,17 @@ impl DocumentStore {
             return Ok(0);
         }
         let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut shas = Vec::new();
         for id in document_ids {
             if let Some(sha) = transaction
                 .query_row("SELECT sha256 FROM documents WHERE document_id = ?1", [id], |row| row.get::<_, String>(0))
                 .optional()?
             {
+                #[cfg(test)]
+                if let Some(after_lookup) = AFTER_DELETE_LOOKUP.with(|hook| hook.borrow_mut().take()) {
+                    after_lookup();
+                }
                 transaction.execute("DELETE FROM documents WHERE document_id = ?1", [id])?;
                 shas.push(sha);
             }
@@ -369,6 +396,9 @@ impl DocumentStore {
 
 #[cfg(test)]
 thread_local! { static FAIL_BLOB_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[cfg(test)]
+thread_local! { static AFTER_DELETE_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) }; }
 
 const SELECT: &str =
     "SELECT document_id, sha256, bytes, media_type, created_at, source_kind, source_id, producer, readers, title FROM documents";
@@ -472,6 +502,27 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn document_delete_keeps_its_writer_slot_after_the_lookup() {
+        let (store, dir) = temp_store("delete-writer-slot");
+        let record = store.put(new_doc("contention fixture", &["cutex.a"]), u64::MAX, Utc::now()).unwrap();
+        let other = store.put(new_doc("another document", &["cutex.a"]), u64::MAX, Utc::now()).unwrap();
+        let peer = store.connection().unwrap();
+        peer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let peer_result = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let captured = peer_result.clone();
+        AFTER_DELETE_LOOKUP.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
+            let result = peer.execute("UPDATE documents SET title='other writer' WHERE document_id=?1", [&other.document_id]);
+            *captured.borrow_mut() = Some(result);
+        })));
+
+        store.delete(&[record.document_id.clone()]).unwrap();
+        let result = peer_result.borrow_mut().take().expect("second writer attempted");
+        assert!(matches!(result, Err(rusqlite::Error::SqliteFailure(code, _)) if code.code == rusqlite::ErrorCode::DatabaseBusy));
+        assert!(store.get(&record.document_id).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn committed_document_delete_succeeds_when_blob_cleanup_fails() {
         let (store, dir) = temp_store("cleanup-failure");
         let record = store.put(new_doc("retained bytes", &["cutex.a"]), u64::MAX, Utc::now()).unwrap();
@@ -513,6 +564,20 @@ pub(crate) mod tests {
             readers: readers.iter().map(|reader| reader.to_string()).collect(),
             title: "Message".into(),
         }
+    }
+
+    #[test]
+    fn repeated_bus_spill_reuses_only_matching_document_and_readers() {
+        let (store, dir) = temp_store("bus-spill");
+        let now = Utc::now();
+        let doc = new_doc("body", &["cutex.a"]);
+        let first = store.put_bus_spill(doc.clone(), 100, now).unwrap();
+        assert_eq!(store.put_bus_spill(doc.clone(), 100, now).unwrap(), first);
+        let other = store.put_bus_spill(new_doc("body", &["cutex.b"]), 100, now).unwrap();
+        assert_ne!(first.document_id, other.document_id);
+        assert_ne!(store.put(doc, 100, now).unwrap().document_id, first.document_id);
+        assert_eq!(store.of_source("message", "msg-1").unwrap().len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

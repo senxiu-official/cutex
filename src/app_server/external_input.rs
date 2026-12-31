@@ -16,6 +16,78 @@ use crate::agent_management::{ExplicitLaunchActionReceipt, StockRuntimeStage};
 use crate::launch::stock::{ExternalInputBinding, StockBundle};
 use crate::session::model::CutexAppServerRuntimeBinding;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageCapability {
+    Supported,
+    ModelUnsupported,
+    RuntimeUnsupported,
+    Unknown,
+}
+
+impl ImageCapability {
+    pub fn reason_code(self) -> Option<&'static str> {
+        match self {
+            Self::Supported => None,
+            Self::ModelUnsupported => Some("unsupported-model"),
+            Self::RuntimeUnsupported => Some("runtime-no-images"),
+            Self::Unknown => Some("image-capability-unknown"),
+        }
+    }
+
+    /// The adapter only advertises image transport for its bound multimodal backend.
+    pub fn from_adapter_initialize(initialize: Option<&serde_json::Value>) -> Self {
+        match initialize {
+            Some(value) if value["externalInputImagesV1"] == true => Self::Supported,
+            Some(_) => Self::RuntimeUnsupported,
+            None => Self::Unknown,
+        }
+    }
+}
+
+fn classify_image_capability(
+    transport: bool,
+    model: Option<&str>,
+    mut list: impl FnMut(serde_json::Value) -> Option<serde_json::Value>,
+) -> ImageCapability {
+    use ImageCapability::*;
+    if !transport {
+        return RuntimeUnsupported;
+    }
+    let Some(model) = model.filter(|name| !name.trim().is_empty()) else {
+        return Unknown;
+    };
+    let mut cursor = serde_json::Value::Null;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let Some(page) = list(serde_json::json!({"cursor":cursor,"limit":100})) else {
+            return Unknown;
+        };
+        let Some(models) = page["data"].as_array() else {
+            return Unknown;
+        };
+        if let Some(row) = models.iter().find(|row| row["model"].as_str() == Some(model)) {
+            let Some(modalities) = row["inputModalities"].as_array() else {
+                return Unknown;
+            };
+            if modalities.iter().any(|modality| modality == "image") {
+                return Supported;
+            }
+            return if !modalities.is_empty() && modalities.iter().all(|value| value.is_string()) {
+                ModelUnsupported
+            } else {
+                Unknown
+            };
+        }
+        let Some(next) = page["nextCursor"].as_str().filter(|next| !next.is_empty()) else {
+            return Unknown;
+        };
+        if !seen.insert(next.to_owned()) {
+            return Unknown;
+        }
+        cursor = serde_json::json!(next);
+    }
+}
+
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="camelCase", deny_unknown_fields)]
 pub struct ExternalImageOrigin {pub kind:String, pub session_id:String, pub message_id:String}
@@ -377,7 +449,9 @@ impl Response {
                                 Some(HoldReason::RequestUncertain | HoldReason::NoOutput)
                             ) || p.attempt_id.is_some()),
                 },
-                "invalid ExternalInput processing state"
+                // Report the shape only. Never include input, attempt or receipt IDs.
+                "invalid ExternalInput processing state (delivery={:?}, state={:?}, reason={:?}, attempt_present={})",
+                status.delivery_state, p.state, p.reason, p.attempt_id.is_some()
             );
         }
         Ok(())
@@ -593,6 +667,9 @@ fn occurrence_in(
         *contract == artifacts.contract,
         "ingress launch contract changed"
     );
+    crate::platform::lock_accounting::check_slow_operation(
+        crate::platform::lock_accounting::SlowOperation::RuntimeVerify,
+    );
     artifacts.check()?;
     let bundle = &artifacts.bundle;
     ensure!(
@@ -792,6 +869,35 @@ impl ExternalInputClient {
         );
         Ok(())
     }
+
+    /// Take the filesystem/process evidence before the business commit
+    /// fences. The commit still verifies the same durable session generation
+    /// and receipt set, and checks retirement against current authority.
+    pub(crate) fn prepare_commit_fence(&self) -> anyhow::Result<impl FnOnce(&crate::agent_management::AgentManagementSnapshot) -> anyhow::Result<()>> {
+        #[cfg(test)]
+        let skip = self.test_loopback;
+        #[cfg(not(test))]
+        let skip = false;
+        let prepared = if skip {
+            None
+        } else {
+            Some(prepare_occurrence_revision(&self.path, |sessions| {
+                let found = crate::platform::lock_accounting::checked_operation!(RuntimeVerify,
+                    occurrence_in(sessions, &self.binding.owner_id,
+                        self.binding.runtime_generation, &self.artifacts))?;
+                ensure!(found == (self.binding.clone(), self.runtime.clone()),
+                    "ingress occurrence changed; reconcile exact key on current owner");
+                Ok(sessions.sessions[&self.binding.owner_id].clone())
+            })?)
+        };
+        Ok(move |roster: &crate::agent_management::AgentManagementSnapshot| {
+            if let Some((check, row)) = prepared {
+                check()?;
+                crate::agent_management::ensure_agent_not_permanently_retired_in(roster, &row)?;
+            }
+            Ok(())
+        })
+    }
     fn params(&self) -> serde_json::Value {
         serde_json::json!({"version":1,"ownerId":self.binding.owner_id,"threadId":self.binding.thread_id,
             "runtimeGeneration":self.binding.runtime_generation})
@@ -818,14 +924,14 @@ impl ExternalInputClient {
         #[cfg(feature = "stock-launch-test-hook")]
         if result.is_ok() {
             if let Some(key) = lost_key {
-                let selected = std::env::var("CUTEX_NATIVE_TEST_LOST_SUBMIT").ok();
+                let selected = crate::config::env::var("CUTEX_NATIVE_TEST_LOST_SUBMIT").ok();
                 let first_owned = selected.as_deref() == Some("first")
-                    && std::env::var("CUTEX_NATIVE_TEST_LOST_OWNER")
+                    && crate::config::env::var("CUTEX_NATIVE_TEST_LOST_OWNER")
                         .ok()
                         .as_deref()
                         == Some(self.binding.owner_id.as_str());
                 if selected.as_deref() == Some(&key) || first_owned {
-                    let private = PathBuf::from(std::env::var("CUTEX_TEST_PRIVATE_HOME")?);
+                    let private = PathBuf::from(crate::config::env::var("CUTEX_TEST_PRIVATE_HOME")?);
                     ensure!(
                         private.is_absolute() && private.join(".cutex-test-private-home").is_file(),
                         "lost reply hook requires private fixture"
@@ -923,30 +1029,20 @@ impl ExternalInputClient {
     pub fn supports_gate_control(&self) -> bool {
         self.supports_exclusive_turn()
     }
-    /// The runtime takes v2 envelopes (structured `view`): `initialize`
-    /// lists `externalInputVersions` with 2 (cute-codex r35+; both the queue
-    /// and the exclusive-admission paths accept them).
-    pub fn model_accepts_images(&self, model: Option<&str>) -> bool {
-        let Some(model)=model.filter(|name| !name.is_empty()) else {return false};
-        if !self.supports_image_input(){return false}
-        let mut cursor=serde_json::Value::Null;
-        let mut seen=std::collections::HashSet::new();
-        loop {
-            let Ok(page)=self.request("model/list",serde_json::json!({"cursor":cursor,"limit":100})) else {return false};
-            let Some(models)=page["data"].as_array() else {return false};
-            if let Some(row)=models.iter().find(|r|r["model"].as_str()==Some(model)){
-                return row["inputModalities"].as_array().is_some_and(|m|m.iter().any(|s|s=="image"));
-            }
-            let Some(next)=page["nextCursor"].as_str().filter(|s|!s.is_empty()) else {return false};
-            if !seen.insert(next.to_owned()) {return false}
-            cursor=serde_json::json!(next);
-        }
+    pub fn image_capability(&self, model: Option<&str>) -> ImageCapability {
+        classify_image_capability(self.supports_image_input(), model, |params| {
+            self.request("model/list", params).ok()
+        })
     }
     pub fn supports_image_input(&self) -> bool {
         self.supports_structured_view() && self.initialize_response()["externalInputImagesV1"] == true
     }
+    /// The runtime takes v2 envelopes (structured view) when initialize advertises version 2.
     pub fn supports_structured_view(&self) -> bool {
         structured_view_supported(self.initialize_response())
+    }
+    pub fn supports_delegation_source(&self) -> bool {
+        self.initialize_response()["externalInputDelegationSourceV1"] == true
     }
     /// N1 exclusive admission: reserve a dedicated turn for this item now,
     /// or refuse with a typed `busy` reason (nothing queued). The turn id is
@@ -1008,11 +1104,48 @@ impl ExternalInputClient {
             .and_then(serde_json::Value::as_u64)
             .is_some_and(|version| version >= 1)
     }
+    pub fn supports_automatic_turn_gate(&self) -> bool {
+        self.initialize_response().get("toolGateVersion")
+            .and_then(serde_json::Value::as_u64).is_some_and(|v| v >= 2)
+    }
     pub fn set_tool_gate(&self, held: bool) -> anyhow::Result<serde_json::Value> {
+        ensure!(!self.supports_automatic_turn_gate(), "use a revision-fenced bound gate update");
         ensure!(self.supports_tool_gate(), "native tool gate unavailable");
         let mut params = self.params();
         params["held"] = serde_json::Value::from(held);
         self.request("thread/toolGate/set", params)
+    }
+    /// Read the occurrence-local revision BEFORE checking host intent. A
+    /// subsequent acknowledged hold invalidates every older in-flight open.
+    pub fn inspect_bound_gates(&self) -> anyhow::Result<(String, bool)> {
+        ensure!(self.supports_automatic_turn_gate(), "automatic turn gate unavailable");
+        let mut params = self.params();
+        params["held"] = true.into();
+        params["inspectOnly"] = true.into();
+        let reply = self.gate_request(params)?;
+        let token = reply["gateRevision"].as_str().context("missing gate revision")?;
+        ensure!(uuid::Uuid::parse_str(token).is_ok(), "invalid gate revision");
+        Ok((token.to_owned(), reply["held"].as_bool().context("missing tool gate state")?))
+    }
+    pub fn set_bound_gates(&self, held: bool, automatic: bool, revision: &str) -> anyhow::Result<()> {
+        ensure!(self.supports_automatic_turn_gate(), "automatic turn gate unavailable");
+        let mut params = self.params();
+        params["held"] = held.into();
+        params["automaticTurnsHeld"] = automatic.into();
+        params["expectedGateRevision"] = revision.into();
+        let reply = self.gate_request(params)?;
+        ensure!(reply["held"] == held && reply["automaticTurnsHeld"] == automatic &&
+            reply["gateRevision"].as_str().is_some_and(|r| r != revision && uuid::Uuid::parse_str(r).is_ok()),
+            "native gate acknowledgement mismatch");
+        Ok(())
+    }
+    fn gate_request(&self, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        self.fence()?;
+        let result = self.client.handle().request_with_timeout("thread/toolGate/set", params, Duration::from_secs(2));
+        self.fence()?;
+        let reply = result?;
+        ensure!(reply["threadId"] == self.binding.thread_id, "native gate thread mismatch");
+        Ok(reply)
     }
     /// N2: reopen the native external-input gate without a human turn.
     pub fn resume_gate(&self) -> anyhow::Result<serde_json::Value> {
@@ -1139,6 +1272,21 @@ impl ExternalInputClient {
         }
         anyhow::bail!("ingress event drain bound reached; reconnect and reconcile")
     }
+}
+
+fn prepare_occurrence_revision<T>(
+    path: &Path,
+    verify: impl FnOnce(&crate::session::model::CutexSessionStore) -> anyhow::Result<T>,
+) -> anyhow::Result<(Box<dyn FnOnce() -> anyhow::Result<()>>, T)> {
+    let read_revision = crate::session::store::prepare_session_revision_read(path)?;
+    let (revision, evidence) = crate::session::store::with_cutex_session_store_at(path, |sessions| {
+        (sessions.store_revision.get(), verify(sessions))
+    })?;
+    Ok((Box::new(move || {
+        ensure!(read_revision()? == revision,
+            "ingress durable occurrence changed; reconcile exact key on current owner");
+        Ok(())
+    }), evidence?))
 }
 
 #[cfg(test)]

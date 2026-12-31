@@ -1,3 +1,4 @@
+use crate::management::v2::control_timing::http::input::Step as InputStep;
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use crate::management::server::ManagementUserInputHandler;
 use crate::management::server::ManagementUserInputQueueFlusher;
 
 use super::model::EventEnvelope;
+use super::control_timing::http::{self as timing, Phase as HttpPhase};
 use super::model::MAX_SAFE_SEQUENCE;
 use super::native_requests::request_idempotency_repository;
 use super::native_requests::validate_native_request;
@@ -75,6 +77,107 @@ pub fn handle_v2_request(
         authenticated_root_request(request, agent_management_admin_token)
             && crate::management::users::caller_is_owner(),
     );
+    let review_owner = || authenticated_root_request(request, agent_management_admin_token)
+        && crate::management::users::caller_is_owner()
+        && crate::management::listeners::current_client_token().is_none_or(|token|
+            token.scope == crate::management::client_tokens::DeviceScope::Full);
+    if let Some(session) = super::voice::session(path) {
+        if !review_owner() {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "Voice requires the owner", false, json!({}));
+        }
+        return super::voice::handle(stream, request, context, &session);
+    }
+    if super::profile_switch_groups::is_path(path) {
+        if !review_owner() {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "Profile switch groups require the owner", false, json!({}));
+        }
+        return super::profile_switch_groups::handle(stream, request);
+    }
+    if request.method == "GET" {
+        if let Some((session, action)) = super::same_service_switch::read_path(path) {
+            if !review_owner() {
+                return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                    "Same-service switches require the owner", false, json!({}));
+            }
+            return super::same_service_switch::handle_read(stream, context, &session, action.as_deref());
+        }
+    }
+    if request.method == "POST" {
+        if let Some(session) = super::same_service_switch::submit_path(path) {
+            if !review_owner() {
+                return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                    "Same-service switches require the owner", false, json!({}));
+            }
+            return super::same_service_switch::handle_submit(stream, context, &session, &request.body);
+        }
+        if let Some(session) = super::same_service_switch::preview_path(path) {
+            if !review_owner() {
+                return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                    "Same-service switches require the owner", false, json!({}));
+            }
+            return super::same_service_switch::handle_preview(stream, context, &session, &request.body);
+        }
+    }
+    if let Some(id) = super::fork_reminder::parse_path(path) {
+        let owner = authenticated_root_request(request, agent_management_admin_token)
+            && crate::management::users::caller_is_owner();
+        if !owner || (request.method == "PUT" && !review_owner()) {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "Fork reminder access requires the owner", false, json!({}));
+        }
+        return super::fork_reminder::handle(stream, request, &id);
+    }
+    if let Some(project) = super::project_profile_scope::project(path) {
+        if !review_owner() {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "Project Profile scope requires the owner", false, json!({}));
+        }
+        return super::project_profile_scope::handle(stream, request, &project);
+    }
+    if request.method == "GET" {
+        if let Some(session) = super::incoming_review::api::session_id(path) {
+            return super::incoming_review::api::handle_get(stream, request, context, &session, review_owner());
+        }
+    }
+    if request.method == "POST" {
+        if let Some(session) = cutex_request_session_id_from_path(path) {
+            if serde_json::from_slice::<Value>(&request.body).ok()
+                .and_then(|body| body["method"].as_str().map(super::incoming_review::api::command))
+                == Some(true)
+            {
+                return super::incoming_review::api::handle_command(stream, request, context, &session, review_owner());
+            }
+        }
+    }
+    if let Some((project, settings)) = super::member_requests::parse(path) {
+        if !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required", "Project member requests require the owner and full device scope", false, json!({}));
+        }
+        return super::member_requests::handle(stream, request, &project, settings);
+    }
+    if let Some(route) = super::project_agendas::parse(path) {
+        if !authenticated_root_request(request, agent_management_admin_token) {
+            return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
+                "A Management credential is required", false, json!({}));
+        }
+        return super::project_agendas::handle(stream, request, route);
+    }
+    if super::archived_workspace::is_path(path) {
+        if !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "archived workspace snapshots require the owner", false, json!({}));
+        }
+        return super::archived_workspace::handle(stream, request, path);
+    }
+    if super::managed_worktrees::ownership::matches(path) {
+        if !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "worktree ownership requires the owner with full device scope", false, json!({}));
+        }
+        return super::managed_worktrees::ownership::handle(stream, request, path);
+    }
     if let Some((session, image)) = super::owner_images::received_image_path(path) {
         if request.method == "GET" && authenticated_owner_host_maintenance(request, agent_management_admin_token) {
             if let Some((mime, bytes)) = super::owner_images::received_image(session, image)? {
@@ -82,6 +185,17 @@ pub fn handle_v2_request(
             }
         }
         return write_v2_error(stream, 404, "Not Found", "image_not_found", "not found", false, json!({}));
+    }
+    if path == super::project_icon_pictures::PATH {
+        if !authenticated_root_request(request, agent_management_admin_token) {
+            return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
+                "a Management credential is required for project icon pictures", false, json!({}));
+        }
+        if request.method == "POST" && !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "changing a project icon picture requires the owner with full device scope", false, json!({}));
+        }
+        return super::project_icon_pictures::handle(stream, request);
     }
     if let Some(id) = super::session_avatars::parse_path(path) {
         if !authenticated_root_request(request, agent_management_admin_token) {
@@ -95,6 +209,13 @@ pub fn handle_v2_request(
         return super::session_avatars::handle(
             stream, request, &id, context.mutate_session, management_v2_repository()?,
         );
+    }
+    #[cfg(feature = "external-subagents")]
+    if path == super::external_subagents_api::PATH {
+        if !local_external_owner(stream,authenticated_root_request(request,agent_management_admin_token)) {
+            return write_v2_error(stream,403,"Forbidden","owner_required","Local Management owner required",false,json!({}));
+        }
+        return super::external_subagents_api::handle(stream,request);
     }
     if path == super::member_settings::DIRECTOR_PATH {
         if !stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback())
@@ -123,6 +244,26 @@ pub fn handle_v2_request(
         }
         return super::project_activity::handle(stream, request, context.load_runtime_status);
     }
+    if path == crate::personal_assistants::runtime_policy::OBSERVATION_PATH {
+        use crate::personal_assistants::runtime_policy::{ObservationRequest, RuntimeObservation};
+        if !stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback())
+            || !authenticated_root_request(request, agent_management_admin_token)
+            || !crate::management::users::caller_is_owner()
+            || crate::management::listeners::current_client_token().is_some()
+        {
+            return write_v2_error(stream, 403, "Forbidden", "unauthorized", "local Management authority required", false, json!({}));
+        }
+        if request.method != "POST" {
+            return write_v2_error(stream, 405, "Method Not Allowed", "invalid_method", "POST required", false, json!({}));
+        }
+        let Ok(target) = serde_json::from_slice::<ObservationRequest>(&request.body) else {
+            return write_v2_error(stream, 400, "Bad Request", "invalid_arguments", "a durable session ID is required", false, json!({}));
+        };
+        let observation = (context.load_runtime_status)(target.cutex_session_id.as_str())?
+            .filter(|status| status.cutex_session_id == target.cutex_session_id.as_str())
+            .map(RuntimeObservation::from);
+        return write_json_response(stream, 200, "OK", &json!(observation));
+    }
     if super::feature_profiles::is_path(path) {
         if !authenticated_root_request(request, agent_management_admin_token) {
             return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
@@ -142,7 +283,34 @@ pub fn handle_v2_request(
         }
         return super::text_rewrite::handle(stream, request, super::profile_link::owner_full());
     }
-    if path == super::archive::batch::PATH {
+    if let Some(project) = super::project_delete::preview_target(path) {
+        if !authenticated_root_request(request, agent_management_admin_token)
+            || !super::profile_link::owner_full()
+        {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "A full Management owner credential is required.", false, json!({}));
+        }
+        return super::project_delete::handle_preview(stream, request, project, &context);
+    }
+    if let Some(project) = super::project_delete::delete_target(path) {
+        if !authenticated_root_request(request, agent_management_admin_token)
+            || !super::profile_link::owner_full()
+        {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "A full Management owner credential is required.", false, json!({}));
+        }
+        return super::project_delete::handle_delete(stream, request, project, &context);
+    }
+    if let Some(project) = super::project_delete::delete_control_target(path) {
+        if !authenticated_root_request(request, agent_management_admin_token)
+            || !super::profile_link::owner_full()
+        {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "A full Management owner credential is required.", false, json!({}));
+        }
+        return super::project_delete::handle_delete_control(stream, request, project);
+    }
+    if matches!(path, super::archive::batch::PATH | super::archive::batch::account_cleanup::PATH) {
         if !crate::management::users::caller_is_owner() {
             return write_v2_error(stream, 403, "Forbidden", "owner_required",
                 "archive batches require the Management owner", false, json!({}));
@@ -150,6 +318,9 @@ pub fn handle_v2_request(
         if !authenticated_root_request(request, agent_management_admin_token) {
             return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
                 "the Management credential is required for archive batches", false, json!({}));
+        }
+        if path == super::archive::batch::account_cleanup::PATH {
+            return super::archive::batch::account_cleanup::handle(stream, request, context);
         }
         return super::archive::batch::handle(stream, request, context);
     }
@@ -183,6 +354,9 @@ pub fn handle_v2_request(
     }
     if crate::browser_relay::http::is_path(path) {
         return crate::browser_relay::http::handle(stream,request,agent_management_admin_token,context);
+    }
+    if path == super::file_data::TASK_FILE_READ_PATH {
+        return super::file_data::handle_task_file_read(stream, request, context);
     }
     if path == super::dsh_spike::PATH {
         if !authenticated_root_request(request, agent_management_admin_token)
@@ -300,6 +474,13 @@ pub fn handle_v2_request(
                 "valid cutex management authentication is required", false, json!({}));
         }
         return super::clients_api::handle(stream, request);
+    }
+    if super::chat_bubbles::matches(path) {
+        if !authenticated_root_request(request, agent_management_admin_token) {
+            return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
+                "valid cutex management authentication is required", false, json!({}));
+        }
+        return super::chat_bubbles::handle(stream, request, path);
     }
     if super::users_api::is_self_service_path(path) {
         // Self-service profile, avatars and own devices: any assigned
@@ -479,6 +660,14 @@ pub fn handle_v2_request(
         }
         return super::quota_continue::handle(stream, request);
     }
+    if super::quota_guard::is_path(path) {
+        // Quota guard settings / resume: root, incl. device / client tokens.
+        if !authenticated_root_request(request, agent_management_admin_token) {
+            return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
+                "the Management root credential is required for the quota guard", false, json!({}));
+        }
+        return super::quota_guard::handle(stream, request);
+    }
     if super::runtime_skills::is_path(path) {
         if !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
             return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
@@ -510,6 +699,10 @@ pub fn handle_v2_request(
             return write_v2_error(stream, 403, "Forbidden", "schedule_owner_required", "only the owner may configure recurring schedules; writes require full scope", false, json!({}));
         }
         return super::schedules_api::handle(stream, request);
+    }
+    if path == super::alarms_api::RETIRE_LOST_PATH {
+        return super::alarms_api::handle_retire_lost(stream, request,
+            authenticated_owner_host_maintenance(request, agent_management_admin_token));
     }
     if super::alarms_api::is_path(path) {
         // Agent alarms (list, owner cancel): root, incl. device / client tokens.
@@ -568,6 +761,17 @@ pub fn handle_v2_request(
                 "the Management root credential is required for the harness preview", false, json!({}));
         }
         return super::agent_harness::handle(stream, request);
+    }
+    if let Some((id, repin)) = super::acp_runtime_repin::parse_path(path) {
+        if !authenticated_root_request(request, agent_management_admin_token) {
+            return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
+                "the Management root credential is required for an ACP runtime pin", false, json!({}));
+        }
+        if repin && crate::management::users::current_principal().is_some_and(|p| !p.is_owner()) {
+            return write_v2_error(stream, 403, "Forbidden", "acp_repin_owner_required",
+                "only the owner can repin an ACP runtime", false, json!({}));
+        }
+        return super::acp_runtime_repin::handle(stream, request, context, &id, repin);
     }
     if super::claude_runtime_api::is_path(path) {
         // The Claude runtime pin of one Claude agent (claude-runtime-repin):
@@ -640,12 +844,19 @@ pub fn handle_v2_request(
         }
         return super::safety_checks::handle(stream, request);
     }
+    if crate::owner_variables::api::is_path(path) {
+        if !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            return write_v2_error(stream, 403, "Forbidden", "forbidden",
+                "Owner variables require the Management root credential and full device scope.", false, json!({}));
+        }
+        return crate::owner_variables::api::handle(stream, request);
+    }
     if super::owner_pins::is_path(path) {
         if request.method=="POST" {
             let owner=crate::management::users::current_principal().is_none_or(|p|p.is_owner());
             let full=crate::management::listeners::current_client_token().is_none_or(|t|t.scope==crate::management::client_tokens::DeviceScope::Full);
             if !super::schedules_api::owner_allowed(authenticated_root_request(request,agent_management_admin_token),owner,full,&request.method) {
-                return write_v2_error(stream,403,"Forbidden","owner_pin_owner_required","Creating owner notes requires the owner and full device scope",false,json!({}));
+                return write_v2_error(stream,403,"Forbidden","owner_pin_owner_required","Creating owner notes or answering a decision requires the owner and full device scope",false,json!({}));
             }
         }
         // 备忘: the owner's view, like owner notifications (root incl. device / client tokens).
@@ -653,7 +864,7 @@ pub fn handle_v2_request(
             return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
                 "the Management root credential is required for owner pins", false, json!({}));
         }
-        return super::owner_pins::handle(stream, request);
+        return super::owner_pins::handle(stream, request, authenticated_owner_host_maintenance(request, agent_management_admin_token));
     }
     if path == "/v2/job-service/close-follow-up" {
         if !authenticated_root_request(request,agent_management_admin_token) {
@@ -723,6 +934,13 @@ pub fn handle_v2_request(
         let repository = management_v2_repository()?;
         return super::memory::handle_memory_request(stream, request, repository);
     }
+    if super::maintenance_api::is_path(path) {
+        if !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            return write_v2_error(stream, 403, "Forbidden", "forbidden",
+                "host maintenance requires the full owner credential", false, json!({}));
+        }
+        return super::maintenance_api::handle(stream, request, path, context);
+    }
     let required_token = v2_required_token(path, token, agent_management_admin_token);
     if !matches_management_credential(request, required_token) {
         return write_v2_error(
@@ -773,6 +991,12 @@ fn matches_management_credential(request: &SimpleHttpRequest, token: Option<&str
     let expected = Sha256::digest(format!("Bearer {token}").as_bytes());
     let actual = Sha256::digest(actual.as_bytes());
     constant_time_eq(&expected, &actual)
+}
+
+#[cfg(feature = "external-subagents")]
+fn local_external_owner(stream:&TcpStream,root:bool)->bool{
+    super::external_subagents_api::local_owner(stream.peer_addr().is_ok_and(|p|p.ip().is_loopback()),root,
+        crate::management::users::caller_is_owner(),crate::management::listeners::current_client_token().is_some())
 }
 
 fn authenticated_owner_host_maintenance(request: &SimpleHttpRequest, root: Option<&str>) -> bool {
@@ -863,6 +1087,7 @@ fn agent_management_admin_path(path: &str) -> bool {
             | "/v2/agent-management/create-abandon"
             | "/v2/agent-management/projects"
             | "/v2/agent-management/project-presentation"
+            | super::member_scope::PATH
             | "/v2/agent-management/operator-actions"
             | "/v2/agent-management/project-mutations"
             | super::project_batch::PATH
@@ -884,8 +1109,10 @@ fn agent_management_admin_path(path: &str) -> bool {
             | "/v2/human/sessions"
     ) || super::host_sessions::exact_id(path).is_some()
         || super::agent_names::path_target(path).is_some()
+        || super::agent_reach::session(path).is_some()
         || management_project_id_from_path(path).is_some()
         || super::profile_quota::parse_path(path).is_some()
+        || path == super::profile_quota_alerts::PATH
         || path == super::profile_auto_pick::PATH
         || path == super::profile_link::SECRET_PATH
         || path == super::guides_preferences::PATH
@@ -1011,6 +1238,18 @@ fn handle_v2_request_with_repository(
                         )
                     }
                 };
+            use crate::agent_management::ExplicitLaunchRequest as Launch;
+            let _dispatch = if matches!(&payload, Launch::Run { .. } | Launch::Activate { .. } | Launch::RecoverRuntime { .. }) {
+                match crate::maintenance::reserve_dispatch() {
+                    Ok(permit) => Some(permit),
+                    Err(error) => {
+                        let (status, reason, code, message, details) = maintenance_dispatch_refusal(&error);
+                        return write_v2_error(stream, status, reason, code, message, true, details);
+                    }
+                }
+            } else {
+                None
+            };
             match (context.explicit_launch_action)(
                 &crate::management::control_plane::HumanManagementPrincipal::authenticated(),
                 &payload,
@@ -1158,6 +1397,11 @@ fn handle_v2_request_with_repository(
                 .expect("matched strict Management Project path");
             handle_management_project_read(stream, request, context, &project_id)
         }
+        ("GET", super::member_scope::PATH) if root => super::member_scope::read(stream),
+        ("POST", super::member_scope::PATH) if root => super::member_scope::update(stream, &request.body),
+        ("GET" | "POST", super::member_scope::PATH) => write_v2_error(
+            stream, 403, "Forbidden", "owner_required", "Owner Management authority is required", false, json!({}),
+        ),
         ("POST", "/v2/agent-management/project-presentation") => {
             handle_management_project_presentation(stream, request, context)
         }
@@ -1171,6 +1415,7 @@ fn handle_v2_request_with_repository(
             super::human_config::handle(stream, request)
         }
         ("GET", "/v2/host") => write_json_response(stream, 200, "OK", &super::host_info::host_resource()),
+        (_, super::project_workspace_root::PATH) => super::project_workspace_root::handle(stream, request),
         (_, super::profile_auto_pick::PATH) => super::profile_auto_pick::handle(stream, request),
         (_, path @ (super::browser_identities::DIRECTORY | super::browser_identities::DESKTOP
             | super::browser_identities::SYNC | super::browser_identities::MUTATIONS)) => {
@@ -1178,10 +1423,15 @@ fn handle_v2_request_with_repository(
         }
         (_, super::profile_link::SECRET_PATH) => super::profile_link::handle(stream, request),
         (_, super::guides_preferences::PATH) => super::guides_preferences::handle(stream, request),
+        (_, super::profile_quota_alerts::PATH) => super::profile_quota_alerts::handle(stream, request, root, None),
         (_, path) if super::profile_quota::parse_path(path).is_some() => {
             let (profile, route) =
                 super::profile_quota::parse_path(path).expect("matched profile quota path");
-            super::profile_quota::handle(stream, request, &profile, route)
+            if route == super::profile_quota::ProfileQuotaRoute::Alerts {
+                super::profile_quota_alerts::handle(stream, request, root, Some(&profile))
+            } else {
+                super::profile_quota::handle(stream, request, &profile, route)
+            }
         }
         (_, path) if super::profile_reset_credits::parse_path(path).is_some() => {
             let (profile, route) =
@@ -1203,6 +1453,12 @@ fn handle_v2_request_with_repository(
         }
         (_, path) if super::storage::is_path(path) => super::storage::handle(stream, request),
         (_, super::settings_api::PATH) => super::settings_api::handle(stream, request),
+        (_, path) if path.starts_with(super::owner_notify_settings::PREFIX) => {
+            let Some(id) = super::owner_notify_settings::agent_id(path) else {
+                return write_v2_error(stream, 400, "Bad Request", "invalid_request", "expected a cutex session ID", false, json!({}));
+            };
+            super::owner_notify_settings::handle(stream, request, &id, root)
+        }
         (_, path) if super::notification_levels::is_path(path) => super::notification_levels::handle(stream, request),
         (_, super::user_instructions::PATH) => super::user_instructions::handle(stream, request),
         (_, path) if super::usage_api::parse_path(path).is_some() => {
@@ -1216,20 +1472,29 @@ fn handle_v2_request_with_repository(
         (_, path) if super::codex_config::is_codex_requests_path(path) => {
             super::codex_config::handle(stream, request)
         }
-        ("GET", "/v2/capabilities") => write_json_response(
-            stream,
-            200,
-            "OK",
-            &super::access::capabilities_for(
+        ("GET", "/v2/capabilities") => {
+            let value = super::access::capabilities_for(
                 &crate::management::users::current_principal()
                     .unwrap_or(crate::management::users::Principal::Owner),
-            ),
-        ),
+            );
+            #[cfg(feature = "external-subagents")]
+            let value = if local_external_owner(stream, root) {
+                super::capabilities::add_external_subagents(value)
+            } else {
+                value
+            };
+            #[cfg(not(feature = "external-subagents"))]
+            let value = super::capabilities::external_subagents_warning::annotate(value, stream, root);
+            write_json_response(stream,200,"OK",&value)
+        }
         ("POST", "/v2/human/agents") => {
             super::human_agents::handle_create(stream, request, context, repository)
         }
         (_, path) if super::agent_names::path_target(path).is_some() => {
             super::agent_names::handle(stream,request,context,repository)
+        }
+        ("GET", path) if super::agent_reach::session(path).is_some() => {
+            super::agent_reach::handle(stream, request, super::agent_reach::session(path).unwrap())
         }
         ("POST", path) if super::quick_chat_promote::path_target(path).is_some() => {
             super::quick_chat_promote::handle(stream, request, context)
@@ -1396,7 +1661,9 @@ fn handle_v2_request_with_repository(
             };
             match repository.page(query) {
                 Ok(mut page) => {
-                    page.events.retain(|event| super::user_layout_api::event_visible(event, &layout_doc_key));
+                    page.events.retain(|event| super::user_layout_api::event_visible(event, &layout_doc_key)
+                        && super::chat_bubbles::owner_event_visible(event)
+                        && crate::owner_variables::api::owner_event_visible(event));
                     write_json_response(stream, 200, "OK", &serde_json::to_value(page)?)
                 }
                 Err(error) => write_replay_error(stream, error),
@@ -1419,6 +1686,7 @@ fn handle_v2_request_with_repository(
             }
         }
         ("GET", "/v2/events/stream") => {
+            timing::phase(HttpPhase::Subscribe);
             let layout_doc_key = super::user_layout_api::event_doc_key()?;
             let query = match replay_query(request, true) {
                 Ok(query) => query,
@@ -1439,7 +1707,9 @@ fn handle_v2_request_with_repository(
                 subscription,
                 &query,
                 watch,
-                &mut |event| super::user_layout_api::event_visible(event, &layout_doc_key),
+                &mut |event| super::user_layout_api::event_visible(event, &layout_doc_key)
+                    && super::chat_bubbles::owner_event_visible(event)
+                    && crate::owner_variables::api::owner_event_visible(event),
                 &mut |_| true,
             )
         }
@@ -1651,7 +1921,7 @@ fn handle_management_operator_action(
                     400,
                     "Bad Request",
                     "invalid_request",
-                    &format!("strict Management Operator request parsing failed: {error}"),
+                    &format!("strict Management Deputy request parsing failed: {error}"),
                     false,
                     json!({}),
                 )
@@ -1719,7 +1989,9 @@ pub(super) fn agent_management_control_error_parts(
         AgentManagementError::CreatorPathsChanged(_) | AgentManagementError::Conflict(_) | AgentManagementError::ConflictDetail(_) | AgentManagementError::NameConflict(_) => {
             (409, "Conflict", false)
         }
-        AgentManagementError::PersistenceUnavailable => (503, "Service Unavailable", true),
+        AgentManagementError::RuntimeStartBusy(_) => (409, "Conflict", true),
+        AgentManagementError::PersistenceUnavailable
+        | AgentManagementError::ProjectMemberProbeFailed { .. } => (503, "Service Unavailable", true),
         AgentManagementError::HostBusy(_) => (503, "Service Unavailable", true),
         AgentManagementError::OwnerActionRequired(_)
         | AgentManagementError::InvalidStore
@@ -1734,6 +2006,8 @@ pub(super) fn agent_management_control_error_parts(
     let details = if matches!(error, AgentManagementError::HostBusy(_)) {
         use crate::asks::pause_admission::{ADMISSION_BUSY_RETRY_AFTER_MS, HOST_BUSY_REASON};
         json!({ "reason": HOST_BUSY_REASON, "retryAfterMs": ADMISSION_BUSY_RETRY_AFTER_MS })
+    } else if let AgentManagementError::ProjectMemberProbeFailed { probe, code, .. } = error {
+        json!({"probe": probe, "errorCode": code})
     } else if let AgentManagementError::CreatorPathsChanged(ref id) = error {
         json!({"cutexSessionId":id})
     } else if let AgentManagementError::NameConflict(ref error) = error {
@@ -1876,6 +2150,7 @@ fn handle_bootstrap(
             false,
             details,
         ),
+        Err(BootstrapBuildError::HistoryBusy) => write_native_history_busy(stream, None),
         Err(BootstrapBuildError::State(error)) => write_v2_error(
             stream,
             503,
@@ -2129,6 +2404,7 @@ fn handle_session_media(stream: &mut TcpStream, cutex_session_id: &str, sha: &st
 #[derive(Debug)]
 enum BootstrapBuildError {
     Native { message: String, details: Value },
+    HistoryBusy,
     State(anyhow::Error),
 }
 
@@ -2191,6 +2467,11 @@ fn build_bootstrap_resource_shaped(
                 &mut super::history::rpc_call(&mut forward_native),
             )
             .map_err(|error| match error {
+                super::history::HistoryCallError::Rpc(native)
+                    if native["code"] == super::history::HISTORY_READ_BUSY_CODE =>
+                {
+                    BootstrapBuildError::HistoryBusy
+                }
                 super::history::HistoryCallError::Rpc(native) => BootstrapBuildError::Native {
                     message: "thread/read returned a native error".to_string(),
                     details: json!({ "native": { "message": native } }),
@@ -2219,6 +2500,9 @@ fn build_bootstrap_resource_shaped(
                 details: json!({ "diagnostic": diagnostic }),
             })?;
             let mut native_response = native_response;
+            if native_response["error"]["code"] == super::history::HISTORY_READ_BUSY_CODE {
+                return Err(BootstrapBuildError::HistoryBusy);
+            }
             let Some(native_result) = native_response.get_mut("result").map(Value::take) else {
                 return Err(BootstrapBuildError::Native {
                     message: "thread/read returned a native error".to_string(),
@@ -2239,7 +2523,7 @@ fn build_bootstrap_resource_shaped(
         .unwrap_or(0);
     super::owner_images::annotate_history(cutex_session_id, &mut native).map_err(BootstrapBuildError::State)?;
     let bus_window = bounded_bus.then(|| super::agent_bus_state::history::Window::from_native(&native));
-    let collections = load_state(runtime_generation, bus_window.as_ref()).map_err(BootstrapBuildError::State)?;
+    let mut collections = load_state(runtime_generation, bus_window.as_ref()).map_err(BootstrapBuildError::State)?;
     let user_input_queue = required_bootstrap_array(&collections, "userInputQueue")
         .map_err(BootstrapBuildError::State)?;
     let pending_server_requests = required_bootstrap_array(&collections, "pendingServerRequests")
@@ -2286,6 +2570,13 @@ fn build_bootstrap_resource_shaped(
     }
     if let Some(admission) = collections.get("admission") {
         resource["cutexState"]["admission"] = admission.clone();
+    }
+    // The ledger reader supplies these together on success. Move its snapshot into the
+    // response so an ordinary open can render without another input/list round trip.
+    for field in ["ledgerEpoch", "stateRevision", "inputs", "delivery"] {
+        if let Some(value) = collections.get_mut(field) {
+            resource["cutexState"][field] = value.take();
+        }
     }
     if turn_limit.is_some() {
         // history-pages: the page of `native` (null while offline, where the
@@ -2439,6 +2730,9 @@ fn handle_native_server_response(
                         super::interaction_history::Actor::current(),
                         chrono::Utc::now(),
                     )?;
+                    if root && crate::management::users::caller_is_owner() {
+                        crate::asks::wake::note_owner_activity(cutex_session_id);
+                    }
                     if let (Some(params), Some(result)) = (&pending_params, response.native_message.get("result")) {
                         super::claude_permission_rules::remember_from_answer(cutex_session_id, params, result);
                     }
@@ -2570,7 +2864,7 @@ struct ValidatedServerResponse {
     native_message: Value,
 }
 
-fn parse_runtime_generation_precondition(value: &str) -> Result<u64, String> {
+pub(super) fn parse_runtime_generation_precondition(value: &str) -> Result<u64, String> {
     let generation = value
         .strip_prefix("\"cutex-runtime-generation:")
         .and_then(|value| value.strip_suffix('"'))
@@ -2720,7 +3014,9 @@ fn handle_native_request(
     cutex_session_id: &str,
     root: bool,
 ) -> anyhow::Result<()> {
+    timing::phase(HttpPhase::Validation);
     let request_id_hint = request_id_hint(&request.body);
+    timing::phase(HttpPhase::SessionResource);
     let registry = (context.load_registry)()?;
     let Some(session) = owner_session_resource(
         cutex_session_id,
@@ -2742,6 +3038,9 @@ fn handle_native_request(
         );
     };
     let idempotency = request_idempotency_repository()?;
+    use crate::agent_bus::operation_notices::{Actor, ActorScope};
+    let _notice_actor = (root && crate::management::users::caller_is_owner())
+        .then(|| ActorScope::enter(Actor::Owner));
     handle_native_request_for_session(
         stream,
         request,
@@ -2760,6 +3059,7 @@ fn handle_native_request_for_session(
     session: &Value,
     idempotency: &RequestIdempotencyRepository,
 ) -> anyhow::Result<()> {
+    timing::phase(HttpPhase::Validation);
     let request_id_hint = request_id_hint(&request.body);
     let Some(bound_thread_id) = session
         .pointer("/native/threadId")
@@ -2833,7 +3133,7 @@ fn handle_native_request_for_session(
     };
     if matches!(native_request.method.as_str(), "turn/start" | "turn/steer") {
         let paused = match crate::asks::store::AskStore::open_default().and_then(|store| {
-            store.inspect(|state| crate::asks::agent_pause::is_paused(state, cutex_session_id))
+            store.overview_session(cutex_session_id).map(|state| crate::asks::agent_pause::is_paused(&state, cutex_session_id))
         }) {
             Ok(paused) => paused,
             Err(_) => {
@@ -2911,6 +3211,7 @@ fn handle_native_request_for_session(
 
     let canonical_body: Value = serde_json::from_slice(&request.body)
         .expect("validated native request body must remain valid JSON");
+    timing::phase(HttpPhase::IdempotencyBegin);
     let claim = match idempotency.begin_for_method(
         &native_request.method,
         cutex_session_id,
@@ -2971,7 +3272,59 @@ fn handle_native_request_for_session(
         }
     };
 
-    match forward_native_request(cutex_session_id, native_request.native_message) {
+    timing::phase(HttpPhase::Dispatch);
+    let _dispatch = if matches!(native_request.method.as_str(),
+        "turn/start" | "turn/steer" | "review/start" | "thread/goal/set" | "thread/compact/start" | "windowsSandbox/setupStart") {
+        match crate::maintenance::reserve_recipient_dispatch(cutex_session_id) {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                idempotency.release_before_forward(&claim)?;
+                if let Some(hold) = error.downcast_ref::<crate::maintenance::Hold>() {
+                    return write_v2_request_error(
+                        stream, 409, "Conflict", Some(&native_request.request_id),
+                        "maintenance_in_progress", "maintenance is holding native turn dispatch",
+                        true, json!({"operationId": hold.operation_id}),
+                    );
+                }
+                return write_v2_request_error(
+                    stream, 503, "Service Unavailable", Some(&native_request.request_id),
+                    "maintenance_supervisor_unavailable", "maintenance admission state is unavailable",
+                    true, json!({}),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let _account_admission = if _dispatch.is_some() {
+        match crate::profiles::cleanup_admission::admit_session(cutex_session_id) {
+            Ok(admission) => Some(admission),
+            Err(error) => {
+                idempotency.release_before_forward(&claim)?;
+                let error = crate::profiles::cleanup_admission::admission_error(error);
+                let status = human_agent_error_status(&error.code);
+                return write_v2_request_error(stream, status, http_reason_for(status),
+                    Some(&native_request.request_id), &error.code, &error.message, error.retryable, error.details);
+            }
+        }
+    } else { None };
+    let notice_change = (native_request.method == "thread/settings/update"
+        && crate::agent_bus::operation_notices::Actor::current()
+            == Some(crate::agent_bus::operation_notices::Actor::Owner)
+        && native_request.native_message.pointer("/params/threadId").and_then(Value::as_str) == Some(bound_thread_id))
+        .then(|| native_settings_notice_change(session, &native_request.native_message["params"]))
+        .flatten();
+    let result = forward_native_request(cutex_session_id, native_request.native_message);
+    timing::phase(HttpPhase::IdempotencyComplete);
+    match result {
+        Ok(native_response)
+            if !super::request_idempotency::method_needs_idempotency(&native_request.method)
+                && native_response.pointer("/error/code").and_then(Value::as_i64)
+                    == Some(super::history::HISTORY_READ_BUSY_CODE) =>
+        {
+            idempotency.release_before_forward(&claim)?;
+            write_native_history_busy(stream, Some(&native_request.request_id))
+        }
         Ok(mut native_response) => {
             if let Err(error) = super::event_blobs::EventBlobStore::open_default()
                 .and_then(|store| store.externalize_media(cutex_session_id,&mut native_response)) {
@@ -2981,13 +3334,18 @@ fn handle_native_request_for_session(
                 return write_request_outcome_unknown(stream,&native_request.request_id,
                     json!({"resyncRequired":true,"diagnostic":format!("native response media could not be stored: {error:#}")}));
             }
+            let notice = notice_change.filter(|_| native_response.get("result").is_some()
+                && native_response.get("error").is_none()).and_then(|(change, summary)| {
+                management_member_operation_fact(cutex_session_id, &native_request.request_id, change)
+                    .map(|fact| fact.with_settings(summary))
+            });
             let response = json!({
                 "contractVersion": 2,
                 "requestId": native_request.request_id,
                 "cutexSessionId": cutex_session_id,
                 "native": { "message": native_response },
             });
-            if let Err(error) = idempotency.complete(&claim, 200, "OK", response.clone()) {
+            if let Err(error) = idempotency.complete_with_notice(&claim, 200, "OK", response.clone(), notice.as_ref()) {
                 return write_v2_request_error(
                     stream,
                     503,
@@ -3122,9 +3480,12 @@ fn handle_control_diagnostics(stream: &mut TcpStream, request: &SimpleHttpReques
     let mut body = json!({"contractVersion":2,
         "scope":"management_process", "timing":super::control_timing::snapshot(),
         "asksStoreLocks":crate::asks::store::diagnostics::snapshot(),
+        "deprecatedToolAliases":crate::agent_bus::deprecated_tools::diagnostics(),
         "capacity":super::control_capacity::snapshot(),
+        "idempotency":super::request_idempotency::diagnostics::snapshot(),
         "memoryPressure":super::memory_pressure::status(),
         "queues":{"repository":super::repository::queue_diagnostics(),
+            "agentBus":{"committedIndexFailures":super::agent_bus_state::committed_index_failures()},
             "nativeEvents":crate::app_server::client::event_queue_diagnostics()}});
     // r274 (054 S25): only while the input-ledger switch is on; off, the
     // response is the r273.1 one.
@@ -3152,20 +3513,10 @@ impl<'lock> SlowSubmitTrace<'lock> {
     }
 
     fn enable(&mut self, request_id: &str, session_id: &str) {
-        fn identifier(value: &str) -> String {
-            value
-                .chars()
-                .take(96)
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || "-_.:".contains(c) {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect()
-        }
-        self.ids = Some((identifier(request_id), identifier(session_id)));
+        self.ids = Some((
+            super::control_timing::input_message_key(request_id),
+            format!("sha256:{:x}", Sha256::digest(session_id.as_bytes())),
+        ));
     }
 
     fn advance(&mut self, stage: SubmitStage) {
@@ -3173,6 +3524,14 @@ impl<'lock> SlowSubmitTrace<'lock> {
     }
 
     fn advance_at(&mut self, stage: SubmitStage, now: Instant) {
+        timing::phase(match stage {
+            SubmitStage::SessionMutex => HttpPhase::SessionWait,
+            SubmitStage::SessionResource => HttpPhase::SessionResource,
+            SubmitStage::IdempotencyBegin => HttpPhase::IdempotencyBegin,
+            SubmitStage::Dispatch => HttpPhase::Dispatch,
+            SubmitStage::IdempotencyComplete => HttpPhase::IdempotencyComplete,
+            SubmitStage::ResponseWrite => HttpPhase::Serialize,
+        });
         if matches!(stage, SubmitStage::ResponseWrite) {
             // The operation and its durable receipt are finished. A slow
             // reader must not hold this session's business serialization.
@@ -3211,8 +3570,9 @@ impl<'lock> SlowSubmitTrace<'lock> {
         }
         let mut elapsed = self.elapsed;
         elapsed[self.stage as usize] += now.duration_since(self.stage_started);
+        let source = super::error_log::client().map(|client| format!(" client={client}")).unwrap_or_default();
         Some(format!(
-            "cutex-submit-slow request={request} session={session} status={} total_ms={} session_mutex_ms={} session_resource_ms={} idempotency_begin_ms={} dispatch_ms={} idempotency_complete_ms={} response_write_ms={}",
+            "cutex-submit-slow request={request} session={session} status={} total_ms={} session_mutex_ms={} session_resource_ms={} idempotency_begin_ms={} dispatch_ms={} idempotency_complete_ms={} response_write_ms={}{source}",
             self.status, total.as_millis(), elapsed[0].as_millis(), elapsed[1].as_millis(),
             elapsed[2].as_millis(), elapsed[3].as_millis(), elapsed[4].as_millis(), elapsed[5].as_millis()))
     }
@@ -3223,8 +3583,9 @@ impl Drop for SlowSubmitTrace<'_> {
         self.request_guard.take();
         if let Some(control) = self.control.as_mut() { control.status(self.status); }
         if let Some(line) = self.line_at(Instant::now()) {
-            // Best effort; no new file, fsync, or diagnostic repository lock.
-            let _ = writeln!(std::io::stderr().lock(), "{line}");
+            crate::platform::lock_accounting::async_report("cutex-submit-slow", move || {
+                line.trim_start_matches("cutex-submit-slow ").to_owned()
+            });
         }
     }
 }
@@ -3237,11 +3598,7 @@ fn handle_cutex_request(
     cutex_session_id: &str,
     owner: Option<&crate::management::control_plane::HumanManagementPrincipal>,
 ) -> anyhow::Result<()> {
-    // Owner powers (hidden-session addressing, lifting the owner's holds,
-    // ending the owner's pending continuation) need the owner, not only a
-    // Human principal: shared-access users keep their granted behaviour.
-    let owner_caller = owner.is_some() && crate::management::users::caller_is_owner();
-    let request_lock = cutex_request_lock(cutex_session_id)?;
+    timing::phase(HttpPhase::Validation);
     let request_id_hint = request_id_hint(&request.body);
     let cutex_request = match validate_cutex_request_body(&request.body) {
         Ok(request) => request,
@@ -3249,10 +3606,63 @@ fn handle_cutex_request(
             return write_cutex_request_validation_error(stream, request_id_hint.as_deref(), error);
         }
     };
+    let steer = cutex_request.method == super::queue_order::STEER_METHOD;
+    super::input_ledger::with_steer_publication(cutex_session_id, steer, || {
+        handle_validated_cutex_request(stream, request, context, event_repository, cutex_session_id, owner, cutex_request)
+    })
+}
+
+fn handle_validated_cutex_request(
+    stream: &mut TcpStream,
+    request: &SimpleHttpRequest,
+    context: ManagementRequestContext,
+    event_repository: &EventRepository,
+    cutex_session_id: &str,
+    owner: Option<&crate::management::control_plane::HumanManagementPrincipal>,
+    mut cutex_request: ValidatedCutexRequest,
+) -> anyhow::Result<()> {
+    // Owner powers (hidden-session addressing, lifting the owner's holds,
+    // ending the owner's pending continuation) need the owner, not only a
+    // Human principal: shared-access users keep their granted behaviour.
+    let owner_caller = owner.is_some() && crate::management::users::caller_is_owner();
+    let request_lock = cutex_request_lock(cutex_session_id)?;
+    if cutex_request.method == "cutex/session/autoOnlineOnBoot/update"
+        && (!owner_caller || crate::management::listeners::current_client_token()
+            .is_some_and(|token| token.scope != crate::management::client_tokens::DeviceScope::Full))
+    {
+        return write_v2_request_error(stream, 403, "Forbidden", Some(&cutex_request.request_id),
+            "cutex_method_denied", "only the owner with full access can change boot auto-online",
+            false, json!({}));
+    }
+    let _acp_approval_reference = if cutex_request.method == super::acp_approval_api::METHOD {
+        if !owner_caller || crate::management::listeners::current_client_token()
+            .is_some_and(|token| token.scope != crate::management::client_tokens::DeviceScope::Full)
+        {
+            return write_v2_request_error(stream, 403, "Forbidden", Some(&cutex_request.request_id),
+                "acp_approval_owner_required", "only the owner with full access can change ACP approval settings",
+                false, json!({}));
+        }
+        Some(crate::runtime::reference_guard::reserve_acp_lifecycle()?)
+    } else {
+        None
+    };
     let _owner_input = crate::management::users::authenticated_owner_input(owner_caller && matches!(
         cutex_request.method.as_str(),
         "cutex/userInput/submit" | "cutex/userInput/queue/update" | "cutex/userInput/queue/merge"
+        | super::input_ledger::INTERRUPT_SEND_METHOD
     ) || owner_caller && cutex_request.method == crate::owner_notify::REPLY_METHOD);
+    let interrupt = cutex_request.method == super::input_ledger::INTERRUPT_SEND_METHOD;
+    // Neither negotiation nor a cached reply grants authority to interrupt.
+    if interrupt {
+        if !owner_caller || !crate::management::users::owner_input_is_authenticated() {
+            return write_v2_request_error(stream, 403, "Forbidden", Some(&cutex_request.request_id),
+                "owner_required", "interruptSend requires an authenticated owner", false, json!({}));
+        }
+        if let Err(error) = super::owner_interrupt_ingress::check_direct_device() {
+            return write_v2_request_error(stream, 403, "Forbidden", Some(&cutex_request.request_id),
+                &error.code, &error.message, false, error.details);
+        }
+    }
     // Safety grants are the owner's: refused before any state is read.
     if super::safety_checks::is_command(&cutex_request.method) && owner.is_none() {
         return write_v2_request_error(
@@ -3266,63 +3676,101 @@ fn handle_cutex_request(
             json!({ "cutexSessionId": cutex_session_id }),
         );
     }
+    if owner_caller && cutex_request.method == "cutex/runtime/online" {
+        // The online callback runs under the request's session reservation.
+        // Warm the PA lifecycle read here so it can use its normal wait
+        // budget before that reservation starts. Launch checks again.
+        use crate::store::sqlite_contention::runtime_phase;
+        let started = Instant::now();
+        if let Err(error) = runtime_phase(
+            crate::personal_assistants::lifecycle::preflight_runtime_start(cutex_session_id),
+            "pa_preflight", started,
+        ) {
+            return write_runtime_online_preflight_error(stream, &cutex_request.request_id, &error);
+        }
+    }
     // Start the lock clock after pure validation, so the legacy lock-wait
     // field does not accidentally include JSON parsing or permission checks.
+    timing::phase(HttpPhase::SessionWait);
     let mut trace = SlowSubmitTrace::new();
     if cutex_request.method == "cutex/userInput/submit" {
         trace.enable(&cutex_request.request_id, cutex_session_id);
     }
     use super::control_timing::{Path as ControlPath, Stage as ControlStage, Trace as ControlTrace};
-    let mut control = ControlTrace::new(if cutex_request.method == "cutex/userInput/submit" { ControlPath::UserInput } else { ControlPath::ControlOther });
+    let mut control = ControlTrace::new(ControlPath::control_method(&cutex_request.method));
     control.stage(ControlStage::LockWait);
     trace.control = Some(control);
     // Pure reads observe repository snapshots without waiting for a native
     // mutation. Mutations retain an execution capability through durable
     // settlement, but no coordinator mutex during reads, RPC or fanout.
-    if super::request_idempotency::method_needs_idempotency(&cutex_request.method) {
+    // All authenticated owner submits use the FIFO. A missing worker is
+    // a pre-admission refusal, never permission to wait for a native lane.
+    // A standalone interrupt has a synchronous delivery contract unless this
+    // request opts into reconciliation by command ID. Submit flags are unrelated.
+    let interrupt_receipt = interrupt
+        && request.headers.get("x-cutex-interrupt-receipt").is_some_and(|value| value == "1");
+    let ingress = if interrupt_receipt {
+        super::owner_ingress::all_available().then_some(super::owner_ingress::Mode::Received)
+    } else {
+        super::owner_ingress::requested_mode(&cutex_request.method, &cutex_request.params, owner_caller)
+    };
+    if owner_caller && (cutex_request.method == "cutex/userInput/submit" || interrupt_receipt) && ingress.is_none() {
+        return write_v2_request_error(stream, 503, "Service Unavailable", Some(&cutex_request.request_id),
+            "owner_input_backlog_pending", "owner intake is unavailable; nothing was sent", true,
+            json!({ "reason":super::owner_ingress::HELD_BY, "retryAfterMs":500 }));
+    }
+    if workspace_request_needs_lane(&cutex_request.method) && ingress.is_none() {
+        // A Stop waiting here makes a submit draining owner ingress yield.
+        let stop_waiting = (cutex_request.method == super::queue_pause::STOP_METHOD)
+            .then(|| super::owner_ingress::stop_waiting(cutex_session_id));
         trace.request_guard = Some(request_lock.reserve()?);
+        drop(stop_waiting);
     }
     trace.advance(SubmitStage::SessionResource);
-    let registry = (context.load_registry)()?;
-    // Online input only needs its bound native thread and connected runtime.
-    // Keep UI projections and their shared activity/pending/cache reads out
-    // of this session's serialized submit path. A changing/offline binding
-    // falls back to the existing full resource used by offline start plans.
-    let online_submit = if matches!(cutex_request.method.as_str(),"cutex/userInput/queue/list"|"cutex/focus/get"|"cutex/input/get"|"cutex/input/list"|"cutex/input/dispose"|"cutex/input/dismiss") {
-        super::session::read_route_resource(cutex_session_id,&registry,
-            !request_may_resolve_hidden_session(&cutex_request.method,owner_caller))?
-    } else if cutex_request.method == "cutex/userInput/submit" {
-        super::session::online_submit_resource(
-            cutex_session_id, &registry, context.load_runtime_status,
-            !request_may_resolve_hidden_session(&cutex_request.method, owner_caller),
-        )?
-    } else { None };
-    let session = if let Some(session) = online_submit {
-        Some(session)
-    } else if matches!(
-        cutex_request.method.as_str(),
-        "cutex/session/retire" | "cutex/session/restore" | super::session_delete::METHOD
-    ) {
-        session_resource_including_archive(
-            cutex_session_id,
-            &registry,
-            context.load_runtime_status,
-            event_repository,
-        )?
-    } else if request_may_resolve_hidden_session(&cutex_request.method, owner_caller) {
-        session_resource_including_hidden(
-            cutex_session_id,
-            &registry,
-            context.load_runtime_status,
-            event_repository,
-        )?
+    let session = if ingress.is_some() {
+        super::session::owner_ingress_resource(cutex_session_id)?
     } else {
-        session_resource(
-            cutex_session_id,
-            &registry,
-            context.load_runtime_status,
-            event_repository,
-        )?
+        let registry = (context.load_registry)()?;
+        // Online input only needs its bound native thread and connected runtime.
+        // Keep UI projections and their shared activity/pending/cache reads out
+        // of this session's serialized submit path. A changing/offline binding
+        // falls back to the existing full resource used by offline start plans.
+        let online_submit = if matches!(cutex_request.method.as_str(),"cutex/userInput/queue/list"|"cutex/focus/get"|"cutex/input/get"|"cutex/input/list"|"cutex/input/dispose"|"cutex/input/dismiss") {
+            super::session::read_route_resource(cutex_session_id,&registry,
+                !request_may_resolve_hidden_session(&cutex_request.method,owner_caller))?
+        } else if cutex_request.method == "cutex/userInput/submit" {
+            super::session::online_submit_resource(
+                cutex_session_id, &registry, context.load_runtime_status,
+                !request_may_resolve_hidden_session(&cutex_request.method, owner_caller),
+            )?
+        } else { None };
+        if let Some(session) = online_submit {
+            Some(session)
+        } else if matches!(
+            cutex_request.method.as_str(),
+            "cutex/session/retire" | "cutex/session/restore" | super::session_delete::METHOD
+        ) {
+            session_resource_including_archive(
+                cutex_session_id,
+                &registry,
+                context.load_runtime_status,
+                event_repository,
+            )?
+        } else if request_may_resolve_hidden_session(&cutex_request.method, owner_caller) {
+            session_resource_including_hidden(
+                cutex_session_id,
+                &registry,
+                context.load_runtime_status,
+                event_repository,
+            )?
+        } else {
+            session_resource(
+                cutex_session_id,
+                &registry,
+                context.load_runtime_status,
+                event_repository,
+            )?
+        }
     };
     let Some(session) = session else {
         trace.status = 404;
@@ -3331,26 +3779,57 @@ fn handle_cutex_request(
             stream,
             404,
             "Not Found",
-            request_id_hint.as_deref(),
+            Some(&cutex_request.request_id),
             "session_not_found",
             "the owner-visible cutex session does not exist on this host",
             false,
             json!({ "cutexSessionId": cutex_session_id }),
         ));
     };
-    let fork_uses_acp_binding = cutex_request.method == super::session_fork::METHOD
-        && crate::session::store::shared_session_row(cutex_session_id)?
-            .is_some_and(|record| record.dsh_session.is_some());
+    if ingress.is_none() {
+        super::owner_ingress::strip_flag(&mut cutex_request.params);
+    }
     trace.advance(SubmitStage::IdempotencyBegin);
     let canonical_body: Value = serde_json::from_slice(&request.body)
         .expect("validated cutex request body must remain valid JSON");
+    // Keep pre-negotiation request hashes intact. Bind the opted-in response
+    // shape to this same request ID so switching modes cannot replay a receipt
+    // to a synchronous client or cause a second native interrupt.
+    let canonical_body = if interrupt_receipt {
+        json!(["x-cutex-interrupt-receipt:1", canonical_body])
+    } else { canonical_body };
     let idempotency = request_idempotency_repository()?;
-    let begin = idempotency.begin_for_method(
-        &cutex_request.method,
-        cutex_session_id,
-        &cutex_request.request_id,
-        &canonical_body,
-    );
+    let worktree_guard = if owner.is_some() && cutex_request.method == super::session_fork::METHOD
+        && cutex_request.params.get("worktree").is_some_and(Value::is_object)
+    {
+        match super::managed_worktrees::reserve_request(cutex_session_id, &cutex_request.request_id) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                trace.status = 202;
+                trace.advance(SubmitStage::ResponseWrite);
+                return trace.finish_response(write_v2_request_error(
+                    stream, 202, "Accepted", Some(&cutex_request.request_id), "request_in_progress",
+                    "a request with this ID is still in progress", true, json!({ "retryAfterMs": 250 }),
+                ));
+            }
+            Err(error) => {
+                trace.status = 503;
+                trace.advance(SubmitStage::ResponseWrite);
+                return trace.finish_response(write_v2_request_error(
+                    stream, 503, "Service Unavailable", Some(&cutex_request.request_id),
+                    "worktree_create_failed", "the worktree reservation is unavailable", true,
+                    json!({ "diagnostic": error.to_string() }),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let begin = if let Some(guard) = &worktree_guard {
+        idempotency.begin_recoverable(cutex_session_id, &cutex_request.request_id, &canonical_body, guard.safe_to_recover)
+    } else {
+        idempotency.begin_for_method(&cutex_request.method, cutex_session_id, &cutex_request.request_id, &canonical_body)
+    };
     let claim = match begin {
         Ok(BeginRequest::Forward(claim)) => claim,
         Ok(BeginRequest::InProgress) => {
@@ -3425,17 +3904,115 @@ fn handle_cutex_request(
         }
     };
 
+    let _maintenance_dispatch = if ingress.is_none() && matches!(cutex_request.method.as_str(), "cutex/runtime/online"
+        | super::profile_switch::METHOD | super::session_fork::METHOD | super::history_revert::METHOD
+        | super::queue_order::STEER_METHOD | super::input_ledger::INTERRUPT_SEND_METHOD
+        | super::input_ledger::RETRY_METHOD | "cutex/userInput/queue/flush") {
+        use crate::agent_bus::operation_notices::UPGRADE_MAINTENANCE_REASON;
+        let kit_restore = cutex_request.method == "cutex/runtime/online" && owner_caller
+            && cutex_request.params.get("reason").and_then(Value::as_str)
+                == Some(UPGRADE_MAINTENANCE_REASON);
+        let permit = if kit_restore && cutex_request.request_id.starts_with(crate::maintenance::TAKEOVER_RESTORE_REQUEST_PREFIX) {
+            crate::maintenance::reserve_takeover_restore(
+                cutex_session_id,
+                &cutex_request.request_id,
+                cutex_request.params.get("expectedRuntimeGeneration").and_then(Value::as_u64),
+                cutex_request.params.get("expectedRuntimeUpdatedAt").and_then(Value::as_str),
+            )
+        } else if kit_restore {
+            crate::maintenance::reserve_owner_restore(cutex_session_id)
+        } else {
+            crate::maintenance::reserve_recipient_dispatch(cutex_session_id)
+        };
+        match permit {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                idempotency.release_before_forward(&claim)?;
+                let (status, reason, code, message, details) = maintenance_dispatch_refusal(&error);
+                trace.status = status;
+                trace.advance(SubmitStage::ResponseWrite);
+                return trace.finish_response(write_v2_request_error(
+                    stream, status, reason, Some(&cutex_request.request_id), code, message, true, details,
+                ));
+            }
+        }
+    } else {
+        None
+    };
     trace.advance(SubmitStage::Dispatch);
-    // ACP forks hold the source lane while copying and recording the child,
-    // then release it before importing the child under the host authority fence.
-    // The durable request claim still deduplicates the entire operation.
-    if fork_uses_acp_binding {
+    let workspace_admission = || check_workspace_request(cutex_session_id, &cutex_request.method, owner_caller);
+    let workspace = {
+        let _detail = InputStep::WorkspaceAdmission.enter();
+        workspace_admission()
+    };
+    // The fork executor reserves its source while producing native history,
+    // then drops that lane before adoption or roster import takes the host
+    // authority fence. The durable claim covers the entire request.
+    if cutex_request.method == super::session_fork::METHOD {
         trace.request_guard.take();
     }
     // Safety cancellation preflight uses try-locks and latches retry disabled on
     // failure. The original dispatcher below keeps its native concurrency guard;
     // errors still converge through normal operation/idempotency settlement.
-    let operation = super::model_overload_retry::dispatch_after_cancel_with_reservation(cutex_session_id, &cutex_request.method, trace.request_guard.as_ref(), || { if cutex_request.method == "cutex/runtime/online" {
+    let _member_settings_notice = crate::agent_bus::operation_notices::MemberSettingsScope::enter(
+        owner_caller && matches!(cutex_request.method.as_str(),
+            "cutex/session/defaults/update" | "cutex/session/profile/set" | "cutex/session/profile/clear"),
+    );
+    let operation = if let Err(error) = workspace {
+        Err(error)
+    } else if let Some(mode) = ingress {
+        let turn_running = super::owner_ingress::turn_running_hint(cutex_session_id);
+        accept_owner_ingress(cutex_session_id, &session, &cutex_request, mode, turn_running)
+    } else if (cutex_request.method == "cutex/userInput/submit" || interrupt)
+        && !super::owner_ingress::drain_session(context, cutex_session_id, trace.request_guard.as_ref())
+    {
+        // A synchronous submit or interrupt never overtakes received owner input: holding
+        // the session lane it delivered the earlier records first (in order;
+        // an interrupt too). Some could not be delivered now (unreadable
+        // store, a retryable refusal, the budget): nothing of this request
+        // was sent and the client retries (503, request released).
+        Err(super::user_input::UserInputExecutionError {
+            stage: "route".into(), code: "owner_input_backlog_pending".into(),
+            message: "earlier owner input of this session is still being admitted; nothing was sent".into(),
+            retryable: true, details: json!({ "reason": super::owner_ingress::HELD_BY, "retryAfterMs": 500 }),
+            outcome_unknown: false,
+        })
+    } else if cutex_request.method == super::queue_order::STEER_METHOD {
+        let steer_once = |session: &Value| {
+            workspace_admission()?;
+            user_input_repository().map_err(persistence_user_input_error).and_then(|queue| {
+                super::queue_order::dispatch_in_lane(event_repository, queue, context.steer_user_input_queue,
+                    cutex_session_id, session, &cutex_request)
+            }).map_err(|error| {
+                super::offline_submit::start_for_offline_steer(context, owner.copied(), cutex_session_id, session, &cutex_request, error)
+            }).inspect(|result| {
+                // A steered / started queue item is the owner's next message.
+                if let Some(disposition) = result.get("disposition").and_then(Value::as_str).filter(|_| owner_caller && owner_message_landed(result)) {
+                    crate::asks::control::owner_message_default(cutex_session_id, disposition);
+                }
+            })
+        };
+        let first = super::model_overload_retry::dispatch_after_cancel_with_reservation(
+            cutex_session_id, &cutex_request.method, trace.request_guard.as_ref(), || steer_once(&session),
+        );
+        super::queue_order::retry_steer(&request_lock, &mut trace.request_guard, first, || {
+            let registry = (context.load_registry)().map_err(persistence_user_input_error)?;
+            let load_session = if owner_caller { session_resource_including_hidden } else { session_resource };
+            let current = load_session(cutex_session_id, &registry, context.load_runtime_status, event_repository)
+                .map_err(persistence_user_input_error)?;
+            let same_target = current.as_ref().filter(|current| {
+                ["/native/threadId", "/runtime/runtimeGeneration", "/runtime/activeTurnId", "/runtime/appServerConnected"]
+                    .iter().all(|path| session.pointer(path) == current.pointer(path))
+            });
+            let current = same_target.ok_or_else(|| super::user_input::UserInputExecutionError {
+                stage: "queue".into(), code: "turn_conflict".into(),
+                message: "the queued input's session or runtime target changed".into(),
+                retryable: true, details: json!({}), outcome_unknown: false,
+            })?;
+            steer_once(current)
+        })
+    } else {
+    super::model_overload_retry::dispatch_after_cancel_with_reservation(cutex_session_id, &cutex_request.method, trace.request_guard.as_ref(), || { if cutex_request.method == "cutex/runtime/online" {
         dispatch_owner_runtime_online(
             event_repository,
             |id, _method, params| (context.online_session)(owner, id, params),
@@ -3444,6 +4021,27 @@ fn handle_cutex_request(
             &session,
             &cutex_request,
         )
+    } else if cutex_request.method == super::acp_approval_api::METHOD {
+        super::acp_approval_api::update(context, cutex_session_id, &cutex_request.params)
+    } else if cutex_request.method == "cutex/session/autoOnlineOnBoot/update" {
+        let id = session["cutexSessionId"].as_str().unwrap_or(cutex_session_id);
+        let enabled = cutex_request.params["enabled"].as_bool()
+            .ok_or_else(|| invalid_user_input_error("enabled must be a boolean"));
+        enabled.and_then(|enabled| {
+            let result = crate::session::store::cutex_sessions_path().and_then(|path| {
+                let Some((key, _)) = crate::session::store::load_session_row(&path, id)? else {
+                    return Ok(None);
+                };
+                crate::session::store::update_session_row(&path, &key, |record| {
+                    record.auto_online_on_boot = Some(enabled);
+                    Ok(())
+                })
+            }).map_err(persistence_user_input_error)?;
+            if result.is_none() {
+                return Err(invalid_user_input_error("session not found"));
+            }
+            Ok(json!({"autoOnlineOnBoot": enabled}))
+        })
     } else if cutex_request.method == super::profile_switch::METHOD {
         super::profile_switch::dispatch(
             event_repository,
@@ -3454,9 +4052,9 @@ fn handle_cutex_request(
             &cutex_request,
         )
     } else if cutex_request.method == super::history_revert::METHOD {
-        super::history_revert::dispatch(
+        super::history_revert::dispatch_with_context(
             event_repository,
-            context.revert_session_history,
+            context,
             owner,
             cutex_session_id,
             &session,
@@ -3518,6 +4116,11 @@ fn handle_cutex_request(
     } else if cutex_request.method == super::input_ledger::RETRY_METHOD {
         // §2.14: the ledger half, then the same id again through the submit route.
         super::input_ledger_settle::retry(owner.is_some(), cutex_session_id, &cutex_request.params, &mut |payload| {
+            if let Some(message) = payload["clientUserMessageId"].as_str() {
+                user_input_repository()
+                    .and_then(|repo| repo.rearm_failed_input(cutex_session_id, message))
+                    .map_err(persistence_user_input_error)?;
+            }
             dispatch_user_input_submit(
                 event_repository,
                 context.handle_user_input,
@@ -3530,26 +4133,23 @@ fn handle_cutex_request(
                 },
             )
         })
-    } else if cutex_request.method == super::input_ledger::INTERRUPT_SEND_METHOD {
-        // r274 interrupt-send contract: owner only, switch on only.
-        super::input_interrupt_send::dispatch(owner.is_some(), cutex_session_id, &session, &cutex_request.params, || {
-            // Owner decision 8: the agent starts; the input waits queued first.
-            super::offline_submit::start_for_interrupt_send(context, owner.copied(), cutex_session_id, &session, &cutex_request.request_id);
-        })
+    } else if interrupt {
+        // Preserve the original delivery result, revision errors and offline
+        // start. Restore the sender for revalidation at the native boundary.
+        let device = crate::management::listeners::current_client_token();
+        super::owner_interrupt_ingress::enter_sender(cutex_session_id, &cutex_request.method,
+            &cutex_request.params, device.as_ref().map(|token| token.token_id.as_str()))
+            .and_then(|_sender| super::input_interrupt_send::dispatch(
+                owner_caller, cutex_session_id, &session, &cutex_request.params, || {
+                    super::offline_submit::start_for_interrupt_send(
+                        context, owner.copied(), cutex_session_id, &session, &cutex_request.request_id);
+                }))
     } else if super::input_ledger::is_method(&cutex_request.method) {
         super::input_ledger::dispatch(cutex_session_id, &cutex_request.method, &cutex_request.params, owner.is_some())
     } else if super::queue_order::is_method(&cutex_request.method) {
         user_input_repository().map_err(persistence_user_input_error).and_then(|queue| {
             super::queue_order::dispatch(event_repository, queue, context.steer_user_input_queue,
                 cutex_session_id, &session, &cutex_request)
-        }).map_err(|error| if cutex_request.method == super::queue_order::STEER_METHOD {
-            // Owner decision 8 / r274 decision 2 (switch on): start the agent.
-            super::offline_submit::start_for_offline_steer(context, owner.copied(), cutex_session_id, &session, &cutex_request, error)
-        } else { error }).inspect(|result| {
-            // A steered / started queue item is the owner's next message.
-            if let Some(disposition) = result.get("disposition").and_then(Value::as_str).filter(|_| owner_caller && owner_message_landed(result)) {
-                crate::asks::control::owner_message_default(cutex_session_id, disposition);
-            }
         })
     } else if super::queue_pause::is_method(&cutex_request.method) {
         user_input_repository()
@@ -3563,7 +4163,7 @@ fn handle_cutex_request(
                     cutex_session_id,
                     &session,
                     &cutex_request,
-                    owner.is_some(),
+                    owner_caller,
                 )
             })
     } else if super::safety_checks::is_command(&cutex_request.method) {
@@ -3609,7 +4209,7 @@ fn handle_cutex_request(
         if let Some(disposition) = result.as_ref().ok().filter(|result| owner_caller && owner_message_landed(result))
             .and_then(|result| result.get("disposition").and_then(Value::as_str))
         {
-            crate::asks::control::owner_message_default(cutex_session_id, disposition);
+            crate::asks::control::owner_message_release_pause(cutex_session_id, disposition);
         }
         result
     } else {
@@ -3622,17 +4222,42 @@ fn handle_cutex_request(
             &session,
             &cutex_request,
         )
-    } });
+    } })
+    };
     trace.advance(SubmitStage::IdempotencyComplete);
-    if operation.is_ok() && crate::management::users::caller_is_owner() {
+    // Ask and agent resume record owner activity in their successful write.
+    // Queue resume has its own transaction and can still fail after releasing a hold.
+    if owner_caller && operation.is_ok() && cutex_request.method == super::queue_pause::RESUME_METHOD {
+        crate::asks::wake::note_owner_activity(cutex_session_id);
+    }
+    if ingress.is_none() && operation.is_ok() && crate::management::users::caller_is_owner() {
         // The owner acted on the agent: a pending quota continuation ends.
         // A shared-access user's message or stop does not end the owner's.
         if let Some(reason) = super::quota_continue::cancels_pending(&cutex_request.method) {
-            super::quota_continue::cancel_default(cutex_session_id, reason);
+            let maintenance_offline = reason == "runtimeOffline"
+                && cutex_request.params.get("reason").and_then(Value::as_str)
+                    == Some(crate::agent_bus::operation_notices::UPGRADE_MAINTENANCE_REASON)
+                && crate::maintenance::Store::configured()
+                    .and_then(|store| store.map(|store| store.read()).transpose())
+                    .ok().flatten().and_then(|state| state.operation)
+                    .is_some_and(|operation| !operation.phase.terminal());
+            if !maintenance_offline {
+                super::quota_continue::cancel_default(cutex_session_id, reason);
+            }
         }
     }
     match operation {
         Ok(result) => {
+            if owner_caller && cutex_request.method == "cutex/runtime/offline" && result["status"] == "offline"
+                && cutex_request.params["reason"].as_str() == Some(crate::agent_bus::operation_notices::UPGRADE_MAINTENANCE_REASON)
+            {
+                if let Some(generation) = cutex_request.params["expectedRuntimeGeneration"].as_u64() {
+                    if let Err(error) = super::maintenance_api::remember_stop(cutex_session_id, generation) {
+                        eprintln!("maintenance stop receipt: {error:#}");
+                    }
+                }
+            }
+            let notice = management_operation_notice(owner_caller, cutex_session_id, &session, &cutex_request, Some(&result), None);
             let response = json!({
                 "contractVersion": 2,
                 "requestId": cutex_request.request_id,
@@ -3642,7 +4267,7 @@ fn handle_cutex_request(
                     "result": result,
                 }
             });
-            if let Err(error) = idempotency.complete(&claim, 200, "OK", response.clone()) {
+            if let Err(error) = idempotency.complete_with_notice(&claim, 200, "OK", response.clone(), notice.as_ref()) {
                 return write_post_cutex_operation_outcome_unknown_traced(
                     stream,
                     idempotency,
@@ -3656,7 +4281,9 @@ fn handle_cutex_request(
             trace.advance(SubmitStage::ResponseWrite);
             trace.finish_response(write_json_response(stream, 200, "OK", &response))
         }
-        Err(error) => write_cutex_operation_error_traced(
+        Err(error) => {
+            let notice = management_operation_notice(owner_caller, cutex_session_id, &session, &cutex_request, None, Some(&error));
+            write_cutex_operation_error_traced(
             stream,
             idempotency,
             &claim,
@@ -3664,8 +4291,152 @@ fn handle_cutex_request(
             error,
             Some(&mut trace),
             Some(&cutex_request.params),
-        ),
+            notice.as_ref(),
+        ) },
     }
+}
+
+fn native_settings_notice_change(session: &Value, patch: &Value) -> Option<(
+    crate::agent_bus::operation_notices::Change,
+    crate::agent_bus::operation_notices::SettingsSummary,
+)> {
+    use crate::agent_bus::operation_notices::{Change, Setting, SettingsSummary};
+    if session.pointer("/runtime/threadSettingsComplete")?.as_bool() != Some(true) { return None; }
+    let before = session.pointer("/runtime/threadSettings")?;
+    let changed = |key: &str| patch.get(key)
+        .is_some_and(|next| (key == "serviceTier" || !next.is_null()) && Some(next) != before.get(key));
+    let named_permissions_changed = patch.get("permissions").and_then(Value::as_str)
+        .is_some_and(|name| before.pointer("/activePermissionProfile/id").and_then(Value::as_str) != Some(name));
+    let permissions = named_permissions_changed || ["approvalPolicy", "approvalsReviewer", "sandboxPolicy"].into_iter().any(changed);
+    let settings = ["model", "effort", "serviceTier"].into_iter().any(changed);
+    let change = match (permissions, settings) {
+        (true, true) => Change::LivePermissionsAndSettings,
+        (true, false) => Change::PermissionsChanged,
+        (false, true) => Change::LiveSettings,
+        (false, false) => return None,
+    };
+    let mut summary = SettingsSummary::default();
+    for (key, field) in [
+        ("model", Setting::Model),
+        ("effort", Setting::Effort),
+        ("approvalsReviewer", Setting::ApprovalsReviewer),
+    ] {
+        if changed(key) {
+            summary.change(field, before[key].as_str(), patch[key].as_str());
+        }
+    }
+    if changed("serviceTier") {
+        fn tier(value: &Value) -> Option<&str> {
+            value.as_str().or_else(|| value.is_null().then_some("default"))
+        }
+        summary.tier(before.get("serviceTier").and_then(tier), tier(&patch["serviceTier"]));
+    }
+    if changed("approvalPolicy") {
+        fn class(value: &Value) -> Option<&str> {
+            value.as_str().or_else(|| value.get("granular").map(|_| "granular"))
+        }
+        summary.change(Setting::ApprovalPolicy, class(&before["approvalPolicy"]), class(&patch["approvalPolicy"]));
+    }
+    if changed("sandboxPolicy") {
+        summary.change(Setting::Sandbox, before.pointer("/sandboxPolicy/type").and_then(Value::as_str),
+            patch.pointer("/sandboxPolicy/type").and_then(Value::as_str));
+    }
+    if named_permissions_changed {
+        summary.change(Setting::Permissions, before.pointer("/activePermissionProfile/id").and_then(Value::as_str),
+            patch["permissions"].as_str());
+    }
+    Some((change, summary))
+}
+
+fn workspace_request_needs_lane(method: &str) -> bool {
+    // Owner disposition settles a pending input in the ledger even if the
+    // runtime cannot progress or another operation owns the lane.
+    !matches!(method, "cutex/input/dispose" | "cutex/input/dismiss")
+        && !super::request_idempotency::READ_ONLY_METHODS.contains(&method)
+}
+
+pub(super) fn check_workspace_request(
+    id: &str, method: &str, owner: bool,
+) -> Result<(), super::user_input::UserInputExecutionError> {
+    if !workspace_request_needs_lane(method) {
+        return Ok(());
+    }
+    let held = crate::session::store::shared_session_row(id)
+        .map_err(persistence_user_input_error)?
+        .is_some_and(|row| row.workspace_migration_id.is_some());
+    if !held {
+        return Ok(());
+    }
+    // An explicit owner stop still controls whether migration will restart
+    // the occurrence. Record that intent without executing the mutation.
+    if owner && matches!(method, "cutex/runtime/offline" | "cutex/runtime/close") {
+        crate::asks::wake::note_owner_runtime_action_default(id, true);
+    }
+    Err(super::user_input::UserInputExecutionError {
+        stage: "route".into(),
+        code: "workspace_migration_in_progress".into(),
+        message: "The workspace migration holds this session".into(),
+        retryable: true,
+        details: json!({"reasonCode":"workspace_migration_in_progress"}),
+        outcome_unknown: false,
+    })
+}
+
+pub(super) fn maintenance_dispatch_refusal(
+    error: &anyhow::Error,
+) -> (u16, &'static str, &'static str, &'static str, Value) {
+    if let Some(hold) = error.downcast_ref::<crate::maintenance::Hold>() {
+        return (409, "Conflict", "maintenance_in_progress",
+            "maintenance is holding runtime dispatch", json!({"operationId": hold.operation_id}));
+    }
+    (503, "Service Unavailable", "maintenance_supervisor_unavailable",
+        "maintenance admission state is unavailable", json!({}))
+}
+
+fn owner_runtime_maintenance(owner_caller: bool, method: &str, reason: Option<&str>) -> bool {
+    use crate::agent_bus::operation_notices::UPGRADE_MAINTENANCE_REASON;
+    // Older desktops perform the Claude portion of a package upgrade through
+    // owner session actions. Keep their runtime audit events and receipts.
+    owner_caller && matches!((method, reason),
+        ("cutex/runtime/online" | "cutex/runtime/offline",
+            Some(UPGRADE_MAINTENANCE_REASON | "desktop runtime package run"))
+        | ("cutex/runtime/online", Some("desktop runtime package run rollback")))
+}
+
+fn management_operation_notice(owner_caller: bool, session_id: &str, before: &Value, request: &ValidatedCutexRequest,
+    result: Option<&Value>, error: Option<&super::user_input::UserInputExecutionError>,
+) -> Option<crate::agent_bus::operation_notices::Fact> {
+    let change = operation_notice_runtime_change(owner_caller, before, request, result, error)?;
+    management_member_operation_fact(session_id, &request.request_id, change)
+}
+
+fn operation_notice_runtime_change(owner_caller: bool, before: &Value, request: &ValidatedCutexRequest,
+    result: Option<&Value>, error: Option<&super::user_input::UserInputExecutionError>,
+) -> Option<crate::agent_bus::operation_notices::Change> {
+    use crate::agent_bus::operation_notices::Change;
+    let method = request.method.as_str();
+    let reason = request.params.get("reason").and_then(Value::as_str);
+    if !owner_caller || owner_runtime_maintenance(owner_caller, method, reason) {
+        return None;
+    }
+    let old_status = before.pointer("/runtime/status").and_then(Value::as_str);
+    match (method, result, error) {
+        ("cutex/runtime/online", Some(result), _) if result["status"] == "online" && old_status != Some("online") => Some(Change::Online),
+        ("cutex/runtime/offline", Some(result), _) if result["status"] == "offline" && old_status == Some("online") => Some(Change::Offline),
+        ("cutex/runtime/online", _, Some(error)) if !error.outcome_unknown && matches!(error.code.as_str(), "runtime_start_failed" | "runtime_unreachable") => Some(Change::OnlineFailed),
+        _ => None,
+    }
+}
+
+pub(super) fn management_member_operation_fact(session_id: &str, request_id: &str, change: crate::agent_bus::operation_notices::Change)
+    -> Option<crate::agent_bus::operation_notices::Fact> {
+    use crate::agent_bus::operation_notices::{Actor, Fact};
+    let row = crate::session::store::shared_session_row(session_id).ok().flatten()?;
+    if !row.agent_enabled { return None; }
+    let roster = crate::agent_management::archive_authority_snapshot_shared().ok()?;
+    let project = crate::memory::project_for_session(&roster, &row.cutex_session_id).map(|project| project.as_str().to_owned());
+    Some(Fact::member(format!("management:{}:{request_id}", row.cutex_session_id), chrono::Utc::now().timestamp(),
+        Some(row.durable_revision()), Actor::Owner, change, row.cutex_session_id.clone(), project))
 }
 
 /// A `cutex/userInput/submit` result that put an owner message into the
@@ -3724,7 +4495,10 @@ pub(super) fn write_cutex_operation_error_for(
 }
 
 pub(super) fn human_agent_error_status(code: &str) -> u16 {
-    cutex_operation_error_status(code, false)
+    match code {
+        "launch_file_missing" | "profile_credential_acl" | "unsupported_stock_profile" => 400,
+        _ => cutex_operation_error_status(code, false),
+    }
 }
 
 pub(super) fn http_reason_for(status: u16) -> &'static str {
@@ -3738,7 +4512,7 @@ fn write_cutex_operation_error(
     request_id: &str,
     error: super::user_input::UserInputExecutionError,
 ) -> anyhow::Result<()> {
-    write_cutex_operation_error_traced(stream, idempotency, claim, request_id, error, None, None)
+    write_cutex_operation_error_traced(stream, idempotency, claim, request_id, error, None, None, None)
 }
 
 fn write_cutex_operation_error_traced(
@@ -3749,6 +4523,7 @@ fn write_cutex_operation_error_traced(
     error: super::user_input::UserInputExecutionError,
     mut trace: Option<&mut SlowSubmitTrace>,
     correlation: Option<&Value>,
+    notice: Option<&crate::agent_bus::operation_notices::Fact>,
 ) -> anyhow::Result<()> {
     let diagnostic = super::request_idempotency::UnknownDiagnostic::new(&error.code, &error.stage)
         .with_correlation(&error.details)
@@ -3760,7 +4535,7 @@ fn write_cutex_operation_error_traced(
         "resourceNotFound" | "grantNotFound" => 404,
         "staleRevision" | "actionConflict" | "grantRevoked" | "grantExpired" | "featureUnsupported"
         | "preparationExpired" | "dispatchInterrupted" => 409,
-        "peerUnavailable" | "receiptPending" | "persistenceUnavailable" => 503,
+        "peerUnavailable" | "peerStoreUnavailable" | "receiptPending" | "persistenceUnavailable" => 503,
             _ => cutex_operation_error_status(&error.code, false),
         }
     } else {
@@ -3808,12 +4583,17 @@ fn write_cutex_operation_error_traced(
                     Value::String(format!("{mark_error:#}")),
                 );
         }
-    } else if error.code == "user_input_in_progress" {
+    } else if error.stage == "worktree" && error.retryable {
+        // Retain the request digest. The worktree journal determines whether
+        // an identical retry may resume before any native thread was created.
+        idempotency.mark_outcome_unknown(claim)?;
+    } else if matches!(error.code.as_str(), "user_input_in_progress" | "workspace_migration_in_progress" | "maintenance_in_progress" | super::files_revert::BUSY
+        | "owner_input_backlog_full" | "owner_input_backlog_pending") {
         // Nothing was sent: a retry with the same requestId must run again
         // (not replay this transient answer).
         idempotency.release_before_forward(claim)?;
     } else {
-        idempotency.complete(claim, status, reason, body.clone())?;
+        idempotency.complete_with_notice(claim, status, reason, body.clone(), notice)?;
     }
     if let Some(trace) = trace.as_mut() {
         trace.status = status;
@@ -4057,17 +4837,23 @@ fn dispatch_cutex_request(
         }
         "cutex/runtime/online" | "cutex/runtime/offline" | "cutex/runtime/close" => {
             // Asks (委托): an agent the owner took offline is never auto-woken.
-            crate::asks::wake::note_owner_runtime_action_default(
-                cutex_session_id,
-                request.method != "cutex/runtime/online",
-            );
-            dispatch_runtime_mutation(
+            let require_idle = request.method == "cutex/runtime/offline" && request.params["requireIdle"] == true;
+            if !require_idle {
+                crate::asks::wake::note_owner_runtime_action_default(
+                    cutex_session_id, request.method != "cutex/runtime/online",
+                );
+            }
+            let result = dispatch_runtime_mutation(
                 event_repository,
                 mutate_session,
                 cutex_session_id,
                 session,
                 request,
-            )
+            );
+            if require_idle && result.is_ok() {
+                crate::asks::wake::note_owner_runtime_action_default(cutex_session_id, true);
+            }
+            result
         }
         "cutex/focus/get" => {
             require_empty_params(&request.params)?;
@@ -4166,12 +4952,32 @@ pub(super) fn dispatch_runtime_mutation(
     session: &Value,
     request: &ValidatedCutexRequest,
 ) -> Result<Value, super::user_input::UserInputExecutionError> {
+    dispatch_runtime_mutation_with_fence(
+        event_repository, |id, method, params, _| mutate_session(id, method, params),
+        cutex_session_id, session, request,
+    )
+}
+
+// Offline submit may yield the reader fence only between refused attempts.
+// Keep one request and one terminal event for the entire operation.
+pub(super) fn dispatch_runtime_mutation_with_fence(
+    event_repository: &EventRepository,
+    mutate_session: impl FnOnce(
+        &str,
+        &str,
+        Value,
+        &mut Option<super::history::OfflineReaderFence>,
+    ) -> Result<Value, super::user_input::UserInputExecutionError>,
+    cutex_session_id: &str,
+    session: &Value,
+    request: &ValidatedCutexRequest,
+) -> Result<Value, super::user_input::UserInputExecutionError> {
     let object = request
         .params
         .as_object()
         .ok_or_else(|| invalid_user_input_error("params must be an object"))?;
     let online = request.method == "cutex/runtime/online";
-    // r290 P9: only explicit online accepts the optional maintenance fence.
+    // Only online accepts the optional runtime intent fence.
     let max_fields = 5;
     if object.len() > max_fields
         || object.keys().any(|key| {
@@ -4179,7 +4985,9 @@ pub(super) fn dispatch_runtime_mutation(
                 && !if online {
                     matches!(key.as_str(), "openVisibleTerminal" | "launchProfile" | "expectedRuntimeUpdatedAt")
                 } else {
-                    matches!(key.as_str(), "force" | "requireDefaultLaunch" | "requestedBy")
+                    matches!(key.as_str(), "force" | "requireDefaultLaunch" | "requestedBy" | "requireIdle")
+                        // B3held: the conditional maintenance stop (offline only).
+                        || (key == "maintenanceStop" && request.method == "cutex/runtime/offline")
                 }
         })
     {
@@ -4192,6 +5000,14 @@ pub(super) fn dispatch_runtime_mutation(
     if object.get("expectedRuntimeUpdatedAt").is_some_and(|value|
         value.as_str().is_none_or(|value| value.is_empty() || value.len() > 128)) {
         return Err(invalid_user_input_error("expectedRuntimeUpdatedAt must be a non-empty string of at most 128 bytes"));
+    }
+    if let Some(require_idle) = object.get("requireIdle") {
+        if request.method != "cutex/runtime/offline" || !require_idle.is_boolean()
+            || (*require_idle == true && (object.get("force") == Some(&Value::Bool(true))
+                || object.get("expectedRuntimeGeneration").is_none()))
+        {
+            return Err(invalid_user_input_error("requireIdle requires an offline request with an explicit generation and no force"));
+        }
     }
     if object
         .get("requireDefaultLaunch")
@@ -4324,8 +5140,13 @@ pub(super) fn dispatch_runtime_mutation(
     // Native home ownership must not overlap. Close admitted paging readers
     // synchronously and prevent another offline reader from spawning until
     // the runtime mutation (including its failure path) has completed.
-    let _offline_reader_fence = online.then(|| super::history::fence_offline_reader(cutex_session_id));
-    let result = match mutate_session(cutex_session_id, &request.method, mutation_params) {
+    let mut offline_reader_fence = online.then(|| super::history::fence_offline_reader(cutex_session_id));
+    // The outer HTTP action owns its notice. A reviewed stock launch inside
+    // this callback still writes its ordinary runtime receipt.
+    let result = match {
+        let _notice = crate::agent_bus::operation_notices::SuppressStockRuntimeNotice::enter();
+        mutate_session(cutex_session_id, &request.method, mutation_params, &mut offline_reader_fence)
+    } {
         Ok(result) => result,
         Err(error) => {
             let mut failed_params = runtime_event_params(
@@ -4431,12 +5252,19 @@ pub(super) fn dispatch_runtime_mutation(
             .expect("runtime mutation response object")
             .insert("launchProfile".to_string(), receipt);
     }
-    for key in ["actionId", "attachCommand", "runtimeAgentId"] {
+    for key in ["actionId", "attachCommand", "runtimeAgentId", "runtimeUpdatedAt"] {
         if let Some(value) = result.get(key) {
             response
                 .as_object_mut()
                 .unwrap()
                 .insert(key.into(), value.clone());
+        }
+    }
+    if result_status == "online" {
+        if let Some(policy) = result.get("ultrafastPolicy")
+            .filter(|policy| crate::agent_management::profile_scope::valid_ultrafast_outcome(policy))
+        {
+            response["ultrafastPolicy"] = policy.clone();
         }
     }
     Ok(response)
@@ -4612,9 +5440,9 @@ pub(super) fn dispatch_session_defaults_update(
     let defaults = runtime_defaults
         .as_object_mut()
         .expect("runtimeDefaults is an object");
-    // The session resource can include a read-only resolution from before
-    // this edit. The defaultsUpdated contract carries only writable defaults.
+    // The defaultsUpdated contract carries only defaults writable by this method.
     defaults.remove("reasoningResolution");
+    defaults.remove("autoOnlineOnBoot");
     defaults.extend(patch.clone());
     append_cutex_event(
         event_repository,
@@ -5088,6 +5916,20 @@ pub(super) fn dispatch_user_input_submit(
     session: &Value,
     request: &ValidatedCutexRequest,
 ) -> Result<Value, super::user_input::UserInputExecutionError> {
+    dispatch_user_input_submit_inner(event_repository, handle_user_input, cutex_session_id, session, request, false)
+}
+
+pub(super) fn dispatch_user_input_submit_inner(
+    event_repository: &EventRepository,
+    handle_user_input: ManagementUserInputHandler,
+    cutex_session_id: &str,
+    session: &Value,
+    request: &ValidatedCutexRequest,
+    maintenance_release: bool,
+) -> Result<Value, super::user_input::UserInputExecutionError> {
+    let mut detail = InputStep::ValidateSubmit.enter();
+    let _account_admission = crate::profiles::cleanup_admission::admit_session(cutex_session_id)
+        .map_err(crate::profiles::cleanup_admission::admission_error)?;
     let _ordinary_claim=request.params.get("clientUserMessageId").and_then(Value::as_str)
         .filter(|id|!super::mention_grants::current_dispatch(cutex_session_id,id,&request.request_id))
         .map(|id|super::mention_grants::claim_input(cutex_session_id,id,false)).transpose()?;
@@ -5107,7 +5949,62 @@ pub(super) fn dispatch_user_input_submit(
             outcome_unknown: false,
         }
     })?;
+    super::owner_ingress::check_stop_retry(cutex_session_id, &params.client_user_message_id)?;
+    let _maintenance_permit = if maintenance_release {
+        None
+    } else {
+        match crate::maintenance::reserve_recipient_dispatch(cutex_session_id) {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                if let Some(hold) = error.downcast_ref::<crate::maintenance::Hold>() {
+                    if allow_held
+                        && crate::management::users::owner_input_is_authenticated()
+                        && params.interrupt_send.is_none() && params.join_delegation.is_none()
+                        && params.expected_turn_id.is_none()
+                        && params.input.iter().all(|item| item["type"] == "text")
+                        && !super::mention_grants::current_dispatch(cutex_session_id, &params.client_user_message_id, &request.request_id)
+                    {
+                        use crate::maintenance::inbox::{self, Input, Source};
+                        let entry = Input {
+                            source: Source::OwnerInput,
+                            event_id: params.client_user_message_id.clone(),
+                            recipient: cutex_session_id.into(),
+                            created_at: chrono::Utc::now(),
+                            due_at: None,
+                            quota_window: None,
+                            payload: json!({"requestId": request.request_id, "params": submit_params}),
+                        };
+                        if let Some(record) = inbox::hold(&entry).map_err(persistence_user_input_error)? {
+                            super::input_ledger_owner::maintenance_held(
+                                cutex_session_id, &params, &request.params, record.operation_id,
+                            );
+                            let mut result = json!({
+                                "clientUserMessageId": params.client_user_message_id,
+                                "disposition": "held",
+                                "appServerAccepted": false,
+                                "nativeRequestId": null, "turnId": null, "queue": null,
+                                "heldBy": "maintenance",
+                                "heldSince": record.input.created_at,
+                                "operationId": record.operation_id,
+                            });
+                            super::input_ledger_owner::add_result_input(
+                                &mut result, cutex_session_id, &params.client_user_message_id,
+                            );
+                            return Ok(result);
+                        }
+                    }
+                    return Err(super::user_input::UserInputExecutionError {
+                        stage: "route".into(), code: "maintenance_in_progress".into(),
+                        message: "maintenance is holding owner input".into(), retryable: true,
+                        details: json!({"operationId": hold.operation_id}), outcome_unknown: false,
+                    });
+                }
+                return Err(persistence_user_input_error(error));
+            }
+        }
+    };
     // 054 §2.14: what `cutex/input/retry` sends again (switch on only).
+    detail.next(InputStep::RememberSubmit);
     super::input_ledger_settle::remember_owner_submit(cutex_session_id, &params.client_user_message_id, &request.params);
     let thread_id = session
         .pointer("/native/threadId")
@@ -5122,7 +6019,9 @@ pub(super) fn dispatch_user_input_submit(
             outcome_unknown: false,
         })?
         .to_string();
+    detail.next(InputStep::MentionGrant);
     super::mention_grants::release_for_dispatch(cutex_session_id, &params.client_user_message_id, &request.request_id)?;
+    detail.next(InputStep::RouteEvent);
     append_cutex_event(
         event_repository,
         cutex_session_id,
@@ -5152,9 +6051,13 @@ pub(super) fn dispatch_user_input_submit(
         },
     )
     .map_err(persistence_user_input_error)?;
+    detail.next(InputStep::RouteLedger);
+    super::owner_ingress::note_route_accepted();
     super::input_ledger_owner::route_accepted(cutex_session_id, &params);
+    detail.next(InputStep::ImageStage);
     let owner_image_source=super::owner_images::stage_owner_input(cutex_session_id,&params).map_err(persistence_user_input_error)?;
-    user_input_repository().and_then(|repository| repository.register_identity_and_images(
+    detail.next(InputStep::RegisterIdentity);
+    let registration = user_input_repository().and_then(|repository| repository.register_identity_and_images(
         cutex_session_id,&params,owner_image_source,||{
             crate::personal_assistants::owner_instruction::record_ingress(
             &crate::management::control_plane::HumanManagementPrincipal::authenticated(),
@@ -5162,14 +6065,114 @@ pub(super) fn dispatch_user_input_submit(
         )},
     )).map_err(persistence_user_input_error)?;
     let claude_backend = session.pointer("/runtime/backend").and_then(Value::as_str) == Some("claude_subscription");
+    detail.next(InputStep::MentionGrant);
     super::mention_grants::before_invocation(cutex_session_id,&params.client_user_message_id,&request.request_id)?;
-    let execution = super::owner_held::with_allow_held(allow_held, claude_backend, || handle_user_input(UserInputSubmitCommand {
+    if registration == super::user_input::ClientIdentityDecision::New
+        && crate::management::users::caller_is_owner()
+    {
+        detail.next(InputStep::OwnerActivity);
+        crate::asks::wake::note_owner_activity(cutex_session_id);
+    }
+    let command = UserInputSubmitCommand {
         management_request_id: request.request_id.clone(),
         cutex_session_id: cutex_session_id.to_string(),
         thread_id: thread_id.clone(),
         params: params.clone(),
-    }));
+    };
+    detail.next(InputStep::SubmitHandler);
+    super::owner_ingress::note_invocation();
+    let execution = super::owner_held::with_allow_held(allow_held, claude_backend, || {
+        super::user_input::with_owner_submit_registration(
+            registration == super::user_input::ClientIdentityDecision::New, command, handle_user_input,
+        )
+    });
+    detail.next(InputStep::PublishOutcome);
     publish_submit_outcome(event_repository, cutex_session_id, &thread_id, &request.request_id, &params, claude_backend, execution)
+}
+
+/// owner-ingress-v1: persist the owner input (leaf store, no lane, fence or
+/// AskStore) and answer. Delivery runs in `owner_ingress::spawn` workers.
+fn accept_owner_ingress(
+    cutex_session_id: &str,
+    session: &Value,
+    request: &ValidatedCutexRequest,
+    mode: super::owner_ingress::Mode,
+    turn_running: Option<bool>,
+) -> Result<Value, super::user_input::UserInputExecutionError> {
+    use super::owner_ingress::AcceptError;
+    let error = |code: &str, message: String, retryable: bool| super::user_input::UserInputExecutionError {
+        stage: "route".into(), code: code.into(), message, retryable, details: json!({}), outcome_unknown: false,
+    };
+    let thread_id = session.pointer("/native/threadId").and_then(Value::as_str).unwrap_or_default();
+    let client_user_message_id = request.params["clientUserMessageId"].as_str().unwrap_or_default();
+    let mut stored = request.params.clone();
+    super::owner_ingress::strip_flag(&mut stored);
+    if let Some(object) = stored.as_object_mut() { object.remove("allowHeld"); }
+    let mut detail = InputStep::IngressCheck.enter();
+    super::control_timing::http::ingress();
+    let hint = super::owner_ingress::MirrorHint {
+        turn_running: turn_running == Some(true), offline: turn_running.is_none(),
+        legacy_held: mode == super::owner_ingress::Mode::LegacyHeld,
+    };
+    let failure = |failure| match failure {
+        AcceptError::Conflict => error("idempotency_conflict",
+            "clientUserMessageId was already received with a different input".into(), false),
+        AcceptError::Pending => super::user_input::UserInputExecutionError {
+            details: json!({ "reason":super::owner_ingress::HELD_BY, "retryAfterMs":500 }),
+            ..error("owner_input_backlog_pending",
+                "check the existing input before resubmitting it".into(), true)
+        },
+        AcceptError::Full => error("owner_input_backlog_full",
+            "too much owner input of this session is waiting for admission".into(), true),
+        AcceptError::OutcomeUnknown => super::user_input::UserInputExecutionError {
+            stage: "route".into(), code: "user_input_outcome_unknown".into(),
+            message: "an earlier send of this clientUserMessageId has an unknown native outcome".into(),
+            retryable: false, details: json!({ "clientUserMessageId": client_user_message_id }),
+            outcome_unknown: true,
+        },
+        AcceptError::Disposed => super::input_ledger::route_error("input_disposed",
+            "the owner disposed of this message; further delivery is disabled".into(), false),
+        AcceptError::Storage(failure) => persistence_user_input_error(failure),
+    };
+    if request.method == super::input_ledger::INTERRUPT_SEND_METHOD {
+        if !super::input_ledger::enabled() {
+            return Err(error("cutex_method_denied", "interruptSend requires the input ledger".into(), false));
+        }
+        super::owner_interrupt_ingress::validate(cutex_session_id, &request.method, &request.params)?;
+        detail.next(InputStep::IngressCommit);
+        let receipt = super::owner_ingress::accept_interrupt(
+            cutex_session_id, thread_id, &request.request_id, &request.params,
+        ).map_err(failure)?;
+        detail.next(InputStep::IngressResult);
+        return Ok(super::owner_interrupt_ingress::receipt(&request.request_id, receipt.sequence));
+    }
+    for flag in ["allowHeld", "ingress", "startIfOffline"] {
+        if request.params.get(flag).is_some_and(|v| !v.is_boolean()) {
+            return Err(invalid_user_input_error(&format!("{flag} must be a boolean")));
+        }
+    }
+    if client_user_message_id.trim().is_empty() || client_user_message_id.contains('\0') {
+        return Err(invalid_user_input_error("clientUserMessageId is required"));
+    }
+    super::owner_ingress::parse_plain(&stored).map_err(|message| invalid_user_input_error(&message))?;
+    let frozen = super::owner_ingress::existing_payload(cutex_session_id, client_user_message_id, &stored)
+        .map_err(failure)?;
+    detail.next(InputStep::ImageStage);
+    let prepared = super::owner_ingress_media::preflight(cutex_session_id, frozen.as_ref().unwrap_or(&stored))?;
+    if prepared.get("interruptSend").is_some() {
+        if !super::input_ledger::enabled() {
+            return Err(error("interrupt_send_many_unsupported", "interruptSend requires the input ledger".into(), false));
+        }
+        super::owner_interrupt_ingress::validate(cutex_session_id, &request.method, &prepared)?;
+    }
+    detail.next(InputStep::IngressCommit);
+    let receipt = super::owner_ingress::accept_prepared(
+        cutex_session_id, thread_id, &request.request_id, &stored, &prepared, hint,
+    ).map_err(failure)?;
+    detail.next(InputStep::IngressMirror);
+    super::owner_ingress::schedule_mirror(cutex_session_id, client_user_message_id, receipt.sequence);
+    detail.next(InputStep::IngressResult);
+    Ok(super::owner_ingress::result(mode, client_user_message_id, &receipt))
 }
 
 /// `owner-admission-state-v1`: why a new owner message would not start or
@@ -5194,7 +6197,7 @@ pub fn owner_admission_state(
     let roster = crate::agent_management::AgentManagementStore::open_default().ok()
         .and_then(|store| store.snapshot().ok());
     let (agent_paused, lease) = crate::asks::store::AskStore::open_default().ok()
-        .and_then(|store| store.peek_shared().ok().flatten())
+        .and_then(|store| store.overview(crate::asks::overview::Scope::Controls).ok())
         .map(|state| (
             match &roster {
                 Some(roster) => crate::asks::pause_admission::is_paused_in(&state, roster, cutex_session_id),
@@ -5676,6 +6679,12 @@ fn dispatch_queue_flush(
             });
         }
     }
+    if let Some(first) = before_items.first() {
+        let queue = user_input_repository().map_err(persistence_user_input_error)?;
+        if queue.next_flushable(cutex_session_id, true).map_err(persistence_user_input_error)?.is_none() {
+            super::queue_order::check_send_hold(queue, cutex_session_id, &first.queue_id)?;
+        }
+    }
     // Explicit: sends even while the queue is paused (the pause stays).
     flush_user_input_queue(cutex_session_id, max_items, true).map_err(|error| {
         super::user_input::UserInputExecutionError {
@@ -5827,6 +6836,9 @@ pub(super) fn invalid_user_input_error(
 pub(super) fn persistence_user_input_error(
     error: anyhow::Error,
 ) -> super::user_input::UserInputExecutionError {
+    if let Some(conflict) = super::owner_images::input_error("route", &error) {
+        return conflict;
+    }
     if crate::asks::pause_admission::is_deferred(&error) {
         return admission_busy_user_input_error("route", error);
     }
@@ -5838,6 +6850,29 @@ pub(super) fn persistence_user_input_error(
         details: json!({}),
         outcome_unknown: false,
     }
+}
+
+/// A failed launch's runtime could not be stopped (audit3 P2-2 M2): the
+/// stop failure and its reason, retryable (the caller queued the sweep),
+/// never hostBusy. `None` for any other error.
+pub fn launch_stop_failed_user_input_error(
+    stage: &str,
+    error: &anyhow::Error,
+) -> Option<super::user_input::UserInputExecutionError> {
+    let failed = crate::agent_management::launch_stop_failed(error)?;
+    Some(super::user_input::UserInputExecutionError {
+        stage: stage.to_string(),
+        code: "runtime_stop_failed".to_string(),
+        message: format!("{error:#}"),
+        retryable: true,
+        details: json!({
+            "reason": "launchStopFailed",
+            "claimId": failed.claim_id,
+            "stopError": failed.reason,
+            "lifecycleCommitted": false,
+        }),
+        outcome_unknown: false,
+    })
 }
 
 /// The host authority fence was busy: nothing was decided or sent, and the
@@ -5855,6 +6890,95 @@ pub fn admission_busy_user_input_error(
         details: json!({ "reason": HOST_BUSY_REASON, "retryAfterMs": ADMISSION_BUSY_RETRY_AFTER_MS }),
         outcome_unknown: false,
     }
+}
+
+/// The desktop starts a newly created agent with a separate owner-online
+/// request. Human create-with-start also enters here, without an HTTP lane.
+/// Retry only the online callback, after its provider locks have unwound.
+/// In particular a stock claim must have been abandoned and its original
+/// offline intent restored. Never replay creation, publication or delivery.
+pub fn retry_owner_online_admission<T>(
+    id: &str,
+    mut start: impl FnMut() -> Result<T, super::user_input::UserInputExecutionError>,
+) -> Result<T, super::user_input::UserInputExecutionError> {
+    use crate::asks::pause_admission::{ADMISSION_BUSY_CODE, HOST_BUSY_REASON};
+    use crate::session::store::shared_session_row;
+
+    // A second offline request can change the intent without advancing the
+    // generation. Only retry against the exact original offline row.
+    let before = shared_session_row(id).ok().flatten()
+        .filter(|row| row.cutex_session_id == id && !crate::session::archive::record_has_runtime_claim(row));
+    let started = Instant::now();
+    let mut attempts = 1;
+    let mut result = start();
+    for delay_ms in [25, 75, 150] {
+        let (Some(original), Err(error)) = (&before, &result) else { break };
+        // Fence-first already retries contended authority for up to 10 s.
+        // Do not multiply that budget when it has already been spent.
+        let busy = match error.details["reason"].as_str() {
+            Some("pa_lifecycle_busy") => true,
+            Some(HOST_BUSY_REASON) => started.elapsed() < Duration::from_secs(1),
+            _ => false,
+        };
+        if error.code != ADMISSION_BUSY_CODE || !error.retryable || error.outcome_unknown
+            || !busy
+            || crate::agent_management::host_fence_registered()
+            || crate::platform::lock_accounting::thread_holds_file_lock()
+        {
+            break;
+        }
+        crate::checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(delay_ms)));
+        // HTTP retains its reservation. A direct create must yield to any
+        // competing operation, including a stop queued during backoff.
+        let Ok(lane) = super::user_input::session_input_lock(id) else { break };
+        let _reservation = if lane.held_by_current_thread() {
+            None
+        } else {
+            let Ok(reference) = crate::runtime::reference_guard::acquire_shared() else { break };
+            let Ok(guard) = lane.try_lock() else { break };
+            Some((guard, reference))
+        };
+        if !matches!(shared_session_row(id), Ok(Some(current)) if current == *original) {
+            break;
+        }
+        attempts += 1;
+        result = start();
+    }
+    if let Err(error) = &mut result {
+        if (error.code == ADMISSION_BUSY_CODE || attempts > 1)
+            && (error.details.is_object() || error.details.is_null())
+        {
+            error.details["attempts"] = serde_json::json!(attempts);
+        }
+    }
+    result
+}
+
+/// PA lifecycle admission has a definite retry outcome before launch. The
+/// stock path also uses it after an exact gated-child and claim rollback.
+pub fn pa_runtime_admission_error(error: &anyhow::Error) -> Option<super::user_input::UserInputExecutionError> {
+    use crate::asks::pause_admission::{ADMISSION_BUSY_CODE, ADMISSION_BUSY_RETRY_AFTER_MS};
+    if !crate::personal_assistants::lifecycle::is_runtime_read_busy(error) {
+        return None;
+    }
+    let retryable = crate::personal_assistants::lifecycle::is_retryable_runtime_read_busy(error);
+    let diagnostic = crate::store::sqlite_contention::describe(error);
+    Some(super::user_input::UserInputExecutionError {
+        stage: "runtime".into(),
+        code: if retryable { ADMISSION_BUSY_CODE } else { "runtime_mutation_failed" }.into(),
+        message: format!("{error:#}"),
+        retryable,
+        details: if retryable {
+            json!({
+                "reason": "pa_lifecycle_busy",
+                "retryAfterMs": ADMISSION_BUSY_RETRY_AFTER_MS,
+                "sqliteContention": diagnostic,
+            })
+        } else {
+            json!({ "reason": "stock_claim_rollback_incomplete", "sqliteContention": diagnostic })
+        },
+        outcome_unknown: false,
+    })
 }
 
 pub(super) fn post_operation_persistence_error(
@@ -5931,18 +7055,20 @@ pub(super) fn cutex_operation_error_status(code: &str, outcome_unknown: bool) ->
         return 409;
     }
     match code {
-        "invalid_request" => 400,
-        "creator_paths_changed" | "plan_changed" | "revert_conflict" | "nothing_to_revert" | "thread_unbound" => 409,
+        "invalid_request" | "directory_invalid" | "directory_not_private" | "directory_scan_limit" => 400,
+        "acp_approval_unsupported" | "acp_approval_mode_unknown" | "acp_approval_native_required" => 409,
+        "creator_paths_changed" | "plan_changed" | "revert_conflict" | "nothing_to_revert" | "thread_unbound" | super::files_revert::BUSY => 409,
         "turn_history_too_large" => 422,
-        "codex_app_server_unavailable" => 503,
+        "codex_app_server_unavailable" | "directory_unavailable" | "directory_settings_unavailable" => 503,
         "native_history_unavailable" => 502,
-        "cutex_method_denied" => 403,
+        "cutex_method_denied" | "directory_forbidden" => 403,
         "session_not_found" | "member_settings_event_not_found" => 404,
         "member_settings_revert_conflict" | "member_settings_previous_value_unavailable" => 409,
         "project_not_found" => 404,
         "workspace_root_required"
         | "cwd_required"
         | "unsupported_profile"
+        | "profile_model_unset"
         | "unsupported_launch_option"
         | "provider_required"
         | "unknown_provider" => 400,
@@ -5952,12 +7078,25 @@ pub(super) fn cutex_operation_error_status(code: &str, outcome_unknown: bool) ->
         "queue_item_not_found" | "admission_item_not_found" => 404,
         // An earlier submit of the clientUserMessageId is unresolved (C-010).
         "user_input_in_progress" => 202,
+        // owner-ingress-v1: too many received owner inputs wait for admission.
+        "owner_input_backlog_full" | "owner_input_backlog_pending" => 503,
+        // The owner disposed of this clientUserMessageId (a replay too).
+        "input_disposed" => 409,
         "idempotency_conflict"
+        | "workspace_migration_in_progress"
+        | "directory_changed" | "directory_in_use" | "directory_reserved" | "directory_settings_conflict" | "directory_root_limit"
+        | "directory_session_busy"
+        | "attachment_message_conflict"
+        | "queue_input_held"
+        | "maintenance_in_progress"
         | "owner_batch_not_submitted"
         | "queue_input_already_submitted"
         | "passing_not_allowed"
         | "steer_unavailable"
         | "revision_conflict"
+        // An idle-only or conditional maintenance stop (B3held) found the
+        // runtime not in the required state; nothing was stopped.
+        | "runtime_not_idle"
         | "already_retired"
         | "already_active"
         | "agent_name_taken"
@@ -5970,17 +7109,26 @@ pub(super) fn cutex_operation_error_status(code: &str, outcome_unknown: bool) ->
         | "profile_switch_disallowed"
         | "profile_switch_cli_mismatch"
         | "provider_family_mismatch"
+        | "assistant_profile_binding_mismatch"
+        | "assistant_profile_required"
+        | "assistant_profile_runtime_unsupported"
+        | "assistant_profile_target_unavailable"
+        | "assistant_profile_start_failed"
         | "profile_fork_disallowed"
         | "fork_history_signature_rejected"
         | "claude_account_mismatch"
         | "history_changed"
         | "history_revert_unsupported"
         | "session_referenced"
+        | "archive_profile_scope_changed"
+        | "profile_identity_ambiguous"
+        | "profile_cleanup_in_progress"
         | "session_busy"
         // r290 P10 (B7): stopFirst delete still busy after the stop.
         | "session_stop_timeout"
         | "session_delete_unsupported"
         | "session_fork_unsupported"
+        | "worktree_conflict" | "worktree_runtime_unsupported"
         | "session_fork_blocked_external_input"
         | "turn_in_progress"
         | "agent_pause_changed"
@@ -6003,17 +7151,18 @@ pub(super) fn cutex_operation_error_status(code: &str, outcome_unknown: bool) ->
         "ask_not_found" | "question_not_found" | "recipient_not_found" | "revision_not_found" => 404,
         // cutex/input/retry (input-ledger-v1).
         "input_not_found" => 404,
+        "input_revision_conflict" | "input_not_waiting" | "input_skip_wait_unsupported" => 409,
         "input_not_retryable" => 409,
         "input_not_holdable" => 409,
         // cutex/input/interruptSend (input-ledger-v1).
-        "input_not_interruptible" => 409,
+        "input_not_interruptible" | "agent_paused" => 409,
         "owner_required" => 403,
         "notification_not_found" | "safety_block_not_found" => 404,
         // Safety grants.
-        "safety_block_closed" | "safety_grants_unsupported" | "runtime_refused" => 409,
+        "safety_block_closed" | "safety_block_stale" | "safety_grants_unsupported" | "runtime_refused" => 409,
         "owner_notify_unavailable" => 503,
         "recipient_outside_boundary" | "recipient_archived" => 403,
-        "invalid_arguments" | "unsupported_context" => 400,
+        "invalid_arguments" | "unsupported_context" | "worktree_not_git" | "worktree_invalid_base" => 400,
         "asks_unavailable" | "persistence_unavailable" | "approvals_unavailable" => 503,
         "profile_not_found" | "turn_not_found" => 404,
         "archive_restore_data_unavailable" => 409,
@@ -6022,7 +7171,8 @@ pub(super) fn cutex_operation_error_status(code: &str, outcome_unknown: bool) ->
         "history_revert_failed" | "session_delete_failed" | "session_fork_failed" => 502,
         "app_server_unavailable" | "native_request_failed" | "interrupt_timeout" => 502,
         "runtime_stop_failed" => 502,
-        "event_persistence_unavailable" | "persistence_uncertain" | "owner_carry_reservation_failed" | "bus_redrive_failed" => 503,
+        "event_persistence_unavailable" | "persistence_uncertain" | "owner_carry_reservation_failed" | "bus_redrive_failed"
+        | "worktree_create_failed" => 503,
         "read_notes_unavailable" => 409,
         "read_notes_unsupported" => 422,
         "interrupt_send_many_unsupported" => 422,
@@ -6095,7 +7245,7 @@ pub(super) fn decode_path_segment(encoded: &str) -> Option<String> {
     decode_session_id(encoded)
 }
 
-fn decode_session_id(encoded: &str) -> Option<String> {
+pub(super) fn decode_session_id(encoded: &str) -> Option<String> {
     if encoded.is_empty() || encoded.contains('/') {
         return None;
     }
@@ -6130,9 +7280,9 @@ fn hex_path_digit(byte: u8) -> Option<u8> {
 }
 
 fn request_id_hint(body: &[u8]) -> Option<String> {
-    serde_json::from_slice::<Value>(body)
-        .ok()?
-        .get("requestId")?
+    let value = serde_json::from_slice::<Value>(body).ok()?;
+    timing::bind(&value);
+    value.get("requestId")?
         .as_str()
         .filter(|request_id| !request_id.is_empty())
         .map(str::to_string)
@@ -6279,8 +7429,42 @@ pub(crate) fn write_v2_error(
     )
 }
 
+fn write_native_history_busy(stream: &mut TcpStream, request_id: Option<&str>) -> anyhow::Result<()> {
+    write_v2_request_error(
+        stream,
+        503,
+        "Service Unavailable",
+        request_id,
+        "heavy_read_capacity_exceeded",
+        "native history reads are busy",
+        true,
+        json!({ "retryAfterMs": 250 }),
+    )
+}
+
+/// The workspace handler calls this before it reserves a session or dispatches
+/// an effect, so a PA busy refusal is safe for the caller to retry.
+fn write_runtime_online_preflight_error(
+    stream: &mut TcpStream,
+    request_id: &str,
+    error: &anyhow::Error,
+) -> anyhow::Result<()> {
+    let diagnostic = crate::store::sqlite_contention::describe(error);
+    if let Some(diagnostic) = &diagnostic {
+        eprintln!("cutex runtime online: {diagnostic}");
+    }
+    if let Some(refusal) = pa_runtime_admission_error(error) {
+        let status = cutex_operation_error_status(&refusal.code, refusal.outcome_unknown);
+        return write_v2_request_error(stream, status, http_reason(status), Some(request_id),
+            &refusal.code, &refusal.message, refusal.retryable, refusal.details);
+    }
+    write_v2_request_error(stream, 500, "Internal Server Error", Some(request_id),
+        "runtime_mutation_failed", &format!("{error:#}"), true,
+        diagnostic.map_or_else(|| json!({}), |value| json!({"sqliteContention": value})))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn write_v2_request_error(
+pub(super) fn write_v2_request_error(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
@@ -6402,10 +7586,7 @@ pub(crate) fn write_payload_too_large(
 }
 
 pub(super) fn write_sse_headers(stream: &mut impl Write) -> anyhow::Result<()> {
-    stream.write_all(
-        crate::http::server::sse_response_head().as_bytes(),
-    )?;
-    stream.flush()?;
+    crate::http::server::write_sse_head(stream, crate::http::server::sse_response_head().as_bytes())?;
     Ok(())
 }
 
@@ -6429,6 +7610,7 @@ pub(super) fn write_live_capacity_error(stream:&mut TcpStream)->anyhow::Result<(
 }
 
 fn write_sse_event(stream: &mut impl Write, event: &EventEnvelope) -> anyhow::Result<()> {
+    let _push = timing::push();
     let data = serde_json::to_string(event)?;
     write!(
         stream,
@@ -6456,6 +7638,7 @@ fn write_sse_event_for(stream: &mut impl Write, event: &EventEnvelope, host_stre
 }
 
 fn write_live_delta(stream: &mut impl Write, json: &str) -> anyhow::Result<()> {
+    let _push = timing::push();
     write!(stream, "event: live_delta\ndata: {json}\n\n")?;
     stream.flush()?;
     Ok(())
@@ -6463,6 +7646,7 @@ fn write_live_delta(stream: &mut impl Write, json: &str) -> anyhow::Result<()> {
 
 fn write_session_status(stream: &mut impl Write, frame: &super::live_deltas::LiveFrame,
     stream_id: &str, sequence: u64) -> anyhow::Result<()> {
+    let _push = timing::push();
     // Cursor fields are observation-only. This separate SSE name deliberately
     // never enters durable feed advance()/Last-Event-ID, and has no SSE id.
     let envelope = json!({"contractVersion":2,"eventId":format!("live-{}",uuid::Uuid::new_v4()),
@@ -6498,6 +7682,7 @@ pub(super) fn stream_events_filtered(
     visible: &mut dyn FnMut(&EventEnvelope) -> bool,
     live_visible: &mut dyn FnMut(&str) -> bool,
 ) -> anyhow::Result<()> {
+    let replay = timing::replay();
     let subscribed_stream_id = subscription.page.stream_id.clone();
     let mut last_cursor = query.after.clone();
     let mut delivered_sequence = 0;
@@ -6513,15 +7698,12 @@ pub(super) fn stream_events_filtered(
     if !subscription.page.has_more {
         delivered_sequence = delivered_sequence.max(subscription.page.checkpoint.sequence);
     }
+    drop(replay);
     let mut last_write = std::time::Instant::now();
     loop {
         let wake_version=subscription.wake.version();
         let mut progressed=false;
-        if watch.disconnected()? { return Ok(()); }
-        if let Some(token_id) = watch.revoked() {
-            crate::management::listeners::write_revoked_frame(stream, &token_id)?;
-            return Ok(());
-        }
+        if !watch.continue_stream(stream)? { return Ok(()); }
         match subscription.receiver.try_recv() {
             Ok(event) => {
                 progressed=true;
@@ -6669,6 +7851,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn b3held_runtime_not_idle_is_a_definite_conflict() {
+        assert_eq!(super::cutex_operation_error_status("runtime_not_idle", false), 409);
+        assert_eq!(super::cutex_operation_error_status("runtime_not_idle", true), 409);
+    }
+
+    #[test]
+    fn operation_notice_native_patch_reports_fast_and_safe_permission_classes() {
+        use crate::agent_bus::operation_notices::Change;
+        let before = json!({"runtime": {"threadSettingsComplete": true, "threadSettings": {
+            "serviceTier": null, "sandboxPolicy": {"type":"workspaceWrite","writableRoots":["/private/root"]},
+            "model": "gpt-6.2-sol"
+        }}});
+        let patch = json!({"serviceTier":"priority", "sandboxPolicy":{"type":"readOnly","path":"D:/private"},
+            "effort":"xhigh", "secret":"sk-fixture"});
+        let (change, summary) = native_settings_notice_change(&before, &patch).unwrap();
+        assert_eq!(change, Change::LivePermissionsAndSettings);
+        assert_eq!(serde_json::to_value(summary).unwrap(), json!([
+            {"field":"effort","after":"xhigh"},
+            {"field":"fast","before":"off","after":"on"},
+            {"field":"sandbox","before":"workspaceWrite","after":"readOnly"}
+        ]));
+        assert!(native_settings_notice_change(&before, &json!({"model":"gpt-6.2-sol"})).is_none());
+    }
+
+    #[test]
+    fn bootstrap_returns_only_the_ledger_fields_supplied_by_the_state_loader() {
+        let root = std::env::temp_dir().join(format!("ledger-bootstrap-{}", uuid::Uuid::new_v4()));
+        let repository = EventRepository::open(&root, "test-host").unwrap();
+        let session = json!({"cutexSessionId":"recipient", "hostId":"test-host",
+            "runtime":{"status":"offline","runtimeGeneration":7,"appServerConnected":false}});
+        for ledger in [
+            json!({}),
+            json!({"ledgerEpoch":"epoch", "stateRevision":0, "inputs":[]}),
+            json!({"ledgerEpoch":"epoch", "stateRevision":8, "inputs":[{"inputId":"one","rev":8}],
+                "delivery":{"state":"idle"}}),
+        ] {
+            let body = build_bootstrap_resource_shaped(&session, repository.checkpoint().unwrap(),
+                Some(30), true, None, |_| panic!("offline must not call a runtime"), |_, _| {
+                    let mut state = json!({"userInputQueue":[], "pendingServerRequests":[], "agentBusMessages":[]});
+                    state.as_object_mut().unwrap().extend(ledger.as_object().unwrap().clone());
+                    Ok(state)
+                }).unwrap();
+            for field in ["ledgerEpoch", "stateRevision", "inputs", "delivery"] {
+                assert_eq!(body["cutexState"].get(field), ledger.get(field), "{field}");
+            }
+        }
+        drop(repository);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn bounded_bus_bootstrap_loader_is_opt_in_and_metadata_is_additive() {
         let root = std::env::temp_dir().join(format!("bus-builder-{}", uuid::Uuid::new_v4()));
         let repository = EventRepository::open(&root, "test-host").unwrap();
@@ -6778,7 +8011,7 @@ mod tests {
         handle_user_input: |_| panic!("unexpected user input"),
         flush_user_input_queue: |_, _, _| panic!("unexpected queue flush"),
         steer_user_input_queue: |_, _, _| panic!("unexpected queue steer"),
-        interrupt_active_turn: |_, _, _| panic!("unexpected interrupt"),
+        interrupt_active_turn: |_, _, _, _| panic!("unexpected interrupt"),
         load_bootstrap_state: |_, _, _| panic!("unexpected bootstrap"),
         load_latest_plan: |_| panic!("unexpected plan"),
         // r290 P6
@@ -6851,6 +8084,100 @@ mod tests {
             assert!(send(Some("owner-secret"), "POST").starts_with("HTTP/1.1 405"));
             assert!(send(Some("owner-secret"), "GET").starts_with("HTTP/1.1 400"));
         }
+    }
+
+    #[test]
+    fn stop_idle_lists_online_agents_by_current_project() {
+        use crate::agent_management::{AgentManagementStore, CurrentProjectMembership, ManagedAgentRecord, ProjectId};
+        use crate::agent_bus::model::AgentRegistrationClass;
+        use crate::app_server::manager::AppServerManagedRuntimeStatus;
+        use crate::session::model::CutexSessionRecord;
+        use crate::session::store::{load_cutex_session_store, save_cutex_session_store};
+
+        const CHILD: &str = "CUTEX_STOP_IDLE_PROJECT_TEST_CHILD";
+        if crate::config::env::var_os(CHILD).is_none() {
+            let parent = std::path::PathBuf::from(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private test home"));
+            let fixture_root = parent.join(format!("idle-project-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir(&fixture_root).unwrap();
+            std::fs::write(fixture_root.join(".cutex-test-private-home"), b"stop idle project test\n").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "management::v2::server::tests::stop_idle_lists_online_agents_by_current_project", "--nocapture"])
+                .env("HOME", &fixture_root).env("USERPROFILE", &fixture_root)
+                .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME").env("CUTEX_TEST_PRIVATE_HOME", &fixture_root).env_remove(crate::config::env::current_name(CHILD).as_ref()).env(CHILD, "1")
+                .status().unwrap();
+            std::fs::remove_dir_all(fixture_root).unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let mut context = safety_http_context();
+        context.load_runtime_status = |id| Ok(Some(AppServerManagedRuntimeStatus {
+            cutex_session_id: id.into(), thread_id: format!("native-{id}"),
+            runtime_generation: 7, connected: true, active_turn_id: None,
+            active_turn_observed_at: None, background_work: None, claude_diagnostics: None,
+            thread_status: None, thread_status_observed_at: None, thread_settings: None,
+            thread_settings_source: None, thread_settings_complete: false, thread_settings_observed_at: None,
+            runtime_workspace_roots: None, instruction_sources: None, resume_snapshot_observed_at: None,
+            same_service_context_v1: false,
+            work: Default::default(),
+            event_method_counts: HashMap::new(), initialized_user_agent: None, last_event_at: None, last_error: None,
+        }));
+        context.forward_native_request = |_, _| Ok(json!({"result":{"data":[]}}));
+        let get = |path| {
+            let mut req = request(path);
+            req.headers.insert("authorization".into(), "Bearer owner-secret".into());
+            capture_http_response(|stream| handle_v2_request(stream, &req, Some("agent-secret"), Some("owner-secret"), context))
+        };
+
+        let roster = AgentManagementStore::open_default().unwrap();
+        let legacy = roster.root().join("agent-management-v1.json");
+        std::fs::write(&legacy, b"invalid roster").unwrap();
+        let response = get("/v2/runtimes/idle?projectId=project-alpha");
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert_eq!(response_json(&response)["error"]["code"], "persistence_unavailable");
+        std::fs::remove_file(&legacy).unwrap();
+
+        let mut sessions = load_cutex_session_store().unwrap();
+        for id in ["cutex.idle-project", "cutex.idle-independent"] {
+            let mut session = CutexSessionRecord::from_codex_session_id(&format!("native-{id}")).unwrap();
+            session.cutex_session_id = id.into();
+            session.registration_class = AgentRegistrationClass::Persistent;
+            session.runtime_generation = 7;
+            sessions.sessions.insert(id.into(), session);
+        }
+        save_cutex_session_store(&sessions).unwrap();
+        roster.with_state(true, |mut state| {
+            for (id, project) in [("cutex.idle-project", Some("project-alpha")), ("cutex.idle-independent", None)] {
+                let agent: ManagedAgentRecord = serde_json::from_value(json!({
+                    "cutex_session_id": id, "native_session_id": format!("native-{id}"),
+                    "project_id": "original-project", "created_at": "2026-12-18T00:00:00Z",
+                    "spec": {"name": id, "cwd": "/test", "runtime_backend": "app_server",
+                        "model": "fixture", "reasoning": "medium", "permissions": "default",
+                        "approval_policy": "never", "sandbox_mode": "workspace-write", "groups": []}
+                })).unwrap();
+                let session_id = agent.cutex_session_id.clone();
+                state.agents.insert(session_id.clone(), agent);
+                state.current_project_memberships.insert(session_id.clone(), CurrentProjectMembership {
+                    cutex_session_id: session_id, project_id: project.map(|id| ProjectId::new(id).unwrap()),
+                    revision: 1, updated_at: crate::role_revision::Rfc3339::new("2026-12-18T00:00:00Z").unwrap(),
+                });
+            }
+            Ok((state, (), true))
+        }).unwrap();
+
+        let filtered = get("/v2/runtimes/idle?projectId=project-alpha");
+        assert!(filtered.starts_with("HTTP/1.1 200"), "{filtered}");
+        let response = response_json(&filtered);
+        let rows = response["agents"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["cutexSessionId"], "cutex.idle-project");
+        assert_eq!(rows[0]["projectId"], "project-alpha");
+
+        let response = response_json(&get("/v2/runtimes/idle"));
+        let rows = response["agents"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let independent = rows.iter().find(|row| row["cutexSessionId"] == "cutex.idle-independent").unwrap();
+        assert!(independent.get("projectId").is_some_and(Value::is_null));
     }
 
     #[test]
@@ -7090,7 +8417,7 @@ mod tests {
     }
 
     #[test]
-    fn delegation_controls_require_owner_and_full_mutation_scope() {
+    fn delegation_controls_and_owner_variables_require_owner_and_full_device_scope() {
         use crate::management::client_tokens::{DeviceScope,VerifiedClientToken};
         use crate::management::users::{self,Principal};
         struct Reset;
@@ -7105,15 +8432,27 @@ mod tests {
             handle_v2_request(&mut server,&request,Some("agent-secret"),Some("owner-secret"),safety_http_context()).unwrap();
             drop(server);let mut response=String::new();client.read_to_string(&mut response).unwrap();response
         };
-        for path in ["/v2/projects/p/pause","/v2/projects/p/resume","/v2/delegations/d/stop","/v2/delegations/d/resume-continuation","/v2/projects/p/delegation-grants"] {
-            assert!(send(path,"agent-secret").starts_with("HTTP/1.1 401"));
+        for (path, status) in [
+            ("/v2/projects/p/pause", "HTTP/1.1 401"),
+            ("/v2/projects/p/resume", "HTTP/1.1 401"),
+            ("/v2/delegations/d/stop", "HTTP/1.1 401"),
+            ("/v2/delegations/d/resume-continuation", "HTTP/1.1 401"),
+            ("/v2/projects/p/delegation-grants", "HTTP/1.1 401"),
+            ("/v2/owner-variables", "HTTP/1.1 403"),
+            ("/v2/owner-variables/settings", "HTTP/1.1 403"),
+            ("/v2/owner-variables/definitions", "HTTP/1.1 403"),
+            ("/v2/owner-variables/values", "HTTP/1.1 403"),
+            ("/v2/owner-variables/history", "HTTP/1.1 403"),
+            ("/v2/owner-variables/notices", "HTTP/1.1 403"),
+        ] {
+            assert!(send(path,"agent-secret").starts_with(status));
             users::set_current_principal(Some(Principal::Pending));
-            assert!(send(path,"owner-secret").starts_with("HTTP/1.1 401"));
+            assert!(send(path,"owner-secret").starts_with(status));
             users::set_current_principal(Some(Principal::Owner));
             for scope in [DeviceScope::Chat,DeviceScope::Read] {
                 let mut token=VerifiedClientToken::test_token("scoped-owner");token.scope=scope;
                 crate::management::listeners::set_current_client_token(Some(token));
-                assert!(send(path,"owner-secret").starts_with("HTTP/1.1 401"));
+                assert!(send(path,"owner-secret").starts_with(status));
             }
             crate::management::listeners::set_current_client_token(None);
             users::set_current_principal(None);
@@ -7123,14 +8462,14 @@ mod tests {
     #[test]
     fn http_safety_stop_reuses_outer_reservation_without_disabling_retry() {
         const CHILD: &str = "CUTEX_HTTP_SAFETY_LANE_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let parent = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
+        if crate::config::env::var_os(CHILD).is_none() {
+            let parent = std::path::PathBuf::from(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
             let home = parent.join(format!("http-safety-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&home).unwrap();
             std::fs::write(home.join(".cutex-test-private-home"), b"private HTTP regression").unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "management::v2::server::tests::http_safety_stop_reuses_outer_reservation_without_disabling_retry", "--nocapture"])
-                .env("HOME", &home).env("CUTEX_TEST_PRIVATE_HOME", &home).env(CHILD, "1")
+                .env("HOME", &home).env_remove("TETHYS_UNE_TEST_PRIVATE_HOME").env("CUTEX_TEST_PRIVATE_HOME", &home).env_remove(crate::config::env::current_name(CHILD).as_ref()).env(CHILD, "1")
                 .output().unwrap();
             assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             assert!(!String::from_utf8_lossy(&output.stderr).contains("OVERLOAD_RETRY_DISABLE_NOT_DURABLE"));
@@ -7139,7 +8478,7 @@ mod tests {
         }
         use super::super::model_overload_retry::{Store, Phase};
         let id = "cutex.http-safety";
-        let home = std::env::var("CUTEX_TEST_PRIVATE_HOME").unwrap();
+        let home = crate::config::env::var("CUTEX_TEST_PRIVATE_HOME").unwrap();
         let mut record = crate::session::model::CutexSessionRecord::new(id.into(), Some("retry-thread".into()),
             crate::platform::host::current_host_name(), home, None).unwrap();
         record.registration_class = crate::agent_bus::model::AgentRegistrationClass::Persistent;
@@ -7213,7 +8552,15 @@ mod tests {
         let accepted = capture_http_response(|stream| handle_control_diagnostics(stream, &request, Some("test-root")));
         let value = response_json(&accepted);
         assert_eq!(value["scope"], "management_process");
+        assert!(value["idempotency"]["available"].is_boolean());
         assert_eq!(value["timing"]["scope"], "process");
+        assert_eq!(value["timing"]["http"]["slowThresholdMs"], 250);
+        let locks = &value["asksStoreLocks"]["accounting"];
+        assert_eq!(locks["scope"], "process");
+        for role in ["delivery_mutations", "authority", "asks_write"] {
+            assert!(locks["roles"][role]["wait"]["count"].is_u64());
+            assert!(locks["roles"][role]["hold"]["maxNs"].is_u64());
+        }
         assert_eq!(value["capacity"]["controlConnectionReserve"], 32);
         assert!(value["capacity"]["heavyReadConcurrencyActive"].is_u64());
         assert_eq!(value["capacity"]["heavyReadConcurrencyActive"], value["capacity"]["heavyReadLimit"]);
@@ -7223,14 +8570,15 @@ mod tests {
             assert!(input.is_u64() || input.is_null());
         }
         assert!(value["queues"]["repository"]["available"].is_boolean());
+        assert!(value["queues"]["agentBus"]["committedIndexFailures"].is_u64());
         assert!(value["queues"]["nativeEvents"]["outstandingEvents"].is_number());
+        assert!(value["deprecatedToolAliases"]["available"].is_boolean());
         request.method = "POST".into();
         let rejected = capture_http_response(|stream| handle_control_diagnostics(stream, &request, Some("test-root")));
         assert!(rejected.starts_with("HTTP/1.1 405"));
     }
 
-    /// r274 (054 S25): `inputLedger` only while the switch is on; off, the
-    /// top-level keys are exactly r273.1's.
+    /// The switch adds input-ledger diagnostics to the standard control fields.
     #[test]
     fn control_diagnostics_input_ledger_field_follows_the_switch() {
         use super::super::input_ledger::pin_enabled;
@@ -7243,7 +8591,7 @@ mod tests {
         let off = read(&request);
         let mut keys: Vec<&str> = off.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["asksStoreLocks", "capacity", "contractVersion", "memoryPressure", "queues", "scope", "timing"]);
+        assert_eq!(keys, ["asksStoreLocks", "capacity", "contractVersion", "deprecatedToolAliases", "idempotency", "memoryPressure", "queues", "scope", "timing"]);
         pin.set(Some(true));
         let on = read(&request);
         drop(pin);
@@ -7337,16 +8685,53 @@ mod tests {
     static NATIVE_FORWARD_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
+    fn queue_flush_reports_hold_only_when_no_input_is_eligible() {
+        use super::super::user_input::InputDelivery;
+        let _home = crate::config::paths::test_home_env_lock();
+        let _ledger = super::super::input_ledger::pin_enabled(Some(false));
+        let session = format!("queue-flush-held-{}", uuid::Uuid::new_v4());
+        let queue = user_input_repository().unwrap();
+        let enqueue = |id: &str| {
+            let params = parse_user_input_submit_params(&json!({"clientUserMessageId":id,
+                "origin":{"kind":"other","clientId":"desktop"},"strategy":"queue",
+                "input":[{"type":"text","text":id}]})).unwrap();
+            queue.enqueue(&session, "thread", "enqueue", &params).unwrap();
+        };
+        let flush = || ValidatedCutexRequest { request_id: "flush".into(),
+            method: "cutex/userInput/queue/flush".into(),
+            params: json!({"expectedQueueRevision":queue.list(&session).unwrap().0,"maxItems":1}) };
+        enqueue("held");
+        let sending = InputDelivery::Sending { thread_id: "thread".into(), since: chrono::Utc::now().to_rfc3339() };
+        assert!(queue.set_delivery(&session, "held", None, Some(sending.clone())).unwrap());
+        assert!(queue.fail_queued_delivery(&session, "held", &sending, true).unwrap());
+        let error = dispatch_queue_flush(&session, &flush(), |_, _, _| panic!("a held-only queue cannot flush")).unwrap_err();
+        assert_eq!(error.code, "queue_input_held");
+        enqueue("ready");
+        let result = dispatch_queue_flush(&session, &flush(), |session, max_items, ignore_pause| {
+            assert_eq!(max_items, 1);
+            assert!(ignore_pause);
+            let queue = user_input_repository()?;
+            let (_, _, item) = queue.next_flushable(session, ignore_pause)?.unwrap();
+            assert_eq!(item.client_user_message_id, "ready");
+            queue.remove(session, &item.queue_id, item.revision)?;
+            Ok(1)
+        }).unwrap();
+        assert_eq!(result["affectedQueueIds"].as_array().unwrap().len(), 1);
+        assert_eq!(queue.list(&session).unwrap().1[0].client_user_message_id, "held");
+        queue.clear_session(&session).unwrap();
+    }
+
+    #[test]
     fn queue_update_reports_moved_position_and_queue_revision_in_events() {
         const CHILD: &str = "CUTEX_QUEUE_UPDATE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let parent = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private test home"));
+        if crate::config::env::var_os(CHILD).is_none() {
+            let parent = std::path::PathBuf::from(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private test home"));
             let home = parent.join(format!("queue-update-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&home).unwrap();
             std::fs::write(home.join(".cutex-test-private-home"), b"queue update test\n").unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "management::v2::server::tests::queue_update_reports_moved_position_and_queue_revision_in_events", "--nocapture"])
-                .env("HOME", &home).env("CUTEX_TEST_PRIVATE_HOME", &home).env(CHILD, "1")
+                .env("HOME", &home).env_remove("TETHYS_UNE_TEST_PRIVATE_HOME").env("CUTEX_TEST_PRIVATE_HOME", &home).env_remove(crate::config::env::current_name(CHILD).as_ref()).env(CHILD, "1")
                 .status().unwrap();
             std::fs::remove_dir_all(home).unwrap();
             assert!(status.success(), "isolated queue update test failed");
@@ -7443,6 +8828,7 @@ mod tests {
         assert_eq!(storage.code, "event_persistence_unavailable");
         assert_eq!(cutex_operation_error_status(&storage.code, false), 503);
         assert_eq!(cutex_operation_error_status("user_input_in_progress", false), 202);
+        assert_eq!(cutex_operation_error_status("maintenance_in_progress", false), 409);
         assert_eq!(http_reason(202), "Accepted");
         assert_eq!(cutex_operation_error_status("admission_item_not_found", false), 404);
     }
@@ -8357,6 +9743,12 @@ mod tests {
 
     #[test]
     fn native_response_images_are_externalized_before_receipt_and_replay() {
+        // Forwarding and replay must see the same default media store.
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::server::tests::native_response_images_are_externalized_before_receipt_and_replay",
+        ) {
+            return;
+        }
         use base64::Engine;
         static IMAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
         fn forward(_: &str, message: Value) -> Result<Value, ManagementNativeForwardError> {
@@ -8385,6 +9777,81 @@ mod tests {
     }
 
     #[test]
+    fn runtime_online_preflight_only_reports_pa_read_busy_as_safe_to_retry() {
+        assert_eq!(cutex_operation_error_status("admission_busy", false), 503);
+        assert_eq!(cutex_operation_error_status("runtime_mutation_failed", false), 500);
+        for (store, status, response_code) in [
+            ("personal_assistants", "503 Service Unavailable", "admission_busy"),
+            ("sessions", "500 Internal Server Error", "runtime_mutation_failed"),
+        ] {
+            let error = crate::store::sqlite_contention::context::<()>(
+                Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None).into()),
+                store, "read_runtime_lifecycle", "autocommit", 10_000,
+            ).unwrap_err();
+            let response = capture_http_response(|stream| {
+                write_runtime_online_preflight_error(stream, "pa-preflight", &error)
+            });
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")), "{response}");
+            let body = response_json(&response);
+            assert_eq!(body["requestId"], "pa-preflight");
+            assert_eq!(body["error"]["code"], response_code);
+            let details = &body["error"]["details"];
+            assert!(details["sqliteContention"].as_str().unwrap().contains(&format!("store={store}")));
+            if response_code == "admission_busy" {
+                assert_eq!(body["error"]["retryable"], true);
+                assert_eq!(details["reason"], "pa_lifecycle_busy");
+                assert_eq!(details["retryAfterMs"], crate::asks::pause_admission::ADMISSION_BUSY_RETRY_AFTER_MS);
+            }
+        }
+    }
+
+    #[test]
+    fn forwarded_history_overload_returns_retryable_service_unavailable() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn forward(_: &str, message: Value) -> Result<Value, ManagementNativeForwardError> {
+            assert_eq!(message["method"], "thread/read");
+            assert_eq!(message["params"]["includeTurns"], true);
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(json!({"id":message["id"], "error":{
+                    "code": super::super::history::HISTORY_READ_BUSY_CODE, "message":"native history reads are busy"
+                }}));
+            }
+            Ok(json!({"id":message["id"], "result":{"thread":{"id":"thread-1"}}}))
+        }
+        let root = std::env::temp_dir().join(format!("forward-history-{}", uuid::Uuid::new_v4()));
+        let store = RequestIdempotencyRepository::open(&root, "test".into()).unwrap();
+        let session = json!({"native":{"threadId":"thread-1"},"runtime":{"appServerConnected":true}});
+        let request = SimpleHttpRequest {
+            method: "POST".into(),
+            path: "/v2/sessions/cutex.forward-history/app-server/requests".into(),
+            headers: HashMap::new(),
+            body: serde_json::to_vec(&json!({
+                "requestId": "history-read", "native":{"message":{
+                    "id":"history-rpc","method":"thread/read",
+                    "params":{"threadId":"thread-1","includeTurns":true}
+                }}
+            })).unwrap(),
+        };
+        let handle = || capture_http_response(|stream| {
+            handle_native_request_for_session(stream, &request, forward, "cutex.forward-history", &session, &store)
+        });
+        let response = handle();
+        assert!(response.starts_with("HTTP/1.1 503 Service Unavailable"), "{response}");
+        let body = response_json(&response);
+        assert_eq!(body["requestId"], "history-read");
+        assert_eq!(body["error"]["code"], "heavy_read_capacity_exceeded");
+        assert_eq!(body["error"]["retryable"], true);
+        assert_eq!(body["error"]["details"]["retryAfterMs"], 250);
+        assert!(body.get("native").is_none());
+        let retry = handle();
+        assert!(retry.starts_with("HTTP/1.1 200 OK"), "{retry}");
+        assert_eq!(response_json(&retry)["native"]["message"]["result"]["thread"]["id"], "thread-1");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn idle_native_interrupt_reply_is_settled_and_replayed_without_reforwarding() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         fn forward(_: &str, message: Value) -> Result<Value, ManagementNativeForwardError> {
@@ -8396,6 +9863,10 @@ mod tests {
         }
         CALLS.store(0, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!("native-idle-interrupt-{}", uuid::Uuid::new_v4()));
+        // Forward and replay both open the default event blob store.
+        let _instance = crate::config::instance::scoped_test_selection(
+            crate::config::instance::Selection::Custom(root.join("instance")),
+        );
         let store = RequestIdempotencyRepository::open(&root, "test".into()).unwrap();
         let session =
             json!({"native":{"threadId":"thread-idle"},"runtime":{"appServerConnected":true}});
@@ -8489,6 +9960,12 @@ mod tests {
 
     #[test]
     fn native_route_forwards_exact_message_and_deduplicates_completed_response() {
+        // Even a text response passes through the default media store.
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::server::tests::native_route_forwards_exact_message_and_deduplicates_completed_response",
+        ) {
+            return;
+        }
         NATIVE_FORWARD_CALLS.store(0, Ordering::SeqCst);
         let root =
             std::env::temp_dir().join(format!("cutex-v2-native-route-{}", uuid::Uuid::new_v4()));
@@ -8620,6 +10097,12 @@ mod tests {
 
     #[test]
     fn native_route_allows_reads_of_verified_subagent_threads_only() {
+        // Keep the default media store stable across descendant reads.
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::server::tests::native_route_allows_reads_of_verified_subagent_threads_only",
+        ) {
+            return;
+        }
         let root = std::env::temp_dir().join(format!(
             "cutex-v2-native-subagent-{}",
             uuid::Uuid::new_v4()
@@ -8879,6 +10362,77 @@ mod tests {
     }
 
     #[test]
+    fn runtime_upgrade_restarts_suppress_only_authenticated_owner_notices() {
+        use crate::agent_bus::operation_notices::{Change, UPGRADE_MAINTENANCE_REASON};
+
+        let offline = "cutex/runtime/offline";
+        let online = "cutex/runtime/online";
+        let upgrading = "desktop runtime package run";
+        let rollback = "desktop runtime package run rollback";
+        let before_online = json!({"runtime":{"status":"online"}});
+        let before_offline = json!({"runtime":{"status":"offline"}});
+        let online_result = json!({"status":"online"});
+        let offline_result = json!({"status":"offline"});
+        let request = |method: &str, reason: &str| ValidatedCutexRequest {
+            request_id: "runtime-notice-fixture".into(),
+            method: method.into(),
+            params: json!({"reason":reason}),
+        };
+        for reason in [upgrading, UPGRADE_MAINTENANCE_REASON] {
+            for method in [online, offline] {
+                assert!(owner_runtime_maintenance(true, method, Some(reason)));
+                assert!(!owner_runtime_maintenance(false, method, Some(reason)));
+            }
+            assert_eq!(operation_notice_runtime_change(true, &before_online,
+                &request(offline, reason), Some(&offline_result), None), None);
+        }
+        for reason in [upgrading, rollback, UPGRADE_MAINTENANCE_REASON] {
+            assert_eq!(operation_notice_runtime_change(true, &before_offline,
+                &request(online, reason), Some(&online_result), None), None);
+        }
+        let failed = super::super::user_input::UserInputExecutionError {
+            stage: "runtime".into(), code: "runtime_start_failed".into(),
+            message: "fixture".into(), retryable: false, details: json!({}), outcome_unknown: false,
+        };
+        assert_eq!(operation_notice_runtime_change(true, &before_offline,
+            &request(online, rollback), None, Some(&failed)), None);
+        assert_eq!(operation_notice_runtime_change(true, &before_offline,
+            &request(online, "owner start"), None, Some(&failed)), Some(Change::OnlineFailed));
+        assert_eq!(operation_notice_runtime_change(true, &before_offline,
+            &request(online, "desktop runtime package runner"), Some(&online_result), None), Some(Change::Online));
+        assert_eq!(operation_notice_runtime_change(true, &before_online,
+            &request(offline, rollback), Some(&offline_result), None), Some(Change::Offline));
+        assert!(!owner_runtime_maintenance(false, online, Some(rollback)));
+    }
+
+    #[test]
+    fn idle_only_runtime_stop_validates_generation_and_returns_launch_fence() {
+        let root = std::env::temp_dir().join(format!("cutex-idle-stop-{}", uuid::Uuid::new_v4()));
+        let repository = EventRepository::open(&root, crate::platform::host::current_host_name()).unwrap();
+        let session = json!({"runtime":{"backend":"host","runtimeGeneration":7,"status":"online"}});
+        for (method, params, accepted) in [
+            ("cutex/runtime/offline", json!({"requireIdle":true,"expectedRuntimeGeneration":7}), true),
+            ("cutex/runtime/offline", json!({"requireIdle":true}), false),
+            ("cutex/runtime/offline", json!({"requireIdle":true,"expectedRuntimeGeneration":7,"force":true}), false),
+            ("cutex/runtime/close", json!({"requireIdle":true,"expectedRuntimeGeneration":7}), false),
+        ] {
+            let request = ValidatedCutexRequest {
+                request_id: uuid::Uuid::new_v4().to_string(), method: method.into(), params,
+            };
+            let result = dispatch_runtime_mutation(&repository, |_, _, params| {
+                assert!(accepted);
+                assert_eq!(params["requireIdle"], true);
+                Ok(json!({"status":"offline","runtimeGeneration":7,"runtimeUpdatedAt":"idle-stop-fence"}))
+            }, "cutex.test", &session, &request);
+            if accepted {
+                assert_eq!(result.unwrap()["runtimeUpdatedAt"], "idle-stop-fence");
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
     fn maintenance_runtime_updated_at_is_online_only_and_rejects_invalid_tokens() {
         // r290 P9: malformed/stop-route fields must fail before runtime effects.
         let root = std::env::temp_dir().join(format!("cutex-p9-online-fence-{}", uuid::Uuid::new_v4()));
@@ -8903,6 +10457,28 @@ mod tests {
             }, "cutex.p9-online-fence", &session, &request);
             assert_eq!(result.is_ok(), accepted);
             assert_eq!(called.get(), accepted);
+        }
+    }
+
+    #[test]
+    fn project_ultrafast_owner_online_keeps_only_valid_outcomes() {
+        let root = std::env::temp_dir().join(format!("cutex-ultrafast-owner-{}", uuid::Uuid::new_v4()));
+        let repository = EventRepository::open(&root, crate::platform::host::current_host_name()).unwrap();
+        let session = json!({"runtime":{"backend":"host","runtimeGeneration":7,"status":"offline"}});
+        for (policy, forwarded) in [
+            (json!({"policy":"always","source":"profile","applied":true}), true),
+            (json!({"policy":"always","source":"profile","applied":false,"reason":"service_tier_unavailable"}), true),
+            (Value::Null, false),
+            (json!({"policy":"always","source":"profile","applied":false}), false),
+        ] {
+            let request = ValidatedCutexRequest {
+                request_id: uuid::Uuid::new_v4().to_string(), method: "cutex/runtime/online".into(),
+                params: json!({"expectedRuntimeGeneration":7}),
+            };
+            let result = dispatch_runtime_mutation(&repository,
+                |_, _, _| Ok(json!({"runtimeGeneration":8,"status":"online","ultrafastPolicy":policy})),
+                "cutex.ultrafast-owner-fixture", &session, &request).unwrap();
+            assert_eq!(result.get("ultrafastPolicy"), forwarded.then_some(&policy));
         }
     }
 
@@ -9460,6 +11036,12 @@ mod tests {
 
     #[test]
     fn bootstrap_checkpoint_precedes_events_racing_with_thread_read() {
+        // History annotation resolves the default image directory even for empty turns.
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::server::tests::bootstrap_checkpoint_precedes_events_racing_with_thread_read",
+        ) {
+            return;
+        }
         let root =
             std::env::temp_dir().join(format!("cutex-v2-bootstrap-race-{}", uuid::Uuid::new_v4()));
         let host_id = crate::platform::host::current_host_name();
@@ -9859,7 +11441,7 @@ mod tests {
         })
     }
 
-    fn capture_http_response(
+    pub(super) fn capture_http_response(
         write_response: impl FnOnce(&mut TcpStream) -> anyhow::Result<()>,
     ) -> String {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind response listener");
@@ -9877,7 +11459,7 @@ mod tests {
         client.join().expect("response client")
     }
 
-    fn response_json(response: &str) -> Value {
+    pub(super) fn response_json(response: &str) -> Value {
         serde_json::from_str(
             response
                 .split_once("\r\n\r\n")
@@ -9887,6 +11469,10 @@ mod tests {
         .expect("parse response JSON")
     }
 }
+
+#[cfg(test)]
+#[path = "files_revert_http_tests.rs"]
+mod files_revert_http_tests;
 
 #[cfg(test)]
 #[path = "model_overload_retry_server_tests.rs"]

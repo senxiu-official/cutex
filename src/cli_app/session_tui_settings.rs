@@ -499,7 +499,7 @@ impl SessionSettingsSnapshot {
                             SessionSettingsCommand::Adopt
                         },
                     ),
-                    SessionTuiSettingOption::new("Cutex session", self.cutex_session_id.clone()),
+                    SessionTuiSettingOption::new("TethysUNE Core session", self.cutex_session_id.clone()),
                     SessionTuiSettingOption::new(
                         "Cute-codex session",
                         optional(self.codex_session_id.as_deref()),
@@ -1088,9 +1088,9 @@ impl GlobalSettingsSnapshot {
             SessionTuiSettingCategory::new("Notifications", self.notification_display_options()),
             SessionTuiSettingCategory::new("Appearance", {
                 let mut terminal = self.editable_option("Terminal colors", GlobalSettingsField::TerminalColors, draft);
-                terminal.presentation.detail = Some("Auto preserves terminal detection. TrueColor supplies COLORTERM=truecolor to Cutex foreground TUI launches, including SSH; background runtimes are unchanged.".into());
+                terminal.presentation.detail = Some("Auto preserves terminal detection. TrueColor supplies COLORTERM=truecolor to TethysUNE Core foreground TUI launches, including SSH; background runtimes are unchanged.".into());
                 let mut host = self.editable_option("Default host filter", GlobalSettingsField::DefaultLocalHostFilter, draft);
-                host.presentation.detail = Some("Local starts Agents and Sessions on this host. All hosts includes remote rows. Applies next time Cutex opens; the filter remains changeable.".into());
+                host.presentation.detail = Some("Local starts Agents and Sessions on this host. All hosts includes remote rows. Applies next time TethysUNE Core opens; the filter remains changeable.".into());
                 let mut agents = self.editable_option("Agent sort", GlobalSettingsField::AgentSort, draft);
                 agents.presentation.detail = Some("Next launch: Default keeps status/pinned order. Pin first puts pinned Agents first. Project first groups assigned rows by project name, then agent name; unassigned rows follow. Alt+S changes the current list without changing this preference.".into());
                 let mut sessions = self.editable_option("Session sort", GlobalSettingsField::SessionSort, draft);
@@ -1153,7 +1153,7 @@ impl GlobalSettingsSnapshot {
             if style.bold { rendered = rendered.add_modifier(ratatui::style::Modifier::BOLD); }
             option.presentation = SettingPresentation {
                 group: Some("Session priority labels"),
-                detail: Some(error.clone().unwrap_or_else(|| "Read-only label preview · ~/.cutex/notifications/config.json".into())),
+                detail: Some(error.clone().unwrap_or_else(|| "Read-only label preview · <data directory>/notifications/config.json".into())),
                 style: Some(rendered), ..Default::default()
             };
             option
@@ -1168,7 +1168,7 @@ impl GlobalSettingsSnapshot {
                 ] {
                     let mut option = SessionTuiSettingOption::new(name, value);
                     option.presentation.group = Some("Webhook delivery");
-                    option.presentation.detail = Some("Configure: cutex notify configure <file.json> · status/test/deliveries/retry · ~/.cutex/notifications/outbound.json".into());
+                    option.presentation.detail = Some("Configure: tethys-une-core notify configure <file.json> · status/test/deliveries/retry · <data directory>/notifications/outbound.json".into());
                     options.push(option);
                 }
             }
@@ -1196,7 +1196,7 @@ impl GlobalSettingsSnapshot {
             let mut option = SessionTuiSettingOption::new(name, value);
             option.presentation = SettingPresentation {
                 group: Some("Theme colors"), swatch: Some(color),
-                detail: Some("Effective Cutex theme · read-only · ~/.cutex/theme.json · changes apply next launch".into()),
+                detail: Some("Effective TethysUNE Core theme · read-only · <data directory>/theme.json · changes apply next launch".into()),
                 ..Default::default()
             };
             options.push(option);
@@ -1205,7 +1205,7 @@ impl GlobalSettingsSnapshot {
             let mut option = SessionTuiSettingOption::new("Status item", "");
             option.presentation = SettingPresentation {
                 group: Some("Custom status items"), name: Some(item.title.clone()),
-                detail: Some(format!("ID: {} · ~/.cutex/config.json · custom_status_items", item.id)),
+                detail: Some(format!("ID: {} · <data directory>/config.json · custom_status_items", item.id)),
                 ..Default::default()
             };
             options.push(option);
@@ -1213,7 +1213,7 @@ impl GlobalSettingsSnapshot {
         if !options.iter().any(|option| option.presentation.detail.as_deref().is_some_and(|detail| detail.starts_with("ID: cutex_notification ·"))) {
             let mut option = SessionTuiSettingOption::new("Status item", "");
             option.presentation = SettingPresentation {
-                group: Some("Custom status items"), name: Some("Cutex Notification".into()),
+                group: Some("Custom status items"), name: Some("TethysUNE Core Notification".into()),
                 detail: Some("ID: cutex_notification · built-in cute-codex status item".into()),
                 ..Default::default()
             };
@@ -2330,7 +2330,7 @@ mod tests {
         assert!(settings.contains("Permissions:Model=gpt-test"));
         assert!(settings.contains("Routing:Message groups=cutex, waveline"));
         assert!(settings.contains("Details:Management=adopt"));
-        assert!(settings.contains("Details:Cutex session=cutex.settings"));
+        assert!(settings.contains("Details:TethysUNE Core session=cutex.settings"));
         assert!(!settings.contains("volatile-runtime-id"));
         assert_eq!(
             categories

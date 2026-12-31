@@ -29,7 +29,7 @@ impl Drop for TempDir {
 fn fixture(port: u16) -> (TempDir, ServiceStore, String) {
     // Legacy profile tests temporarily change HOME and remove that directory.
     // The explicit marked boundary is stable across those parallel tests.
-    let root = std::env::var_os("CUTEX_TEST_PRIVATE_HOME")
+    let root = crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME")
         .map(std::path::PathBuf::from)
         .filter(|path| {
             path.join(crate::config::paths::PRIVATE_HOME_MARKER)

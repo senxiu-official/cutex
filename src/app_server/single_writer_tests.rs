@@ -490,9 +490,13 @@ fn a_live_launcher_keeps_its_part_at_the_cut() {
     bus.activate();
     let mut management = home.management.open("cutex.a", 1);
     management.activate_at(10_000);
+    assert!(management.needs_handoff_poll());
+    assert!(bus.needs_handoff_poll());
     assert!(!management.handles_at(&stamped("item/started", 10_500), 10_500));
     // Nothing journaled yet: the bus lags, but it is alive and will.
     management.poll_at(12_000);
+    assert!(!management.needs_handoff_poll());
+    assert!(bus.needs_handoff_poll());
     assert!(replayed(&mut management).is_empty());
     assert!(bus.handles_at(&stamped("item/started", 10_500), 10_500));
 }

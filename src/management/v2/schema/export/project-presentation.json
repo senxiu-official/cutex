@@ -12,9 +12,74 @@
     },
     {
       "$ref": "#/$defs/effectivePresentation"
+    },
+    {
+      "$ref": "#/$defs/pictureUpdateRequest"
+    },
+    {
+      "$ref": "#/$defs/pictureUpdateResponse"
     }
   ],
   "$defs": {
+    "pictureVersion": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "picture": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["version", "mode"],
+      "properties": {
+        "version": { "$ref": "#/$defs/pictureVersion" },
+        "dark_version": { "$ref": "#/$defs/pictureVersion" },
+        "light_version": { "$ref": "#/$defs/pictureVersion" },
+        "mode": { "enum": ["original", "mask"] }
+      }
+    },
+    "pictureUpload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["content_type", "data"],
+      "properties": {
+        "content_type": { "enum": ["image/png", "image/webp"] },
+        "data": { "type": "string", "contentEncoding": "base64", "minLength": 1, "maxLength": 87384 }
+      }
+    },
+    "pictureUpdateRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "project_id", "expected_authority_epoch", "expected_presentation_revision", "picture"],
+      "properties": {
+        "schema": { "const": "cutex/human-management-project-icon-picture/v1" },
+        "project_id": { "type": "string", "pattern": "^[a-zA-Z0-9._:-]{1,128}$" },
+        "expected_authority_epoch": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "expected_presentation_revision": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "icon": { "$ref": "#/$defs/inputIcon" },
+        "picture": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["mode", "image"],
+          "properties": {
+            "mode": { "enum": ["original", "mask"] },
+            "image": { "$ref": "#/$defs/pictureUpload" },
+            "dark": { "anyOf": [{ "$ref": "#/$defs/pictureUpload" }, { "type": "null" }] },
+            "light": { "anyOf": [{ "$ref": "#/$defs/pictureUpload" }, { "type": "null" }] }
+          }
+        }
+      },
+      "if": { "required": ["icon"] },
+      "then": { "properties": { "picture": { "type": "null" } } }
+    },
+    "pictureUpdateResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project_id", "presentation_revision", "icon_picture"],
+      "properties": {
+        "project_id": { "type": "string" },
+        "presentation_revision": { "type": "integer", "minimum": 0 },
+        "icon_picture": { "$ref": "#/$defs/picture" }
+      }
+    },
     "icon": {
       "oneOf": [
         {
@@ -161,6 +226,9 @@
         "icon": {
           "$ref": "#/$defs/icon"
         },
+        "icon_picture": {
+          "$ref": "#/$defs/picture"
+        },
         "revision": {
           "type": "integer",
           "minimum": 0
@@ -201,6 +269,9 @@
         },
         "icon": {
           "$ref": "#/$defs/icon"
+        },
+        "icon_picture": {
+          "$ref": "#/$defs/picture"
         },
         "revision": {
           "type": "integer",

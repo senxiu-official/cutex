@@ -28,6 +28,54 @@ fn routes() {
 }
 
 #[test]
+fn private_kit_refuses_public_upgrade_entries_before_staging() {
+    use crate::upgrade::{integrity, source::Source};
+
+    let layout = stage::fixtures::installed_layout("r348", 0);
+    let path = layout.release_dir("r348").join(stage::MANIFEST_FILE);
+    let files = integrity::file_hashes(&layout, "r348").unwrap();
+    let manifest = serde_json::to_vec(&json!({
+        "schema": "cutex/private-kit-release-manifest/v1",
+        "release": "r348",
+        "files": files,
+    })).unwrap();
+    std::fs::write(&path, &manifest).unwrap();
+    integrity::record(&layout, "r348", integrity::SOURCE_SERVICE_INSTALL, files, Some(&manifest), None).unwrap();
+    let old_check = "2000-01-01T00:00:00Z";
+    State::update(&layout, |state| state.last_check_at = Some(old_check.into())).unwrap();
+
+    let source = Source::Dir { root: layout.base.join("unused-source") };
+    let local = stage::LocalRuntimes::default();
+    for error in [
+        check_now(&layout).unwrap_err(),
+        stage::check(&layout, &source, &[], "release", &local).unwrap_err(),
+        start_stage(&layout, None).unwrap_err(),
+        stage::stage(&layout, &source, &[], "release", "0.2.10", &local).unwrap_err(),
+        control::prepare_apply(&layout, &[], &ApplyRequest::default()).unwrap_err(),
+    ] {
+        assert_eq!(error.downcast_ref::<UpgradeError>().unwrap().details["reason"], "private_kit_install");
+    }
+    assert!(!layout.staging_dir().exists());
+    let state = State::load(&layout);
+    let last_check = state.last_check_at.as_deref().unwrap();
+    assert!(last_check > old_check);
+    assert_eq!(state.last_check_error.unwrap().code, "private_kit_install");
+    assert!(state.run.is_none());
+
+    std::fs::write(&path, b"{").unwrap();
+    let assert_unverified = || {
+        let error = stage::require_public_upgrade(&layout).unwrap_err();
+        assert_eq!(error.downcast_ref::<UpgradeError>().unwrap().details["reason"], "installed_manifest_unverified");
+    };
+    assert_unverified();
+    std::fs::remove_file(&path).unwrap();
+    assert_unverified();
+    assert!(stage::check(&layout, &source, &[], "release", &local).is_err());
+    assert_eq!(State::load(&layout).last_check_error.unwrap().code, "installed_manifest_unverified");
+    std::fs::remove_dir_all(&layout.base).unwrap();
+}
+
+#[test]
 fn bodies() {
     let request = parse_apply(br#"{"release":"r240","mode":"full","maxWaitSecs":60,"confirmOneWay":"r240","packageRun":"during"}"#).unwrap();
     assert_eq!(request.release.as_deref(), Some("r240"));
@@ -179,4 +227,109 @@ fn watcher_schedules_immediately_without_subtracting_before_clock_start() {
     assert_eq!(last, Some(startup + Duration::from_secs(300)));
     // A stale sample cannot move the stored schedule backward or trigger work.
     assert!(!take_schedule_tick(&mut last, startup));
+}
+
+#[test]
+fn bridge_refuses_corrupt_settings_and_does_not_retarget_scheduled_staging() {
+    use crate::upgrade::source::{DEFAULT_SOURCE, LEGACY_DEFAULT_SOURCE};
+    if state::install_base::ran_without_override(
+        "management::v2::upgrade_api::tests::bridge_refuses_corrupt_settings_and_does_not_retarget_scheduled_staging",
+    ) {
+        return;
+    }
+    let layout = stage::fixtures::installed_layout("r348", 0);
+    let plan = CheckPlan::load(&layout).unwrap();
+    assert_eq!(plan.source.display(), DEFAULT_SOURCE);
+    let settings = Settings { source: Some(LEGACY_DEFAULT_SOURCE.into()), ..Default::default() };
+    settings.save(&layout).unwrap();
+    assert_eq!(CheckPlan::load(&layout).unwrap().source.display(), DEFAULT_SOURCE);
+    assert!(plan.require_current(&layout).is_ok());
+    // A real mirror edit between check and stage must still invalidate the plan.
+    let settings = Settings { source: Some("https://mirror.invalid/releases".into()), ..settings };
+    settings.save(&layout).unwrap();
+    let error = start_stage_from(&layout, Some("r349".into()), Some(&plan)).unwrap_err();
+    assert_eq!(error.downcast_ref::<UpgradeError>().unwrap().details["reason"], "settings_changed");
+    let updated = update_settings(&layout, br#"{"checkIntervalHours":4}"#).unwrap();
+    assert_eq!(updated.source, settings.source);
+    std::fs::write(layout.settings_path(), b"{").unwrap();
+    assert!(check_now(&layout).is_err());
+    assert!(start_stage(&layout, Some("r349".into())).is_err());
+    assert!(update_settings(&layout, br#"{"channel":"main"}"#).is_err());
+    assert_eq!(std::fs::read(layout.settings_path()).unwrap(), b"{");
+    assert!(!layout.staging_dir().exists());
+    std::fs::remove_dir_all(layout.base).unwrap();
+}
+
+#[test]
+fn completed_bridge_uses_new_check_plan_without_rewriting_run_or_staging() {
+    use crate::upgrade::source::{DEFAULT_SOURCE, LEGACY_DEFAULT_SOURCE};
+    if state::install_base::ran_without_override(
+        "management::v2::upgrade_api::tests::completed_bridge_uses_new_check_plan_without_rewriting_run_or_staging",
+    ) {
+        return;
+    }
+    let layout = stage::fixtures::installed_layout("0.3.0", 51);
+    let settings = Settings { source: Some(LEGACY_DEFAULT_SOURCE.into()), ..Default::default() };
+    settings.save(&layout).unwrap();
+    let mut run = Run::new(RunKind::Apply, "0.2.12", "0.3.0", Mode::Full,
+                           MigrationClass::RollbackSafe, 3600, PackageRun::None);
+    run.extra.insert("runnerSourceSha256".into(), json!(crate::upgrade::manifest::sha256_hex(LEGACY_DEFAULT_SOURCE.as_bytes())));
+    state::record_run(&layout, &run).unwrap();
+    let old = CheckPlan::load(&layout).unwrap();
+    assert_eq!(old.source.display(), LEGACY_DEFAULT_SOURCE);
+    let lock = OperationLock::try_acquire(&layout).unwrap().unwrap();
+    assert!(old.prepare_check(&layout, &lock).is_err());
+    drop(lock);
+    assert_eq!(update_settings(&layout, br#"{"checkIntervalHours":8}"#).unwrap().source, settings.source);
+    run.enter(Phase::Committed, None);
+    state::record_run(&layout, &run).unwrap();
+    let before = std::fs::read(layout.state_path()).unwrap();
+    let history = std::fs::read(layout.history_path()).unwrap();
+    let raw = std::fs::read(layout.settings_path()).unwrap();
+    assert!(old.require_current(&layout).is_err());
+    let plan = CheckPlan::load(&layout).unwrap();
+    assert_eq!(plan.source.display(), DEFAULT_SOURCE);
+    assert_eq!(plan.settings.view(&layout)["source"], DEFAULT_SOURCE);
+    assert_eq!(std::fs::read(layout.settings_path()).unwrap(), raw, "GET and schedule probes are read-only");
+    let lock = OperationLock::try_acquire(&layout).unwrap().unwrap();
+    assert_eq!(plan.prepare_check(&layout, &lock).unwrap().display(), DEFAULT_SOURCE);
+    assert_eq!(Settings::try_load(&layout).unwrap().source().unwrap().display(), DEFAULT_SOURCE);
+    drop(lock);
+    let updated = update_settings(&layout, br#"{"autoApply":true}"#).unwrap();
+    assert!(updated.auto_apply);
+    assert_eq!(updated.check_interval_hours, 8);
+    let stored: Settings = serde_json::from_slice(&std::fs::read(layout.settings_path()).unwrap()).unwrap();
+    assert_eq!(stored.source, None);
+    assert_eq!(std::fs::read(layout.state_path()).unwrap(), before);
+    assert_eq!(std::fs::read(layout.history_path()).unwrap(), history);
+    assert_eq!(state::try_read_run(&layout, &run.run_id).unwrap(), Some(run));
+    std::fs::remove_dir_all(layout.base).unwrap();
+}
+
+#[test]
+fn bridge_channel_edit_waits_for_recovery_and_respects_operation_lock() {
+    if state::install_base::ran_without_override(
+        "management::v2::upgrade_api::tests::bridge_channel_edit_waits_for_recovery_and_respects_operation_lock",
+    ) {
+        return;
+    }
+    let layout = stage::fixtures::installed_layout("r348", 0);
+    let change = || update_settings(&layout, br#"{"channel":"dev"}"#);
+    let lock = OperationLock::try_acquire(&layout).unwrap().unwrap();
+    assert!(change().is_err());
+    drop(lock);
+    let mut run = Run::new(RunKind::Apply, "r348", "r349", Mode::Full,
+                           MigrationClass::RollbackSafe, 3600, PackageRun::None);
+    for phase in [Phase::WaitingIdle, Phase::NeedsOwner, Phase::Committed] {
+        run.phase = phase;
+        if phase == Phase::Committed {
+            run.extra.insert("pendingOnlineRestoration".into(), json!(true));
+        }
+        State::update(&layout, |state| state.run = Some(run.clone())).unwrap();
+        assert!(change().is_err());
+    }
+    assert!(!layout.settings_path().exists());
+    State::update(&layout, |state| state.run = None).unwrap();
+    assert_eq!(change().unwrap().channel, "main");
+    std::fs::remove_dir_all(layout.base).unwrap();
 }

@@ -3,8 +3,8 @@ use crate::session::model::{CutexSessionArchiveState, NativeStopReceipt};
 use crate::session::store::{load_cutex_session_store_from_path, save_cutex_session_store_to_path};
 
 fn rehearsal_path() -> PathBuf {
-    assert_eq!(std::env::var("CUTEX_S3_REHEARSAL").as_deref(),Ok("1"),"explicit offline rehearsal only");
-    let home=PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("marked private home"));
+    assert_eq!(crate::config::env::var("CUTEX_S3_REHEARSAL").as_deref(),Ok("1"),"explicit offline rehearsal only");
+    let home=PathBuf::from(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("marked private home"));
     assert!(home.join(".cutex-test-private-home").is_file());
     crate::session::store::cutex_sessions_path().unwrap()
 }
@@ -217,6 +217,63 @@ fn record(id: &str) -> CutexSessionRecord {
 }
 
 #[test]
+fn protocol_thread_lookup_seeks_indexes_and_preserves_ambiguity() {
+    let f = fixture(1024);
+    let read = |thread| unique_protocol_thread_at(&f.path, thread).unwrap();
+    let native = "018e0000-0000-7000-8000-000000000011";
+    let claude = "018e0000-0000-7000-8000-000000000022";
+    let acp = "018e0000-0000-7000-8000-000000000033";
+    let first = "cutex.protocol-native";
+    let second = "cutex.protocol-claude";
+    let third = "cutex.protocol-acp";
+    let mut native_row = record(first);
+    native_row.codex_session_id = Some(native.into());
+    let mut claude_row = record(second);
+    claude_row.claude_session = Some(serde_json::from_value(serde_json::json!({
+        "deployment":{"python":"/test/python","adapter_source":"/test/adapter",
+            "claude_cli":"/test/claude","claude_home":"/test/home","tui_binary":"/test/tui"},
+        "thread_id":claude,"state_dir":"/test/state","model":"sonnet"
+    })).unwrap());
+    let mut acp_row = record(third);
+    acp_row.codex_session_id = Some(native.into());
+    acp_row.dsh_session = Some(serde_json::from_value(serde_json::json!({
+        "thread_id":acp,"state_dir":"/test/state","node":"/test/node","adapter":"/test/adapter",
+        "dsh_cli":"/test/dsh","patch":"/test/patch","install_root":"/test"
+    })).unwrap());
+    for row in [native_row, claude_row, acp_row] {
+        let key = row.cutex_session_id.clone();
+        mutate_at(&f.path, &key, |value| { *value = Some(row); Ok(()) }).unwrap();
+    }
+
+    let connection = open_connection(&database_path(&f.path), false).unwrap();
+    for (thread, id) in [(native, first), (claude, second), (acp, third)] {
+        let (record, counts) = crate::store::metrics::measure(|| read(thread));
+        assert_eq!(record.unwrap().cutex_session_id, id);
+        assert_eq!(counts.rows_visited, 1);
+        let mut query = connection.prepare(PROTOCOL_THREAD_SQL).unwrap();
+        let mut rows = query.query([thread]).unwrap();
+        while rows.next().unwrap().is_some() {}
+        drop(rows);
+        assert_eq!(query.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+        assert!(query.get_status(rusqlite::StatementStatus::VmStep) < 200);
+    }
+    assert!(read("absent").is_none());
+
+    mutate_at(&f.path, second, |value| {
+        value.as_mut().unwrap().codex_session_id = Some(native.into());
+        Ok(())
+    }).unwrap();
+    assert_eq!(read(native).unwrap().cutex_session_id, first, "a Claude row's shadowed Codex ID must not create ambiguity");
+    assert_eq!(read(claude).unwrap().cutex_session_id, second);
+
+    let mut duplicate = record("cutex.protocol-duplicate");
+    duplicate.codex_session_id = Some(claude.into());
+    duplicate.archive_state = CutexSessionArchiveState::Retired;
+    mutate_at(&f.path, "cutex.protocol-duplicate", |value| { *value = Some(duplicate); Ok(()) }).unwrap();
+    assert!(read(claude).is_none(), "retired records still make a thread ambiguous");
+}
+
+#[test]
 fn quick_chat_promote_discovery_does_not_decode_sessions_or_completed_receipts() {
     let f = fixture(1);
     let connection = open_connection(&database_path(&f.path), false).unwrap();
@@ -226,6 +283,78 @@ fn quick_chat_promote_discovery_does_not_decode_sessions_or_completed_receipts()
     connection.execute("INSERT INTO receipts(map,key,rev,json) VALUES('quick_chat_promotion','done',1,?1)",
         [r#"{"result":{"complete":true}}"#]).unwrap();
     assert!(pending_quick_chat_promotions_at(&f.path).unwrap().is_empty());
+}
+
+#[test]
+fn registration_evidence_is_indexed_and_fences_related_membership() {
+    use crate::agent_bus::model::{AgentBusAgent, AgentRegistrationClass};
+    use crate::session::store::{update_receipt_row, update_session_row};
+    let f = fixture(128);
+    let raw = " native-1 ";
+    let agent = AgentBusAgent {
+        id: "stock.agent".into(),
+        name: "worker".into(),
+        base_name: None,
+        thread_name: None,
+        path_key: None,
+        session_id: Some(raw.into()),
+        cutex_session_id: None,
+        profile: "alpha".into(),
+        cwd: "/work".into(),
+        pid: 123,
+        host_id: Some("devbox".into()),
+        groups: Vec::new(),
+        registration_class: AgentRegistrationClass::Persistent,
+        last_seen_epoch_secs: 1,
+    };
+    for (i, native) in [(0, "native-1"), (1, raw)] {
+        update_session_row(&f.path, &format!("cutex.active-{i:04}"), |row| {
+            row.codex_session_id = Some(native.into());
+            Ok(())
+        }).unwrap().unwrap();
+    }
+    update_session_row(&f.path, "cutex.active-0003", |row| {
+        row.last_runtime_agent_id = Some(agent.id.clone());
+        Ok(())
+    }).unwrap().unwrap();
+    let receipt = super::super::tests::runtime_receipt;
+    update_receipt_row::<ExplicitLaunch>(&f.path, "registration-receipt",
+        Some(receipt("registration-receipt", "cutex.active-0002"))).unwrap();
+    let c = open_connection(&database_path(&f.path), false).unwrap();
+    // Valid JSON, but unrelated bodies would fail the typed decoder. Neither
+    // the read nor the commit fence may materialize the whole store.
+    c.execute("UPDATE sessions SET record_json='{}' WHERE key='cutex.active-0100'", []).unwrap();
+    c.execute("INSERT INTO receipts(map,key,rev,json) VALUES('explicit_launch','unrelated',1,'{}')", []).unwrap();
+    drop(c);
+    let observed = registration_evidence_at(&f.path, &agent).unwrap();
+    let keys: std::collections::BTreeSet<_> = observed.sessions.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["cutex.active-0000", "cutex.active-0001", "cutex.active-0002", "cutex.active-0003"].into());
+    assert_eq!(observed.explicit_launch_receipts.len(), 1);
+
+    update_session_row(&f.path, "cutex.active-0004", |row| {
+        row.note = Some("unrelated revision".into());
+        Ok(())
+    }).unwrap().unwrap();
+    let mut replacement = observed.sessions.get("cutex.active-0000").unwrap().clone();
+    replacement.note = Some("registered".into());
+    assert_eq!(commit_registration_evidence_at(&f.path, &agent, &observed,
+        vec![(replacement.cutex_session_id.clone(), replacement.clone())], || Ok(())).unwrap(), Some(()));
+    let fresh = registration_evidence_at(&f.path, &agent).unwrap();
+    assert_eq!(fresh.sessions.get(&replacement.cutex_session_id), Some(&replacement));
+    assert_eq!(commit_registration_evidence_at(&f.path, &agent, &observed, vec![],
+        || panic!("stale selected row must not publish")).unwrap(), None::<()>);
+
+    update_session_row(&f.path, "cutex.active-0004", |row| {
+        row.current_runtime_agent_id = Some(agent.id.clone());
+        Ok(())
+    }).unwrap().unwrap();
+    assert_eq!(commit_registration_evidence_at(&f.path, &agent, &fresh, vec![],
+        || panic!("new matching row must not publish")).unwrap(), None::<()>);
+    let fresh = registration_evidence_at(&f.path, &agent).unwrap();
+    update_receipt_row::<ExplicitLaunch>(&f.path, "new-registration-receipt",
+        Some(receipt("new-registration-receipt", "cutex.active-0005"))).unwrap();
+    assert_eq!(commit_registration_evidence_at(&f.path, &agent, &fresh, vec![],
+        || panic!("new matching receipt must not publish")).unwrap(), None::<()>);
 }
 
 #[test]
@@ -508,6 +637,33 @@ fn unmanaged_and_owned_records_keep_their_original_catalog_eligibility() {
 }
 
 #[test]
+fn catalog_sweeps_preserve_hot_point_reads_under_row_and_byte_pressure() {
+    let f = fixture_shape(1, CACHE_ROWS + 1);
+    let id = "cutex.active-0000";
+    let page = page_at(&f.path, false, None, PageBudget::LIST_DEFAULT).unwrap().unwrap();
+    let (hot, counts) = crate::store::metrics::measure(|| get_at(&f.path, id).unwrap().unwrap());
+    assert_eq!(counts.bytes_decoded, 0);
+    assert!(Arc::ptr_eq(&hot, &page.rows[0]));
+    let mut after = None;
+    let mut seen = 0;
+    loop {
+        let page = page_at(&f.path, true, after.as_deref(), PageBudget::LIST_DEFAULT)
+            .unwrap().unwrap();
+        seen += page.rows.len();
+        after = page.next;
+        if after.is_none() { break; }
+    }
+    assert_eq!(seen, CACHE_ROWS + 1);
+    let mut large = record("cutex.large");
+    large.note = Some("x".repeat(CACHE_BYTES / 8));
+    let json = serde_json::to_string(&large).unwrap();
+    for n in 0..9 {
+        decode_scan(&f.path, "test", n.to_string(), 1, json.clone()).unwrap();
+    }
+    assert!(Arc::ptr_eq(&hot, &get_at(&f.path, id).unwrap().unwrap()));
+}
+
+#[test]
 fn a_late_old_wal_reader_does_not_replace_the_newer_cached_row() {
     let f = fixture(0);
     let id = "cutex.active-0000";
@@ -667,6 +823,105 @@ fn stock_rechecks_only_materialize_target_evidence() {
     stale.revision += 1;
     assert!(stock_evidence_at(&f.path, &stale, &[], None)
         .unwrap_err().is::<crate::asks::pause_admission::Deferred>());
+}
+
+fn catalog_fixture() -> (Fixture, Arc<CutexSessionRecord>) {
+    let f = fixture_shape(1, 0);
+    let id = "cutex.active-0000";
+    crate::session::store::update_session_row(&f.path, id, |row| {
+        row.codex_session_id = Some("native-1".into());
+        row.runtime_generation = 3;
+        row.app_server_runtime = Some(serde_json::from_value(serde_json::json!({
+            "transport":"unix_socket", "endpoint":"/synthetic/socket", "pid":42,
+            "runtime_dir":"/synthetic/runtime", "diagnostic_journal_path":"/synthetic/diagnostic",
+            "schema_version":"1", "schema_sha256":"a".repeat(64), "started_at":"2026-10-09T00:00:00Z"
+        }))?);
+        Ok(())
+    }).unwrap().unwrap();
+    let target = get_at(&f.path, id).unwrap().unwrap();
+    (f, target)
+}
+
+fn catalog_receipt(id: &str, target: &CutexSessionRecord) -> crate::agent_management::ExplicitLaunchActionReceipt {
+    let mut receipt = super::super::tests::runtime_receipt(id, &target.cutex_session_id);
+    let crate::agent_management::ExplicitLaunchActionReceipt::Runtime(r) = &mut receipt else { unreachable!() };
+    r.binding = target.app_server_runtime.clone();
+    receipt
+}
+
+#[test]
+fn catalog_decodes_only_current_candidates_among_same_session_receipts() {
+    use crate::agent_management::{ExplicitLaunchActionReceipt, StockRuntimeStage};
+    for n in [1, 100, 1000] {
+        let (f, target) = catalog_fixture();
+        let mut db = open_connection(&database_path(&f.path), false).unwrap();
+        let tx = db.transaction().unwrap();
+        for i in 0..n {
+            let action = format!("past-{i}");
+            let mut receipt = catalog_receipt(&action, &target);
+            let ExplicitLaunchActionReceipt::Runtime(r) = &mut receipt else { unreachable!() };
+            match i % 3 {
+                0 => r.expected_generation = 2,
+                1 => r.stage = StockRuntimeStage::Abandoned,
+                _ => r.error = Some("launch failed".into()),
+            }
+            tx.execute("INSERT INTO receipts(map,key,rev,json) VALUES('explicit_launch',?1,1,?2)",
+                rusqlite::params![action, serde_json::to_string(&receipt).unwrap()]).unwrap();
+        }
+        tx.commit().unwrap();
+        let read = || catalog_runtime_receipt_at(&f.path, &target, 3, "native-1").unwrap();
+        CATALOG_RECEIPT_DECODES.with(|count| count.set(0));
+        assert!(read().is_none());
+        assert_eq!(CATALOG_RECEIPT_DECODES.with(|count| count.get()), 0);
+        put_receipt_at::<ExplicitLaunch>(&f.path, "current", Some(catalog_receipt("current", &target))).unwrap();
+        assert_eq!(read().unwrap().binding, target.app_server_runtime);
+        assert_eq!(CATALOG_RECEIPT_DECODES.with(|count| count.get()), 1);
+        // Launch validation still sees every receipt, including failures.
+        let full = stock_evidence_at(&f.path, &target, &[], Some("runtime")).unwrap();
+        assert_eq!(full.explicit_launch_receipts.len(), n + 1);
+    }
+}
+
+#[test]
+fn catalog_rechecks_binding_ambiguity_generation_and_malformed_candidates() {
+    use crate::agent_management::{ExplicitLaunchActionReceipt, StockRuntimeStage};
+    let (f, target) = catalog_fixture();
+    let read = |generation| catalog_runtime_receipt_at(&f.path, &target, generation, "native-1");
+    let mut current = catalog_receipt("current", &target);
+    let ExplicitLaunchActionReceipt::Runtime(r) = &mut current else { unreachable!() };
+    r.stage = StockRuntimeStage::Spawned;
+    put_receipt_at::<ExplicitLaunch>(&f.path, "current", Some(current)).unwrap();
+    assert!(read(3).unwrap().is_some());
+    assert!(catalog_runtime_receipt_at(&f.path, &target, 3, "different").unwrap().is_none());
+    let mut stale = (*target).clone();
+    stale.revision += 1;
+    assert!(catalog_runtime_receipt_at(&f.path, &stale, 3, "native-1").unwrap_err()
+        .is::<crate::asks::pause_admission::Deferred>());
+
+    let second = catalog_receipt("second", &target);
+    put_receipt_at::<ExplicitLaunch>(&f.path, "second", Some(second.clone())).unwrap();
+    assert!(read(3).unwrap().is_none(), "two valid matches are ambiguous");
+    for field in ["pid", "started_at", "runtime_dir"] {
+        let mut changed = second.clone();
+        let ExplicitLaunchActionReceipt::Runtime(r) = &mut changed else { unreachable!() };
+        let binding = r.binding.as_mut().unwrap();
+        match field {
+            "pid" => binding.pid += 1,
+            "started_at" => binding.started_at.push('1'),
+            _ => binding.runtime_dir.push('1'),
+        }
+        put_receipt_at::<ExplicitLaunch>(&f.path, "second", Some(changed)).unwrap();
+        assert!(read(3).unwrap().is_some(), "mismatch in {field}");
+    }
+    let mut wide = second;
+    let ExplicitLaunchActionReceipt::Runtime(r) = &mut wide else { unreachable!() };
+    r.expected_generation = u64::MAX;
+    put_receipt_at::<ExplicitLaunch>(&f.path, "second", Some(wide)).unwrap();
+    assert_eq!(read(u64::MAX).unwrap().unwrap().expected_generation, u64::MAX);
+    let db = open_connection(&database_path(&f.path), false).unwrap();
+    db.execute("UPDATE receipts SET json=json_remove(json,'$.receipt.expected_generation')
+        WHERE map='explicit_launch' AND key='second'", []).unwrap();
+    assert!(read(3).is_err(), "missing generation must go through the typed decoder");
 }
 
 #[test]
@@ -973,4 +1228,25 @@ fn row_and_byte_retention_expire_only_transport_and_request_resync() {
     };
     assert_eq!(reason, crate::store::ResyncReason::BelowRetention);
     drop(c);
+}
+#[test]
+fn prepared_launch_read_retries_busy_once_without_wait_or_timeout_leak() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.busy_timeout(BUSY_TIMEOUT).unwrap();
+    let attempts = std::cell::Cell::new(0);
+    let read_timeout = |db: &Connection| db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, i64>(0));
+    let value = retry_prepared_launch_read(&connection, |db| {
+        let attempt = attempts.get();
+        attempts.set(attempt + 1);
+        if attempt == 0 {
+            assert_eq!(read_timeout(db)?, 10000);
+            Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_RECOVERY), None))
+        } else {
+            assert_eq!(read_timeout(db)?, 0);
+            Ok(true)
+        }
+    }).unwrap();
+    assert!(value);
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(read_timeout(&connection).unwrap(), 10000);
 }

@@ -338,6 +338,12 @@ fn build_inventory(inputs: &Inputs<'_>, mode: InventoryMode) -> Built {
                 entry.path = short_path(&pinned.path);
                 entry.release_dir = parent_name(&pinned.path);
                 entry.missing = !(inputs.exists)(&pinned.path);
+                // A selected file may have no path alias in the registry. Conversely,
+                // another copy of this release cannot verify the selected path.
+                if mode == InventoryMode::Pending {
+                    entry.verification_pending = !entry.missing
+                        && (inputs.executable_sha256)(&pinned.path).is_none();
+                }
                 entry.selected_managed = inputs.managed_native_root
                     .map(|root| crate::launch::native_managed::is_inside(Path::new(&pinned.path), root));
             }
@@ -410,7 +416,11 @@ pub(crate) fn natural_key(value: Option<&str>) -> Vec<(u64, String)> {
 }
 
 fn read_manifest(path: &Path) -> Option<PinnedExecutable> {
-    let bundle: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    parse_manifest(&std::fs::read(path).ok()?)
+}
+
+fn parse_manifest(bytes: &[u8]) -> Option<PinnedExecutable> {
+    let bundle: Value = serde_json::from_slice(bytes).ok()?;
     Some(PinnedExecutable {
         sha256: bundle.pointer("/executable/sha256")?.as_str()?.to_string(),
         path: bundle.pointer("/executable/path")?.as_str()?.to_string(),
@@ -474,10 +484,10 @@ pub fn resource() -> anyhow::Result<Value> {
     let managed_root = crate::launch::native_managed::root()?;
     let sessions = crate::session::store::load_cutex_session_store()?;
     let registry = crate::launch::version_registry::load_relaxed();
-    let selected_native = crate::launch::local_deployment::LocalDeployment::selected()
-        .ok()
-        .flatten()
-        .and_then(|deployment| read_manifest(&deployment.bundle_manifest));
+    let deployment = crate::launch::local_deployment::LocalDeployment::selected().ok().flatten();
+    let manifest = deployment.as_ref()
+        .and_then(|d| std::fs::read(&d.bundle_manifest).ok());
+    let selected_native = manifest.as_deref().and_then(parse_manifest);
     let exists = |path: &str| Path::new(path).exists();
     let (managed_agent_ids, roster_available) = roster_or_session_ids(&sessions, managed_agent_ids());
     let ready = |path: &str| {
@@ -487,6 +497,16 @@ pub fn resource() -> anyhow::Result<Value> {
             _ => None,
         }
     };
+    let off = selected_native.as_ref()
+        .filter(|pin| exists(&pin.path))
+        .and_then(|pin| ready(&pin.path))
+        .zip(registry.as_ref())
+        .zip(manifest.as_deref())
+        .filter(|_| deployment.as_ref().is_some_and(|d| d.native_home.is_dir()))
+        .is_some_and(|((sha, registry), bytes)| {
+            serde_json::from_slice(bytes).is_ok_and(|bundle|
+                crate::launch::native_features::managed_telemetry_off(&bundle, registry, &sha))
+        });
     let built = build_inventory(&Inputs {
         managed_agent_ids: &managed_agent_ids,
         executable_sha256: &ready,
@@ -503,6 +523,11 @@ pub fn resource() -> anyhow::Result<Value> {
         "hostId": crate::platform::host::current_host_name(),
         "generatedAt": chrono::Utc::now().to_rfc3339(),
         "cutex": cutex_view(),
+        // CLI switches alone cannot verify vendor error reporting or overrides.
+        "managedTelemetry": {
+            "native": if off { "off" } else { "unknown" },
+            "claude": "unknown", "antigravity": "unknown", "kimi": "unknown", "dsh": "unknown"
+        },
         "native": entries_wire(&built.native, roster_available),
         "claude": entries_wire(&built.claude, roster_available),
         "unpinnedAgentCount": built.unpinned_agent_count,

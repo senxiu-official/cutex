@@ -170,11 +170,53 @@ pub fn coding_registration_from_cutex_session_record(
     })
 }
 
+/// Metadata belongs to the durable record. A presentation edit does not
+/// advance the legacy registration timestamp when its payload is unchanged.
+/// The combined IM view derives the current timestamp from the durable row.
+pub fn persist_session_metadata(
+    store: &CutexSessionStore,
+    key: &str,
+    before: &CutexSessionRecord,
+) -> anyhow::Result<()> {
+    let member = if crate::agent_bus::operation_notices::MemberSettingsScope::active() {
+        let roster = crate::agent_management::archive_authority_snapshot_shared()?;
+        let project = crate::memory::project_for_session(&roster, key).map(|p| p.as_str().to_owned());
+        Some((key, project))
+    } else {
+        None
+    };
+    let after = store.sessions.get(key).ok_or_else(|| anyhow::anyhow!("metadata session missing"))?;
+    let changed = if after.codex_session_id.is_some() {
+        let mut old = coding_registration_from_cutex_session_record(before);
+        if let Some(registration) = old.as_mut() {
+            registration.updated_at = after.updated_at.clone();
+        }
+        let new = coding_registration_from_cutex_session_record(after);
+        // Still remove blocked registrations through the normal projection.
+        new.is_none() || serde_json::to_value(old)? != serde_json::to_value(new)?
+    } else {
+        false
+    };
+    super::store::save_metadata_row(&super::store::cutex_sessions_path()?, store, key, before, member)?;
+    if changed {
+        persist_cutex_session_im_record(store, key)?;
+    }
+    Ok(())
+}
+
 pub fn persist_cutex_session_store_and_im_record(
     store: &CutexSessionStore,
     key: &str,
 ) -> anyhow::Result<()> {
-    save_cutex_session_store(store)?;
+    if crate::agent_bus::operation_notices::MemberSettingsScope::active() {
+        let roster = crate::agent_management::archive_authority_snapshot_shared()?;
+        let project = crate::memory::project_for_session(&roster, key).map(|project| project.as_str().to_owned());
+        super::store::save_cutex_session_store_with_member_settings(
+            &super::store::cutex_sessions_path()?, store, Some((key, project)),
+        )?;
+    } else {
+        save_cutex_session_store(store)?;
+    }
     persist_cutex_session_im_record(store, key)
 }
 

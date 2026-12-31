@@ -15,8 +15,11 @@ const MUTATE: &str = "/v2/browser-identities/mutations";
 const ID: &str = "52a342eca8144828a53ed2efa555116b";
 
 fn start(name: &str, executable: Option<PathBuf>) -> Daemon {
+    // Peers have an existing config but no preloaded sessions.
+    let home = PrivateHome::create(name);
+    home.seed_existing_instance();
     let mut daemon = Daemon::configure(
-        PrivateHome::create(name),
+        home,
         DaemonOptions {
             executable,
             peers: true,

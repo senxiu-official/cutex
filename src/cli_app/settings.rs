@@ -93,7 +93,7 @@ pub(crate) fn proxy(command: ProxyCommand) -> anyhow::Result<()> {
 
 pub(crate) fn cmd_global_edit() -> anyhow::Result<()> {
     cmd_global_show()?;
-    println!("Edit ~/.cutex/config.json; use Cutex Settings for profiles, network and service configuration.");
+    println!("Edit {} or use TethysUNE Core Settings for profiles, network and service configuration.", cutex::config::paths::config_path()?.display());
     Ok(())
 }
 
@@ -126,7 +126,11 @@ pub(crate) fn cmd_global_show() -> anyhow::Result<()> {
     println!("Skip default-launch picker: {}", config.default_profile_direct_launch);
     println!("Agent Bus port: {}", config.agent_bus_port.unwrap_or(DEFAULT_AGENT_BUS_PORT));
     println!("Agent Bus token: {}", if config.agent_bus_token.is_some() { "(set)" } else { "(unset)" });
-    println!("Config: ~/.cutex/config.json\nTheme: ~/.cutex/theme.json\nNotification labels/styles: ~/.cutex/notifications/config.json");
+    let root = cutex::config::paths::config_dir()?;
+    println!("Config: {}\nTheme: {}\nNotification labels/styles: {}",
+        root.join("config.json").display(),
+        root.join("theme.json").display(),
+        root.join("notifications").join("config.json").display());
     Ok(())
 }
 

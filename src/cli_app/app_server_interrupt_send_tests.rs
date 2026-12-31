@@ -9,6 +9,10 @@ use cutex::management::v2::user_input::{UserInputOrigin, UserInputOriginKind};
 pub(super) const SESSION: &str = "cutex.11111111-2222-4333-8444-555555555555";
 pub(super) const THREAD: &str = "thread-isend";
 
+fn run(ops: &dyn Ops, session: &str, request: &InterruptSendRequest) -> Result<Outcome, UserInputExecutionError> {
+    super::run(ops, session, THREAD, request)
+}
+
 pub(super) struct Fake {
     pub(super) root: std::path::PathBuf,
     pub(super) ledger: InputLedger,
@@ -19,6 +23,7 @@ pub(super) struct Fake {
     pub(super) delivery: RefCell<Option<Value>>,
     pub(super) live: RefCell<Option<LiveTurn>>,
     pub(super) claude: bool,
+    pub(super) admission_paused: bool,
     pub(super) batch_supported: bool,
     pub(super) batches: RefCell<Vec<Vec<Value>>>,
     /// Answers of `turn_has`, in call order (then `Absent`).
@@ -26,10 +31,17 @@ pub(super) struct Fake {
     pub(super) interrupt: RefCell<Result<(), InterruptFailure>>,
     pub(super) stop: RefCell<Result<(), InterruptFailure>>,
     pub(super) after_stop: RefCell<Option<LiveTurn>>,
+    busy_once: Cell<bool>,
+    competing_delivery: RefCell<Option<InputDelivery>>,
+    after_reserve: RefCell<Option<LiveTurn>>,
     pub(super) reservation: Cell<Option<Reservation>>,
+    pub(super) final_gate: Cell<Option<&'static str>>,
     pub(super) send: RefCell<Option<Result<UserInputSubmitExecution, UserInputExecutionError>>>,
     pub(super) calls: RefCell<Vec<String>>,
     pub(super) parked: RefCell<Vec<Value>>,
+    defer_offline: Cell<bool>,
+    fail_held_finish: Cell<bool>,
+    revoke_held_on_disconnect: Cell<bool>,
 }
 
 impl Fake {
@@ -48,16 +60,24 @@ impl Fake {
             delivery: RefCell::new(Some(delivery("turn", "t1"))),
             live: RefCell::new(Some(LiveTurn { thread_id: THREAD.into(), generation: 7, active_turn: Some("t1".into()) })),
             claude: false,
+            admission_paused: false,
             batch_supported: true,
             batches: RefCell::new(Vec::new()),
             checks: RefCell::new(Vec::new()),
             interrupt: RefCell::new(Ok(())),
             stop: RefCell::new(Ok(())),
             after_stop: RefCell::new(None),
+            busy_once: Cell::new(false),
+            competing_delivery: RefCell::new(None),
+            after_reserve: RefCell::new(None),
             reservation: Cell::new(None),
+            final_gate: Cell::new(None),
             send: RefCell::new(None),
             calls: RefCell::new(Vec::new()),
             parked: RefCell::new(Vec::new()),
+            defer_offline: Cell::new(false),
+            fail_held_finish: Cell::new(false),
+            revoke_held_on_disconnect: Cell::new(false),
         }
     }
 
@@ -82,10 +102,18 @@ impl Drop for Fake {
 }
 
 impl Ops for Fake {
+    fn interrupt_admission(&self, _: &str, _: &[String]) -> Result<(), UserInputExecutionError> {
+        use cutex::asks::pause_admission::Gate;
+        interrupt_gate(if self.admission_paused { Gate::Paused } else { Gate::Open })
+    }
+
     fn supports_owner_batch(&self, _: &str, _: u64) -> bool { self.batch_supported }
     fn send_batch(&self, command: &UserInputSubmitCommand, prefix: &[Value], _:u64) -> Result<UserInputSubmitExecution, UserInputExecutionError> {
+        if let Some(reason) = self.final_gate.take() {
+            return Err(cutex::management::v2::queue_order::steer_unavailable(reason));
+        }
         self.batches.borrow_mut().push(prefix.to_vec());
-        self.send_start(command)
+        self.send_start(command, 7, &BriefAdmission::default())
     }
 
     fn verify_resend(&self, session: &str, id: &str, payload: &Value) -> Result<(), UserInputExecutionError> {
@@ -93,6 +121,15 @@ impl Ops for Fake {
     }
     fn ledger(&self) -> anyhow::Result<&InputLedger> {
         Ok(&self.ledger)
+    }
+    fn enqueue_offline(
+        &self, session: &str, thread: &str, request: &str, params: &UserInputSubmitParams,
+        expected: Option<&InputDelivery>, unproven_turn: Option<&str>,
+    ) -> anyhow::Result<QueueEnqueueDecision> {
+        if self.defer_offline.replace(false) {
+            return Err(cutex::asks::pause_admission::Deferred.into());
+        }
+        Live { repository: &self.repository }.enqueue_offline(session, thread, request, params, expected, unproven_turn)
     }
     fn repository(&self) -> &UserInputRepository {
         &self.repository
@@ -106,16 +143,18 @@ impl Ops for Fake {
     fn claude(&self, _: &str) -> bool {
         self.claude
     }
-    fn turn_has(&self, _: &str, _: &str, turn: &str, _: &str) -> TurnCheck {
-        self.calls.borrow_mut().push(format!("check {turn}"));
-        if let Some(address)=self.native_address {
-            assert_eq!(loopback_native(address,"thread/items/list",json!({"turnId":turn}))["items"],json!([]));
-            return TurnCheck::Absent;
-        }
-        let mut checks = self.checks.borrow_mut();
-        if checks.is_empty() { TurnCheck::Absent } else { checks.remove(0) }
+    fn turn_has_batch(&self, _: &str, _: &str, turn: &str, ids: &[String], _: u64) -> Vec<TurnCheck> {
+        ids.iter().map(|_| {
+            self.calls.borrow_mut().push(format!("check {turn}"));
+            if let Some(address) = self.native_address {
+                assert_eq!(loopback_native(address, "thread/items/list", json!({"turnId":turn}))["items"], json!([]));
+                return TurnCheck::Absent;
+            }
+            let mut checks = self.checks.borrow_mut();
+            if checks.is_empty() { TurnCheck::Absent } else { checks.remove(0) }
+        }).collect()
     }
-    fn interrupt(&self, _: &str, _: &str, turn: &str) -> Result<(), InterruptFailure> {
+    fn interrupt_batch(&self, _: &str, _: &str, turn: &str, _: u64) -> Result<(), InterruptFailure> {
         self.calls.borrow_mut().push(format!("interrupt {turn}"));
         if let Some(address)=self.native_address {loopback_native(address,"turn/interrupt",json!({"turnId":turn}));}
         let result = self.interrupt.borrow().clone();
@@ -136,12 +175,23 @@ impl Ops for Fake {
     }
     fn reserve(&self, session: &str, id: &str, expected: Option<&InputDelivery>, sending: InputDelivery) -> anyhow::Result<Reservation> {
         self.calls.borrow_mut().push("reserve".into());
+        if let Some(next) = self.after_reserve.borrow_mut().take() { *self.live.borrow_mut() = Some(next); }
+        if self.busy_once.replace(false) {
+            if let Some(next) = self.competing_delivery.take() {
+                assert!(self.repository.set_delivery(session, id, expected, Some(next))?);
+            }
+            return Ok(Reservation::Busy);
+        }
         if let Some(forced) = self.reservation.get() {
             return Ok(forced);
         }
         Ok(if self.repository.set_delivery(session, id, expected, Some(sending))? { Reservation::Reserved } else { Reservation::Changed })
     }
-    fn send_start(&self, command: &UserInputSubmitCommand) -> Result<UserInputSubmitExecution, UserInputExecutionError> {
+    fn send_start(&self, command: &UserInputSubmitCommand, generation: u64, _: &BriefAdmission) -> Result<UserInputSubmitExecution, UserInputExecutionError> {
+        assert_eq!(generation, 7);
+        if let Some(reason) = self.final_gate.take() {
+            return Err(cutex::management::v2::queue_order::steer_unavailable(reason));
+        }
         self.calls.borrow_mut().push(format!("turn/start {}", command.params.client_user_message_id));
         self.sent_inputs.borrow_mut().push(command.params.input.clone());
         if let Some(address)=self.native_address {loopback_native(address,"turn/start",json!({"input":command.params.input}));}
@@ -158,11 +208,21 @@ impl Ops for Fake {
         }))
     }
     fn held_find(&self, session: &str, id: &str) -> anyhow::Result<Option<HeldOwnerInput>> {
-        Ok(self.parked.borrow().iter().find(|p|p["clientUserMessageId"]==id).map(|params|
-            HeldOwnerInput::new(session,id,"held-request",THREAD,params.clone(),self.claude,Utc::now())))
+        Ok(self.parked.borrow().iter().find(|p|p["clientUserMessageId"]==id).map(|params| {
+            let mut held = HeldOwnerInput::new(session,id,"held-request",THREAD,params.clone(),self.claude,Utc::now());
+            if self.revoke_held_on_disconnect.get() && self.live.borrow().is_none() {
+                held.sender = Some(serde_json::from_value(json!({
+                    "tokenId":"revoked-after-interrupt", "full":true, "interrupt":true
+                })).unwrap());
+            }
+            held
+        }))
     }
     fn held_finish(&self, _: &str, id: &str) -> anyhow::Result<()> {
         self.calls.borrow_mut().push(format!("held finish {id}"));
+        if self.fail_held_finish.replace(false) {
+            anyhow::bail!("injected held cleanup failure");
+        }
         self.parked.borrow_mut().retain(|p|p["clientUserMessageId"]!=id);
         Ok(())
     }
@@ -500,6 +560,28 @@ fn not_interruptible_has_no_side_effect() {
 }
 
 #[test]
+fn paused_interrupt_send_leaves_the_current_turn_and_input_unchanged() {
+    let mut f = Fake::new();
+    f.admission_paused = true;
+    let record = queued(&f, "m1");
+    let delivery = f.delivery.borrow().clone();
+    let revision = f.ledger.get(SESSION, &["m1".into()]).unwrap().state_revision;
+
+    let error = run(&f, SESSION, &request(&record)).unwrap_err();
+
+    assert_eq!(error.code, "agent_paused");
+    assert!(!error.retryable);
+    let busy = interrupt_gate(cutex::asks::pause_admission::Gate::Deferred).unwrap_err();
+    assert_eq!(busy.code, "admission_busy");
+    assert!(busy.retryable);
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    assert_eq!(f.live.borrow().as_ref().unwrap().active_turn.as_deref(), Some("t1"));
+    assert_eq!(*f.delivery.borrow(), delivery);
+    assert_eq!(f.record("m1"), record);
+    assert_eq!(f.ledger.get(SESSION, &["m1".into()]).unwrap().state_revision, revision);
+}
+
+#[test]
 fn a_steer_already_in_context_is_not_interrupted_or_resent() {
     let f = Fake::new();
     let record = steered(&f, "m1");
@@ -522,6 +604,59 @@ fn a_claude_steer_offered_to_the_model_is_in_context() {
     assert_eq!(error.code, "input_not_interruptible");
     assert!(f.calls().is_empty(), "no native request at all: {:?}", f.calls());
     assert_eq!(f.record("m1"), offered, "no side effect");
+}
+
+#[test]
+fn single_interrupt_retries_only_a_brief_unsent_reservation() {
+    let f = Fake::new();
+    let record = steered(&f, "once");
+    f.busy_once.set(true);
+    let original = request(&record);
+    assert_eq!(run(&f, SESSION, &original).unwrap(),
+        Outcome::Interrupted { turn_id: "t1".into(), started: true });
+    assert_eq!(f.calls(), ["check t1", "interrupt t1", "wait t1", "check t1",
+        "reserve", "reserve", "turn/start once", "event cutex/userInput/submitted"]);
+    let done = f.record("once");
+    assert_eq!(done.rev, record.rev + 2);
+    assert_eq!(done.attempt, record.attempt);
+    assert_eq!(run(&f, SESSION, &original).unwrap_err().code, "revision_conflict");
+    assert_eq!(f.sent_inputs.borrow().len(), 1);
+    assert!(f.parked.borrow().is_empty());
+}
+
+#[test]
+fn single_interrupt_does_not_send_to_a_replacement_after_stopping() {
+    for replacement in [
+        LiveTurn { thread_id: THREAD.into(), generation: 8, active_turn: None },
+        LiveTurn { thread_id: "changed".into(), generation: 7, active_turn: None },
+        LiveTurn { thread_id: THREAD.into(), generation: 7, active_turn: Some("other".into()) },
+    ] {
+        for at_reservation in [false, true] {
+            let f = Fake::new();
+            let record = steered(&f, "original");
+            let swap = if at_reservation { &f.after_reserve } else { &f.after_stop };
+            *swap.borrow_mut() = Some(replacement.clone());
+            let result = run(&f, SESSION, &request(&record)).unwrap();
+            assert_eq!(result, Outcome::Interrupted { turn_id: "t1".into(), started: false });
+            assert_eq!(f.calls().iter().filter(|s| s.as_str() == "interrupt t1").count(), 1);
+            assert!(f.sent_inputs.borrow().is_empty());
+            assert!(f.parked.borrow().is_empty());
+            assert!(matches!(f.record("original").state, InputState::Failed | InputState::Uncertain));
+            assert_eq!(run(&f, SESSION, &request(&record)).unwrap_err().code, "revision_conflict");
+        }
+    }
+}
+
+#[test]
+fn single_interrupt_cannot_take_over_an_unresolved_delivery() {
+    let f = Fake::new();
+    let record = steered(&f, "original");
+    let prior = f.repository.delivery(SESSION, "original").unwrap();
+    let unresolved = InputDelivery::Unknown { thread_id: THREAD.into(), since: Utc::now().to_rfc3339() };
+    assert!(f.repository.set_delivery(SESSION, "original", prior.as_ref(), Some(unresolved.clone())).unwrap());
+    assert_eq!(run(&f, SESSION, &request(&record)).unwrap_err().code, "revision_conflict");
+    assert!(f.calls().is_empty());
+    assert_eq!(f.repository.delivery(SESSION, "original").unwrap(), Some(unresolved));
 }
 
 #[test]
@@ -582,12 +717,154 @@ fn a_queued_input_goes_first_and_leaves_the_queue() {
 }
 
 #[test]
+fn final_gate_defers_single_interrupt_without_losing_any_source() {
+    if crate::cli_app::test_home::runs_in_private_process(
+        "cli_app::app_server_user_input::interrupt_send::tests::final_gate_defers_single_interrupt_without_losing_any_source",
+    ) { return; }
+    for reason in ["admissionBusy", "agentPaused"] {
+        for source in ["steered", "queued", "held"] {
+            let f = Fake::new();
+            let id = "single-gate";
+            let record = match source {
+                "steered" => steered(&f, id),
+                "queued" => queued(&f, id),
+                _ => {
+                    f.ledger.delivery_changed(SESSION, &delivery("turn", "t1")).unwrap();
+                    let p = params(id, UserInputStrategy::Interrupt);
+                    f.repository.register_identity(SESSION, &p).unwrap();
+                    f.parked.borrow_mut().push(cutex::management::v2::input_ledger_settle::owner_submit_payload(&p));
+                    f.ledger.transition(SESSION, id, Expect::NEW, Next::received().create(new_owner())).unwrap();
+                    f.ledger.transition(SESSION, id, Expect::ANY, Next::held("hostBusy")).unwrap().record
+                }
+            };
+            f.final_gate.set(Some(reason));
+            assert!(matches!(run(&f, SESSION, &request(&record)).unwrap(), Outcome::Held { .. }));
+            assert!(f.calls().contains(&"reserve".to_string()));
+            assert!(f.sent_inputs.borrow().is_empty());
+            assert_eq!(f.record(id).state, InputState::Held);
+            assert_eq!(f.parked.borrow().len(), 1);
+            assert_eq!(f.repository.delivery(SESSION, id).unwrap(), None);
+            let held = f.held_find(SESSION, id).unwrap().unwrap();
+            let command = UserInputSubmitCommand {
+                management_request_id: held.management_request_id,
+                cutex_session_id: SESSION.into(),
+                thread_id: THREAD.into(),
+                params: submit_params(&held.params).unwrap(),
+            };
+            let retry = || super::super::send_recorded(&f.repository,
+                &|cmd, _, _, _| f.send_start(cmd, 7, &BriefAdmission::default()), &command, "turn/start",
+                json!({"input": command.params.input}), UserInputDisposition::Started);
+            retry().unwrap();
+            assert!(retry().is_err());
+            assert_eq!(f.sent_inputs.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn unknown_or_native_refusal_cannot_authorize_an_automatic_retry() {
+    let mut error = cutex::management::v2::queue_order::steer_unavailable("admissionBusy");
+    error.outcome_unknown = true;
+    assert!(!unsent_gate_refusal(&error));
+    error.outcome_unknown = false;
+    error.stage = "native_request".into();
+    assert!(!unsent_gate_refusal(&error));
+}
+
+#[test]
+fn single_interrupt_skips_retries_on_pause_and_binding_changes() {
+    let f = Fake::new();
+    let record = steered(&f, "paused");
+    assert_eq!(super::run(&f, SESSION, "other", &request(&record)).unwrap_err().code, "revision_conflict");
+    assert!(f.calls().is_empty());
+    f.reservation.set(Some(Reservation::Paused));
+    assert_eq!(run(&f, SESSION, &request(&record)).unwrap(), Outcome::Held { turn_id: Some("t1".into()) });
+    assert_eq!(f.calls().iter().filter(|s| *s == "reserve").count(), 1);
+    assert!(f.sent_inputs.borrow().is_empty());
+    assert_eq!(f.parked.borrow().len(), 1);
+
+    let f = Fake::new();
+    let record = steered(&f, "replaced");
+    f.busy_once.set(true);
+    *f.after_reserve.borrow_mut() = Some(LiveTurn { thread_id: THREAD.into(), generation: 8, active_turn: None });
+    assert_eq!(run(&f, SESSION, &request(&record)).unwrap(), Outcome::Interrupted { turn_id: "t1".into(), started: false });
+    assert_eq!(f.calls().iter().filter(|s| *s == "reserve").count(), 1);
+    assert!(f.sent_inputs.borrow().is_empty());
+    assert!(f.parked.borrow().is_empty());
+}
+
+#[test]
+fn single_interrupt_final_admission_only_rechecks_unsent_busy() {
+    use cutex::management::v2::queue_order::steer_unavailable;
+    let budget = BriefAdmission::default();
+    let mut checks = 0;
+    budget.check_open(|| {
+        checks += 1;
+        if checks == 1 { Err(steer_unavailable("admissionBusy")) } else { Ok(()) }
+    }).unwrap();
+    assert_eq!(checks, 2);
+    for mut error in [steer_unavailable("agentPaused"), steer_unavailable("admissionBusy")] {
+        error.outcome_unknown = error.details["reason"] == "admissionBusy";
+        let mut calls = 0;
+        let mut error = Some(error);
+        assert!(budget.check_open(|| { calls += 1; Err(error.take().unwrap()) }).is_err());
+        assert_eq!(calls, 1);
+    }
+    let mut calls = 0;
+    assert!(budget.check_open(|| { calls += 1; Err(steer_unavailable("admissionBusy")) }).is_err());
+    assert!((1..=3).contains(&calls));
+    assert!(budget.rechecks.get() <= 3);
+}
+
+#[test]
+fn single_interrupt_busy_rechecks_never_sleep_or_reset_the_budget() {
+    use cutex::management::v2::queue_order::steer_unavailable;
+    use cutex::platform::lock_accounting::{FileGuard, Lock};
+    // The lock checker rejects a RetrySleep here, without timing assertions.
+    // Only exercise the in-memory decision, not an actual store or runtime.
+    let f = Fake::new();
+    let file = std::fs::File::create(f.root.join("no-sleep")).unwrap();
+    let _guard = FileGuard::acquire(file, Lock::SessionStore).unwrap();
+    let budget = BriefAdmission::default();
+    assert!(budget.try_recheck());
+    let mut calls = 0;
+    let result = budget.check_open(|| {
+        calls += 1;
+        Err(steer_unavailable("admissionBusy"))
+    });
+    assert!(result.is_err());
+    assert!((1..=3).contains(&calls));
+    assert!(!budget.try_recheck());
+    let expired = BriefAdmission::default();
+    expired.first_busy.set(Some(Instant::now() - Duration::from_secs(1)));
+    assert!(!expired.try_recheck());
+}
+
+#[test]
+fn single_interrupt_busy_recheck_cannot_replace_a_concurrent_delivery() {
+    let f = Fake::new();
+    let record = steered(&f, "raced");
+    let other = InputDelivery::Unknown {
+        thread_id: THREAD.into(), since: Utc::now().to_rfc3339(),
+    };
+    f.busy_once.set(true);
+    *f.competing_delivery.borrow_mut() = Some(other.clone());
+    assert_eq!(run(&f, SESSION, &request(&record)).unwrap(),
+        Outcome::Interrupted { turn_id: "t1".into(), started: false });
+    assert_eq!(f.repository.delivery(SESSION, "raced").unwrap(), Some(other));
+    assert_eq!(f.calls().iter().filter(|s| *s == "interrupt t1").count(), 1);
+    assert!(f.sent_inputs.borrow().is_empty());
+    assert!(f.parked.borrow().is_empty());
+}
+
+#[test]
 fn a_busy_host_fence_holds_it_for_the_admission_worker() {
     let f = Fake::new();
     let record = steered(&f, "m1");
     f.reservation.set(Some(Reservation::Busy));
     assert_eq!(run(&f, SESSION, &request(&record)).unwrap(), Outcome::Held { turn_id: Some("t1".into()) });
     assert!(!f.calls().iter().any(|call| call.starts_with("turn/start")));
+    assert!((1..=4).contains(&f.calls().iter().filter(|s| *s == "reserve").count()));
     let held = f.record("m1");
     assert_eq!((held.state, held.reason.as_deref()), (InputState::Held, Some("hostBusy")));
     assert_eq!(held.details["interruptSend"]["interruptedTurnId"], "t1");
@@ -656,4 +933,192 @@ fn a_carried_steer_proven_absent_goes_out_without_its_carries() {
     assert_eq!(done.state, InputState::InContext);
     assert!(done.carries.is_empty(), "{:?}", done.carries);
     assert_eq!(f.calls().iter().filter(|call| call.starts_with("turn/start")).count(), 1);
+}
+
+fn held_for_offline(f: &Fake, id: &str) -> InputRecord {
+    f.ledger
+        .delivery_changed(SESSION, &delivery("turn", "t1"))
+        .unwrap();
+    let p = params(id, UserInputStrategy::Interrupt);
+    f.repository.register_identity(SESSION, &p).unwrap();
+    f.parked
+        .borrow_mut()
+        .push(cutex::management::v2::input_ledger_settle::owner_submit_payload(&p));
+    f.ledger
+        .transition(
+            SESSION,
+            id,
+            Expect::NEW,
+            Next::received().create(new_owner()),
+        )
+        .unwrap();
+    let record = f
+        .ledger
+        .transition(SESSION, id, Expect::ANY, Next::held("hostBusy"))
+        .unwrap()
+        .record;
+    *f.stop.borrow_mut() = Err(InterruptFailure::Offline("gone".into()));
+    record
+}
+
+/// Persist the two authoritative stores in the isolated test home for a
+/// second process. The fake runtime disconnects before the offline handoff.
+pub(crate) fn seed_failed_held_cleanup(id: &str, expired: bool) -> &'static str {
+    let mut f = Fake::new();
+    let root = cutex::config::paths::runtime_dir().unwrap().join("management-v2");
+    f.repository = UserInputRepository::open(&root).unwrap();
+    f.ledger = InputLedger::open(root.join(DATABASE_FILE));
+    let record = held_for_offline(&f, id);
+    let mut held = f.held_find(SESSION, id).unwrap().unwrap();
+    if expired {
+        held.deadline = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+    }
+    owner_held::hold(held).unwrap();
+    f.fail_held_finish.set(true);
+    assert!(matches!(run(&f, SESSION, &request(&record)).unwrap(), Outcome::AgentOffline { .. }));
+    assert!(!f.fail_held_finish.get());
+    assert_eq!(f.record(id).state, InputState::Waiting);
+    assert_eq!(f.repository.list(SESSION).unwrap().1.len(), 1);
+    assert!(f.sent_inputs.borrow().is_empty());
+    SESSION
+}
+
+#[test]
+fn interrupt_offline_deferred_keeps_the_held_source() {
+    let f = Fake::new();
+    let id = "held-offline";
+    let record = held_for_offline(&f, id);
+    f.defer_offline.set(true);
+    let outcome = run(&f, SESSION, &request(&record)).unwrap();
+    assert!(
+        f.held_find(SESSION, id).unwrap().is_some(),
+        "lost held source, outcome {outcome:?}"
+    );
+    assert_eq!(f.record(id).state, InputState::Held);
+    assert!(matches!(outcome, Outcome::Held { .. }));
+    assert!(f.repository.list(SESSION).unwrap().1.is_empty());
+    assert!(f.sent_inputs.borrow().is_empty());
+
+    let held = f.held_find(SESSION, id).unwrap().unwrap();
+    let path = f.root.join("saved-held.json");
+    std::fs::write(&path, serde_json::to_vec(&held).unwrap()).unwrap();
+    let restored: HeldOwnerInput = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let command = UserInputSubmitCommand {
+        management_request_id: restored.management_request_id,
+        cutex_session_id: SESSION.into(),
+        thread_id: restored.thread_id,
+        params: submit_params(&restored.params).unwrap(),
+    };
+    let retry = || {
+        let repo = UserInputRepository::open(f.root.join("user-input")).unwrap();
+        cutex::management::v2::owner_interrupt_ingress::with_sender(
+            SESSION,
+            restored.sender.clone(),
+            || {
+                super::super::send_recorded(
+                    &repo,
+                    &|cmd, _, _, _| f.send_start(cmd, 7, &BriefAdmission::default()),
+                    &command,
+                    "turn/start",
+                    json!({"input": command.params.input}),
+                    UserInputDisposition::Started,
+                )
+            },
+        )
+    };
+    retry().unwrap();
+    assert!(retry().is_err());
+    assert_eq!(f.sent_inputs.borrow().len(), 1);
+}
+
+#[test]
+fn interrupt_offline_revoked_held_device_does_not_transfer_to_anonymous_queue() {
+    let f = Fake::new();
+    let id = "revoked-offline";
+    let record = held_for_offline(&f, id);
+    f.revoke_held_on_disconnect.set(true);
+    let result = run(&f, SESSION, &request(&record)).unwrap();
+    assert!(matches!(result, Outcome::Held { .. }));
+    assert!(f.repository.list(SESSION).unwrap().1.is_empty());
+    let held = f.held_find(SESSION, id).unwrap().unwrap();
+    let reloaded: HeldOwnerInput =
+        serde_json::from_value(serde_json::to_value(held).unwrap()).unwrap();
+    let refused = cutex::management::v2::owner_interrupt_ingress::with_sender(
+        SESSION,
+        reloaded.sender,
+        || -> Result<(), UserInputExecutionError> { panic!("revoked held dispatch") },
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, "owner_authorization_revoked");
+    assert!(f.sent_inputs.borrow().is_empty());
+}
+
+#[test]
+fn interrupt_offline_known_absent_steer_failure_retains_explicit_retry() {
+    let f = Fake::new();
+    let id = "absent-offline";
+    let record = steered(&f, id);
+    f.defer_offline.set(true);
+    *f.send.borrow_mut() = Some(Err(execution_error_message(
+        "native_request",
+        "session_offline",
+        "disconnected before start",
+        false,
+        false,
+    )));
+    let outcome = run(&f, SESSION, &request(&record)).unwrap();
+    assert!(!matches!(outcome, Outcome::AgentOffline { .. }));
+    let row = f.record(id);
+    assert_eq!(row.state, InputState::Failed);
+    assert!(row.actions.contains(&il::Action::Retry));
+    assert!(f.ledger.payload(SESSION, id).unwrap().is_some());
+    assert!(f.repository.list(SESSION).unwrap().1.is_empty());
+    assert!(f.repository.delivery(SESSION, id).unwrap().is_none());
+    assert_eq!(f.sent_inputs.borrow().len(), 1, "no automatic second send");
+}
+
+#[test]
+fn interrupt_offline_deferred_keeps_unproven_steer_guard_after_restart() {
+    let f = Fake::new();
+    let id = "steered-offline";
+    let record = steered(&f, id);
+    *f.stop.borrow_mut() = Err(InterruptFailure::Offline("gone".into()));
+    f.defer_offline.set(true);
+    let outcome = run(&f, SESSION, &request(&record)).unwrap();
+    let repo = UserInputRepository::open(f.root.join("user-input")).unwrap();
+    let ledger = InputLedger::open(f.root.join(DATABASE_FILE));
+    let found = ledger
+        .get(SESSION, &[id.into()])
+        .unwrap()
+        .records
+        .pop()
+        .unwrap();
+    assert!(
+        matches!(
+            repo.delivery(SESSION, id).unwrap(),
+            Some(InputDelivery::Unknown { .. })
+        ),
+        "lost delivery guard, outcome {outcome:?}"
+    );
+    assert!(ledger.payload(SESSION, id).unwrap().is_some());
+    assert_eq!(found.state, InputState::Uncertain);
+    assert!(found.actions.contains(&il::Action::Retry));
+    let command = UserInputSubmitCommand {
+        management_request_id: "restart".into(),
+        cutex_session_id: SESSION.into(),
+        thread_id: THREAD.into(),
+        params: submit_params(&ledger.payload(SESSION, id).unwrap().unwrap()).unwrap(),
+    };
+    assert!(super::super::send_recorded(
+        &repo,
+        &|cmd, _, _, _| f.send_start(cmd, 7, &BriefAdmission::default()),
+        &command,
+        "turn/start",
+        json!({"input": command.params.input}),
+        UserInputDisposition::Started
+    )
+    .is_err());
+    assert!(repo.list(SESSION).unwrap().1.is_empty());
+    assert!(!matches!(outcome, Outcome::AgentOffline { .. }));
+    assert!(f.sent_inputs.borrow().is_empty());
 }

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use fs2::FileExt;
+use crate::platform::lock_accounting::{FileGuard, Lock};
 
 use crate::config::paths::config_dir;
 use crate::session::model::CutexSessionStore;
@@ -22,19 +22,26 @@ pub use sqlite::indexed::{
     host_page_at as host_session_page_at, host_row_at as host_session_row_at, page_at as session_page_at, SessionChange,
     SessionChanges, SessionPage, SessionFilter, SessionRepository,
 };
+pub use sqlite::indexed::{commit_registration_evidence_at, registration_evidence_at};
+pub(crate) use sqlite::indexed::{owner_migration_view, select_session_rows_at};
+pub(crate) use sqlite::offline::PreparedOffline;
 pub use rows::compare_and_swap_session_row;
 pub use rows::load_session_row;
+pub(super) use rows::save_metadata_row;
 pub(crate) use rows::update_receipt_row;
 pub(crate) use sqlite::pa_self_effect_receipt_at;
+pub(crate) use sqlite::prepare_session_pass;
 pub use rows::update_session_row;
 pub use rows::with_locked_session_rows;
+pub(crate) use rows::{PreparedSessionAccess, PreparedSessionRows};
 pub use rows::SessionRowConflict;
 pub use rows::SessionRows;
-pub(crate) use sqlite::indexed::reference_cursor_at;
+pub(crate) use sqlite::indexed::{display_ids_at, reference_cursor_at};
 pub(crate) use sqlite::indexed::pending_quick_chat_promotions_at;
-pub(crate) use sqlite::indexed::{adoption_evidence_at, archive_receipt_at, stock_evidence_at, stock_temp_stop_at};
+pub(crate) use sqlite::indexed::{adoption_evidence_at, archive_receipt_at, stock_evidence_at, stock_temp_stop_at, wedged_launch_at};
 pub(crate) use sqlite::indexed::session_exists_in_catalog_at;
-pub(crate) use sqlite::indexed::{runtime_references_at, runtime_references_locked_at, RuntimeReferenceSnapshot};
+pub(crate) use sqlite::indexed::catalog_runtime_receipt_at;
+pub(crate) use sqlite::indexed::{runtime_references_at, runtime_references_locked_at, RuntimeReferenceSnapshot, RuntimeReferences};
 // Every receipt map, for row-level writers (not all have one yet).
 #[allow(unused_imports)]
 pub(crate) use rows::{
@@ -75,10 +82,40 @@ pub fn cutex_sessions_path() -> anyhow::Result<PathBuf> {
     Ok(config_dir()?.join("cutex-sessions.json"))
 }
 
+// ensure_ready checks the private-home boundary on every read, including
+// when the observer has already resolved the instance for this pass.
+fn snapshot_path() -> anyhow::Result<PathBuf> {
+    match crate::store::observer::root() {
+        Some(root) => Ok(root.join("cutex-sessions.json")),
+        None => cutex_sessions_path(),
+    }
+}
+
+/// Current and archived formal names, without loading session records or receipts.
+pub(crate) fn formal_names() -> anyhow::Result<Vec<String>> {
+    sqlite::name_ledger::formal_names_at(&cutex_sessions_path()?)
+}
+
 /// The SQLite database behind the logical store path `path`
 /// (`cutex-sessions.json` -> `cutex-sessions.sqlite3`).
 pub fn session_database_path(path: &Path) -> PathBuf {
     sqlite::database_path(path)
+}
+
+/// Keep SQLite from tearing down and recovering the WAL between short-lived
+/// session writers and zero-wait migration probes. Only Management holds this
+/// idle reader. The returned zero-wait revision query is a scheduling hint
+/// only. No transaction or admission decision survives a read.
+#[must_use = "keep the returned reader alive for the lifetime of Management"]
+pub fn keep_management_wal_open() -> anyhow::Result<Option<impl Fn() -> anyhow::Result<u64> + Send>> {
+    let path = cutex_sessions_path()?;
+    crate::config::paths::ensure_not_real_state(&path)?;
+    if !session_database_path(&path).try_exists()? {
+        return Ok(None);
+    }
+    let probe = sqlite::SessionRevisionProbe::open(&path)?;
+    probe.read()?;
+    Ok(Some(move || probe.read()))
 }
 
 pub use sqlite::name_ledger::PendingRenameNote;
@@ -88,7 +125,15 @@ pub(crate) fn rename_formal_name_at(
     path: &Path, session_id: &str, request: &crate::agent_names::RenameRequest,
     scope: &crate::agent_names::NameScope, director: Option<&str>, actor: &str,
 ) -> anyhow::Result<crate::agent_names::RenameCommit> {
-    with_session_store_lock(path, || sqlite::name_ledger::rename_locked(path,session_id,request,scope,director,actor))
+    request.validate_typed()?;
+    // Authority and session lane remain reserved. Defer collision errors
+    // until the transaction has rechecked replay, revision and canonical name.
+    let profile_check = crate::agent_names::check_profile_collision(&request.name, || {
+        sqlite::name_ledger::formal_names_at(path)
+    });
+    with_session_store_lock(path, || sqlite::name_ledger::rename_locked(
+        path, session_id, request, scope, director, actor, profile_check,
+    ))
 }
 
 pub(crate) fn formal_name_replay_at(path: &Path, session_id: &str, request: &crate::agent_names::RenameRequest)
@@ -109,6 +154,10 @@ pub fn formal_name_claims_at(path: &Path, scope: Option<&crate::agent_names::Nam
 pub fn assert_formal_name_available_at(path: &Path, scope: &crate::agent_names::NameScope, name: &str, own: Option<&str>)
     -> anyhow::Result<()> {
     sqlite::name_ledger::available_at(path,scope,name,own)
+}
+
+pub fn assert_host_formal_name_available_at(path: &Path, name: &str, own: Option<&str>) -> anyhow::Result<()> {
+    sqlite::name_ledger::host_name_available_at(path, name, own.unwrap_or_default())
 }
 
 pub fn pending_rename_notes_at(path: &Path, limit: usize) -> anyhow::Result<Vec<PendingRenameNote>> {
@@ -146,7 +195,7 @@ pub fn load_cutex_session_store() -> anyhow::Result<CutexSessionStore> {
 #[test]
 #[ignore = "requires an explicitly marked release business copy"]
 fn release_data_copy_sessions_validate_and_reopen() {
-    let home = PathBuf::from(std::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy"));
+    let home = PathBuf::from(crate::config::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy"));
     assert!(home.is_absolute() && home.join(".cutex-release-data-copy").is_file());
     assert_eq!(crate::config::paths::config_dir().unwrap().canonicalize().unwrap(), home.canonicalize().unwrap());
     let path = cutex_sessions_path().unwrap();
@@ -195,12 +244,25 @@ pub fn whole_store_copy_count() -> u64 {
 /// this: cloning the parsed store cost ~100 ms per call on the Linux host with a
 /// 35 MB file (2026-10-09).
 pub fn load_cutex_session_store_shared() -> anyhow::Result<Arc<CutexSessionStore>> {
-    sqlite::shared(&cutex_sessions_path()?)
+    sqlite::shared(&snapshot_path()?)
 }
 
 /// [`load_cutex_session_store_shared`] for an explicit store path.
 pub(crate) fn load_cutex_session_store_shared_at(path: &Path) -> anyhow::Result<Arc<CutexSessionStore>> {
     sqlite::shared(path)
+}
+
+/// Prepare a scalar revision read before taking the session writer fence.
+/// Run the returned reader under the fence to validate an unlocked scan.
+pub(crate) fn prepare_session_revision_read(
+    path: &Path,
+) -> anyhow::Result<impl Fn() -> anyhow::Result<u64>> {
+    let db = sqlite::ensure_ready(path, true, false)?.context("missing session database")?;
+    let reader = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // Called again under the writer fence. A busy probe cannot authorize the
+    // mutation, and it must not stall other writers while holding that fence.
+    reader.busy_timeout(std::time::Duration::ZERO)?;
+    Ok(move || sqlite::read_revision(&reader))
 }
 
 /// Runs `read` on the default store without copying it. Each process keeps
@@ -218,7 +280,7 @@ pub fn shared_cutex_session_store() -> anyhow::Result<std::sync::Arc<CutexSessio
 
 pub fn with_cutex_session_store<T>(read: impl FnOnce(&CutexSessionStore) -> T,
 ) -> anyhow::Result<T> {
-    let path = cutex_sessions_path()?;
+    let path = snapshot_path()?;
     with_cutex_session_store_at(&path, read)
 }
 
@@ -240,16 +302,39 @@ pub(crate) fn session_record_at(
     shared_session_row_at(path, key).map(|record| record.map(|record| (*record).clone()))
 }
 
+/// Runtime selection matches the persisted map key, including legacy rows
+/// whose embedded session ID differs. Never resolve an alias on this path.
+pub fn session_uses_claude(key: &str) -> anyhow::Result<bool> {
+    session_uses_claude_at(&cutex_sessions_path()?, key)
+}
+
+fn session_uses_claude_at(path: &Path, key: &str) -> anyhow::Result<bool> {
+    Ok(session_row_by_key_at(path, key)?.is_some_and(|record| record.claude_session.is_some()))
+}
+
+/// As in store.sessions.get(key), do not fall back to an embedded ID.
+pub fn session_row_by_key(key: &str) -> anyhow::Result<Option<Arc<crate::session::model::CutexSessionRecord>>> {
+    session_row_by_key_at(&cutex_sessions_path()?, key)
+}
+
+fn session_row_by_key_at(path: &Path, key: &str) -> anyhow::Result<Option<Arc<crate::session::model::CutexSessionRecord>>> {
+    sqlite::indexed::get_by_key_at(path, key)
+}
+
 pub fn shared_session_row(
     key: &str,
 ) -> anyhow::Result<Option<Arc<crate::session::model::CutexSessionRecord>>> {
-    shared_session_row_at(&cutex_sessions_path()?, key)
+    shared_session_row_at(&snapshot_path()?, key)
 }
 
 pub fn owned_session_by_native(
     native: &str,
 ) -> anyhow::Result<Option<Arc<crate::session::model::CutexSessionRecord>>> {
     sqlite::indexed::owned_by_native_at(&cutex_sessions_path()?, native)
+}
+
+pub(crate) fn unique_protocol_thread(thread: &str) -> anyhow::Result<Option<Arc<crate::session::model::CutexSessionRecord>>> {
+    sqlite::indexed::unique_protocol_thread_at(&cutex_sessions_path()?, thread)
 }
 
 /// Compatibility list routes need all rows in their requested lifecycle, but
@@ -303,15 +388,25 @@ pub(crate) fn save_cutex_session_store_to_path(
     path: &Path,
     store: &CutexSessionStore,
 ) -> anyhow::Result<()> {
+    save_cutex_session_store_with_member_settings(path, store, None)
+}
+
+#[track_caller]
+pub(super) fn save_cutex_session_store_with_member_settings(
+    path: &Path,
+    store: &CutexSessionStore,
+    member: Option<(&str, Option<String>)>,
+) -> anyhow::Result<()> {
     let site = std::panic::Location::caller();
     sqlite::ensure_ready(path, true, false)?;
+    let prepared = sqlite::prepare_session_write(path, store)?;
     let parent = path
         .parent()
         .context("cutex session store path has no parent directory")?;
     let lock = open_store_lock(&parent.join(CUTEX_SESSIONS_LOCK_FILE))?;
-    FileExt::lock_exclusive(&lock).context("Failed to lock cutex session store")?;
-    let result = sqlite::commit_locked(path, store, site);
-    let unlock_result = FileExt::unlock(&lock).context("Failed to unlock cutex session store");
+    let lock = FileGuard::acquire(lock, Lock::SessionStore).context("Failed to lock cutex session store")?;
+    let result = sqlite::commit_prepared_session_write(path, store, prepared, site, member);
+    let unlock_result = lock.unlock().context("Failed to unlock cutex session store");
     match (result, unlock_result) {
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => Err(error),
@@ -334,6 +429,16 @@ fn save_cutex_session_record_to_path(
     before: &CutexSessionStore,
     after: &CutexSessionStore,
     key: &str,
+) -> anyhow::Result<()> {
+    save_checked_session_record(path, before, after, key, || Ok(()))
+}
+
+pub(crate) fn save_checked_session_record(
+    path: &Path,
+    before: &CutexSessionStore,
+    after: &CutexSessionStore,
+    key: &str,
+    publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let replacement = after
         .sessions
@@ -367,6 +472,7 @@ fn save_cutex_session_record_to_path(
                 "agent name was concurrently assigned to another record"
             );
         }
+        publish()?;
         rows.insert_session(key, replacement.clone());
         rows.commit().map(drop)
     })
@@ -441,11 +547,62 @@ fn open_store_lock(path: &Path) -> anyhow::Result<File> {
     })
 }
 
+/// Finish legacy initialization before entering a fence that nests the
+/// session writer lock.
+pub(crate) fn prepare_session_store(path: &Path) -> anyhow::Result<()> {
+    sqlite::ensure_ready(path, true, false).map(drop)
+}
+
+pub(crate) fn prepare_session_store_for_adoption(
+    path: &Path,
+    create: bool,
+    provider: &crate::agent_management::AgentManagementProvider,
+) -> anyhow::Result<()> {
+    if sqlite::is_ready(&sqlite::database_path(path)) {
+        return Ok(());
+    }
+    if crate::agent_management::host_fence_registered() {
+        provider.prepare_stock_effect(
+            "initialize session store for adoption",
+            || sqlite::ensure_ready(path, create, false).map(drop),
+            || Ok(true),
+        )
+    } else {
+        sqlite::ensure_ready(path, create, false).map(drop)
+    }
+}
+
+/// A lifecycle entry can be the first caller to open the legacy session
+/// store. Reserve its ordinary writer lock without holding host authority.
+pub fn prepare_cli_adoption(create: bool) -> anyhow::Result<()> {
+    let path = cutex_sessions_path()?;
+    if crate::agent_management::host_fence_registered()
+        && !sqlite::is_ready(&sqlite::database_path(&path))
+    {
+        let provider = crate::agent_management::AgentManagementProvider::open_default()?;
+        prepare_session_store_for_adoption(&path, create, &provider)?;
+    } else if create {
+        prepare_session_store(&path)?;
+    }
+    Ok(())
+}
+
+pub fn adapter_adoption_candidates(
+    thread: &str,
+    is_runtime: impl Fn(&crate::session::model::CutexSessionRecord) -> bool,
+) -> anyhow::Result<Vec<std::sync::Arc<crate::session::model::CutexSessionRecord>>> {
+    prepare_cli_adoption(false)?;
+    Ok(select_session_rows_at(&cutex_sessions_path()?, |record| {
+        is_runtime(record) && record.app_server_thread_id() == Some(thread)
+    })?.into_iter().map(|(_, record)| record).collect())
+}
+
 /// Holds the same cross-process fence used by ordinary durable session saves.
 /// The callback may commit a related provider receipt before releasing it.
 /// Lock order: this file lock, then the SQLite write lock (taken only inside
 /// [`save_locked_session_store`]); the callback runs outside any database
 /// transaction.
+#[track_caller]
 pub(crate) fn with_locked_session_store<T>(
     path: &Path,
     operation: impl FnOnce(&mut CutexSessionStore) -> anyhow::Result<T>,
@@ -455,7 +612,7 @@ pub(crate) fn with_locked_session_store<T>(
     // Import / create first: that takes the store lock itself.
     sqlite::ensure_ready(path, true, false)?;
     let lock = open_store_lock(&parent.join(CUTEX_SESSIONS_LOCK_FILE))?;
-    FileExt::lock_exclusive(&lock)?;
+    let _lock = FileGuard::acquire(lock, Lock::SessionStore)?;
     let mut store = load_cutex_session_store_from_path(path)?;
     operation(&mut store)
 }
@@ -464,6 +621,7 @@ pub(crate) fn with_locked_session_store<T>(
 /// writer) while `operation` runs, without loading the store. For callers
 /// that only need the fence, e.g. to commit a related record elsewhere
 /// while no session write can interleave.
+#[track_caller]
 pub(crate) fn with_session_store_lock<T>(
     path: &Path,
     operation: impl FnOnce() -> anyhow::Result<T>,
@@ -472,11 +630,12 @@ pub(crate) fn with_session_store_lock<T>(
     fs::create_dir_all(parent)?;
     sqlite::ensure_ready(path, true, false)?;
     let lock = open_store_lock(&parent.join(CUTEX_SESSIONS_LOCK_FILE))?;
-    FileExt::lock_exclusive(&lock)?;
+    let _lock = FileGuard::acquire(lock, Lock::SessionStore)?;
     operation()
 }
 
 /// Try the session writer fence without waiting or loading the store.
+#[track_caller]
 pub(crate) fn try_with_session_store_lock<T>(
     path: &Path,
     operation: impl FnOnce() -> anyhow::Result<T>,
@@ -484,12 +643,10 @@ pub(crate) fn try_with_session_store_lock<T>(
     let parent = path.parent().context("session store has no parent")?;
     fs::create_dir_all(parent)?;
     let lock = open_store_lock(&parent.join(CUTEX_SESSIONS_LOCK_FILE))?;
-    match FileExt::try_lock_exclusive(&lock) {
-        Ok(()) => operation().map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
-            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    let Some(_lock) = FileGuard::try_acquire(lock, Lock::SessionStore)? else {
+        return Ok(None);
+    };
+    operation().map(Some)
 }
 
 #[cfg(test)]
@@ -595,6 +752,36 @@ mod tests {
         assert_eq!(names(&path), vec!["cutex.b".to_string()]);
         assert_eq!(load_cutex_session_store_from_path(&path).unwrap().store_revision.get(), 3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduler_pass_reads_only_the_requested_key_and_rechecks_its_revision() {
+        let dir = std::env::temp_dir().join(format!("cutex-session-pass-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("cutex-sessions.json");
+        with_locked_session_store(&path, |store| {
+            store.sessions.insert("cutex.a".into(), record("a"));
+            store.sessions.insert("cutex.b".into(), record("b"));
+            save_locked_session_store(&path, store)
+        }).unwrap();
+        let full = sqlite::FULL_READS.with(|n| n.get());
+        let parsed = sqlite::PARSED_ROWS.with(|n| n.get());
+        let read = prepare_session_pass(&path).unwrap();
+        let first = read("cutex.a").unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &read("cutex.a").unwrap().unwrap()));
+        assert!(read("missing").unwrap().is_none());
+        assert_eq!(sqlite::FULL_READS.with(|n| n.get()), full);
+        assert_eq!(sqlite::PARSED_ROWS.with(|n| n.get()), parsed + 1);
+        assert!(read("cutex.b").unwrap().is_some());
+        assert!(Arc::ptr_eq(&first, &read("cutex.a").unwrap().unwrap()));
+        assert_eq!(sqlite::PARSED_ROWS.with(|n| n.get()), parsed + 2);
+        with_locked_session_store(&path, |store| {
+            store.sessions.remove("cutex.a");
+            save_locked_session_store(&path, store)
+        }).unwrap();
+        assert!(read("cutex.a").unwrap().is_none());
+        assert!(read("cutex.b").unwrap().is_none());
+        drop(read);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

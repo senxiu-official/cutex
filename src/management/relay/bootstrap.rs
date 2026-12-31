@@ -1,4 +1,5 @@
 //! Narrow server-authenticated TLS transport. No Management dispatcher or slots.
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::Value;
@@ -214,7 +215,7 @@ fn activate(store: &Store) -> anyhow::Result<()> {
                             }
                         });
                 } else {
-                    std::thread::sleep(Duration::from_millis(5));
+                    checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(5)));
                 }
             })
             .is_err()
@@ -655,6 +656,7 @@ mod switch_tests {
         root: PathBuf,
         store: Store,
         bind: SocketAddr,
+        work_listener: TcpListener,
     }
     fn address() -> SocketAddr {
         TcpListener::bind("127.0.0.1:0")
@@ -664,19 +666,19 @@ mod switch_tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let root = crate::config::paths::home_dir()
-                .unwrap()
-                .join(format!("pair-switch-{}", uuid::Uuid::new_v4()));
+            let root = std::env::temp_dir().join(format!("pair-switch-{}", uuid::Uuid::new_v4()));
             let store = Store::at(
                 root.join("relay"),
                 ClientTokenStore::at(root.join("tokens")),
             );
+            // Keep the work port reserved while selecting the separate pairing port.
+            let work = TcpListener::bind("127.0.0.1:0").unwrap();
             store
-                .setup(address(), vec!["switch-work.relay.test".into()])
+                .setup_with_bound_listener(&work, vec!["switch-work.relay.test".into()])
                 .unwrap();
             let bind = address();
             configure(&store,&json!({"bootstrapBind":bind.to_string(),"bootstrapServerName":"switch-pair.relay.test"})).unwrap();
-            Self { root, store, bind }
+            Self { root, store, bind, work_listener: work }
         }
         fn client(&self) -> Arc<rustls::ClientConfig> {
             let mut roots = rustls::RootCertStore::empty();
@@ -864,8 +866,15 @@ mod switch_tests {
     }
     #[test]
     fn public_pairing_switch_persisted_state_reloads_and_legacy_configuration_stays_on() {
-        let f = Fixture::new();
-        toggle(&f.store, true).unwrap();
+        // address() releases its ephemeral port before setup finishes. Replace
+        // the fixture only on a confirmed collision, never during the reload.
+        let mut f = Fixture::new();
+        if let Err(error) = toggle(&f.store, true) {
+            assert_eq!(error.downcast_ref::<ApiError>().unwrap().2, "bootstrap_bind_unavailable");
+            assert_eq!(TcpListener::bind(f.bind).unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+            f = Fixture::new();
+            toggle(&f.store, true).unwrap();
+        }
         stop_runtime(&f.store);
         start(&f.store).unwrap();
         assert_eq!(status(&f.store)["listening"], true);
@@ -905,7 +914,8 @@ mod switch_tests {
         let reply = f.store.issue(&device.token_id, &csr).unwrap();
         let cfg = super::super::tls::server_config(&f.store).unwrap();
         let store = f.store.clone();
-        let listener = TcpListener::bind(store.identity().unwrap().bind).unwrap();
+        let listener = f.work_listener.try_clone().unwrap();
+        assert_eq!(listener.local_addr().unwrap(), store.identity().unwrap().bind);
         let bind = listener.local_addr().unwrap();
         fn echo_peer(mut stream: TcpStream, _info: ConnectionInfo, _slot: ConnectionSlot) {
             for _ in 0..2 {

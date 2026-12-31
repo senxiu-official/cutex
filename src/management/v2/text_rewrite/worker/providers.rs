@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{io::Read, path::Path, time::Duration};
 
 use serde_json::{Value, json};
@@ -318,7 +319,7 @@ fn send_wire(
     if matches!(wire, Wire::Messages) {
         request = request.header("anthropic-version", "2023-06-01");
     }
-    let mut reply = request.send_json(body).map_err(|error| match error {
+    let mut reply = checked_operation!(Http, request.send_json(body)).map_err(|error| match error {
         ureq::Error::Timeout(_) => Failure::Timeout,
         _ => Failure::Upstream,
     })?;

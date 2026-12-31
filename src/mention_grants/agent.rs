@@ -9,7 +9,7 @@ pub(crate) const RESHARE: &str = "mention_grant_reshare";
 
 pub(crate) fn definitions() -> [Value; 2] {
     [
-        json!({"name":LIST,"description":"List your owner-issued read grants, their resources and expiry. Use a grant id to share read access within a project you currently direct or deputize.",
+        json!({"name":LIST,"description":"List owner grants, their exact rights and expiry. Only read access can be reshared. Use a grant id to share read access within a project you currently direct or deputize.",
         "inputSchema":{"type":"object","properties":{"cursor":{"type":"string","maxLength":128}},"additionalProperties":false}}),
         json!({"name":RESHARE,"description":"Give one current project member or managed agent read-only access derived from your owner-issued grant. The owner can revoke it. Child recipients cannot pass it on.",
         "inputSchema":{"type":"object","required":["parent_id","target","project_id"],"properties":{"parent_id":{"type":"string"},
@@ -56,12 +56,10 @@ pub(crate) fn handle(
             let g = super::views::detail(&db, id, now)
                 .map_err(|_| unavailable())?
                 .ok_or_else(unavailable)?;
-            let right = if g["resource"]["kind"] == "artifact" {
-                "read"
-            } else {
-                "see"
-            };
-            items.push(json!({"grant_id":id,"resource":g["resource"],"right":right,"expires_at":g["expiresAt"]}));
+            // Preserve the scalar for existing readers and expose every bit.
+            let rights = g["rights"].as_array().ok_or_else(unavailable)?;
+            let right = rights.last().ok_or_else(unavailable)?;
+            items.push(json!({"grant_id":id,"resource":g["resource"],"right":right,"rights":rights,"expires_at":g["expiresAt"]}));
         }
         return Ok(json!({"items":items,"next_cursor":if ids.len()>50{ids.get(49)}else{None}}));
     }
@@ -136,15 +134,8 @@ pub(crate) fn handle(
             now,
         )
         .map_err(|e| {
-            let code = match e.to_string().as_str() {
-                "roleChanged" => "roleChanged",
-                "grantNotFound" => "grantNotFound",
-                "actionConflict" => "actionConflict",
-                "targetOutsideManagement" => "targetOutsideManagement",
-                "invalidIntent" => "invalidIntent",
-                _ => "persistenceUnavailable",
-            };
-            AskError::new(code, code)
+            let failure = super::peer::failure(&e);
+            AskError::new(failure.code, failure.code).with(json!({"cause":failure.cause}))
         })
     })
 }

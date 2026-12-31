@@ -1,5 +1,6 @@
 //! Management-only overload worker. Observer hooks never acquire a session
 //! lane or issue RPC: the RPC reader may be calling the observer synchronously.
+use cutex::platform::lock_accounting::checked_operation;
 use chrono::Utc;
 use cutex::app_server::{
     client::{AppServerEvent, AppServerHandle},
@@ -34,6 +35,11 @@ pub(super) fn on_runtime_event(
         return;
     };
     if record.runtime_generation != generation || record.app_server_thread_id() != Some(thread) {
+        return;
+    }
+    // Workflow steps retry through their existing Ask admission below the
+    // workflow budget and Stop fences. Never create a second native replay.
+    if !record.agent_enabled && record.created_by == Some(cutex::session::model::SessionCreatedBy::System) {
         return;
     }
     let result = (|| -> anyhow::Result<bool> {
@@ -346,6 +352,9 @@ fn fire(
     if store.is_disabled() {
         return Ok(());
     }
+    let Some(_dispatch) = cutex::maintenance::reserve_background_dispatch()? else {
+        return Ok(());
+    };
     let lane = cutex::management::v2::session_coordination::session_lane(session)?;
     let _reservation = match lane.try_lock() {
         Ok(reservation) => reservation,
@@ -621,7 +630,7 @@ pub(super) fn spawn_worker() -> anyhow::Result<()> {
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(500)));
         })?;
     Ok(())
 }

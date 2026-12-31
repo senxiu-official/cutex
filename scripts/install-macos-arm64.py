@@ -88,7 +88,7 @@ def main():
     if not args.downloads:
         downloads.mkdir(mode=0o700)
     base = "https://github.com/senxiu-official/"
-    backend = base + "cutex/releases/download/v" + args.release
+    backend = base + "tethys-une-core/releases/download/v" + args.release
     native = base + "cute-codex/releases/download/cute-codex-v" + args.native
     def get(name, url):
         return signed_file(name, url, downloads, args.downloads is None)

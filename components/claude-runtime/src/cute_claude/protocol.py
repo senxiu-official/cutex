@@ -26,10 +26,12 @@ from .config import Settings
 from .engine import Engine
 from .errors import RpcError, require, text
 from .tool_gate import METHODS as TOOL_GATE_METHODS, SET as TOOL_GATE_SET, ToolGate
+from .cache_keepalive import METHOD as CACHE_KEEPALIVE, CacheKeepalive
+from .five_hour import METHOD as FIVE_HOUR_WATCH, FiveHourWatch
 from .provider import ProviderError
 from .store import COMPACT_EVENT, Store, dump, identifier
 from .model_config import ModelConfig
-from .live_settings import live_supported
+from .live_settings import DEFER_COUPLED_SWITCH, live_supported
 from .model_catalog import FAST_TIER, ModelCatalog, fast_mode_supported, native_models
 from .approvals import Approvals
 from .history import PROVIDER, History, thread_wire
@@ -37,6 +39,7 @@ from .inputs import parse_turn_input
 from .rate_limits import RateLimits
 from .runtime_metrics import RuntimeMetrics
 from .r8_protocol import R8Protocol
+from .memory_writes import BARRIER as MEMORY_WRITE_BARRIER, GUARD as MEMORY_REWIND_GUARD, REWIND_PARAM, MemoryWrites
 from .external_input import ExternalInputService, METHODS as EXTERNAL_INPUT_METHODS
 from .skills import ManagedSkills
 from .r8_services import read_usage
@@ -114,6 +117,10 @@ class Peer:
     extensions: bool = False
     subscriptions: set[str] = field(default_factory=set)
     opted_out: set[str] = field(default_factory=set)
+    memory_directory: Path | None = None
+    memory_pause_on_rewind: bool = False
+    memory_rewind_controller: bool = False
+    job_controller: bool = False
 
 
 class Server:
@@ -129,7 +136,10 @@ class Server:
         engine.notify_view = self.broadcast_view
         self.peer_sequence = 0
         self.approvals = Approvals(self)
+        self.memory_writes = engine.memory_writes = MemoryWrites(self)
         engine.tool_gate = ToolGate(engine)
+        engine.cache_keepalive = CacheKeepalive(engine)
+        engine.five_hour_watch = FiveHourWatch(engine)
         engine.active_flags = self.active_flags
         engine.approve_tool = self.approvals.approve
         engine.rate_limits = RateLimits(store)
@@ -150,6 +160,7 @@ class Server:
     def disconnect(self, peer: Peer) -> None:
         self.peers.discard(peer)
         self.approvals.disconnect(peer)
+        self.memory_writes.disconnect(peer)
         # Intentionally do not cancel model work when a visible TUI disconnects.
 
     async def broadcast(self, tid: str, method: str, params: dict) -> None:
@@ -179,7 +190,8 @@ class Server:
 
     async def handle(self, peer: Peer, message: object) -> None:
         if isinstance(message, dict) and 'method' not in message and 'id' in message:
-            self.approvals.respond(peer, message)
+            if not self.memory_writes.respond(peer, message):
+                self.approvals.respond(peer, message)
             return
         rid = message.get("id") if isinstance(message, dict) else None
         try:
@@ -232,7 +244,10 @@ class Server:
 
     def capabilities(self) -> dict:
         subscription = self.settings.backend == "subscription"
+        account_home = getattr(getattr(self.engine, 'driver', None), 'config_dir', None)
         return {"implementation": "cute-claude-app-server", "version": __version__, "runtimeId": self.runtime_id,
+                "accountSwitchConfigDir": str(account_home) if account_home is not None else None,
+                "externalInputDelegationSourceV1": True,
                 "backend": "mock" if self.settings.mock else ("claude-subscription-sdk" if subscription else "anthropic-messages"),
                 "officialClaudeCode": False, "officialRuntimeDependency": subscription,
                 "cliDependency": subscription, "apiKeyRequired": not subscription and not self.settings.mock,
@@ -254,6 +269,7 @@ class Server:
                     "nativePreset": "claude_code" if subscription else None,
                     "nativeInventoryMethod": "claude/tools/list" if subscription else None,
                     "writeEnabled": self.settings.allow_write, "execEnabled": self.settings.allow_exec,
+                    "jobServiceV1": getattr(self.engine, 'job_client', None) is not None,
                     "osSandbox": False, "interactiveApprovals": subscription,
                     "interactiveApprovalScope": "sdk-tools" if subscription else [],
                     "interactiveApprovalConfiguration": "claude/approvals/set", "nativePermissionPolicy": subscription, "askUserQuestion": subscription, "planMode": subscription,
@@ -268,6 +284,12 @@ class Server:
                 "runtimeControl": ["claude/runtime/start", "claude/runtime/status", "claude/runtime/close"] if subscription else [],
                 # cutex r276 agent pause: hold the next tool call (tool_gate.py).
                 "toolGate": TOOL_GATE_SET if subscription else None,
+                # Quota guard (cache_keepalive.py, tool_gate.py): stop subagents while held; keep the
+                # main prompt cache warm through the live CLI's side_question.
+                "toolGateStopSubagents": True if subscription else None,
+                "cacheKeepalive": CACHE_KEEPALIVE if subscription else None,
+                # Quota guard (five_hour.py): push the 5-hour window during turns while watched.
+                "fiveHourRateLimits": FIVE_HOUR_WATCH if subscription else None,
                 "continuousEventReader": subscription, "idleKeepaliveModelRequests": False,
                 "features": self.features(), **self.external_inputs.capabilities()}
 
@@ -282,7 +304,7 @@ class Server:
                       "userInputRequests", "userInputOptions", "agentTurnQuestions", "planMode", "planChecklist", "compact", "effort", "rateLimits",
                       "historyRevert", "fork", "threadDelete", "subagents", "subagentTranscripts", "backgroundSubagents", "autoReconnect", "backgroundTerminals", "mcpStatus", "fileRewind",
                       "versionedModelCatalog", "modelObservation", "safetyGrants", "safetyGrantReadWindow", "fastMode", "sideChat", "forkWhileBusy",
-                      "turnSteer", "permissionRules"}
+                      "turnSteer", "permissionRules", MEMORY_REWIND_GUARD, MEMORY_WRITE_BARRIER}
             features.update({name: False for name in native})
             features["permissionPresets"] = ["full"]
             features["claudePermissionModes"] = ["bypassPermissions"]
@@ -361,13 +383,14 @@ class Server:
     def _effort(self, tid):
         return self.engine.thread_effort(tid) if self.settings.backend == 'subscription' else self.settings.effort
 
-    async def _live_settings(self) -> bool:
-        """Model / effort / fast mode go to the running Claude Code (live_settings): its version, read
-        with the model catalog's bounded probe."""
+    async def _settings_cli_version(self) -> str | None:
         if self.settings.backend != 'subscription':
-            return False
+            return None
         cli = getattr(getattr(self.engine, 'driver', None), 'cli', None)
-        return live_supported(await self.model_catalog.probe.read(cli))
+        return await self.model_catalog.probe.read(cli)
+
+    async def _live_settings(self) -> bool:
+        return live_supported(await self._settings_cli_version())
 
     def _validate_launch(self, params: dict) -> None:
         require(params.get("historyMode") in (None, "legacy", "paginated"), "unsupported historyMode")
@@ -422,6 +445,60 @@ class Server:
         return native_models(entries, default_model=model, configured_effort=self.model_config.effort(),
                              subscription=subscription, mock=self.settings.mock)
 
+    async def account_switch(self, method: str, params: dict) -> dict:
+        require(self.settings.backend == 'subscription', 'Claude subscription backend required', -32601)
+        require(getattr(self.engine.driver, 'persistent', False), 'Claude persistent runtime required', -32601)
+        fields = {'threadId', 'nativeSessionId', 'runtimeId'}
+        rebind = method.endswith('/rebind')
+        require(set(params) == (fields | {'sourceConfigDir'} if rebind else fields), 'invalid account switch fields')
+        require(params['runtimeId'] == self.runtime_id, 'stale adapter identity', -32011)
+        tid = text(params['threadId'], 'threadId', limit=256)
+        sid = text(params['nativeSessionId'], 'nativeSessionId', limit=36)
+        binding = self.engine.inspect_session(tid)
+        require(binding and binding['session_id'] == sid, 'stale native session identity', -32011)
+        require(tid not in self.store.history_mutations, 'thread history is changing', -32009)
+
+        def busy(thread_id):
+            worker = self.engine.workers.get(thread_id)
+            owner = self.engine.driver.owners.get(thread_id)
+            if worker is not None and not worker.done():
+                return True
+            if self.store.db.execute("SELECT 1 FROM turns WHERE thread_id=? AND state='inProgress' AND reverted=0 LIMIT 1",
+                                     (thread_id,)).fetchone():
+                return True
+            if owner is None or owner.task.done():
+                return False
+            # `finishing_turn_id` also fences late tool callbacks after the
+            # turn is done. `active` and the worker cover actual settlement.
+            return (owner.state != 'waiting' or owner.active is not None
+                    or bool(owner.deferred) or bool(owner.tasks.shell_waiting)
+                    or (owner.autonomous_until or 0) > asyncio.get_running_loop().time()
+                    or any(row['status'] in {'pending', 'running', 'unknown'} for row in owner.tasks.rows.values()))
+
+        ready = not busy(tid) and not any(
+            chat.parent == tid and (chat.active_turn is not None or chat.pending or busy(chat.thread))
+            for chat in self.side_chats.chats.values())
+        scope = self.engine.subagents.account_scope()
+        require(scope is not None, 'Claude account scope is unavailable', -32009)
+        if method.endswith('/inspect'):
+            return {'scope': scope, 'idle': ready}
+        require(ready, 'wait for the active turn and background tasks to finish', -32009)
+        if rebind:
+            source = Path(text(params['sourceConfigDir'], 'sourceConfigDir', limit=32_768))
+            require(source.is_absolute(), 'sourceConfigDir must be absolute')
+            try:
+                source_scope = self.engine.subagents.config_scope(source)
+                updated = self.engine.subagents.rebind_account_scope(tid, sid, source_scope)
+            except ValueError as error:
+                raise RpcError(-32602, str(error)) from error
+            return {'scope': scope, 'updated': updated}
+        # Same event-loop step as the final idle check: seal admission before
+        # any Side shutdown can yield control to a queued turn.
+        self.engine.offline_threads.add(tid)
+        status = await self.engine.close_runtime(tid)
+        await self.side_chats.close_parent(tid)
+        return {**status, 'scope': scope}
+
     async def dispatch(self, peer: Peer, method: str, params: dict) -> tuple[dict, Callable | None]:
         require(not self.shutdown_requested, "adapter is shutting down", -32009)
         if method == "initialize":
@@ -433,17 +510,38 @@ class Server:
                                 or caps.get('claudeInteractiveApprovals') is True)
             opt = caps.get("optOutNotificationMethods") or []
             require(isinstance(opt, list) and all(isinstance(x, str) for x in opt), "invalid notification opt-outs")
+            self.memory_writes.initialize(peer, client, caps)
+            peer.memory_rewind_controller = (isinstance(client, dict) and client.get('name') == 'cutex'
+                                             and caps.get(REWIND_PARAM) is True)
+            peer.job_controller = (isinstance(client, dict) and client.get('name') == 'cutex'
+                                   and caps.get('claudeJobControl') is True)
             peer.initialized, peer.extensions, peer.opted_out = True, bool(caps.get("claudeExtensions")), set(opt)
             return {"userAgent": f"cute-claude-app-server/{__version__}", "codexHome": str(self.settings.state_dir),
                     "presentationVersion": 1, "platformFamily": "windows" if sys.platform == "win32" else "unix", "platformOs": platform.system().lower(),
                     **self.external_inputs.capabilities(),
+                    MEMORY_REWIND_GUARD: self.features().get(MEMORY_REWIND_GUARD) is True,
+                    MEMORY_WRITE_BARRIER: self.features().get(MEMORY_WRITE_BARRIER) is True,
                     "fullTextItemTerminal": self.features().get("fullTextItemTerminal") is True,
-                    "toolGate": TOOL_GATE_SET if self.settings.backend == 'subscription' else None}, None
+                    "toolGate": TOOL_GATE_SET if self.settings.backend == 'subscription' else None,
+                    "toolGateStopSubagents": True if self.settings.backend == 'subscription' else None,
+                    "cacheKeepalive": CACHE_KEEPALIVE if self.settings.backend == 'subscription' else None,
+                    "fiveHourRateLimits": FIVE_HOUR_WATCH if self.settings.backend == 'subscription' else None}, None
         require(peer.initialized and peer.ready, "initialize and initialized are required", -32002)
+        if method == 'mcpServer/tool/call':
+            client = getattr(self.engine, 'job_client', None)
+            require(client is not None, 'Job Service unavailable', -32601)
+            require(peer.job_controller and isinstance(params.get('threadId'), str)
+                    and params['threadId'] in peer.subscriptions, 'Job controller required', -32011)
+            try:
+                return await client.control(params), None
+            except (ValueError, TypeError, KeyError, OSError, TimeoutError):
+                raise RpcError(-32011, 'Delegation job call refused or unavailable') from None
         if method in EXTERNAL_INPUT_METHODS:
             return await self.external_inputs.dispatch(peer, method, params)
         if method == 'claude/externalInput/bind':
             return self.external_inputs.bind(params), None
+        if method in {'claude/accountSwitch/inspect', 'claude/accountSwitch/closeIdle', 'claude/accountSwitch/rebind'}:
+            return await self.account_switch(method, params), None
         if method in {'claude/runtime/start', 'thread/settings/update', 'claude/approvals/set'}:
             require(params.get('threadId') not in self.store.history_mutations,
                     'thread history is being changed; retry after the operation completes', -32009)
@@ -477,12 +575,21 @@ class Server:
             self.store.thread(tid)
             if method == TOOL_GATE_SET:
                 require(isinstance(params.get('held'), bool), 'held must be a boolean')
-                result = await self.engine.tool_gate.set(tid, params['held'])
+                # Quota guard: stop subagents instead of holding them (absent or null = hold them).
+                stop_subagents = False if params.get('stopSubagents') is None else params['stopSubagents']
+                require(isinstance(stop_subagents, bool), 'stopSubagents must be a boolean')
+                result = await self.engine.tool_gate.set(tid, params['held'], stop_subagents)
                 synced = self.engine.__dict__.setdefault('_probe_gate_synced', set())
                 synced.discard(tid) if params['held'] else synced.add(tid)
-                restore = getattr(self.engine, 'restore_retained_probe', None)
-                return result, (lambda: restore(tid)) if restore and not params['held'] else None
+                resume = getattr(self.engine, 'resume_after_tool_gate', None)
+                return result, (lambda: resume(tid)) if resume and not params['held'] else None
             return self.engine.tool_gate.snapshot(tid), None
+        if method == CACHE_KEEPALIVE:
+            require(self.settings.backend == 'subscription', 'Claude subscription backend required', -32601)
+            return await self.engine.cache_keepalive.request(params), None
+        if method == FIVE_HOUR_WATCH:
+            require(self.settings.backend == 'subscription', 'Claude subscription backend required', -32601)
+            return self.engine.five_hour_watch.request(params), None
         if method in {'claude/approvals/get', 'claude/approvals/set'}:
             require(self.settings.backend == 'subscription', 'Claude subscription backend required')
             tid = text(params.get('threadId'), 'threadId', limit=256)
@@ -495,9 +602,15 @@ class Server:
             tid = text(params.get('threadId'), 'threadId', limit=256)
             self.store.thread(tid)
             from .native_tools import exclusions
+            registry = self.engine.tools
+            live = getattr(registry, 'live_catalog', None)
+            visible = await live(tid) if live is not None else ()
+            live_names = getattr(registry, 'live_tool_names', ())
+            custom = [name for name in registry.tools
+                      if name not in live_names or name in visible]
             return {'threadId':tid, 'preset':'claude_code', 'excluded':exclusions(self.settings),
                     'observedTools':self.engine.native_tool_inventory.get(tid),
-                    'customTools':list(self.engine.tools.tools), 'observationSource':'native-system-init'}, None
+                    'customTools':custom, 'observationSource':'native-system-init'}, None
         if method == "claude/capabilities":
             return self.capabilities(), None
         if method == "thread/timeline/list":
@@ -724,22 +837,22 @@ class Server:
                 fast = False  # A model without fast mode turns it off.
             if fast is not None and fast == self._fast(tid):
                 fast = None
+            applies_on = 'nextTurn' if getattr(owner, 'pending_model_effort', None) else None
             if model != self.store.thread(tid)['model'] or desired_effort != self._effort(tid) or fast is not None:
-                # Permission mode and plan mode may change while a turn runs (Claude Code's
-                # shift+tab). So do model, effort and fast mode on a CLI that takes them live
-                # (from its next model request); an older CLI replaces its child, idle only.
-                live = await self._live_settings()
+                # An older CLI needs an idle restart. Affected live CLIs queue a
+                # coupled model/effort change at the next turn boundary.
+                version = await self._settings_cli_version()
+                live = live_supported(version)
                 require(live or not self.store.user_turn_busy(tid), "Finish or interrupt the current turn before changing Claude settings", -32009)
-                if fast is None:
-                    await self.engine.set_model_effort(tid, model, desired_effort, live=live)
-                else:
-                    await self.engine.set_model_effort(tid, model, desired_effort, fast, live=live)
+                applies_on = await self.engine.set_model_effort(
+                    tid, model, desired_effort, fast, live=live,
+                    defer_coupled=version in DEFER_COUPLED_SWITCH)
             requested = requested_mode(params, self.approvals.mode(tid))
             if requested is not None and requested != self.approvals.mode(tid):
                 await self.approvals.configure(tid, requested)
             if mode:
                 await self.approvals.set_plan(tid, mode['mode'] == 'plan')
-            return {}, lambda: self._emit_settings(tid)
+            return ({'appliesOn': applies_on} if applies_on else {}), lambda: self._emit_settings(tid)
         if method == "turn/start":
             self._validate_launch(params)
             tid = text(params.get("threadId"), "threadId", limit=256)
@@ -864,7 +977,7 @@ class Server:
             soon = metadata.get('deliveryMode') == 'soon'
             if soon or admission == 'next_step':
                 require(self.busy_delivery.enabled and soon and admission == 'next_step', 'unsupported next-step input')
-                require(source == {'kind': 'service', 'id': 'cutex-asks'}
+                require(source['kind'] == 'service' and source['id'] in {'cutex-asks', 'cutex-delegations'}
                         and payload['eventType'] in {'ANSWER', 'QUESTION'}
                         and mid.startswith('cutex-ask-soon-') and metadata.get('asks')
                         and metadata.get('attempt') is None, 'next-step admission requires a delegation result')
@@ -893,7 +1006,7 @@ class Server:
                 return receipt, None
             stop_answer = admission == 'stop_answer'
             if stop_answer:
-                require(source == {'kind': 'service', 'id': 'cutex-asks'} and payload['eventType'] == 'ANSWER'
+                require(source['kind'] == 'service' and source['id'] in {'cutex-asks', 'cutex-delegations'} and payload['eventType'] == 'ANSWER'
                         and mid.startswith('cutex-ask-event-') and metadata.get('asks')
                         and metadata.get('attempt') is None and not soon
                         and isinstance((view or {}).get('data', {}).get('stopAnswerSince'), str),

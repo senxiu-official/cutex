@@ -104,8 +104,62 @@ def _ordered_inbox_ids(database, thread):
     return _read_ordered_database(database, read)
 
 
+def pending_service_v2(database):
+    """Read committed Bus messages, including WAL frames, without opening a writer."""
+    def read(db):
+        db.execute('PRAGMA query_only=ON')
+        meta = db.execute("SELECT format_version, verified FROM hot_store_meta "
+                          "WHERE store='agent_bus'").fetchone()
+        _require(meta == (1, 1), 'CHECK service notices: unverified or absent Bus store')
+        counts = {}
+        for key, raw in db.execute(
+                "SELECT row_key, value_json FROM hot_store_rows "
+                "WHERE store='agent_bus' AND collection='message' "
+                "AND row_key GLOB 'service-change-*'"):
+            row = json.loads(raw)
+            snapshot = row['snapshot']
+            if snapshot['state'] not in ('pending', 'stale_held'):
+                continue
+            envelope = row['canonicalEnvelope']
+            recipient = snapshot['toCutexSessionId']
+            payload = json.loads(snapshot['content'])
+            _require(isinstance(recipient, str) and recipient
+                     and envelope['toCutexSessionId'] == recipient
+                     and envelope['id'] == key == snapshot['messageId']
+                     and envelope['controlType'] == 'cutex.services.changed.v1'
+                     and envelope['controlPayload'] == payload
+                     and payload['type'] == 'SERVICE_CHANGED'
+                     and type(payload['schemaVersion']) is int
+                     and payload['schemaVersion'] in (1, 2),
+                     'CHECK service notices: inconsistent pending service message')
+            if payload['schemaVersion'] == 2:
+                counts[recipient] = counts.get(recipient, 0) + 1
+        return counts
+
+    counts = _read_ordered_database(database, read)
+    _require(isinstance(counts, dict), 'CHECK service notices: missing management database')
+    return dict(sorted(counts.items()))
+
+
+def service_notice_rollback_preflight(home):
+    try:
+        counts = pending_service_v2(home / 'runtime/management-v2/management-state.sqlite3')
+    except Exception as error:
+        raise RuntimeError('CHECK service notices: cannot verify pending v2 counts; '
+                           'keep the current build and inspect the management snapshot') from error
+    _require(not counts, 'CHECK service notices: pause service edits and drain pending or stale_held v2 '
+             'messages on r357 before rollback. Pending by recipient: ' + json.dumps(counts))
+
+
 def ordered_input_preflight(deploy, *, previous=False):
     """Before selecting a build without ordered input, require drained inboxes."""
+    # Independent of ordered-input support. Both r355 and r356 lack v2 notices.
+    notice_support = deploy.plan.get('serviceNoticeV2', {})
+    _require(isinstance(notice_support, dict), 'CHECK service notices: malformed capability map')
+    can_read_v2 = notice_support.get('previous' if previous else 'target', not previous)
+    _require(type(can_read_v2) is bool, 'CHECK service notices: malformed compatibility flag')
+    if not can_read_v2:
+        service_notice_rollback_preflight(deploy.home)
     supported = deploy.plan.get('orderedAutomaticInput', {}).get('previous' if previous else 'target', False)
     _require(type(supported) is bool, 'CHECK ordered automatic input: malformed compatibility flag')
     if supported:
@@ -192,3 +246,16 @@ def orphan_agent_preflight(self):
         offenders.append('PID %d: %s\n  Reason: %s; this Cutex writer survives the managed-service stop and fails CHECK 3.\n  Stop this exact process after verifying its command line: %s' % (row['pid'],command or '<unreadable>',reason,stop))
     _require(not offenders,'CHECK ONLY: orphan Cutex agent serve process(es):\n'+'\n'.join(offenders)+'\nNo process was stopped. Re-run check after stopping the listed orphan(s).')
     return {'orphanAgentServe':[]}
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='Read-only r357 service notice rollback check')
+    parser.add_argument('--service-notices-home', required=True, type=pathlib.Path)
+    home = parser.parse_args().service_notices_home
+    try:
+        counts = pending_service_v2(home / 'runtime/management-v2/management-state.sqlite3')
+    except Exception:
+        parser.exit(1, 'Cannot verify the Bus snapshot. Stop rollback and check the instance path and store.\n')
+    print(json.dumps({'pendingServiceV2': counts, 'total': sum(counts.values())}))
+    raise SystemExit(4 if counts else 0)

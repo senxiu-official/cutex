@@ -1,20 +1,22 @@
 //! Management v2 HTTP server loop and app-layer callback boundary.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::net::{IpAddr, TcpStream};
 use std::sync::OnceLock;
 
-use crate::http::server::read_next_http_request;
+use crate::http::server::read_next_http_head;
 use crate::http::server::{
     keep_alive, set_extra_response_headers, set_keep_alive, KeepAlive, SimpleHttpRequest,
 };
 use crate::management::listeners::{ConnectionInfo, ConnectionSlot, ListenSpec, KEEP_ALIVE_IDLE};
 
 use crate::app_server::manager::AppServerManagedRuntimeStatus;
-use crate::http::server::read_simple_http_request_with_body_limit;
 use crate::http::server::write_http_response;
 use crate::http::server::HttpRequestBodyTooLarge;
 use crate::im::registry::ImRegistry;
 use crate::management::v2::session::MAX_REQUEST_BYTES;
+use crate::management::v2::control_timing::http::{self as timing, Phase as HttpPhase};
+use crate::management::v2::file_data::{self, IncomingChunk};
 use crate::management::v2::user_input::UserInputExecutionError;
 use crate::management::v2::user_input::UserInputSubmitCommand;
 use crate::management::v2::user_input::UserInputSubmitExecution;
@@ -40,10 +42,10 @@ pub type ManagementUserInputHandler =
     fn(UserInputSubmitCommand) -> Result<UserInputSubmitExecution, UserInputExecutionError>;
 /// (cutexSessionId, maxItems, ignorePause) -> items sent.
 pub type ManagementUserInputQueueFlusher = fn(&str, usize, bool) -> anyhow::Result<usize>;
-/// `cutex/turn/stop` backend: (cutexSessionId, threadId, ownerAuthorized) -> interrupted turn id
+/// `cutex/turn/stop` backend: (cutexSessionId, threadId, ownerAuthorized, expectedTurnId) -> interrupted turn id
 /// (None: no turn was running). Interrupts and waits for the turn to stop.
 pub type ManagementTurnInterruptHandler =
-    fn(&str, &str, bool) -> Result<Option<String>, UserInputExecutionError>;
+    fn(&str, &str, bool, Option<&str>) -> Result<Option<String>, UserInputExecutionError>;
 /// `cutex/session/history/revert` backend: (cutexSessionId, beforeTurnId,
 /// rewindFiles) -> result.
 pub type ManagementHistoryRevertHandler =
@@ -242,6 +244,12 @@ struct ServerShared {
 
 static SERVER: OnceLock<ServerShared> = OnceLock::new();
 
+/// The running management server's request context, for in-process owner
+/// actions that must finish daemon work (same-service recovery after offline).
+pub(crate) fn shared_request_context() -> Option<ManagementRequestContext> {
+    SERVER.get().map(|shared| shared.context)
+}
+
 /// Eager recovery hook, also shared by isolated process-startup tests.
 pub(crate) fn initialize_runtime_observation() -> anyhow::Result<()> {
     crate::management::v2::repository::management_v2_repository()?;
@@ -278,9 +286,25 @@ pub fn run_management_server_on(
     register_handoff: ManagementHandoffRegistrar,
     context: ManagementRequestContext,
 ) -> anyhow::Result<()> {
+    run_management_server_on_ready(specs, token, agent_management_admin_token, register_handoff, context, || {})
+}
+
+/// Run the Management service and notify the caller once listeners are running.
+pub fn run_management_server_on_ready(
+    specs: &[ListenSpec],
+    token: Option<String>,
+    agent_management_admin_token: Option<String>,
+    register_handoff: ManagementHandoffRegistrar,
+    context: ManagementRequestContext,
+    on_ready: impl FnOnce(),
+) -> anyhow::Result<()> {
     if specs.is_empty() {
         anyhow::bail!("no management listen address configured");
     }
+    // First request and first event (e.g. queuePaused on Stop) must not
+    // compile their shared schemas while a session reservation is held.
+    crate::management::v2::contract_validation::request_validator();
+    crate::management::v2::contract_validation::prepare_cutex_event_validation();
     let allow_remote = agent_management_admin_token
         .as_deref()
         .is_some_and(|root| !root.trim().is_empty());
@@ -297,8 +321,13 @@ pub fn run_management_server_on(
     {
         anyhow::bail!("the management server is already running in this process");
     }
+    // Management may run without a supervisor or a captured stderr.
+    crate::management::v2::control_timing::file_log::start();
     // Create the persisted instance id before the first client asks for it.
     let _ = crate::management::instance::instance_id();
+    if let Err(error) = crate::management::v2::same_service_switch::resume_pending(context) {
+        eprintln!("same-service switch recovery could not start: {error:#}");
+    }
     if crate::management::v2::text_rewrite::sweep_startup().is_err() {
         eprintln!("text rewrite: startup scratch recovery incomplete");
     }
@@ -308,8 +337,21 @@ pub fn run_management_server_on(
     if let Err(error) = crate::management::v2::session_avatars::start_sweeper() {
         eprintln!("session avatar cleanup unavailable: {error:#}");
     }
+    if let Err(error) = crate::management::v2::project_icon_pictures::start_sweeper() {
+        eprintln!("project icon picture cleanup could not start: {error:#}");
+    }
+    file_data::start_sweeper();
+    if let Err(error) = crate::chat_bubbles::start_sweeper() {
+        eprintln!("chat bubble retirement sweep unavailable: {error:#}");
+    }
     crate::management::v2::host_files::prime_secret_path_cache();
     crate::management::v2::runtimes_api::start_inventory();
+    if let Err(error) = crate::management::v2::acp_runtime_repin::start(context) {
+        eprintln!("ACP runtime repin worker unavailable: {error:#}");
+    }
+    if let Err(error) = crate::management::v2::archived_workspace::start() {
+        eprintln!("archived workspace snapshots unavailable: {error:#}");
+    }
     // P1 users: run the one-time migration (every existing client / device
     // token → owner) before the first request, so its moment is well defined.
     if let Err(error) = crate::management::users::UserStore::open_default()
@@ -317,10 +359,17 @@ pub fn run_management_server_on(
     {
         eprintln!("users store unavailable (client tokens act as pending): {error:#}");
     }
-    if let Err(error) = crate::management::v2::summary::start(context) {
+    let _summary = crate::management::v2::summary::start(context).unwrap_or_else(|error| {
         eprintln!("host summary unavailable: {error:#}");
-    }
+        None
+    });
     crate::artifacts::capture::start();
+    if let Err(error) = crate::project_agendas::Store::recover_completed_deletions() {
+        eprintln!("project agenda deletion recovery unavailable: {error:#}");
+    }
+    if let Err(error)=crate::project_agendas::daemon_start() {
+        eprintln!("project agenda projector unavailable: {error:#}");
+    }
     if let Err(error) = crate::management::v2::project_events::start() {
         eprintln!("project events unavailable: {error:#}");
     }
@@ -330,7 +379,7 @@ pub fn run_management_server_on(
     if let Err(error) = crate::management::v2::archive_records::sweep_reader_homes() {
         eprintln!("archive reader startup cleanup unavailable: {error:#}");
     }
-    if let Err(error) = crate::management::v2::archive_jobs::resume_default() {
+    if let Err(error) = crate::management::v2::archive_jobs::resume_default(context.load_runtime_status) {
         eprintln!("archive migration recovery unavailable: {error:#}");
     }
     // Loopback listeners first so a slow Tailscale never delays them.
@@ -344,15 +393,16 @@ pub fn run_management_server_on(
     if let Some(handle)=crate::management::relay::start_optional(allow_remote,serve_management_connection) {
         handles.push(handle);
     }
+    anyhow::ensure!(!handles.is_empty(), "no management listener could be started");
+    on_ready();
     if let Some(ListenSpec::Socket(handoff)) = ordered.first() {
         let handoff = *handoff;
         std::thread::spawn(move || register_handoff(handoff.ip(), handoff.port()));
     }
     for handle in handles {
-        let _ = handle.join();
+        let _ = checked_operation!(ThreadWait, handle.join());
     }
-    // Accept loops never return; this is reached only if every bind was skipped.
-    anyhow::bail!("no management listener could be started")
+    anyhow::bail!("all management listeners stopped unexpectedly")
 }
 
 /// One connection: requests until the client closes, a response that cannot
@@ -375,7 +425,7 @@ fn serve_management_connection(mut stream: TcpStream, info: ConnectionInfo, slot
         if crate::services::proxy::intercept(&mut stream, &mut buffer, &info, &mut slot, first) { break; }
         let idle = if first { None } else { Some(KEEP_ALIVE_IDLE) };
         first = false;
-        let request = match read_next_http_request(&mut stream, &mut buffer, MAX_REQUEST_BYTES, idle) {
+        let (request, incoming, _timing) = match read_management_request(&mut stream, &mut buffer, idle) {
             Ok(Some(request)) => request,
             Ok(None) => break,
             Err(error) => {
@@ -400,7 +450,7 @@ fn serve_management_connection(mut stream: TcpStream, info: ConnectionInfo, slot
                 break;
             }
         };
-        let wants_close = request
+        let wants_close = incoming.is_some() || request
             .headers
             .get("connection")
             .is_some_and(|value| value.to_ascii_lowercase().contains("close"));
@@ -413,7 +463,7 @@ fn serve_management_connection(mut stream: TcpStream, info: ConnectionInfo, slot
         ));
         crate::management::listeners::set_current_client_token(None);
         crate::management::users::set_current_principal(None);
-        let result = handle_admitted_management_request(
+        let result = handle_management_with_chunk(
             &mut stream,
             request,
             shared.token.as_deref(),
@@ -421,6 +471,7 @@ fn serve_management_connection(mut stream: TcpStream, info: ConnectionInfo, slot
             shared.context,
             Some(peer),
             slot.as_mut(),
+            incoming,
         );
         if let Err(error) = result {
             set_keep_alive(KeepAlive::Off);
@@ -446,14 +497,46 @@ fn serve_management_connection(mut stream: TcpStream, info: ConnectionInfo, slot
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
+fn read_management_request(
+    stream: &mut TcpStream,
+    buffer: &mut Vec<u8>,
+    idle: Option<std::time::Duration>,
+) -> anyhow::Result<Option<(SimpleHttpRequest, Option<IncomingChunk>, timing::Scope)>> {
+    let Some(head) = read_next_http_head(stream,buffer,idle)? else { return Ok(None) };
+    let timing = timing::begin(&head.request, head.started);
+    if file_data::is_upload(&head.request)
+        || crate::management::v2::chat_bubbles::is_upload(&head.request.method, &head.request.path)
+    {
+        // Transfer body limits and the session authorization are checked
+        // before reading beyond the bounded header parser's prefix.
+        let incoming = IncomingChunk {
+            length:head.content_length, strict_framing:head.strict_framing,
+            header_bytes:head.header_bytes, prefix:std::mem::take(buffer),
+        };
+        return Ok(Some((head.request,Some(incoming),timing)));
+    }
+    let path = head.request.path.split('?').next().unwrap_or_default();
+    let limit = if path == crate::management::v2::project_icon_pictures::PATH {
+        crate::management::v2::project_icon_pictures::BODY_LIMIT
+    } else if path == file_data::TASK_FILE_READ_PATH {
+        file_data::TASK_FILE_READ_BODY_LIMIT
+    } else if file_data::is_path(path) {
+        file_data::body_limit()
+    } else {
+        MAX_REQUEST_BYTES
+    };
+    Ok(Some((head.read_body(stream,buffer,limit)?,None,timing)))
+}
+
 pub fn handle_management_request(
     stream: &mut TcpStream,
     token: Option<&str>,
     agent_management_admin_token: Option<&str>,
     context: ManagementRequestContext,
 ) -> anyhow::Result<()> {
-    let request = match read_simple_http_request_with_body_limit(stream, MAX_REQUEST_BYTES) {
-        Ok(request) => request,
+    let (request, incoming, _timing) = match read_management_request(stream,&mut Vec::new(),None) {
+        Ok(Some(request)) => request,
+        Ok(None) => return Ok(()),
         Err(error) => {
             if let Some(too_large) = error.downcast_ref::<HttpRequestBodyTooLarge>() {
                 if too_large.path == "/v2" || too_large.path.starts_with("/v2/") {
@@ -468,7 +551,7 @@ pub fn handle_management_request(
         }
     };
     let peer = stream.peer_addr().ok();
-    handle_admitted_management_request(
+    handle_management_with_chunk(
         stream,
         request,
         token,
@@ -476,6 +559,7 @@ pub fn handle_management_request(
         context,
         peer,
         None,
+        incoming,
     )
 }
 
@@ -492,6 +576,22 @@ pub fn handle_admitted_management_request(
     peer: Option<std::net::SocketAddr>,
     slot: Option<&mut ConnectionSlot>,
 ) -> anyhow::Result<()> {
+    let _timing = timing::begin(&request, std::time::Instant::now());
+    handle_management_with_chunk(stream,request,token,agent_management_admin_token,context,peer,slot,None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_management_with_chunk(
+    stream: &mut TcpStream,
+    request: SimpleHttpRequest,
+    token: Option<&str>,
+    agent_management_admin_token: Option<&str>,
+    context: ManagementRequestContext,
+    peer: Option<std::net::SocketAddr>,
+    slot: Option<&mut ConnectionSlot>,
+    incoming: Option<IncomingChunk>,
+) -> anyhow::Result<()> {
+    timing::phase(HttpPhase::Capacity);
     let _work = match crate::management::v2::control_capacity::admit_request(&request, slot) {
         Ok(work) => work,
         Err(refusal) => {
@@ -499,8 +599,8 @@ pub fn handle_admitted_management_request(
         }
     };
     let _work = crate::management::v2::control_capacity::response_permit_scope(_work);
-    handle_parsed_management_request(
-        stream, request, token, agent_management_admin_token, context, peer,
+    handle_parsed_with_chunk(
+        stream, request, token, agent_management_admin_token, context, peer, incoming,
     )
 }
 
@@ -542,6 +642,13 @@ pub(crate) fn remote_gate(
     path: &str,
 ) -> Option<(u16, &'static str, &'static str, &'static str)> {
     if path.starts_with("/peer/v1/") {
+        if crate::peers::relay_auth::is_route(path) {
+            return if !remote && request.method == "POST" {
+                None
+            } else {
+                Some((401, "Unauthorized", "peer_credential_required", "a local peer relay is required"))
+            };
+        }
         return if is_public_route(&request.method, path) || crate::peers::token::bearer(request).is_some_and(crate::peers::token::valid) { None } else { Some((401, "Unauthorized", "peer_credential_required", "a peer credential is required")) };
     }
     if crate::peers::token::bearer(request).is_some_and(|v|v.starts_with(crate::peers::token::PREFIX)) {
@@ -575,12 +682,32 @@ fn is_public_route(method: &str, path: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn handle_parsed_management_request(
     stream: &mut TcpStream,
-    mut request: SimpleHttpRequest,
+    request: SimpleHttpRequest,
     token: Option<&str>,
     agent_management_admin_token: Option<&str>,
     context: ManagementRequestContext,
     peer: Option<std::net::SocketAddr>,
 ) -> anyhow::Result<()> {
+    let _timing = timing::begin(&request, std::time::Instant::now());
+    handle_parsed_with_chunk(stream,request,token,agent_management_admin_token,context,peer,None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_parsed_with_chunk(
+    stream: &mut TcpStream,
+    mut request: SimpleHttpRequest,
+    token: Option<&str>,
+    agent_management_admin_token: Option<&str>,
+    context: ManagementRequestContext,
+    peer: Option<std::net::SocketAddr>,
+    incoming: Option<IncomingChunk>,
+) -> anyhow::Result<()> {
+    timing::phase(HttpPhase::Authentication);
+    if request.path.starts_with("/v1/") && crate::management::v2::chat_bubbles::matches(
+        request.path.split('?').next().unwrap_or_default(),
+    ) {
+        request.path.replace_range(..3, "/v2");
+    }
     let path = request
         .path
         .split('?')
@@ -611,19 +738,22 @@ pub fn handle_parsed_management_request(
     if path.starts_with("/peer/v1/") { return crate::peers::routes::handle(stream, &request, context); }
     // root credential from here on; see `management::client_tokens`.
     let verified = if crate::management::client_tokens::presents_client_token(&request) {
-        match crate::management::client_tokens::ClientTokenStore::open_default() {
-            Ok(store) => {
-                let peer_ip = if crate::management::relay::current_peer().is_some() {Some("relay".to_string())} else {peer.map(|peer| peer.ip().to_string())};
+        let peer_ip = if crate::management::relay::current_peer().is_some() {
+            Some("relay".to_string())
+        } else {
+            peer.map(|peer| peer.ip().to_string())
+        };
+        match crate::management::client_tokens::ClientTokenStore::open_default()
+            .map_err(|_| "client_tokens_unavailable")
+                .and_then(|store| {
                 crate::management::client_tokens::authenticate_management_request_from(
-                    &mut request,
-                    agent_management_admin_token,
-                    &store,
-                    peer_ip.as_deref(),
+                    &mut request, agent_management_admin_token, &store, peer_ip.as_deref(),
                 )
-            }
-            Err(_) => crate::management::client_tokens::authenticate_management_request(
-                &mut request,
-                agent_management_admin_token,
+        }) {
+            Ok(token) => token,
+            Err(code) => return crate::management::v2::server::write_v2_error(
+                stream, 503, "Service Unavailable", code,
+                "authentication storage is temporarily unavailable", true, serde_json::json!({}),
             ),
         }
     } else {
@@ -664,6 +794,7 @@ pub fn handle_parsed_management_request(
             }
         }
     }
+    timing::phase(HttpPhase::Dispatch);
     // P1 users: a non-owner (or pending) token passes the access gate first;
     // every route not explicitly scoped for it is refused (default deny).
     if let Some(principal) = principal.filter(|principal| !principal.is_owner()) {
@@ -672,6 +803,21 @@ pub fn handle_parsed_management_request(
                 crate::management::v2::access::Gate::Handled(result) => return result,
                 crate::management::v2::access::Gate::Continue => {}
             }
+        }
+    }
+    if file_data::is_path(&path) {
+        let root = crate::management::v2::server::authenticated_root_request(
+            &request,agent_management_admin_token,
+        );
+        return file_data::handle(stream,&request,root,incoming);
+    }
+    if let Some(incoming) = incoming {
+        if !crate::management::v2::server::authenticated_root_request(&request, agent_management_admin_token) {
+            return crate::management::v2::server::write_v2_error(stream, 401, "Unauthorized", "unauthorized",
+                "valid cutex management authentication is required", false, serde_json::json!({}));
+        }
+        if let Err(error) = crate::management::v2::chat_bubbles::receive_upload(stream, &mut request, incoming) {
+            return crate::management::v2::chat_bubbles::write_error(stream, &request.method, error);
         }
     }
     if path == "/v2/relay-certificate" || path.starts_with("/v2/relay-certificate/") || path == "/v2/relay-enrollment" || path.starts_with("/v2/relay-enrollment/") {
@@ -735,6 +881,7 @@ pub fn handle_parsed_management_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::server::read_next_http_request;
     use std::collections::HashMap;
 
     fn request(method: &str, path: &str, bearer: Option<&str>) -> SimpleHttpRequest {
@@ -819,7 +966,8 @@ mod tests {
             .collect();
         let required_headers: std::collections::BTreeSet<_> = [
             "authorization", "content-type", "if-match", "last-event-id", "range", "if-range",
-            "accept-encoding", "if-none-match", "x-cutex-read-priority", "x-cutex-session-avatar-pictures",
+            "accept-encoding", "if-none-match", "x-cutex-read-priority", "x-cutex-control-pending", "x-cutex-repeat-grant", "x-cutex-session-avatar-pictures",
+            "x-cutex-interrupt-receipt",
         ]
         .into_iter()
         .map(str::to_owned)

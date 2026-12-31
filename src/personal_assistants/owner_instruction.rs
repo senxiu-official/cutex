@@ -172,9 +172,8 @@ pub(crate) fn record_ingress(
     if !Store::present()? {
         return Ok(None);
     }
-    let store = Store::open_default()?;
-    match store.for_session(session) {
-        Ok(_) => {}
+    let store = match Store::ingress_store(session) {
+        Ok(store) => store,
         Err(error)
             if matches!(
                 error.downcast_ref::<super::Fault>(),
@@ -184,7 +183,7 @@ pub(crate) fn record_ingress(
             return Ok(None)
         }
         Err(error) => return Err(error),
-    }
+    };
     write_ingress(&store, session, thread, params, true).map(Some)
 }
 
@@ -198,9 +197,8 @@ pub(crate) fn record_queue_ingress(
     if !crate::management::users::owner_input_is_authenticated() || !Store::present()? {
         return Ok(None);
     }
-    let store = Store::open_default()?;
-    match store.for_session(session) {
-        Ok(_) => {}
+    let store = match Store::ingress_store(session) {
+        Ok(store) => store,
         Err(error)
             if matches!(
                 error.downcast_ref::<super::Fault>(),
@@ -210,7 +208,7 @@ pub(crate) fn record_queue_ingress(
             return Ok(None)
         }
         Err(error) => return Err(error),
-    }
+    };
     // A verified editor authored this replacement. This is independent of the
     // original queue item's presentation origin, which may be automation.
     write_ingress_kind(
@@ -274,8 +272,13 @@ fn write_ingress_kind(
         .chars()
         .take(80)
         .collect();
-    let mut db = store.connection()?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let blocked = || user_input::QueueDependency::Writer(
+        store.root().join(super::store::DB), std::time::Duration::from_secs(3),
+    );
+    let mut db = store.connection_with_timeout(std::time::Duration::ZERO)
+        .map_err(|e| blocked().before_write(e))?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| blocked().before_write(e))?;
     tx.execute(
         "INSERT INTO pa_owner_sources
             (session,input_id,token,canonical_sha256,thread_id,owner_authenticated,preview,proof_version,owner_origin)
@@ -623,6 +626,76 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn image_edit_and_merge_wait_before_issuing_one_bound_proof() {
+        use crate::config::instance::{scoped_test_selection, Selection};
+        for merge in [false, true] {
+            let root = std::env::temp_dir().join(format!("image-proof-{}", uuid::Uuid::new_v4()));
+            let _instance = scoped_test_selection(Selection::Custom(root.join("instance")));
+            let store = Store::open(&root.join("pa")).unwrap();
+            let repo = std::rc::Rc::new(UserInputRepository::open(root.join("inputs")).unwrap());
+            let path = root.join("fixture.gif");
+            std::fs::write(&path, b"GIF89aone").unwrap();
+            let mut params = submission("image", "draft");
+            params.input.push(json!({"type":"localImage","path":path}));
+            let images = crate::management::v2::owner_images::stage_for_proof_test(SESSION, &params).unwrap();
+            repo.register_identity_and_images(SESSION, &params, true, || Ok(None)).unwrap();
+            let first = enqueue(&repo, &params);
+            let second = enqueue(&repo, &submission("absorbed", "text"));
+            let mut replacement = params.input.clone();
+            replacement.push(json!({"type":"text","text":"edited"}));
+            user_input::hold_dependency(repo.clone(), images, submission("other", "unrelated"));
+            let calls = std::cell::Cell::new(0);
+            let issue = |thread: &str, item: &UserInputQueueItem| {
+                calls.set(calls.get() + 1);
+                record_queue_as(&store, thread, item, true)
+            };
+            let edited = if merge {
+                repo.merge_with_provenance(SESSION, &[
+                    (first.queue_id, first.revision), (second.queue_id, second.revision),
+                ], Some(replacement), issue).unwrap().unwrap().0
+            } else {
+                repo.update_with_provenance(SESSION, &first.queue_id, first.revision,
+                    replacement, issue).unwrap().unwrap()
+            };
+            // The hook writes an unrelated queue only when the real image
+            // writer forced a retry. No earlier attempt may have issued a proof.
+            assert_eq!(repo.list("other").unwrap().1.len(), 1);
+            assert_eq!(calls.get(), 1);
+            let fact = repo.owner_instruction_delivery(SESSION, "image").unwrap().unwrap();
+            assert!(fact.owner_image_merge.is_some());
+            assert_eq!(fact.owner_authenticated, Some(true));
+            assert_eq!(fact.canonical_sha256, user_input::input_identity_sha256(&queue_submission(&edited)).unwrap());
+            let db = store.connection().unwrap();
+            let count: i64 = db.query_row("SELECT count(*) FROM pa_owner_sources", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1);
+            let token: String = db.query_row(
+                "SELECT token FROM pa_owner_sources WHERE session=?1 AND input_id='image'
+                 AND thread_id=?2 AND canonical_sha256=?3 AND owner_authenticated=1",
+                rusqlite::params![SESSION, THREAD, fact.canonical_sha256], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(fact.owner_instruction_token, Some(token));
+        }
+    }
+
+    #[test]
+    fn ingress_waits_outside_queue_and_records_one_proof() {
+        use crate::config::instance::{scoped_test_selection, Selection};
+        let root = std::env::temp_dir().join(format!("input-proof-{}", uuid::Uuid::new_v4()));
+        let _instance = scoped_test_selection(Selection::Custom(root.join("instance")));
+        let store = Store::open(&root.join("pa")).unwrap();
+        let repo = std::rc::Rc::new(UserInputRepository::open(root.join("inputs")).unwrap());
+        user_input::hold_dependency(repo.clone(), store.connection().unwrap(), submission("other", "plain"));
+        let input = submission("first", "owner");
+        assert_eq!(register(&store, &repo, &input, true), ClientIdentityDecision::New);
+        assert_eq!(register(&store, &repo, &input, true), ClientIdentityDecision::Existing);
+        assert_eq!(repo.list("other").unwrap().1.len(), 1);
+        let count: i64 = store.connection().unwrap().query_row(
+            "SELECT count(*) FROM pa_owner_sources WHERE input_id='first'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
+    }
+
     fn enqueue(
         repo: &UserInputRepository,
         submission: &UserInputSubmitParams,
@@ -791,10 +864,11 @@ mod tests {
         const CASE: &str =
             "personal_assistants::owner_instruction::tests::owner_source_follows_the_committed_input_and_retains_recurring_evidence";
         const CHILD: &str = "CUTEX_PA_OWNER_SOURCE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::config::env::var_os(CHILD).is_none() {
             let _lock = crate::config::paths::test_home_env_lock();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", CASE, "--test-threads=1"])
+                .env_remove(crate::config::env::current_name(CHILD).as_ref())
                 .env(CHILD, "1")
                 .output()
                 .unwrap();

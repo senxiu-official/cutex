@@ -52,6 +52,8 @@ pub enum ApprovalKind {
     PersonalAssistantProjectRoles,
     /// One frozen set of standalone agent lifecycle actions.
     PersonalAssistantStandaloneBatch,
+    /// One permanent memo or schedule deletion, manually approved by the owner.
+    PersonalAssistantPermanentDelete,
     /// A single selected reset credit on one verified account.
     PersonalAssistantResetCredit,
     /// One explicit PA file write into another canonical project workspace.
@@ -338,6 +340,17 @@ pub enum GateOutcome {
     DeniedEarlier(ApprovalRecord),
 }
 
+#[derive(Debug)]
+pub(crate) struct WorkflowApprovalPending;
+
+impl std::fmt::Display for WorkflowApprovalPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This agent already has a workflow awaiting owner approval. Wait for the owner to decide before submitting another.")
+    }
+}
+
+impl std::error::Error for WorkflowApprovalPending {}
+
 impl GateOutcome {
     /// The model-facing tool result when the action may not proceed yet.
     pub fn refusal(&self) -> Option<Value> {
@@ -480,6 +493,7 @@ pub fn facade_takes_approval_note(header: Option<&str>) -> bool {
 pub enum DecideError {
     NotFound,
     NotPending(ApprovalState),
+    OwnerRequired,
     ProjectCreationDecisionRequired,
     ProjectCreationProposalChanged,
     Store(String),
@@ -492,6 +506,7 @@ impl std::fmt::Display for DecideError {
             Self::NotPending(state) => {
                 write!(formatter, "approval is no longer pending ({state:?})")
             }
+            Self::OwnerRequired => formatter.write_str("this approval requires the authenticated owner"),
             Self::ProjectCreationDecisionRequired => formatter.write_str("project creation requires its typed owner decision"),
             Self::ProjectCreationProposalChanged => formatter.write_str("project creation proposal or decision changed"),
             Self::Store(error) => write!(formatter, "approval store unavailable: {error}"),
@@ -597,6 +612,7 @@ pub fn decision_needs_retry(kind: ApprovalKind) -> bool {
         ApprovalKind::PersonalAssistantWrite
             | ApprovalKind::PersonalAssistantDirectorRuntime
             | ApprovalKind::PersonalAssistantStandaloneBatch
+            | ApprovalKind::PersonalAssistantPermanentDelete
             | ApprovalKind::ManagedService
             | ApprovalKind::ServiceLifetime
             | ApprovalKind::StaticRoot
@@ -638,6 +654,45 @@ impl ApprovalStore {
     ) -> anyhow::Result<GateOutcome> {
         self.gate_inner(request, now, true)
     }
+    /// Workflow execution persists the exact card id and digest before
+    /// consuming an account expansion in a different SQLite store.
+    pub(crate) fn request_workflow_account(
+        &self,
+        request: ApprovalRequest,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<GateOutcome> {
+        anyhow::ensure!(request.kind == ApprovalKind::WorkflowRun && request.details["additionalAccount"].is_string());
+        self.gate_inner(request, now, false)
+    }
+
+    /// A retry after a crash can observe the same consumption, never a
+    /// different card with similar details or the same requester.
+    pub(crate) fn consume_workflow_plan(
+        &self,
+        approval_id: &str,
+        request: &ApprovalRequest,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<ApprovalRecord>> {
+        anyhow::ensure!(request.kind == ApprovalKind::WorkflowRun);
+        self.edit_id(approval_id, now, |store| {
+            expire_and_prune(&mut store.approvals, now);
+            let record = store.approvals.iter_mut().find(|r| {
+                r.approval_id == approval_id
+                    && r.kind == ApprovalKind::WorkflowRun
+                    && r.requester_cutex_session_id == request.requester_cutex_session_id
+                    && r.request_sha256 == request.request_sha256
+                    && r.details["runId"] == request.details["runId"]
+                    && r.details["additionalAccount"] == request.details["additionalAccount"]
+                    && matches!(r.state, ApprovalState::Approved | ApprovalState::Consumed)
+            })?;
+            if record.state == ApprovalState::Approved {
+                record.state = ApprovalState::Consumed;
+                record.consumed_at = Some(now.to_rfc3339());
+            }
+            Some(record.clone())
+        })
+    }
+
     /// Browser enqueue consumes only after successful queue admission.
     pub fn gate_browser_open(
         &self,
@@ -670,6 +725,42 @@ impl ApprovalStore {
         anyhow::ensure!(request.kind == ApprovalKind::PersonalAssistantStandaloneBatch,
             "PA standalone batch confirmation required");
         self.gate_inner(request, now, false)
+    }
+
+    /// Select all states for one PA deletion action so a retry can recover a
+    /// consumed card. The flag is true only for a newly inserted card.
+    pub(crate) fn pa_delete_card(
+        &self,
+        request: &ApprovalRequest,
+        create: bool,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<(ApprovalRecord, bool)>> {
+        anyhow::ensure!(request.kind == ApprovalKind::PersonalAssistantPermanentDelete);
+        self.edit_sql_at(
+            now,
+            "requester=? AND digest=?",
+            &[
+                rusqlite::types::Value::Text(request.requester_cutex_session_id.clone()),
+                rusqlite::types::Value::Text(request.request_sha256.clone()),
+            ],
+            None,
+            None,
+            |store| {
+                expire_and_prune(&mut store.approvals, now);
+                if let Some(existing) = store.approvals.last() {
+                    return Some((existing.clone(), false));
+                }
+                if !create {
+                    return None;
+                }
+                let card = request.clone().into_pending(
+                    format!("apr-{}", uuid::Uuid::new_v4().simple()),
+                    now,
+                );
+                store.approvals.push(card.clone());
+                Some((card, true))
+            },
+        )
     }
 
     pub(crate) fn gate_pa_reset_credit(
@@ -755,11 +846,16 @@ impl ApprovalStore {
         now: DateTime<Utc>,
         consume: bool,
     ) -> anyhow::Result<GateOutcome> {
+        anyhow::ensure!(request.kind != ApprovalKind::PersonalAssistantPermanentDelete,
+            "PA permanent deletion uses its dedicated approval path");
         // Read role authority before taking the approval-store lock. This avoids
         // an approval↔Agent Management lock inversion while still re-checking
         // the current Director seat for every request.
         let director_grant = crate::approval_rules::current_director_for(&request);
-        self.edit_request(&request.requester_cutex_session_id.clone(), &request.request_sha256.clone(), now, |store| {
+        let agent_workflow = request.kind == ApprovalKind::WorkflowRun && request.requester_cutex_session_id != "owner";
+        let requester = request.requester_cutex_session_id.clone();
+        let digest = request.request_sha256.clone();
+        let gate = |store: &mut StoreFile| {
             expire_and_prune(&mut store.approvals, now);
             let latest = store.approvals.iter().rposition(|record| {
                 record.requester_cutex_session_id == request.requester_cutex_session_id
@@ -797,6 +893,11 @@ impl ApprovalStore {
                     _ => {}
                 }
             }
+            if agent_workflow && store.approvals.iter().any(|record| {
+                record.kind == ApprovalKind::WorkflowRun && record.state == ApprovalState::Pending
+            }) {
+                return Err(WorkflowApprovalPending.into());
+            }
             if matches!(
                 request.kind,
                 ApprovalKind::BrowserClaim | ApprovalKind::BrowserOpen
@@ -815,7 +916,30 @@ impl ApprovalStore {
                 record,
                 created: true,
             })
-        })?
+        };
+        if agent_workflow {
+            self.edit_workflow_request(&requester, &digest, now, gate)?
+        } else {
+            self.edit_request(&requester, &digest, now, gate)?
+        }
+    }
+
+    pub(crate) fn withdraw_workflow(
+        &self,
+        approval_id: &str,
+        run_id: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<ApprovalRecord>> {
+        self.edit_id(approval_id, now, |store| {
+            let record = store.approvals.iter_mut().find(|record| {
+                record.approval_id == approval_id
+                    && record.kind == ApprovalKind::WorkflowRun
+                    && record.details["runId"].as_str() == Some(run_id)
+                    && record.state == ApprovalState::Pending
+            })?;
+            record.state = ApprovalState::Expired;
+            Some(record.clone())
+        })
     }
 
     /// Claim requests never consume approval through an agent retry. Only
@@ -1111,6 +1235,12 @@ impl ApprovalStore {
                 .iter_mut()
                 .find(|record| record.approval_id == approval_id)
                 .ok_or(DecideError::NotFound)?;
+            if record.kind == ApprovalKind::PersonalAssistantPermanentDelete
+                && !(crate::management::users::caller_is_explicit_owner()
+                    && decided_by.as_ref().is_some_and(|actor| actor.by == "owner"))
+            {
+                return Err(DecideError::OwnerRequired);
+            }
             if let Some((digest, approved_plan, owner_selection)) = creation {
                 if record.kind != ApprovalKind::PersonalAssistantProjectCreation || record.request_sha256 != digest {
                     return Err(DecideError::ProjectCreationProposalChanged);
@@ -1542,7 +1672,7 @@ mod tests {
 
     #[test]
     fn rule_snapshot_external_writer_child() {
-        let Some(path) = std::env::var_os("CUTEX_TEST_RULE_SNAPSHOT_CHILD") else { return; };
+        let Some(path) = crate::config::env::var_os("CUTEX_TEST_RULE_SNAPSHOT_CHILD") else { return; };
         let path = PathBuf::from(path);
         assert!(path.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("cutex-approvals-rule-cache-"));
         let store = ApprovalStore::at(path);
@@ -1562,6 +1692,7 @@ mod tests {
                 "approvals::tests::rule_snapshot_external_writer_child",
                 "--nocapture",
             ])
+            .env_remove("TETHYS_UNE_TEST_RULE_SNAPSHOT_CHILD")
             .env("CUTEX_TEST_RULE_SNAPSHOT_CHILD", &store.path)
             .output()
             .unwrap();
@@ -2012,7 +2143,14 @@ mod tests {
 
     #[test]
     fn a_holding_call_proceeds_once_approved_in_the_window() {
+        if crate::test_support::test_runs_in_private_home(
+            "approvals::tests::a_holding_call_proceeds_once_approved_in_the_window",
+        ) {
+            return;
+        }
         let (store, dir) = store("wait-approve");
+        // Finish first-open schema migration before timing the gate or starting the decider.
+        assert!(store.list(true, Utc::now()).unwrap().is_empty());
         let (connected, current) = flags();
         let decider = when_holding(store.path().to_path_buf(), |store, record| {
             let wait = record.wait.clone().unwrap();
@@ -2199,7 +2337,14 @@ mod tests {
 
     #[test]
     fn without_a_waiter_the_gate_answers_at_once() {
+        if crate::test_support::test_runs_in_private_home(
+            "approvals::tests::without_a_waiter_the_gate_answers_at_once",
+        ) {
+            return;
+        }
         let (store, dir) = store("wait-none");
+        // Finish first-open schema migration before timing the gate or starting the decider.
+        assert!(store.list(true, Utc::now()).unwrap().is_empty());
         let started = std::time::Instant::now();
         let outcome = gate_with_wait(&store, request("w7"), None, |_| {}, |_| {}).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(1));

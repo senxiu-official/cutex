@@ -1,6 +1,7 @@
 //! Opt-in bootstrap bus windows and owner-only keyset history. Selection is
 //! read-only and happens before serializing frozen runtime receipts.
 use super::*;
+use super::super::hot_store::{self, history_index};
 use crate::http::server::SimpleHttpRequest;
 use base64::Engine;
 use std::collections::{BTreeSet, HashMap};
@@ -198,21 +199,21 @@ pub fn parse_path(path: &str) -> Option<String> {
 fn key(row: &StoredAgentBusMessage) -> Key {
     // Never use updated_at: delivery/settlement changes must not move a row
     // across an already-issued page cursor. Ancient undated rows sort by id.
-    let time = row
-        .canonical_envelope
-        .as_ref()
-        .map(|e| e.created_at_epoch_secs)
+    Key(history_time(
+        row.canonical_envelope.as_ref().map(|e| e.created_at_epoch_secs),
+        row.queued_at.as_deref(),
+    ), row.snapshot.message_id.clone())
+}
+
+fn history_time(epoch: Option<u64>, queued: Option<&str>) -> i64 {
+    epoch
         .filter(|time| *time > 0)
         .and_then(|time| i64::try_from(time).ok())
         .map(|time| time.saturating_mul(1000))
-        .or_else(|| {
-            row.queued_at
-                .as_deref()
-                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-                .map(|time| time.timestamp_millis())
-        })
-        .unwrap_or(0);
-    Key(time, row.snapshot.message_id.clone())
+        .or_else(|| queued
+            .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+            .map(|time| time.timestamp_millis()))
+        .unwrap_or(0)
 }
 
 fn belongs(row: &StoredAgentBusMessage, session: &str, direction: Direction) -> bool {
@@ -238,11 +239,12 @@ fn turn(row: &StoredAgentBusMessage, direction: Direction) -> Option<&str> {
     .filter(|id| !id.is_empty())
 }
 
+fn terminal(state: &str) -> bool {
+    matches!(state, "delivered" | "discarded" | "failed" | "followup_closed")
+}
+
 fn required(row: &StoredAgentBusMessage) -> bool {
-    !matches!(
-        row.snapshot.state.as_str(),
-        "delivered" | "discarded" | "failed" | "followup_closed"
-    ) || settlement_view(row, Utc::now()).is_some_and(|view| view.state == "outcome_unknown")
+    !terminal(&row.snapshot.state) || settlement_view(row, Utc::now()).is_some_and(|view| view.state == "outcome_unknown")
 }
 
 fn matches_window(row: &StoredAgentBusMessage, direction: Direction, window: &Window) -> bool {
@@ -273,12 +275,13 @@ fn sent_row(row: &StoredAgentBusMessage) -> anyhow::Result<Value> {
         if let Some(at) = &meta.delivered_at {
             value["deliveredAt"] = json!(at);
         }
-        if meta.facts.wake_downgraded {
-            value["wakeDowngraded"] = json!(true);
-        }
         if let Some(turn) = &meta.facts.sender_turn_id {
             value["senderTurnId"] = json!(turn);
         }
+    }
+    if fields.get("wakeDowngraded").and_then(Value::as_bool) == Some(true) {
+        value["wakeDowngraded"] = json!(true);
+        value["wakeDowngradedReason"] = json!(crate::agent_bus::model::WAKE_DOWNGRADE_LOOP_GUARD);
     }
     if let Some(error) = &row.snapshot.error {
         value["error"] = error.clone();
@@ -298,6 +301,19 @@ fn received_row(row: &StoredAgentBusMessage) -> anyhow::Result<Value> {
     if row.snapshot.from_cutex_session_id.is_some() || peer.is_some() {
         let object = value.as_object_mut().expect("snapshot is an object");
         object.extend(stored_agent_fields(row));
+        let reason = if peer.is_some() {
+            row.canonical_envelope.as_ref().and_then(|envelope| envelope.control_payload.as_ref())
+                .and_then(|facts| facts["wakeDowngraded"].as_str())
+                .filter(|reason| *reason == crate::agent_bus::model::WAKE_DOWNGRADE_RATE_LIMITED)
+        } else {
+            (object.get("wakeDowngraded").and_then(Value::as_bool) == Some(true))
+                .then_some(crate::agent_bus::model::WAKE_DOWNGRADE_LOOP_GUARD)
+        };
+        // History is a read projection. Persisted events keep the legacy
+        // flag and remote identity so older daemons can validate cold replay.
+        if let Some(reason) = reason {
+            object.insert("wakeDowngradedReason".into(), json!(reason));
+        }
         object.extend(peer.unwrap_or_default());
         object.insert("queuedAt".into(), json!(sent_at(row)));
         if let Some(meta) = &row.meta {
@@ -392,21 +408,149 @@ fn select<'a>(
     (selected, more)
 }
 
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    Bootstrap(&'a Window),
+    Page(&'a Query),
+}
+
+impl Selection<'_> {
+    fn includes(self, direction: Direction) -> bool {
+        match self {
+            Self::Bootstrap(_) => true,
+            Self::Page(query) => query.direction == direction,
+        }
+    }
+
+    // Select a conservative superset. The existing serializers still decide
+    // requiredness, ordering, fallback membership and the exact cursor.
+    // Return the ID evicted from a single-direction page so its observation
+    // can be dropped immediately, after checking its shape.
+    fn collect(
+        self,
+        row: history_index::Header,
+        observed: bool,
+        ids: &mut BTreeSet<String>,
+        recent: &mut BTreeSet<Key>,
+        omitted: &mut Option<String>,
+    ) -> Option<String> {
+        let hit = |window: &Window| {
+            row.turn.as_ref().is_some_and(|id| window.turns.contains(id))
+                || window.items.contains(&row.id)
+        };
+        let limit = match self {
+            Self::Page(query) => {
+                if query.window.as_ref().is_some_and(|window| !hit(window)) { return Some(row.id); }
+                query.limit
+            }
+            Self::Bootstrap(window) => {
+                if !terminal(&row.state) || row.open || observed || hit(window) {
+                    ids.insert(row.id);
+                    return None;
+                }
+                if row.turn.is_some() {
+                    // One excluded linked row lets select() compute hasMore.
+                    omitted.get_or_insert(row.id);
+                    return None;
+                }
+                UNLINKED_LIMIT
+            }
+        };
+        let key = Key(history_time(row.epoch, row.queued.as_deref()), row.id);
+        if let Self::Page(query) = self {
+            if query.before.as_ref().is_some_and(|before| &key >= before) { return Some(key.1); }
+        }
+        // Include a lookahead even if other matches also occupy fallback
+        // slots. The full pass can only reduce this set of unlinked rows.
+        recent.insert(key);
+        if recent.len() > limit.saturating_add(1) {
+            let dropped = recent.pop_first();
+            if matches!(self, Self::Page(_)) { return dropped.map(|k| k.1); }
+        }
+        None
+    }
+}
+
 impl AgentBusMessageRepository {
+    fn indexed_history(
+        &self, session: &str, selection: Selection<'_>,
+    ) -> anyhow::Result<Option<AgentBusMessageStore>> {
+        let database = self.database_path();
+        Ok(hot_store::verified_snapshot(&database, "agent_bus", |db, _| {
+            let mut ids = BTreeSet::new();
+            let mut observations = BTreeMap::new();
+            let evidence = settlement_state::EVIDENCE_STORE;
+            let meta = hot_store::meta(db, evidence);
+            let verified = matches!(meta, Ok(Some((_, true))));
+            let mut failure = meta.err();
+            crate::store::metrics::note("bus-settlement-evidence", crate::store::OpCounts {
+                sql_statements: 1, ..Default::default()
+            });
+            for direction in [Direction::Received, Direction::Sent] {
+                if !selection.includes(direction) { continue; }
+                let mut recent = BTreeSet::new();
+                let mut omitted = None;
+                let indexed = history_index::scan(
+                    db, session, direction == Direction::Sent, verified.then_some(evidence),
+                    |row, bytes| {
+                        // Bad evidence anywhere in this direction still rejects
+                        // every observation, including those on a different page.
+                        if let Some(bytes) = bytes {
+                            if failure.is_none() {
+                                match settlement_state::decode_observation(bytes) {
+                                    Ok(record) => { observations.insert(row.id.clone(), record); }
+                                    Err(error) => failure = Some(error),
+                                }
+                            }
+                        }
+                        if let Some(dropped) = selection.collect(
+                            row, bytes.is_some(), &mut ids, &mut recent, &mut omitted,
+                        ) {
+                            observations.remove(&dropped);
+                        }
+                    },
+                )?;
+                if !indexed { return Ok(None); }
+                ids.extend(recent.into_iter().map(|key| key.1));
+                ids.extend(omitted);
+            }
+            let mut store = Self::decode_business_rows(db, history_index::bodies(db, &ids)?)?;
+            if let Some(error) = failure {
+                store.observation_unavailable = true;
+                eprintln!("settlement observation rejected (business state remains authoritative): {error:#}");
+            } else {
+                for (id, stored) in &mut store.messages {
+                    if let Some(record) = observations.remove(id) {
+                        if stored.settlement.is_none() && validate_settlement_record(stored, &record).is_ok() {
+                            stored.observed_settlement = Some(record);
+                        }
+                    }
+                }
+            }
+            Ok(Some(store))
+        })?.flatten())
+    }
+
     pub fn bounded_bootstrap(&self, session: &str, window: &Window) -> anyhow::Result<Value> {
+        if let Some(store) = self.indexed_history(session, Selection::Bootstrap(window))? {
+            return bounded(&store, session, window);
+        }
         self.read_matching(
-            |db| super::super::hot_store::bus_history_rows(db, Some(session), Some(session)),
+            |db| hot_store::bus_history_rows(db, Some(session), Some(session)),
             |store| bounded(store, session, window),
         )
     }
 
     pub fn history_page(&self, session: &str, query: &Query) -> anyhow::Result<Value> {
+        if let Some(store) = self.indexed_history(session, Selection::Page(query))? {
+            return page(&store, session, query);
+        }
         let directions = match query.direction {
             Direction::Received => (Some(session), None),
             Direction::Sent => (None, Some(session)),
         };
         self.read_matching(
-            |db| super::super::hot_store::bus_history_rows(db, directions.0, directions.1),
+            |db| hot_store::bus_history_rows(db, directions.0, directions.1),
             |store| page(store, session, query),
         )
     }

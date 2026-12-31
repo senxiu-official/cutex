@@ -20,6 +20,7 @@
 //! - `GET|PATCH /v2/upgrade/settings`: `{settings}` (the source URL is
 //!   CLI-only: `cutex upgrade config --source`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -31,13 +32,14 @@ use crate::upgrade::control::{self, ApplyRequest, RollbackRequest};
 use crate::upgrade::layout::Layout;
 use crate::upgrade::manifest::Mode;
 use crate::upgrade::stage::{self, UpgradeError};
-use crate::upgrade::state::{self, OperationLock, PackageRun, Settings, State, MAX_MAX_WAIT_SECS};
+use crate::upgrade::state::{
+    self, OperationLock, PackageRun, Settings, State, DEFAULT_RUN_LIMIT, MAX_MAX_WAIT_SECS, MAX_RUN_LIMIT,
+};
 
 pub const PATH: &str = "/v2/upgrade";
 pub const UPDATED_EVENT: &str = "cutex/upgrade/updated";
 const STAGING_KEY: &str = "staging";
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_RUN_LIMIT: usize = 200;
 
 static STAGING: AtomicBool = AtomicBool::new(false);
 
@@ -208,7 +210,7 @@ pub fn patch_settings(settings: &mut Settings, body: &[u8]) -> Result<(), (&'sta
     )
     .map_err(invalid)?;
     if object.contains_key("source") {
-        return Err(("source_not_editable", "the release source is set with `cutex upgrade config --source` on the host".into()));
+        return Err(("source_not_editable", "the release source is set with `tethys-une-core upgrade config --source` on the host".into()));
     }
     if let Some(channel) = opt_string(&object, "channel").map_err(invalid)? {
         let normalized = crate::build_info::normalize_channel(&channel).ok_or_else(|| invalid("channel must be release or main".into()))?;
@@ -246,12 +248,76 @@ fn managed(layout: &Layout) -> anyhow::Result<()> {
     }
 }
 
+/// Bind the effective channel and source before any network work. A
+/// scheduled check must not pass its release to another configuration.
+#[derive(PartialEq)]
+struct CheckPlan {
+    settings: Settings,
+    source: crate::upgrade::source::Source,
+    channel: &'static str,
+}
+
+impl CheckPlan {
+    fn load(layout: &Layout) -> anyhow::Result<Self> {
+        let settings = Settings::try_load(layout)?;
+        Ok(Self {
+            source: settings.source()?,
+            channel: settings.channel(layout),
+            settings,
+        })
+    }
+
+    fn check(&self, layout: &Layout) -> anyhow::Result<Option<state::Available>> {
+        let lock = OperationLock::try_acquire(layout)?
+            .ok_or_else(|| stage::blocked("run_in_progress", "another upgrade operation is running"))?;
+        let source = self.prepare_check(layout, &lock)?;
+        stage::check(
+            layout,
+            source,
+            &crate::upgrade::keys::trusted_keys(),
+            self.channel,
+            &stage::LocalRuntimes::read(),
+        )
+    }
+
+    fn prepare_check(&self, layout: &Layout, lock: &OperationLock) -> anyhow::Result<&crate::upgrade::source::Source> {
+        stage::require_public_upgrade(layout)?;
+        let current = Settings::for_check(layout, lock)?;
+        if current != self.settings || current.channel(layout) != self.channel {
+            return Err(stage::blocked("settings_changed", "upgrade settings changed during check"));
+        }
+        Ok(&self.source)
+    }
+
+    fn require_current(&self, layout: &Layout) -> anyhow::Result<()> {
+        if *self != Self::load(layout)? {
+            return Err(stage::blocked("settings_changed", "upgrade settings changed during check"));
+        }
+        Ok(())
+    }
+}
+
 fn check_now(layout: &Layout) -> anyhow::Result<()> {
     managed(layout)?;
-    let settings = Settings::load(layout);
-    let source = settings.source()?;
-    stage::check(layout, &source, &crate::upgrade::keys::trusted_keys(), settings.channel(layout), &stage::LocalRuntimes::read())?;
+    CheckPlan::load(layout)?.check(layout)?;
     Ok(())
+}
+
+fn update_settings(layout: &Layout, body: &[u8]) -> anyhow::Result<Settings> {
+    managed(layout)?;
+    let _lock = OperationLock::try_acquire(layout)?
+        .ok_or_else(|| stage::blocked("run_in_progress", "another upgrade operation is running"))?;
+    let mut settings = Settings::try_load(layout)?;
+    let previous = settings.channel.clone();
+    patch_settings(&mut settings, body)
+        .map_err(|(code, message)| stage::upgrade_error(400, code, message))?;
+    if settings.channel != previous && (State::try_load(layout)?.run.is_some_and(|run| run.blocks_upgrade())
+        || crate::upgrade::identity::pending_runner(layout)?.is_some())
+    {
+        return Err(stage::blocked("run_in_progress", "finish the upgrade before changing channels"));
+    }
+    settings.save(layout)?;
+    Ok(settings)
 }
 
 fn set_staging(layout: &Layout, value: Value) {
@@ -266,35 +332,40 @@ fn set_staging(layout: &Layout, value: Value) {
 
 /// Stage `release` (default: the available one) on a background thread.
 pub fn start_stage(layout: &Layout, release: Option<String>) -> anyhow::Result<String> {
+    start_stage_from(layout, release, None)
+}
+
+fn start_stage_from(layout: &Layout, release: Option<String>, checked: Option<&CheckPlan>) -> anyhow::Result<String> {
     managed(layout)?;
+    stage::require_public_upgrade(layout)?;
+    let lock = OperationLock::try_acquire(layout)?
+        .ok_or_else(|| stage::blocked("run_in_progress", "another upgrade operation is running"))?;
+    let plan = CheckPlan::load(layout)?;
+    if checked.is_some_and(|previous| previous != &plan) {
+        return Err(stage::blocked("settings_changed", "upgrade settings changed during check"));
+    }
     let release = match release.or_else(|| State::load(layout).available.map(|a| a.release)) {
         Some(release) => release,
         None => return Err(stage::upgrade_error(409, "nothing_available", "no newer release is known; check first")),
     };
     crate::upgrade::layout::ensure_label(&release, "release").map_err(|e| stage::upgrade_error(400, "invalid_request", format!("{e:#}")))?;
+    plan.prepare_check(layout, &lock)?;
     if STAGING.swap(true, Ordering::SeqCst) {
         return Err(stage::blocked("stage_in_progress", "a release is being staged"));
     }
-    let Some(lock) = OperationLock::try_acquire(layout)? else {
-        STAGING.store(false, Ordering::SeqCst);
-        return Err(stage::blocked("run_in_progress", "another upgrade operation is running"));
-    };
     set_staging(layout, json!({ "release": release, "state": "running", "startedAt": now() }));
     let thread_layout = layout.clone();
     let thread_release = release.clone();
     let spawned = std::thread::Builder::new().name("cutex-upgrade-stage".into()).spawn(move || {
         let _lock = lock;
-        let settings = Settings::load(&thread_layout);
-        let result = settings.source().and_then(|source| {
-            stage::stage(
-                &thread_layout,
-                &source,
-                &crate::upgrade::keys::trusted_keys(),
-                settings.channel(&thread_layout),
-                &thread_release,
-                &stage::LocalRuntimes::read(),
-            )
-        });
+        let result = stage::stage(
+            &thread_layout,
+            &plan.source,
+            &crate::upgrade::keys::trusted_keys(),
+            plan.channel,
+            &thread_release,
+            &stage::LocalRuntimes::read(),
+        );
         match result {
             Ok(_) => set_staging(&thread_layout, Value::Null),
             Err(error) => {
@@ -364,32 +435,22 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
         }
         Route::Runs => {
             let limit = match crate::http::query::query_value(&request.path, "limit") {
-                None => 20,
+                None => DEFAULT_RUN_LIMIT,
                 Some(raw) => match raw.parse::<usize>() {
                     Ok(limit) if limit > 0 => limit.min(MAX_RUN_LIMIT),
                     _ => return error(stream, 400, "invalid_request", "limit must be a positive integer", json!({})),
                 },
             };
-            let mut runs = state::history(&layout, limit);
-            if let Some(current) = State::load(&layout).run.filter(|r| !r.phase.terminal()) {
-                runs.insert(0, current);
-                runs.truncate(limit);
-            }
-            Ok((200, json!({ "runs": runs })))
+            Ok((200, json!({ "runs": state::recent_runs(&layout, limit) })))
         }
         Route::Run(id) => match state::read_run(&layout, &id) {
             Some(run) => Ok((200, json!({ "run": run }))),
             None => return error(stream, 404, "run_not_found", "no upgrade run has this id", json!({ "runId": id })),
         },
-        Route::Settings if request.method == "GET" => Ok((200, json!({ "settings": Settings::load(&layout).view(&layout) }))),
-        Route::Settings => managed(&layout).and_then(|_| {
-            let mut settings = Settings::load(&layout);
-            if let Err((code, message)) = patch_settings(&mut settings, &request.body) {
-                return Err(stage::upgrade_error(400, code, message));
-            }
-            settings.save(&layout)?;
-            Ok((200, json!({ "settings": settings.view(&layout) })))
-        }),
+        Route::Settings if request.method == "GET" => Settings::try_load(&layout)
+            .map(|settings| (200, json!({ "settings": settings.view(&layout) }))),
+        Route::Settings => update_settings(&layout, &request.body)
+            .map(|settings| (200, json!({ "settings": settings.view(&layout) }))),
     };
     match result {
         Ok((status, body)) => write_json_response(stream, status, if status == 202 { "Accepted" } else { "OK" }, &body),
@@ -445,25 +506,27 @@ fn scheduled(layout: &Layout) {
     if !layout.is_managed() || crate::upgrade::keys::trusted_keys().is_empty() {
         return;
     }
-    let settings = Settings::load(layout);
+    let Ok(plan) = CheckPlan::load(layout) else { return };
+    let settings = &plan.settings;
     let state = State::load(layout);
     if !due(state.last_check_at.as_deref(), settings.check_interval_hours) || OperationLock::held(layout) {
         return;
     }
-    if check_now(layout).is_err() {
+    let Ok(Some(available)) = plan.check(layout) else { return };
+    let state = State::load(layout);
+    if state.available.as_ref() != Some(&available) || plan.require_current(layout).is_err() {
         return;
     }
-    let state = State::load(layout);
-    let Some(available) = state.available else { return };
     // A release the owner rolled back, or whose apply rolled back / failed
     // here (transient failures: a few retries), is neither staged nor
     // applied automatically again; the owner still can.
     if crate::upgrade::state::auto_upgrade_blocked(layout, &available.release).is_some() {
         return;
     }
-    let staged = state.staged.as_ref().is_some_and(|s| s.release == available.release);
+    let staged = state.staged.as_ref().is_some_and(|s| s.release == available.release
+        && s.manifest_sha256 == available.manifest_sha256);
     if settings.auto_stage && !staged && available.below_floor.is_none() {
-        let _ = start_stage(layout, Some(available.release.clone()));
+        let _ = start_stage_from(layout, Some(available.release.clone()), Some(&plan));
         return;
     }
     if settings.auto_apply && staged && available.class != crate::upgrade::manifest::MigrationClass::OneWay {
@@ -514,7 +577,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                 // (and never a stand-in path to read or act on).
                 let Some(layout) = layout() else {
                     first = false;
-                    std::thread::sleep(WATCH_INTERVAL);
+                    checked_operation!(RetrySleep, std::thread::sleep(WATCH_INTERVAL));
                     continue;
                 };
                 let current = std::fs::metadata(layout.state_path())
@@ -533,7 +596,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                 if take_schedule_tick(&mut last_schedule, Instant::now()) {
                     scheduled(&layout);
                 }
-                std::thread::sleep(WATCH_INTERVAL);
+                checked_operation!(RetrySleep, std::thread::sleep(WATCH_INTERVAL));
             }
         })?;
     Ok(())

@@ -6,12 +6,18 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use std::{fs, fs::OpenOptions};
+use uuid::Uuid;
+
+pub(super) const AUTH_LOCK: &str = "auth.lock";
+const REFRESH_LOCK: &str = "auth-refresh.lock";
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub(super) struct Secrets {
     pub app: Option<App>,
     pub token: Option<Token>,
     pub auth: Option<Auth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_operation: Option<Uuid>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -26,6 +32,17 @@ pub(super) struct Token {
     pub refresh: String,
     pub expires: i64,
     pub account: Value,
+    #[serde(default)]
+    pub connection_id: Uuid,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub refreshing: bool,
+}
+impl Token {
+    pub fn same_revision(&self, other: &Self) -> bool {
+        self.connection_id == other.connection_id && self.revision == other.revision
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Auth {
@@ -59,6 +76,31 @@ impl Service {
         file.lock_exclusive().map_err(Error::storage)?;
         Ok(file)
     }
+    pub(super) fn try_lock(&self, name: &str) -> Result<Option<fs::File>> {
+        let file = crate::platform::file_lock::open_private(&self.root.join(name), true)
+            .map_err(Error::storage)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(file)),
+            Err(error) if crate::platform::file_lock::lock_contended(&error) => Ok(None),
+            Err(error) => Err(Error::storage(error)),
+        }
+    }
+    pub(super) fn try_refresh_lock(&self) -> Result<Option<fs::File>> {
+        self.try_lock(REFRESH_LOCK)
+    }
+    // Callers hold auth.lock. A persisted refresh without its OS lock may have
+    // reached the provider before the worker exited. Never replay that token.
+    pub(super) fn live_secrets(&self) -> Result<Secrets> {
+        let mut secrets = self.secrets()?;
+        if secrets.token.as_ref().is_some_and(|token| token.refreshing) {
+            if let Some(_orphan) = self.try_refresh_lock()? {
+                secrets.token = None;
+                secrets.auth = None;
+                self.save_secrets(&secrets)?;
+            }
+        }
+        Ok(secrets)
+    }
     fn key(&self) -> Result<aead::LessSafeKey> {
         let path = self.root.join("key");
         let bytes = if path.exists() {
@@ -73,7 +115,7 @@ impl Service {
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &bytes).map_err(Error::storage)?;
         Ok(aead::LessSafeKey::new(key))
     }
-    // Callers hold auth.lock across load, refresh and replacement. The local
+    // Callers hold auth.lock for credential reads and writes. The local
     // key and ciphertext are both owner-private (same-user access is trusted).
     pub(super) fn secrets(&self) -> Result<Secrets> {
         let path = self.root.join("credentials");

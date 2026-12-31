@@ -33,6 +33,46 @@ fn fixture_with_hash(bytes: &[u8], external: bool, hashed: bool) -> (TestHost, S
     (host, path, file)
 }
 
+#[test]
+fn browser_task_file_resolves_exact_artifact_version_and_verified_windows() {
+    let (host, latest, file) = fixture(b"original bytes", false);
+    let pinned = latest.replace("/latest/", "/1/");
+    std::fs::write(&file, b"new contents").unwrap();
+    route(
+        &host, "POST", PATH, "",
+        &serde_json::to_vec(&json!({"requestId":"version-2","project":"p","path":file})).unwrap(),
+        Utc::now(),
+    ).unwrap();
+    let mut version = prepare(&host, &pinned).unwrap();
+    assert_eq!(version.version, 1);
+    assert_eq!(prepare(&host, &latest).unwrap().version, 2);
+    let digests = version.browser_block_digests(4).unwrap().unwrap();
+    assert_eq!(digests.len(), 4);
+    assert_eq!(version.read_verified_browser_window(&digests, 4, 3, 5).unwrap().unwrap(), b"ginal");
+    assert_eq!(version.browser_window(0, 4).unwrap(), b"orig");
+    assert_eq!(version.browser_window(4, 32).unwrap(), b"inal bytes");
+    assert!(version.browser_window(version.length, 1).unwrap().is_empty());
+    assert!(version.browser_window(version.length + 1, 1).is_err());
+}
+
+#[test]
+fn browser_task_file_external_version_digest_rejects_changes_with_preserved_stamp() {
+    let (host, latest, file) = fixture(b"original", true);
+    let pinned = latest.replace("/latest/", "/1/");
+    let digests = prepare(&host, &pinned).unwrap().browser_block_digests(4).unwrap().unwrap();
+    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let mut same_file = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    same_file.write_all(b"changed!").unwrap();
+    same_file.set_modified(modified).unwrap();
+    drop(same_file);
+    let mut version = prepare(&host, &pinned).unwrap();
+    assert!(version.read_verified_browser_window(&digests, 4, 0, 4).unwrap().is_none());
+    assert!(version.browser_block_digests(4).unwrap().is_none());
+    std::fs::write(&file, b"also changed size").unwrap();
+    assert!(version.browser_window(0, 4).is_err());
+    assert_eq!(prepare(&host, &pinned).err().unwrap().code, "artifact_source_changed");
+}
+
 fn exchange(host: &TestHost, path: &str, method: &str, headers: &str) -> (String, Vec<u8>) {
     let source = prepare(host, path).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -138,18 +178,18 @@ fn large_pa_workspace_raw_download_checks_producer_location_and_hardlinks() {
         prepare(&host, &path).err().unwrap().code,
         "artifact_source_changed"
     );
-    let (_, version) = host
+    let (artifact, version) = host
         .store()
         .unwrap()
         .version(&id, Which::Latest)
         .unwrap()
         .unwrap();
     assert!(
-        crate::artifacts::read::locate(&host.store().unwrap(), &version)
+        crate::artifacts::read::locate(&host.store().unwrap(), &version, &artifact.scope)
             .path
             .is_none()
     );
-    assert!(crate::artifacts::read::window_for_version(&file, 0, 1, &version).is_err());
+    assert!(crate::artifacts::read::window_for_version(&file, 0, 1, &version, &artifact.scope).is_err());
     std::fs::remove_file(alias).unwrap();
     assert!(prepare(&host, &path).is_ok());
 }
@@ -266,6 +306,25 @@ fn external_changed_missing_replaced_and_legacy_are_clear_errors() {
 
 #[test]
 fn stalled_downloads_use_transfer_capacity_and_leave_other_requests_available() {
+    // This test intentionally fills the process-wide transfer pool. Other
+    // HTTP tests also acquire real permits, including on their server threads.
+    const CHILD: &str = "CUTEX_TEST_STALLED_DOWNLOADS_CHILD";
+    if crate::config::env::var_os(CHILD).is_none() {
+        let name = "management::v2::artifact_store::raw::tests::stalled_downloads_use_transfer_capacity_and_leave_other_requests_available";
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--format=pretty"])
+            .env_remove(crate::config::env::current_name(CHILD).as_ref())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
     let bytes = vec![42u8; 20 * 1024 * 1024];
     let (host, path, _) = fixture(&bytes, false);
     let mut clients = Vec::new();

@@ -2,8 +2,7 @@
 //! mid-conversation profile switch, gated per profile.
 //!
 //! = gate (both profiles allow switching, same CLI kind, same provider family
-//! — `provider_family_mismatch` otherwise —, a Claude session stays on its
-//! Claude account — `claude_account_mismatch` —, no active turn for `now`) + the ordinary `cutex/session/profile/set` mutation + a runtime
+//! — `provider_family_mismatch` otherwise —, no active turn for `now`) + the ordinary `cutex/session/profile/set` mutation + a runtime
 //! restart (`cutex/runtime/offline` then `cutex/runtime/online`) through the
 //! same dispatch paths and events as the individual methods. `online`
 //! resumes the session's bound native thread, so the thread ID is unchanged
@@ -12,7 +11,9 @@
 //! turn is no longer active (in-memory; lost on daemon restart; one pending
 //! switch per session, a newer request replaces it). Emits
 //! `cutex/session/profileSwitched` or `cutex/session/profileSwitchFailed`.
+//! Cross-account Claude subscriptions use a verified native-history transfer.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -32,6 +33,9 @@ use super::server::{
 };
 use super::user_input::UserInputExecutionError;
 
+mod assistant;
+pub use assistant::profile_error as assistant_profile_error;
+
 pub const METHOD: &str = "cutex/session/profile/switch";
 const AFTER_TURN_POLL: Duration = Duration::from_millis(1000);
 const AFTER_TURN_MAX_WAIT: Duration = Duration::from_secs(6 * 3600);
@@ -47,7 +51,13 @@ fn pending() -> &'static Mutex<HashMap<String, String>> {
 /// scheduler treats it as an admission barrier (asks §5.11): the switch
 /// applies before the next ask is admitted.
 pub fn pending_switch(cutex_session_id: &str) -> Option<String> {
-    pending().lock().ok()?.get(cutex_session_id).cloned()
+    if let Some(action) = pending().lock().ok()?.get(cutex_session_id).cloned() {
+        return Some(action);
+    }
+    crate::session::same_service_switch::active(cutex_session_id).unwrap_or_else(|error| {
+        eprintln!("same-service switch state unavailable for {cutex_session_id}: {error:#}");
+        Some("same-service switch state unavailable".to_owned())
+    })
 }
 
 fn error(code: &str, message: impl Into<String>, details: Value) -> UserInputExecutionError {
@@ -286,10 +296,9 @@ pub fn claude_account_mismatch_error(
     )
 }
 
-/// A Claude session never changes account (owner decision 2026-10-08):
-/// the target profile must resolve to the account the session runs on
-/// (`claudeAccount.id` of the session resource). Same account, other
-/// profile (defaults / appearance) stays allowed.
+/// Check the bound account (`claudeAccount.id`), which can differ from
+/// the latest settings of the session's profile. A mismatch can only use
+/// the separately admitted native-history transfer path.
 pub(super) fn account_gate(
     session_account: Option<&str>,
     target_account: Option<&str>,
@@ -350,7 +359,7 @@ fn store_unavailable(error_value: anyhow::Error) -> UserInputExecutionError {
 fn check(
     session: &Value,
     params: &SwitchParams,
-) -> Result<(String, String), UserInputExecutionError> {
+) -> Result<(String, String, bool), UserInputExecutionError> {
     let store = settings_api::load_store().map_err(store_unavailable)?;
     let current_name = current_profile_name(session);
     let current = current_name.as_deref().and_then(|name| gate_profile(&store, name));
@@ -358,14 +367,21 @@ fn check(
     let target = gate_profile(&store, &params.profile);
     gate(current.as_ref(), target.as_ref(), &params.profile)?;
     let target = target.expect("gated");
+    let mut transfer = false;
     if target.cli_kind == CliKind::Claude {
-        account_gate(
+        let target_account = crate::runtime::claude_accounts::profile_account_id(&store, Some(&target.name));
+        if let Err(mismatch) = account_gate(
             session.pointer("/claudeAccount/id").and_then(Value::as_str),
-            crate::runtime::claude_accounts::profile_account_id(&store, Some(&target.name)).as_deref(),
+            target_account.as_deref(),
             &target.name,
-        )?;
+        ) {
+            if session["claudeAccountSwitch"] != true || !crate::runtime::claude::account_switch::is_subscription_account(target_account.as_deref()) {
+                return Err(mismatch);
+            }
+            transfer = true;
+        }
     }
-    Ok((current.expect("gated").name, target.name))
+    Ok((current.expect("gated").name, target.name, transfer))
 }
 
 pub(super) fn dispatch(
@@ -385,8 +401,8 @@ pub(super) fn dispatch(
     })?;
     let params = parse_params(&request.params)?;
     require_session_revision(session, request.params.as_object().expect("validated object"))?;
-    let (from, to) = check(session, &params)?;
-    if turn_active(session) {
+    let (from, to, transfer) = check(session, &params)?;
+    if turn_active(session) || transfer && params.when == When::AfterTurn {
         if params.when == When::Now {
             return Err(error(
                 "turn_active",
@@ -402,11 +418,12 @@ pub(super) fn dispatch(
         let (model, reasoning) = target_defaults(&to);
         let session_id = cutex_session_id.to_string();
         let request_id = request.request_id.clone();
+        let owner_caller = crate::management::users::caller_is_owner();
         let thread_id = session.pointer("/native/threadId").and_then(Value::as_str).map(str::to_string);
         let revision = session.get("revision").and_then(Value::as_u64).unwrap_or(1);
         std::thread::Builder::new()
             .name(format!("cutex-profile-switch-{session_id}"))
-            .spawn(move || run_after_turn(context, owner, session_id, request_id, from, to))
+            .spawn(move || run_after_turn(context, owner, session_id, request_id, from, to, owner_caller))
             .map_err(|e| invalid_user_input_error(&format!("could not schedule switch: {e}")))?;
         return Ok(json!({
             "cutexSessionId": cutex_session_id,
@@ -420,7 +437,8 @@ pub(super) fn dispatch(
             "reasoningEffort": reasoning,
         }));
     }
-    perform(event_repository, context, Some(&owner), cutex_session_id, session, &request.request_id, &from, &to)
+    perform(event_repository, context, Some(&owner), cutex_session_id, session, &request.request_id, &from, &to, transfer,
+        crate::management::users::caller_is_owner())
 }
 
 fn load_session(
@@ -444,6 +462,7 @@ fn run_after_turn(
     request_id: String,
     from: String,
     to: String,
+    owner_caller: bool,
 ) {
     let Ok(repository) = super::repository::management_v2_repository() else {
         eprintln!("profile switch {request_id}: event repository unavailable");
@@ -451,7 +470,7 @@ fn run_after_turn(
     };
     let started = Instant::now();
     let outcome = loop {
-        std::thread::sleep(AFTER_TURN_POLL);
+        checked_operation!(RetrySleep, std::thread::sleep(AFTER_TURN_POLL));
         let still_newest = pending()
             .lock()
             .map(|map| map.get(&session_id) == Some(&request_id))
@@ -472,13 +491,13 @@ fn run_after_turn(
         }
         // Re-gate against the fresh state: the profile may have changed.
         let fresh = SwitchParams { profile: to.clone(), when: When::Now };
-        break match check(&session, &fresh) {
-            Ok((current, _)) if current != from => Err(error(
+        let outcome = match check(&session, &fresh) {
+            Ok((current, _, _)) if current != from => Err(error(
                 "revision_conflict",
                 format!("the agent's profile changed to {current} before the turn finished"),
                 json!({}),
             )),
-            Ok(_) => perform(
+            Ok((_, _, transfer)) => perform(
                 repository,
                 context,
                 Some(&owner),
@@ -487,9 +506,17 @@ fn run_after_turn(
                 &format!("{request_id}:afterTurn"),
                 &from,
                 &to,
+                transfer,
+                owner_caller,
             ),
             Err(e) => Err(e),
         };
+        if outcome.as_ref().is_err_and(|failure| failure.code == "claude_account_switch_busy")
+            && started.elapsed() <= AFTER_TURN_MAX_WAIT
+        {
+            continue;
+        }
+        break outcome;
     };
     if let Ok(mut map) = pending().lock() {
         if map.get(&session_id) == Some(&request_id) {
@@ -528,7 +555,7 @@ fn emit_failed(
 
 /// The model resets to the target profile default on switch: the global
 /// new-agent default for that profile, else the profile config.toml values.
-fn target_defaults(profile: &str) -> (Option<String>, Option<String>) {
+pub(super) fn target_defaults(profile: &str) -> (Option<String>, Option<String>) {
     let config = crate::config::store::load_codez_config();
     let configured = config.new_session_defaults.get(profile).cloned().unwrap_or_default();
     if let Some(account) = settings_api::load_store().ok()
@@ -561,7 +588,7 @@ fn store_snapshot(cutex_session_id: &str) -> Result<(u64, u64, Option<String>), 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn perform(
+pub(super) fn perform(
     repository: &EventRepository,
     context: ManagementRequestContext,
     owner: Option<&HumanManagementPrincipal>,
@@ -570,15 +597,35 @@ fn perform(
     request_id: &str,
     from: &str,
     to: &str,
+    transfer: bool,
+    record_notice: bool,
 ) -> Result<Value, UserInputExecutionError> {
+    // Claude acquires its runtime reference before entering the session lane.
+    let lane = (!transfer)
+        .then(|| super::server::cutex_request_lock(cutex_session_id))
+        .transpose()
+        .map_err(store_unavailable)?;
+    let _operation = lane.as_ref().map(|lane| lane.reserve()).transpose()
+        .map_err(|failure| store_unavailable(failure.into()))?;
     let was_online = session.pointer("/runtime/status").and_then(Value::as_str) == Some("online");
-    let (_, generation, thread_before) = store_snapshot(cutex_session_id)?;
+    let (initial_revision, generation, thread_before) = store_snapshot(cutex_session_id)?;
+    let (model, reasoning) = target_defaults(to);
+    let pa = if transfer {
+        None
+    } else {
+        assistant::prepare(cutex_session_id, to, model.as_deref(), reasoning.as_deref())?
+    };
+    if pa.is_some() && (session["revision"].as_u64() != Some(initial_revision)
+        || session.pointer("/runtime/runtimeGeneration").and_then(Value::as_u64) != Some(generation))
+    {
+        return Err(error("revision_conflict", "the assistant changed before switching accounts", json!({})));
+    }
     let sub = |suffix: &str, method: &str, params: Value| ValidatedCutexRequest {
         request_id: format!("{request_id}:{suffix}"),
         method: method.to_string(),
         params,
     };
-    if was_online {
+    if was_online && !transfer {
         dispatch_runtime_mutation(
             repository,
             context.mutate_session,
@@ -591,15 +638,7 @@ fn perform(
             ),
         )?;
     }
-    let (revision, _, _) = store_snapshot(cutex_session_id)?;
-    let (model, reasoning) = target_defaults(to);
-    let set = (context.mutate_session)(
-        cutex_session_id,
-        METHOD,
-        json!({ "expectedRevision": revision, "profile": to,
-                "model": model, "reasoningEffort": reasoning }),
-    )
-    .and_then(|result| {
+    let publish_profile = |result: &Value, suffix: &str| {
         let revision = result.get("revision").and_then(Value::as_u64).ok_or_else(|| {
             invalid_user_input_error("profile switch mutation omitted revision")
         })?;
@@ -607,7 +646,7 @@ fn perform(
             repository,
             cutex_session_id,
             super::model::EventCorrelation {
-                management_request_id: Some(format!("{request_id}:set")),
+                management_request_id: Some(format!("{request_id}:{suffix}")),
                 ..Default::default()
             },
             "cutex/session/profileUpdated",
@@ -617,13 +656,9 @@ fn perform(
                 "updatedAt": chrono::Utc::now().to_rfc3339(),
             }),
         )
-        .map_err(post_operation_persistence_error)?;
-        Ok(result)
-    });
+        .map_err(post_operation_persistence_error)
+    };
     let restart = |label: &str| -> Result<(), UserInputExecutionError> {
-        if !was_online {
-            return Ok(());
-        }
         let (_, generation, _) = store_snapshot(cutex_session_id)?;
         let current = load_session(context, repository, cutex_session_id)
             .ok()
@@ -641,22 +676,86 @@ fn perform(
                         "openVisibleTerminal": false }),
             ),
         )
-        .map(|_| ())
-    };
-    let set_result = match set {
-        Ok(result) => result,
-        Err(set_error) => {
-            // Bring the agent back on its old profile; report the set failure.
-            if let Err(restart_error) = restart("online-rollback") {
-                eprintln!(
-                    "profile switch rollback restart failed for {cutex_session_id}: {}",
-                    restart_error.message
-                );
+        .and_then(|result| {
+            if (transfer || pa.is_some()) && result["status"] != "online" {
+                let (code, message) = if transfer {
+                    ("claude_account_switch_start_unconfirmed", "The Claude runtime did not confirm it was online.")
+                } else {
+                    ("assistant_profile_start_unconfirmed", "The assistant's runtime did not confirm it was online.")
+                };
+                return Err(error(code, message, json!({})));
             }
-            return Err(set_error);
-        }
+            Ok(())
+        })
     };
-    restart("online")?;
+    let set_result = if transfer {
+        let mut attempts = 0;
+        let mut switched = crate::runtime::claude::account_switch::switch(
+            cutex_session_id, initial_revision, from, to, || {
+                attempts += 1;
+                restart(if attempts == 1 { "online" } else { "online-rollback" })
+                    .map_err(|failure| anyhow::anyhow!("{}: {}", failure.code, failure.message))
+            },
+        )
+        .map_err(|failure| {
+            let code = if failure.is::<crate::runtime::claude::account_switch::Busy>() {
+                "claude_account_switch_busy"
+            } else {
+                "claude_account_switch_failed"
+            };
+            let mut result = error(code, format!("{failure:#}"), json!({ "from": from, "to": to }));
+            result.outcome_unknown = failure.is::<crate::runtime::claude::account_switch::RecoveryUnconfirmed>();
+            result
+        })?;
+        switched["configuredProfile"] = json!(to);
+        publish_profile(&switched, "set")?;
+        switched
+    } else {
+        let (revision, _, _) = store_snapshot(cutex_session_id)?;
+        let set = (context.mutate_session)(cutex_session_id, METHOD,
+            json!({ "expectedRevision": revision, "profile": to,
+                    "model": model, "reasoningEffort": reasoning }));
+        let result = match set {
+            Ok(result) => result,
+            Err(set_error) => {
+                if was_online {
+                    if let Some(before) = &pa {
+                        let recovery = before.restore_if_committed(revision, to).and_then(|restored| {
+                            let published = restored.as_ref().map(|result| publish_profile(result, "set-rollback"));
+                            restart("online-rollback")?;
+                            published.transpose().map(|_| ())
+                        });
+                        return Err(match recovery {
+                            Ok(()) => set_error,
+                            Err(recovery) => assistant::recovery_error(to, set_error, recovery),
+                        });
+                    }
+                    if let Err(restart_error) = restart("online-rollback") {
+                        eprintln!("profile switch rollback restart failed for {cutex_session_id}: {}", restart_error.message);
+                    }
+                }
+                return Err(set_error);
+            }
+        };
+        // The write may have committed even when its event cannot be published.
+        let published = publish_profile(&result, "set");
+        if was_online {
+            if let Err(failure) = restart("online") {
+                if let Some(before) = &pa {
+                    let recovery = before.restore_committed(&result, to).and_then(|restored| {
+                        let published = publish_profile(&restored, "set-rollback");
+                        restart("online-rollback")?;
+                        published
+                    });
+                    return Err(assistant::restart_error(to, failure, recovery));
+                }
+                return Err(failure);
+            }
+        }
+        published?;
+        result
+    };
+    let was_online = set_result["runtimeRestarted"].as_bool().unwrap_or(was_online);
     let (revision, _, thread_after) = store_snapshot(cutex_session_id)?;
     if thread_before != thread_after {
         return Err(UserInputExecutionError {
@@ -696,6 +795,21 @@ fn perform(
         }),
     )
     .map_err(post_operation_persistence_error)?;
+    if record_notice && from != to {
+        use crate::agent_bus::operation_notices::{Change, Setting, SettingsSummary};
+        let change = if was_online { Change::LiveProfile } else { Change::NextLaunchProfile };
+        if let Some(fact) = super::server::management_member_operation_fact(cutex_session_id, request_id, change) {
+            let mut summary = SettingsSummary::default();
+            summary.change(Setting::Profile, Some(from), Some(to));
+            summary.change(Setting::Model, session.pointer("/runtime/threadSettings/model").and_then(Value::as_str)
+                .or_else(|| session.pointer("/runtimeDefaults/model").and_then(Value::as_str)), model.as_str());
+            summary.change(Setting::Effort, session.pointer("/runtime/threadSettings/effort").and_then(Value::as_str)
+                .or_else(|| session.pointer("/runtimeDefaults/reasoningEffort").and_then(Value::as_str)), reasoning.as_deref());
+            super::request_idempotency::request_idempotency_repository()
+                .and_then(|source| source.record_operation_notice(&fact.with_settings(summary)))
+                .map_err(post_operation_persistence_error)?;
+        }
+    }
     Ok(json!({
         "cutexSessionId": cutex_session_id,
         "status": "switched",

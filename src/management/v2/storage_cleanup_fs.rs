@@ -9,6 +9,9 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+#[path = "workspace_copy.rs"]
+pub(super) mod workspace_copy;
 fn leaf(name: &OsStr) -> io::Result<()> {
     let text = name
         .to_str()
@@ -174,6 +177,7 @@ mod unix {
         let modified = u128::try_from(value.st_mtime).map_err(io::Error::other)? * 1_000_000_000
             + u128::try_from(value.st_mtime_nsec).map_err(io::Error::other)?;
         Ok(Entry {
+            shared: kind == "file" && value.st_nlink != 1,
             kind: kind.into(),
             bytes: if kind == "file" {
                 u64::try_from(value.st_size).map_err(io::Error::other)?
@@ -290,7 +294,7 @@ mod unix {
             libc::openat(
                 dir.file.as_raw_fd(),
                 name(child)?.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                 0o600,
             )
         })?;
@@ -298,6 +302,40 @@ mod unix {
             return Err(io::Error::other("cleanup filesystem is not a regular file"));
         }
         Ok(file)
+    }
+    /// Create an empty private regular file at `child` without ever holding a
+    /// descriptor on that name. A SQLite connection in this process may open the
+    /// name as soon as it exists, and closing any other descriptor on the same
+    /// inode drops all of this process's POSIX record locks on it. The file is
+    /// therefore created and closed under a fresh unique name that nothing else
+    /// opens, then linked into place without replacement.
+    pub(super) fn create_unopened(dir: &Dir, child: &OsStr) -> io::Result<()> {
+        leaf(child)?;
+        let temp = OsString::from(format!(
+            ".{}.{}.new",
+            child.to_string_lossy(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        drop(open_file(dir, &temp, true)?);
+        let temp_name = name(&temp)?;
+        let linked = unsafe {
+            libc::linkat(
+                dir.file.as_raw_fd(),
+                temp_name.as_ptr(),
+                dir.file.as_raw_fd(),
+                name(child)?.as_ptr(),
+                0,
+            )
+        };
+        let link_error = (linked < 0).then(io::Error::last_os_error);
+        let removed = unsafe { libc::unlinkat(dir.file.as_raw_fd(), temp_name.as_ptr(), 0) };
+        if let Some(error) = link_error {
+            return Err(error);
+        }
+        if removed < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        dir.file.sync_all()
     }
     impl Dir {
         pub(super) fn kind(&self, child: &OsStr) -> io::Result<Kind> {
@@ -700,8 +738,11 @@ mod windows {
     }
 
     pub(super) fn snapshot(dir: &Dir, child: &OsStr) -> io::Result<Entry> {
+        snapshot_with_volume(dir, child).map(|(entry, _)| entry)
+    }
+    pub(super) fn snapshot_with_volume(dir: &Dir, child: &OsStr) -> io::Result<(Entry, u64)> {
         let file = child_handle(dir, child, FILE_READ_ATTRIBUTES, 1, 0, true)?;
-        entry(&file)
+        entry_with_volume(&file)
     }
     pub(super) fn pin_file(dir: &Dir, child: &OsStr) -> io::Result<File> {
         let file = child_handle(dir, child, FILE_READ_ATTRIBUTES, 1, 0x40, true)?;
@@ -711,14 +752,32 @@ mod windows {
         Ok(file)
     }
     fn entry(file: &File) -> io::Result<Entry> {
+        entry_with_volume(file).map(|(entry, _)| entry)
+    }
+    fn entry_with_volume(file: &File) -> io::Result<(Entry, u64)> {
         let meta = file.metadata()?;
+        let identity = crate::platform::private_fs::identity(file).map_err(io::Error::other)?;
         let kind = match kind(&meta) {
             Kind::Directory => "directory",
             Kind::File => "file",
             Kind::Link => "link",
             Kind::Other => return Err(io::Error::other("special cleanup object")),
         };
-        Ok(Entry {
+        // Query the same no-follow handle used for identity. Unknown link
+        // counts must never authorize deleting a cache or recovery payload.
+        let shared = if kind == "file" {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            (unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0)
+                || info.nNumberOfLinks != 1
+        } else {
+            false
+        };
+        Ok((Entry {
+            shared,
             kind: kind.into(),
             bytes: if kind == "file" { meta.len() } else { 0 },
             mtime_ns: meta
@@ -726,8 +785,8 @@ mod windows {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(io::Error::other)?
                 .as_nanos(),
-            identity: file_identity(file)?,
-        })
+            identity: identity.publication_key(),
+        }, identity.volume))
     }
     pub(super) fn move_child(
         from: &Dir,
@@ -771,15 +830,34 @@ mod windows {
         })
     }
     pub(super) fn unlink(from: &Dir, child: &OsStr, expected: &Entry) -> io::Result<()> {
+        unlink_checked(from, child, expected, false)
+    }
+    pub(super) fn unlink_checked(from: &Dir, child: &OsStr, expected: &Entry, staged: bool) -> io::Result<()> {
         let file = child_handle(from, child, DELETE | FILE_READ_ATTRIBUTES, 1, 0, true)?;
         if !same_remaining(&entry(&file)?, expected) {
             return Err(io::Error::other("trash entry changed"));
         }
-        let disposition = 1u8;
         let mut completion = IoStatusBlock {
             value: IoStatusValue { status: 0 },
             information: 0,
         };
+        // A git object can be read-only. Delete this link through the same
+        // checked handle without changing attributes on any other hard link.
+        if staged && expected.kind == "file" && file.metadata()?.permissions().readonly() {
+            const FILE_DISPOSITION_INFORMATION_EX: i32 = 64;
+            const DELETE_IGNORE_READONLY: u32 = 0x01 | 0x10;
+            let flags = DELETE_IGNORE_READONLY;
+            return nt_result(unsafe {
+                NtSetInformationFile(
+                    file.as_raw_handle(),
+                    &mut completion,
+                    (&flags as *const u32).cast(),
+                    std::mem::size_of_val(&flags) as u32,
+                    FILE_DISPOSITION_INFORMATION_EX,
+                )
+            });
+        }
+        let disposition = 1u8;
         nt_result(unsafe {
             NtSetInformationFile(
                 file.as_raw_handle(),
@@ -1027,20 +1105,31 @@ use windows::{mkdir, open_directory, open_file, open_root};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Entry {
+    // Old single-link fingerprints remain byte-for-byte comparable.
+    #[serde(default, skip_serializing_if = "single_link")]
+    shared: bool,
     kind: String,
     bytes: u64,
     mtime_ns: u128,
     identity: (u64, u64),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Fingerprint {
+pub(crate) struct Fingerprint {
     pub(super) bytes: u64,
     pub(super) files: u64,
     pub(super) mtime_ns: u128,
     digest: String,
     entries: BTreeMap<String, Entry>,
 }
+fn single_link(shared: &bool) -> bool {
+    !*shared
+}
+
 impl Fingerprint {
+    pub(super) fn exclusive_payload(&self) -> bool {
+        self.entries.values().all(|entry| !entry.shared && entry.kind != "link")
+    }
+
     pub(super) fn entry_identity(&self, name: &str) -> Option<(u64, u64)> {
         self.entries.get(name).map(|entry| entry.identity)
     }
@@ -1049,10 +1138,46 @@ impl Fingerprint {
         self.entries.get("").map(|entry| entry.identity)
     }
 
+    // Use the same no-follow inventory that is verified before and after
+    // rename. A surviving rollout need not belong to the deleted thread.
+    pub(super) fn has_unbacked_content(&self) -> bool {
+        self.entries.iter().any(|(path, entry)| {
+            entry.kind != "directory" && path.split('/').any(|part| {
+                ["generated_images", "generated-images", "generated-image-history",
+                 "sessions", "archived_sessions", "history.jsonl"]
+                    .iter().any(|protected| part.eq_ignore_ascii_case(protected))
+            })
+        })
+    }
+
     pub(super) fn only_regular_children(&self, names: &[&str]) -> bool {
         self.entries.len() == names.len() + 1
             && self.entries.get("").is_some_and(|entry| entry.kind == "directory")
             && names.iter().all(|name|self.entries.get(*name).is_some_and(|entry| entry.kind == "file"))
+    }
+
+    pub(super) fn cache_only(&self, native_tmp: bool, shell: bool) -> bool {
+        self.entries.get("").is_some_and(|root| root.kind == "directory")
+            && self.entries.keys().all(|path| {
+                let lower = path.to_ascii_lowercase();
+                if lower.split('/').any(|part| matches!(part,
+                    "sessions" | "archived_sessions" | "artifacts" | "generated_images" | "generated-images"
+                ) || part.starts_with("rollout-")) {
+                    return false;
+                }
+                // A stopped shell's temporary build assets and the Native
+                // curated plugin checkout include icons and other images.
+                if shell || (native_tmp && lower.starts_with("plugins/")) {
+                    return true;
+                }
+                // Installed marketplaces and local plugin-share mappings
+                // are persistent even though Native places them in .tmp.
+                !(native_tmp && matches!(lower.split('/').next(),
+                    Some("marketplaces" | "plugin-share-local-paths-v1.json")))
+                    && !lower.split('/').any(|part| part == "images")
+                    && ![".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg"]
+                        .iter().any(|suffix| lower.ends_with(suffix))
+            })
     }
 
     pub(super) fn is_regular_file(&self) -> bool {
@@ -1061,9 +1186,44 @@ impl Fingerprint {
             .is_some_and(|entry| entry.kind == "file")
     }
 }
+/// Pins the parent directory chain of a SQLite database for one maintenance
+/// operation. On Unix it records the database's identity from metadata only:
+/// opening and closing an extra descriptor on the database would release every
+/// POSIX lock this process's live connections hold on it. Windows keeps a
+/// handle, which does not affect SQLite's locks there.
 pub(super) struct PathGuard {
     _parent: Arc<Dir>,
+    #[cfg(windows)]
     _file: File,
+    #[cfg(unix)]
+    name: OsString,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    path: PathBuf,
+}
+impl PathGuard {
+    /// Confirm, after SQLite has opened the database by path and taken its
+    /// lock, that both the pinned directory entry and the path SQLite resolved
+    /// still name the regular file recorded by `pin_regular`.
+    pub(super) fn verify(&self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let entry = snapshot(&self._parent, &self.name)?;
+            ensure!(
+                entry.kind == "file" && entry.identity == self.identity,
+                "SQLite path was replaced"
+            );
+            let resolved = fs::symlink_metadata(&self.path)?;
+            ensure!(
+                resolved.file_type().is_file()
+                    && (resolved.dev(), resolved.ino()) == self.identity,
+                "SQLite path resolves to another file"
+            );
+        }
+        Ok(())
+    }
 }
 pub(super) fn new_stock_directory(root: &Path, path: &Path) -> anyhow::Result<(u64, u64)> {
     let (parent, name) = parent(root, path, true)?;
@@ -1078,6 +1238,14 @@ pub(super) fn new_stock_directory(root: &Path, path: &Path) -> anyhow::Result<(u
 pub(super) fn stock_directory_identity(root: &Path, path: &Path) -> anyhow::Result<(u64, u64)> {
     let (parent, name) = parent(root, path, false)?;
     Ok(file_identity(&parent.directory(&name)?.file)?)
+}
+
+pub(super) fn remove_empty_directory(root: &Path, path: &Path, identity: (u64, u64)) -> anyhow::Result<()> {
+    let (dir, name) = parent(root, path, false)?;
+    let entry = snapshot(&dir, &name)?;
+    ensure!(entry.kind == "directory" && entry.identity == identity, "directory changed");
+    unlink(&dir, &name, &entry)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1095,6 +1263,46 @@ pub(super) fn test_stock_claim_identity(root: &Path, path: &Path) -> anyhow::Res
 
 pub(super) fn stock_children(root: &Path, path: &Path) -> io::Result<Vec<OsString>> {
     Dir::absolute(&root.join(path))?.entries()
+}
+
+/// Inspect a prospective external root without following descendant links.
+/// A caller must treat exhaustion of the traversal budget as inconclusive.
+pub(super) fn archive_tree_find(
+    root: &Path,
+    mut marked: impl FnMut(&Path) -> anyhow::Result<bool>,
+) -> Result<Option<PathBuf>, PathBuf> {
+    fn visit(
+        directory: &Arc<Dir>,
+        depth: usize,
+        deadline: Instant,
+        budget: &mut usize,
+        marked: &mut impl FnMut(&Path) -> anyhow::Result<bool>,
+    ) -> Result<Option<PathBuf>, PathBuf> {
+        let path = &directory.path;
+        if depth > 64 || Instant::now() >= deadline {
+            return Err(path.clone());
+        }
+        if marked(path).map_err(|_| path.clone())? {
+            return Ok(Some(path.clone()));
+        }
+        for name in directory.entries_before(Some(deadline)).map_err(|_| path.clone())? {
+            *budget = budget.checked_sub(1).ok_or_else(|| path.join(&name))?;
+            if matches!(directory.kind(&name).map_err(|_| path.join(&name))?, Kind::Directory) {
+                let child = directory.directory(&name).map_err(|_| path.join(&name))?;
+                if let Some(found) = visit(&child, depth + 1, deadline, budget, marked)? {
+                    return Ok(Some(found));
+                }
+            }
+        }
+        Ok(None)
+    }
+    visit(
+        &Dir::absolute(root).map_err(|_| root.to_owned())?,
+        0,
+        Instant::now() + std::time::Duration::from_secs(3),
+        &mut 20_000,
+        &mut marked,
+    )
 }
 
 /// Refuse an already open reader/writer on Windows, including handles whose
@@ -1140,28 +1348,51 @@ pub(super) fn stock_claim_file(root: &Path, path: &Path, expected: (u64, u64)) -
 pub(super) fn pin_regular(root: &Path, path: &Path) -> anyhow::Result<PathGuard> {
     let (parent, name) = parent(root, path, false)?;
     #[cfg(windows)]
-    let file = windows::pin_file(&parent, &name)?;
+    {
+        let file = windows::pin_file(&parent, &name)?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "SQLite path is not a regular file"
+        );
+        Ok(PathGuard {
+            _parent: parent,
+            _file: file,
+        })
+    }
+    // fstatat with AT_SYMLINK_NOFOLLOW under the no-follow directory chain:
+    // links and special files are refused exactly as the former O_NOFOLLOW
+    // open did, but no descriptor on the database is opened or closed.
     #[cfg(unix)]
-    let file = parent.read_file(&name)?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "SQLite path is not a regular file"
-    );
-    Ok(PathGuard {
-        _parent: parent,
-        _file: file,
-    })
+    {
+        let entry = snapshot(&parent, &name)?;
+        ensure!(entry.kind == "file", "SQLite path is not a regular file");
+        Ok(PathGuard {
+            _parent: parent,
+            name,
+            identity: entry.identity,
+            path: root.join(path),
+        })
+    }
 }
 pub(super) fn open_archive_rollout(root: &Path, path: &Path) -> anyhow::Result<File> {
     let (parent, name) = parent(root, path, false)?;
     let file = parent.read_file(&name)?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "rollout is not a regular file");
+    require_single_data_file(&file, &metadata)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        ensure!(metadata.nlink() == 1, "rollout has additional hard links");
         ensure!(metadata.dev() == fs::metadata(root)?.dev(), "rollout is on a nested volume");
+    }
+    Ok(file)
+}
+
+fn require_single_data_file(_file: &File, _metadata: &fs::Metadata) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(_metadata.nlink() == 1, "file has additional hard links");
     }
     #[cfg(windows)]
     {
@@ -1172,7 +1403,7 @@ pub(super) fn open_archive_rollout(root: &Path, path: &Path) -> anyhow::Result<F
         };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         ensure!(
-            unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0
+            unsafe { GetFileInformationByHandle(_file.as_raw_handle(), &mut info) } != 0
                 && info.nNumberOfLinks == 1,
             "rollout link identity is unavailable or shared"
         );
@@ -1180,7 +1411,7 @@ pub(super) fn open_archive_rollout(root: &Path, path: &Path) -> anyhow::Result<F
         ensure!(
             unsafe {
                 GetFileInformationByHandleEx(
-                    file.as_raw_handle(), FileStreamInfo,
+                    _file.as_raw_handle(), FileStreamInfo,
                     stream_buffer.as_mut_ptr().cast(),
                     std::mem::size_of_val(&stream_buffer) as u32,
                 )
@@ -1201,8 +1432,81 @@ pub(super) fn open_archive_rollout(root: &Path, path: &Path) -> anyhow::Result<F
             "rollout has an unexpected data stream"
         );
     }
-    Ok(file)
+    Ok(())
 }
+#[cfg(windows)]
+use crate::config::paths::windows::ManagedRoot;
+
+#[cfg(windows)]
+impl Dir {
+    fn managed(root: &ManagedRoot, path: &Path, create: bool) -> anyhow::Result<Arc<Self>> {
+        let mut dir = Arc::new(Self {
+            file: root.duplicate()?,
+            path: root.path().to_owned(),
+            _parent: None,
+        });
+        for name in relative(path.strip_prefix(root.path())?)? {
+            dir = if create { dir.directory_or_create(&name)? } else { dir.directory(&name)? };
+        }
+        Ok(dir)
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn prepare_session_recovery(root: &ManagedRoot, path: &Path) -> anyhow::Result<ArchiveDirectoryPin> {
+    let dir = Dir::managed(root, path, true)?;
+    let identity = file_identity(&dir.file)?;
+    let (file, _) = crate::platform::private_fs::secure_directory(path)?;
+    ensure!(file_identity(&file)? == identity, "session recovery directory changed");
+    Ok(ArchiveDirectoryPin { _directory: dir, identity })
+}
+
+/// Keep both spellings pinned from session inventory through pending revert
+/// recovery. Opening relative to each parent rejects intermediate junctions.
+#[cfg(windows)]
+pub(super) struct SessionDirectory {
+    recorded: Arc<Dir>,
+    expected: Arc<Dir>,
+}
+
+#[cfg(windows)]
+impl SessionDirectory {
+    pub(super) fn pin(root: &ManagedRoot, recorded: &Path, expected: &Path) -> anyhow::Result<Option<Self>> {
+        let recorded = match Dir::managed(root, recorded, false) {
+            Ok(dir) => dir,
+            Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {
+                ensure!(!expected.try_exists()?, "managed session directory changed");
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let expected = Dir::managed(root, expected, false)?;
+        ensure!(
+            file_identity(&recorded.file)? == file_identity(&expected.file)?,
+            "session directory identity mismatch"
+        );
+        Ok(Some(Self { recorded, expected }))
+    }
+
+    pub(super) fn move_to(self, root: &ManagedRoot, recovery: &Path, dest: &str) -> anyhow::Result<()> {
+        let target = Dir::managed(root, recovery, false)?;
+        let parent = self.expected._parent.clone().context("missing session parent")?;
+        let name = self.expected.path.file_name().context("missing session name")?.to_owned();
+        let expected = snapshot(&parent, &name)?;
+        ensure!(
+            expected.kind == "directory" && expected.identity == file_identity(&self.expected.file)?,
+            "session directory changed"
+        );
+        // Only the two leaf handles conflict with DELETE. Keep both parent
+        // chains and the recovery directory pinned. move_child rechecks the
+        // identity on the very handle it renames, without replacing a target.
+        let _recorded_parent = self.recorded._parent.clone();
+        drop(self);
+        windows::move_child(&parent, &name, &target, OsStr::new(dest), &expected)?;
+        Ok(())
+    }
+}
+
 /// Bind an archive location to the physical directory, retaining no-follow
 /// ancestors while checking privacy and the pathname's current identity.
 pub(super) struct ArchiveDirectoryPin {
@@ -1281,10 +1585,44 @@ pub(super) fn publish_archive_file(
     Ok(move_child(&from, &name, &to, &destination, expected)?)
 }
 
+pub(super) fn publish_archive_directory(root: &Path, stage: &Path, destination: &Path) -> anyhow::Result<()> {
+    let (from, name) = parent(root, stage, false)?;
+    let entry = snapshot(&from, &name)?;
+    ensure!(entry.kind == "directory", "archive staging is not a directory");
+    let (to, destination) = parent(root, destination, false)?;
+    Ok(move_child(&from, &name, &to, &destination, &entry)?)
+}
+
 pub(super) fn unlink_archive_file(root: &Path, path: &Path, expected: &Entry) -> anyhow::Result<()> {
     let (dir, name) = parent(root, path, false)?;
     unlink(&dir, &name, expected)?;
     dir.sync()?;
+    Ok(())
+}
+
+pub(super) fn unlink_project_memory_entry(
+    root: &Path,
+    project: &crate::agent_management::ProjectId,
+    filename: Option<&str>,
+) -> anyhow::Result<()> {
+    let base = Path::new("projects")
+        .join(crate::memory::project_memory_key(project.as_str()))
+        .join("memory");
+    let (path, directory) = match filename {
+        Some(filename) => {
+            leaf(OsStr::new(filename))?;
+            (base.join(filename), false)
+        }
+        None => (base, true),
+    };
+    let (parent, name) = parent(root, &path, false)?;
+    let entry = snapshot(&parent, &name)?;
+    ensure!(
+        if directory { entry.kind == "directory" } else { entry.kind == "file" },
+        "managed memory entry changed type"
+    );
+    // Directory unlinks use the non-recursive OS operation.
+    unlink(&parent, &name, &entry)?;
     Ok(())
 }
 pub(super) enum MoveOutcome {
@@ -1429,7 +1767,15 @@ fn parent(root: &Path, path: &Path, create: bool) -> anyhow::Result<(Arc<Dir>, O
 #[cfg(unix)]
 use unix::{move_child, snapshot, unlink};
 #[cfg(windows)]
-use windows::{move_child, snapshot, unlink};
+use windows::{move_child, snapshot, snapshot_with_volume, unlink};
+
+#[cfg(unix)]
+fn snapshot_with_volume(dir: &Dir, child: &OsStr) -> io::Result<(Entry, u64)> {
+    unix::snapshot(dir, child).map(|entry| {
+        let volume = entry.identity.0;
+        (entry, volume)
+    })
+}
 
 fn collect_tree(
     parent: &Arc<Dir>,
@@ -1670,8 +2016,20 @@ pub(super) fn move_to_trash(
 fn same_remaining(current: &Entry, expected: &Entry) -> bool {
     current.kind == expected.kind
         && current.identity == expected.identity
-        && (current.kind == "directory" || current == expected)
+        // Deleting the first name of an internal hard-link pair changes
+        // the remaining name's link count. Only tolerate that decrease in
+        // the deletion phase; preview and move still use exact equality.
+        && (current.kind == "directory"
+            || (current.bytes == expected.bytes
+                && current.mtime_ns == expected.mtime_ns
+                && (!current.shared || expected.shared)))
 }
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_REMOVE_CHILD: std::cell::RefCell<Option<Box<dyn FnOnce(&str)>>> = const { std::cell::RefCell::new(None) };
+}
+
 fn remove_tree(
     parent: &Arc<Dir>,
     name: &OsStr,
@@ -1682,6 +2040,14 @@ fn remove_tree(
         .entries
         .get(key)
         .context("unpreviewed trash entry")?;
+    #[cfg(test)]
+    if !key.is_empty() {
+        BEFORE_REMOVE_CHILD.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook(key);
+            }
+        });
+    }
     ensure!(
         same_remaining(&snapshot(parent, name)?, entry),
         "trash entry changed"
@@ -1699,6 +2065,9 @@ fn remove_tree(
         }
         drop(dir);
     }
+    #[cfg(windows)]
+    windows::unlink_checked(parent, name, entry, true)?;
+    #[cfg(unix)]
     unlink(parent, name, entry)?;
     Ok(())
 }
@@ -1721,6 +2090,59 @@ pub(super) fn delete_trash(
         trash_relative(run, item)? == path,
         "invalid cleanup trash IDs"
     );
+    let container = path.parent().context("trash run directory")?;
+    let identity = match stock_directory_identity(root, container) {
+        Ok(identity) => identity,
+        Err(error) if missing(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // A missing descendant may interrupt deletion after we have removed other
+    // files. Propagate it so the receipt can retry the remaining staged tree.
+    let deleted = delete_fingerprinted_tree(root, path, expected)?;
+    let _ = remove_empty_directory(root, container, identity);
+    Ok(deleted)
+}
+
+pub(super) fn prune_empty_trash_run(root: &Path, run_id: &str) {
+    let Ok(item) = trash_relative(run_id, run_id) else { return };
+    let Some(directory) = item.parent() else { return };
+    if let Ok(identity) = stock_directory_identity(root, directory) {
+        let _ = remove_empty_directory(root, directory, identity);
+    }
+}
+
+pub(super) fn project_recovery_fingerprint(
+    root: &Path,
+    key: &crate::role_revision::Sha256,
+) -> anyhow::Result<Option<Fingerprint>> {
+    let path = super::session_delete::project_recovery_relative(key);
+    let (dir, name) = match parent(root, &path, false) {
+        Ok(binding) => binding,
+        Err(error) if error.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if !dir.exists(&name)? {
+        return Ok(None);
+    }
+    Ok(Some(fingerprint(root, &path)?))
+}
+
+pub(super) fn delete_project_recovery(
+    root: &Path,
+    key: &crate::role_revision::Sha256,
+    expected: &Fingerprint,
+) -> anyhow::Result<()> {
+    delete_fingerprinted_tree(root, &super::session_delete::project_recovery_relative(key), expected)?;
+    Ok(())
+}
+
+fn delete_fingerprinted_tree(
+    root: &Path,
+    path: &Path,
+    expected: &Fingerprint,
+) -> anyhow::Result<bool> {
     let (dir, name) = parent(root, path, false)?;
     if !dir.exists(&name)? {
         return Ok(false);
@@ -1793,9 +2215,22 @@ fn pin_storage_files(home: &Path, include_audit: bool) -> anyhow::Result<Storage
         if name == "cleanups.jsonl" && !include_audit {
             continue;
         }
+        // Cleanup state connections (storage_cleanup_state.rs, storage.rs) may be
+        // live in this process. On Unix the SQLite file is therefore never opened
+        // here: closing such a descriptor would drop their POSIX locks.
+        #[cfg(unix)]
+        let sqlite = name == "storage.sqlite3";
         if !storage.exists(OsStr::new(name))? {
-            match storage.create_file(OsStr::new(name)) {
-                Ok(file) => drop(file),
+            #[cfg(unix)]
+            let created = if sqlite {
+                unix::create_unopened(&storage, OsStr::new(name))
+            } else {
+                storage.create_file(OsStr::new(name)).map(drop)
+            };
+            #[cfg(windows)]
+            let created = storage.create_file(OsStr::new(name)).map(drop);
+            match created {
+                Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
@@ -1803,7 +2238,14 @@ fn pin_storage_files(home: &Path, include_audit: bool) -> anyhow::Result<Storage
         #[cfg(windows)]
         files.push(windows::pin_file(&storage, OsStr::new(name))?);
         #[cfg(unix)]
-        files.push(storage.read_file(OsStr::new(name))?);
+        if sqlite {
+            ensure!(
+                snapshot(&storage, OsStr::new(name))?.kind == "file",
+                "cleanup SQLite is not a regular file"
+            );
+        } else {
+            files.push(storage.read_file(OsStr::new(name))?);
+        }
     }
     for name in ["storage.sqlite3-wal", "storage.sqlite3-shm"] {
         match snapshot(&storage, OsStr::new(name)) {
@@ -1817,6 +2259,10 @@ fn pin_storage_files(home: &Path, include_audit: bool) -> anyhow::Result<Storage
         _files: files,
     })
 }
+
+#[cfg(all(test, unix))]
+#[path = "storage_cleanup_sqlite_fd_tests.rs"]
+mod sqlite_fd_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1991,6 +2437,60 @@ mod tests {
         assert_ne!(fingerprint(&root, Path::new("old/a")).unwrap(), snapshot);
         fs::remove_dir_all(root).unwrap();
     }
+    fn delete_orphan_with_internal_links(interrupted: bool) {
+        let root = home();
+        let path = Path::new("runtime/light/agents").join(uuid::Uuid::new_v4().to_string());
+        let old = root.join(&path);
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("first"), b"fixture").unwrap();
+        fs::hard_link(old.join("first"), old.join("second")).unwrap();
+        let expected = fingerprint(&root, &path).unwrap();
+        assert!(!expected.exclusive_payload());
+        let trash = moved(&root, &path, &expected);
+        if interrupted {
+            fs::remove_file(root.join(&trash).join("first")).unwrap();
+        }
+        assert!(delete_trash(&root, &trash, &expected).unwrap());
+        assert!(!root.join(&trash).exists());
+        assert!(!delete_trash(&root, &trash, &expected).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn orphan_home_with_internal_links_can_be_deleted() {
+        delete_orphan_with_internal_links(false);
+    }
+
+    #[test]
+    fn orphan_home_with_internal_links_resumes_after_first_unlink() {
+        delete_orphan_with_internal_links(true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_readonly_object_can_be_deleted_without_mutating_another_link() {
+        let root = home();
+        let path = Path::new("plugins");
+        file(&root, "plugins/.git/objects/ab/cd");
+        let object = root.join("plugins/.git/objects/ab/cd");
+        let other = root.join("keep");
+        fs::hard_link(&object, &other).unwrap();
+        let original = fs::metadata(&object).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&object, readonly).unwrap();
+        let expected = fingerprint(&root, path).unwrap();
+        let trash = moved(&root, path, &expected);
+        let result = delete_trash(&root, &trash, &expected);
+        let retained = fs::metadata(&other).unwrap().permissions().readonly();
+        fs::set_permissions(&other, original).unwrap();
+        assert!(result.unwrap());
+        assert!(retained);
+        assert!(!root.join(trash).exists());
+        assert_eq!(fs::read(&other).unwrap(), b"synthetic");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn resumed_rename_does_not_touch_regenerated_source_and_partial_delete_resumes() {
         let root = home();
@@ -2027,6 +2527,28 @@ mod tests {
         fs::write(root.join(&trash).join("a"), b"changed").unwrap();
         assert!(delete_trash(&root, &trash, &expected).is_err());
         assert!(root.join(&trash).join("a").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_partial_delete_propagates_missing_descendant_and_can_be_retried() {
+        let root = home();
+        file(&root, "old/a");
+        file(&root, "old/b");
+        let expected = fingerprint(&root, Path::new("old")).unwrap();
+        let trash = moved(&root, Path::new("old"), &expected);
+        let staged = root.join(&trash);
+        let concurrent = staged.clone();
+        BEFORE_REMOVE_CHILD.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |key| {
+                fs::remove_file(concurrent.join(key)).unwrap();
+            }));
+        });
+        let error = delete_trash(&root, &trash, &expected).unwrap_err();
+        assert!(missing(&error), "{error:#}");
+        assert_eq!(fs::read_dir(&staged).unwrap().count(), 1);
+        assert!(delete_trash(&root, &trash, &expected).unwrap());
+        assert!(!staged.parent().unwrap().exists());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

@@ -4,6 +4,8 @@ use crate::app_server::client::{
     AppServerClient, AppServerClientOptions, AppServerEndpoint, RequestHook,
 };
 use crate::app_server::external_input::Receipt;
+use crate::app_server::external_input::automatic_batch::{SUBMIT_METHOD, test_batch_params};
+use crate::app_server::pre_turn_notes::triggers_turn;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::sync::{
@@ -155,7 +157,7 @@ fn peer(
                 json!({"turnId":"busy-turn"})
             } else {
                 assert!(
-                    transport::triggers_turn(&request, "t"),
+                    triggers_turn(&request, "t"),
                     "unexpected fixture method {method}"
                 );
                 s.carriers.push((method.into(), p.clone()));
@@ -221,6 +223,8 @@ fn carrier(method: &str) -> serde_json::Value {
             json!({"threadId":"t","messageId":"another-agent-input","author":"peer","recipient":"cutex.s",
             "content":"TRIGGER_ORIGINAL","deliveryMode":"after_turn"})
         }
+        SUBMIT_METHOD => test_batch_params("cutex.s", "t", 1, "batch-trigger", "delegation_result",
+            crate::app_server::external_input::Delivery::AfterTurn),
         _ => {
             use crate::app_server::external_input::*;
             let mut e = Envelope {
@@ -249,6 +253,12 @@ fn carrier(method: &str) -> serde_json::Value {
 
 #[test]
 fn cold_boundary_and_all_admission_routes_attach_once_without_changing_owner_payload() {
+    // The pre-turn correction check reads default memory history even with a fake clock.
+    if crate::test_support::test_runs_in_private_home(
+        "memory::idle_note::tests::protocol_tests::cold_boundary_and_all_admission_routes_attach_once_without_changing_owner_payload",
+    ) {
+        return;
+    }
     for (runtime, route, carriers) in [
         (
             "codex",
@@ -258,7 +268,7 @@ fn cold_boundary_and_all_admission_routes_attach_once_without_changing_owner_pay
         (
             "claude",
             Route::Native,
-            vec!["turn/start", "thread/externalInput/submit"],
+            vec!["turn/start", "thread/externalInput/submit", SUBMIT_METHOD],
         ),
         (
             "dsh",
@@ -356,6 +366,43 @@ fn cold_boundary_and_all_admission_routes_attach_once_without_changing_owner_pay
 }
 
 #[test]
+fn owner_correction_bypasses_idle_and_survives_reconnect_without_body() {
+    if crate::test_support::test_runs_in_private_home(
+        "memory::idle_note::tests::protocol_tests::owner_correction_bypasses_idle_and_survives_reconnect_without_body",
+    ) {
+        return;
+    }
+    use crate::memory::store::{history,ExpectedRevision,MemoryStore,MemoryFileName};
+    for route in [Route::Native,Route::Legacy] {
+        let pid=crate::agent_management::ProjectId::new(format!("correction-{}",uuid::Uuid::new_v4())).unwrap();
+        let topics=MemoryStore::for_project(&pid).unwrap();
+        let file=MemoryFileName::parse("topic.md").unwrap();
+        topics.write(&file,"---\nname: topic\ndescription: outdated\nmetadata:\n  type: project\n---\nsensitive\n",&ExpectedRevision::Absent,true).unwrap();
+        let list=history::versions(&topics,None,i64::MAX,1,None).unwrap();
+        let version=list["items"][0]["versionId"].as_str().unwrap();
+        let result=history::change(&topics,version,"remove",false,&["cutex.s".into()]).unwrap();
+        assert_eq!(result["status"],"applied","{result}");
+        let mut snap=snapshot("");
+        snap.path=topics.dir().join("MEMORY.md").display().to_string();
+        let store=Arc::new(NoteStore::open(&root()).unwrap());
+        store.launch("cutex.s",snap.clone(),0,false).unwrap();
+        let env=Arc::new(Environment{clock:AtomicI64::new(1), index:Mutex::new(snap)});
+        let state=Arc::new(Mutex::new(PeerState::default()));
+        for _ in 0..2 {
+            let (client,worker)=peer(route,state.clone());
+            let handle=client.handle();
+            handle.install_request_hook(hook(store.clone(),env.clone(),route));
+            handle.request("turn/start",carrier("turn/start")).unwrap();
+            drop(client);
+            worker.join().unwrap();
+        }
+        assert_eq!(state.lock().unwrap().note_submits,1);
+        assert!(history::correction("cutex.s",topics.dir()).unwrap().unwrap().2);
+        history::purge(&pid).unwrap();
+    }
+}
+
+#[test]
 fn a_lost_carrier_reply_and_daemon_reconnect_do_not_duplicate_the_native_note() {
     for route in [Route::Native, Route::Legacy] {
         let path = root();
@@ -415,6 +462,11 @@ fn a_lost_carrier_reply_and_daemon_reconnect_do_not_duplicate_the_native_note() 
 
 #[test]
 fn memory_injection_disabled_installs_no_idle_hook_and_sends_no_memory_note() {
+    if crate::test_support::test_runs_in_private_home(
+        "memory::idle_note::tests::protocol_tests::memory_injection_disabled_installs_no_idle_hook_and_sends_no_memory_note",
+    ) {
+        return;
+    }
     let fixture = crate::memory::switch_test_support::disabled();
     let state = Arc::new(Mutex::new(PeerState::default()));
     let (client, worker) = peer(Route::Native,state.clone());

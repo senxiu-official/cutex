@@ -183,14 +183,65 @@ pub fn ensure_configurable(conn: &Connection, id: &str) -> Result<()> {
 /// Sessions created for a PA remain protected even if its registry is missing.
 /// Propagate unexpected registry read errors to the delete fence.
 pub fn protects_session(id: &str, record: Option<&CutexSessionRecord>) -> Result<bool> {
+    protects_session_with_timeout(id, record, std::time::Duration::ZERO)
+}
+
+/// Deletion can spend a small, bounded budget on a concurrent SQLite writer.
+/// Other authority checks keep their zero-wait behavior.
+pub fn protects_session_for_delete(id: &str, record: &CutexSessionRecord) -> Result<bool> {
+    protects_session_with_timeout(id, Some(record), std::time::Duration::from_millis(250))
+}
+
+fn protects_session_with_timeout(id: &str, record: Option<&CutexSessionRecord>, timeout: std::time::Duration) -> Result<bool> {
     if record.is_some_and(super::host::dedicated_session) {
         return Ok(true);
     }
     let root = Store::default_root()?;
+    bound_in_root(&root, id, timeout)
+}
+
+/// One scheduler pass resolves its registry root once. A new binding or a
+/// first registry created between two targets must be seen on the next read.
+#[derive(Default)]
+pub(crate) struct ProtectionScan(std::cell::OnceCell<std::path::PathBuf>);
+
+impl ProtectionScan {
+    pub(crate) fn protects(&self, id: &str, row: &CutexSessionRecord) -> Result<bool> {
+        if super::host::dedicated_session(row) { return Ok(true); }
+        if self.0.get().is_none() {
+            let _ = self.0.set(Store::default_root()?);
+        }
+        bound_in_root(self.0.get().expect("registry root resolved"), id, std::time::Duration::ZERO)
+    }
+}
+
+fn bound_in_root(root: &Path, id: &str, timeout: std::time::Duration) -> Result<bool> {
     if !root.join(super::store::DB).try_exists()? {
         return Ok(false);
     }
-    is_bound(&Store::read_only(&root)?, id)
+    is_bound(&Store::read_only_with_timeout(root, timeout)?, id)
+}
+
+#[test]
+fn protection_scan_observes_first_registry_and_subsequent_unbind() {
+    let root = std::env::temp_dir().join(format!("pa-scan-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let id = "cutex.00000000-0000-0000-0000-0000000000b1";
+    let record = CutexSessionRecord::new(
+        id.into(), Some("thread".into()), "mock".into(), "/tmp".into(), None,
+    ).unwrap();
+    let scan = ProtectionScan(std::cell::OnceCell::from(root.clone()));
+    assert!(!scan.protects(id, &record).unwrap());
+    let db = Connection::open(root.join(super::store::DB)).unwrap();
+    db.execute("CREATE TABLE pa_assistants(session TEXT)", []).unwrap();
+    db.execute("INSERT INTO pa_assistants(session) VALUES(?1)", [id]).unwrap();
+    assert!(scan.protects(id, &record).unwrap());
+    db.execute("DELETE FROM pa_assistants", []).unwrap();
+    assert!(!scan.protects(id, &record).unwrap());
+    db.execute("DROP TABLE pa_assistants", []).unwrap();
+    assert!(scan.protects(id, &record).is_err());
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn is_bound(conn: &Connection, id: &str) -> Result<bool> {
@@ -258,22 +309,93 @@ fn alarm_disposition_at(conn: &mut Connection, alarm: &Alarm) -> Result<Option<A
 /// through every intermediate state, including the restored session's first
 /// availability before the final registry commit.
 pub fn holds_session(session: &str) -> Result<bool> {
+    holds_session_with_timeout(session, std::time::Duration::ZERO)
+}
+
+/// Wait for the lifecycle store before acquiring runtime locks. The final
+/// authority check decides the hold with `holds_session` and no busy wait.
+pub fn preflight_runtime_start(session: &str) -> Result<()> {
+    if crate::management::v2::session_coordination::thread_holds_lane()
+        || crate::agent_management::host_fence_registered()
+    {
+        return Ok(());
+    }
+    holds_session_for_runtime_start(session).map(drop)
+}
+
+pub(crate) fn holds_session_for_runtime_start(session: &str) -> Result<bool> {
+    let timeout = if crate::management::v2::session_coordination::thread_holds_lane()
+        || crate::agent_management::host_fence_registered()
+    {
+        std::time::Duration::ZERO
+    } else {
+        crate::store::sqlite_contention::RUNTIME_BUSY_TIMEOUT
+    };
+    holds_session_with_timeout(session, timeout)
+}
+
+const RUNTIME_READ_STORE: &str = "personal_assistants";
+const RUNTIME_READ_PHASE: &str = "read_runtime_lifecycle";
+
+#[derive(Debug)]
+struct RegistryNotReady;
+
+impl std::fmt::Display for RegistryNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Personal Assistant registry is not initialized yet. Retry the operation.")
+    }
+}
+
+impl std::error::Error for RegistryNotReady {}
+
+pub(crate) fn is_runtime_read_busy(error: &anyhow::Error) -> bool {
+    error.is::<RegistryNotReady>()
+        || crate::store::sqlite_contention::is_busy_at(error, RUNTIME_READ_STORE, RUNTIME_READ_PHASE)
+}
+
+/// A stock start encountered PA contention after acquiring a durable claim.
+/// The claim or the prior offline intent could not be safely restored.
+#[derive(Debug)]
+pub(crate) struct RuntimeReadBusyUnsettled(pub String);
+
+impl std::fmt::Display for RuntimeReadBusyUnsettled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RuntimeReadBusyUnsettled {}
+
+pub(crate) fn is_retryable_runtime_read_busy(error: &anyhow::Error) -> bool {
+    is_runtime_read_busy(error) && !error.is::<RuntimeReadBusyUnsettled>()
+}
+
+fn holds_session_with_timeout(session: &str, timeout: std::time::Duration) -> Result<bool> {
     let root = Store::default_root()?;
     if !root.join(super::store::DB).try_exists()? {
         return Ok(false);
     }
-    let conn = Store::read_only(&root)?;
-    let assistant: Option<String> = conn
-        .query_row(
-            "SELECT id FROM pa_assistants WHERE session=?1",
-            [session],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(id) = assistant else {
-        return Ok(false);
-    };
-    Ok(read(&conn, &id)?.is_some())
+    crate::store::sqlite_contention::context((|| {
+        let conn = Store::read_only_with_timeout(&root, timeout)?;
+        let assistant: Option<String> = conn
+            .query_row("SELECT id FROM pa_assistants WHERE session=?1", [session], |row| row.get(0))
+            .optional()
+            .map_err(|error| {
+                // A first opener publishes the file before committing the base schema.
+                // Never migrate, sleep, or infer an unbound session under a writer lock.
+                // A missing table in a versioned database remains a hard failure.
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::Unknown)
+                    && matches!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)), Ok(0))
+                    && matches!(conn.table_exists(None, "pa_assistants"), Ok(false))
+                {
+                    anyhow::Error::new(error).context(RegistryNotReady)
+                } else {
+                    anyhow::Error::new(error)
+                }
+            })?;
+        let Some(id) = assistant else { return Ok(false) };
+        Ok(read(&conn, &id)?.is_some())
+    })(), RUNTIME_READ_STORE, RUNTIME_READ_PHASE, "autocommit", timeout.as_millis())
 }
 
 fn owned_alarm(alarm: &Alarm, session: &str) -> bool {
@@ -545,7 +667,6 @@ pub fn run(
     bounded(&request.action_id, 160)?;
     let _lifecycle_guard = store.provisioning_lock(id)?;
     let mut conn = store.connection()?;
-    install_schema(&conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let previous: Option<(String, String, Option<String>)> = tx
         .query_row(

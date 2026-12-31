@@ -7,10 +7,12 @@ use crate::peers::{
 };
 
 pub(crate) const FEATURE: &str = "pa.communications.v1";
+pub(crate) const TELL_FEATURE: &str = "pa.communications-tell.v1";
+pub(crate) const TELL_UPGRADE_REQUIRED: &str = "pa_tell_peer_upgrade_required";
 pub(crate) const ROUTE: &str = "/peer/v1/pa/communications";
 pub(crate) const CHECK_DIRECTOR_ROUTE: &str = "/peer/v1/pa/check-communications-director";
 
-fn allowed(state: &State, peer: &Peer) -> bool {
+pub(super) fn allowed(state: &State, peer: &Peer) -> bool {
     peers::pa_scope::owner_pair_enabled(state, peer)
         && peer
             .negotiated_features
@@ -48,10 +50,17 @@ pub(super) fn resolve(peers: &PeerStore, instance: &str) -> Result<Peer> {
     Ok(peer.clone())
 }
 
-pub(super) fn epoch(instance: &str) -> Result<String> {
-    resolve(&PeerStore::open()?, instance)?
-        .owner_pair_epoch
-        .ok_or_else(|| fault("pair_changed"))
+pub(super) fn send_peer(instance: &str, refresh: bool) -> Result<Peer> {
+    let peers = PeerStore::open()?;
+    let peer = resolve(&peers, instance)?;
+    if !refresh {
+        return Ok(peer);
+    }
+    match peers::routes::refresh_capabilities(&peers, &peer) {
+        Ok(_) => resolve(&peers, instance),
+        Err(error) if error.is_transport() => Ok(peer),
+        Err(error) => Err(fault_for_peer(error)),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -85,6 +94,10 @@ enum Request {
         kind: Operation,
         text: String,
         communication_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_depth: Option<u32>,
     },
     DirectorCheck {
         director: DirectorRef,
@@ -94,6 +107,7 @@ enum Request {
         id: String,
         caller: String,
     },
+    ContactReply(super::super::message_wake::RemoteReply),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,7 +131,7 @@ fn request(peers: &PeerStore, to: &Peer, request: Request) -> peers::Result<Valu
     peers::client::call(peers, to, "POST", route, Some(&json!(input)))
 }
 
-fn fault_for_peer(error: PeerError) -> anyhow::Error {
+fn fault_for_peer(mut error: PeerError) -> anyhow::Error {
     fault(match error.code.as_str() {
         "attachmentForwardDenied" => "attachmentForwardDenied",
         "pair_changed" => "pair_changed",
@@ -129,11 +143,28 @@ fn fault_for_peer(error: PeerError) -> anyhow::Error {
         "communication_not_allowed" => "communication_not_allowed",
         "communication_not_found" => "communication_not_found",
         "director_required" => "director_required",
-        _ => "communication_peer_unavailable",
+        _ => {
+            if !error.details["remoteCode"].is_string() {
+                error.details["remoteCode"] = json!(error.code);
+            }
+            return error.into();
+        }
     })
 }
 
+pub(crate) fn display_error(error: &anyhow::Error) -> Option<(u16, &str)> {
+    let peer = error.downcast_ref::<PeerError>()?;
+    Some((peer.status, peer.details["remoteCode"].as_str()?))
+}
+
 fn peer_error(error: anyhow::Error) -> PeerError {
+    if let Some(peer) = error.downcast_ref::<PeerError>() {
+        let mut peer = peer.clone();
+        if let Some(code) = peer.details["remoteCode"].as_str() {
+            peer.code = code.to_owned();
+        }
+        return peer;
+    }
     match error.downcast_ref::<super::super::Fault>().map(|e| e.0) {
         Some("target_unavailable" | "assistant_not_found" | "assistant_disabled") => {
             PeerError::new("target_unavailable", 404)
@@ -152,7 +183,8 @@ fn peer_error(error: anyhow::Error) -> PeerError {
             | "communication_inbox_full"
             | "communication_identity_changed"),
         ) => PeerError::new(code, 409),
-        _ => PeerError::new("persistence_unavailable", 503),
+        Some(code) => PeerError::new(code, super::super::error_status(&error).0),
+        None => PeerError::new("persistence_unavailable", 503),
     }
 }
 
@@ -180,6 +212,149 @@ pub(super) fn directory() -> Result<Vec<Contact>> {
         }
     }
     Ok(contacts)
+}
+
+pub(crate) fn resolve_director_tell(
+    peers: &PeerStore,
+    address: &str,
+    caller: &str,
+    scope: Option<&crate::agent_names::NameScope>,
+) -> peers::Result<(Peer, Value)> {
+    use crate::agent_names::NameScope;
+    let (name, host) = address.rsplit_once('@').ok_or_else(|| PeerError::new("id_not_found", 404))?;
+    let state = peers.snapshot()?;
+    let mut candidates = state.peers.values().filter(|peer| {
+        (peer.label == host || peer.peer_id == host) && allowed(&state, peer)
+            && peer.negotiated_features.iter().any(|feature| feature == super::super::message_wake::FEATURE)
+    });
+    let peer = candidates.next().ok_or_else(|| PeerError::new("id_not_found", 404))?;
+    if candidates.next().is_some() {
+        return Err(PeerError::new("id_ambiguous", 409));
+    }
+    let directors = super::current_directors(caller).map_err(peer_error)?;
+    let mut projects = directors.iter().filter(|director|
+        scope.is_none_or(|scope| matches!(scope, NameScope::Project { project_id } if *project_id == director.project_id)));
+    let director = projects.next().ok_or_else(|| PeerError::new("id_not_found", 404))?;
+    if projects.next().is_some() {
+        return Err(PeerError::new("id_ambiguous", 409));
+    }
+    let mut after = String::new();
+    let mut matched = None;
+    for _ in 0..100 {
+        let page = request(peers, peer, Request::Directory { after })?;
+        for contact in serde_json::from_value::<Vec<Contact>>(page["items"].clone())? {
+            if contact.reference.instance_id != peer.peer_id {
+                return Err(PeerError::new("peer_protocol_error", 502));
+            }
+            let target = json!({"cutexSessionId":contact.session_id,"name":contact.label,"assistantDirector":director});
+            if contact.session_id == name || contact.reference.assistant_id == name {
+                return Ok((peer.clone(), target));
+            }
+            if contact.label.eq_ignore_ascii_case(name) {
+                if matched.replace(target).is_some() {
+                    return Err(PeerError::new("id_ambiguous", 409));
+                }
+            }
+        }
+        let Some(next) = page["next"].as_str() else { break };
+        after = next.to_owned();
+    }
+    matched.map(|target| (peer.clone(), target)).ok_or_else(|| PeerError::new("id_not_found", 404))
+}
+
+pub(crate) fn send_director_tell(
+    peer: &Peer, target: &Value, caller: &str, args: &Value,
+) -> peers::Result<Value> {
+    let director: DirectorRef = serde_json::from_value(target["assistantDirector"].clone())?;
+    if director.session_id != caller {
+        return Err(PeerError::new("director_required", 403));
+    }
+    super::super::host::read_directory(|roster| verify_seat(roster, &director)).map_err(peer_error)?;
+    let target_id = target["cutexSessionId"].as_str().ok_or_else(|| PeerError::new("peer_protocol_error", 502))?;
+    let receipt = director_contact(&peer.peer_id, &director, target_id, args).map_err(peer_error)?;
+    let mut response = receipt;
+    response["ok"] = json!(true);
+    response["remote"] = json!(true);
+    response["host"] = json!(peer.label);
+    response["peerId"] = json!(peer.peer_id);
+    response["cutexSessionId"] = json!(target_id);
+    response["action_id"] = args["actionId"].clone();
+    Ok(response)
+}
+
+pub(crate) fn resolve_assistant_tell(
+    peers: &PeerStore, address: &str, caller: &str,
+) -> peers::Result<(Peer, Value)> {
+    let missing = || PeerError::new("id_not_found", 404);
+    let (name, host) = address.rsplit_once('@').ok_or_else(missing)?;
+    if !super::super::boundaries::is_assistant_session(caller).map_err(peer_error)? {
+        return Err(missing());
+    }
+    let state = peers.snapshot()?;
+    let mut matches = state.peers.values().filter(|peer| {
+        (peer.label == host || peer.peer_id == host) && allowed(&state, peer)
+    });
+    let peer = matches.next().ok_or_else(missing)?;
+    if matches.next().is_some() {
+        return Err(PeerError::new("id_ambiguous", 409));
+    }
+    let mut after = String::new();
+    let mut matched = None;
+    for _ in 0..100 {
+        let page = request(peers, peer, Request::Directory { after })?;
+        for contact in serde_json::from_value::<Vec<Contact>>(page["items"].clone())? {
+            if contact.reference.instance_id != peer.peer_id {
+                return Err(PeerError::new("peer_protocol_error", 502));
+            }
+            let row = json!({"cutexSessionId":contact.session_id,"name":contact.label,"assistantContact":contact});
+            if contact.session_id == name || contact.reference.assistant_id == name {
+                return Ok((peer.clone(), row));
+            }
+            if contact.label.eq_ignore_ascii_case(name) && matched.replace(row).is_some() {
+                return Err(PeerError::new("id_ambiguous", 409));
+            }
+        }
+        let Some(next) = page["next"].as_str() else { break };
+        after = next.to_owned();
+    }
+    matched.map(|row| (peer.clone(), row)).ok_or_else(missing)
+}
+
+pub(crate) fn send_assistant_tell(
+    peer: &Peer, target: &Value, caller: &str, action_id: &str, text: &str, wake: bool,
+) -> peers::Result<Value> {
+    let contact: Contact = serde_json::from_value(target["assistantContact"].clone())?;
+    if contact.reference.instance_id != peer.peer_id || target["cutexSessionId"] != contact.session_id {
+        return Err(PeerError::new("communication_identity_changed", 409));
+    }
+    let peers = PeerStore::open()?;
+    let peer = peers::routes::refresh_capabilities(&peers, peer)?;
+    let store = Store::open_default().map_err(peer_error)?;
+    if !peer.negotiated_features.iter().any(|feature| feature == TELL_FEATURE) {
+        // Only an otherwise permitted direction may use the compatibility
+        // route. An independent mention grant can't reopen a closed direction.
+        let sender = store.for_session(caller).map_err(peer_error)?;
+        sender.require_active().map_err(peer_error)?;
+        peer_permission(&store.connection().map_err(peer_error)?, &sender, &contact, Operation::Note).map_err(peer_error)?;
+        return Err(PeerError::new(TELL_UPGRADE_REQUIRED, 409));
+    }
+    let mut receipt = send_tell(&store, caller, &contact, action_id, text, wake).map_err(peer_error)?;
+    receipt["ok"] = json!(true);
+    receipt["remote"] = json!(true);
+    receipt["host"] = json!(peer.label);
+    let name = peers::wire::sanitize_name(&contact.label);
+    receipt["to"] = json!(format!("{name}@{}", peer.label));
+    receipt["name"] = json!(name);
+    receipt["peerId"] = json!(peer.peer_id);
+    receipt["cutexSessionId"] = json!(contact.session_id);
+    receipt["action_id"] = json!(action_id);
+    receipt["deliveryKind"] = json!("queued");
+    receipt["wakeRequested"] = json!(wake);
+    receipt["detail"] = json!("Queued for Personal Assistant delivery. Read the communication receipt for confirmation.");
+    use peers::receipt::{self, CrossHost, DeliveryState, Direction as ReceiptDirection};
+    receipt::insert(&mut receipt, CrossHost::new(ReceiptDirection::Outbound, &peer.peer_id, &peer.label,
+        DeliveryState::QueuedAtSource, None, None));
+    Ok(receipt)
 }
 
 fn read_directory_page(
@@ -290,6 +465,7 @@ fn frozen(message: &Message) -> String {
         "kind":message.kind,"text":message.text,"summary":message.summary,"attachments":message.attachments,
         "grantId":message.grant_id,"generation":message.generation,"pairEpoch":message.pair_epoch});
     if !message.owner_images.is_empty() { value["ownerImages"] = json!(message.owner_images); }
+    if let Some(depth) = message.tell_wake_depth { value["tellWakeDepth"] = json!(depth); }
     digest(&value)
 }
 
@@ -366,6 +542,8 @@ pub(crate) fn receive(
             kind,
             text,
             communication_id,
+            wake,
+            wake_depth,
         } => {
             if director.instance_id != sender.peer_id {
                 return Err(PeerError::new("director_required", 403));
@@ -392,6 +570,9 @@ pub(crate) fn receive(
                 kind,
                 text,
                 communication_id,
+                wake,
+                wake_depth: wake_depth.filter(|_| sender.policy.inbound.tell_wake
+                    && sender.policy.inbound.review != peers::policy::Review::Always),
             };
             locked(peers, sender, &envelope.epoch, || {
                 director_contact_local(&store, &contact, Some(&envelope.epoch))
@@ -406,6 +587,10 @@ pub(crate) fn receive(
         }
         Request::DirectorReceipt { id, caller } => {
             director_receipt_inbound(peers, &store, sender, &envelope.epoch, &caller, &id)
+        }
+        Request::ContactReply(reply) => {
+            let id = receive_contact_reply(&store, sender, &envelope.epoch, reply)?;
+            Ok(json!({"messageId":id}))
         }
     };
     result.map_err(peer_error)
@@ -465,6 +650,14 @@ pub(super) fn director_contact(
     } else {
         Operation::Note
     };
+    let wake_supported = peer.negotiated_features.iter()
+        .any(|feature| feature == super::super::message_wake::FEATURE);
+    if wake_supported {
+        super::super::message_wake::record_origin(
+            &peer.peer_id, peer.owner_pair_epoch.as_deref().ok_or_else(|| fault("pair_changed"))?,
+            &director_contact_id(director, field("actionId")?), &director.session_id, session, Some(director),
+        )?;
+    }
     request(
         &peers,
         &peer,
@@ -475,6 +668,9 @@ pub(super) fn director_contact(
             kind,
             text: field("text")?.into(),
             communication_id: args["communicationId"].as_str().map(str::to_owned),
+            wake: wake_supported.then(|| args["wake"].as_bool()).flatten(),
+            wake_depth: (wake_supported && args["wake"] != false)
+                .then(|| super::super::message_wake::next_depth(&director.session_id, session)),
         },
     )
     .map_err(fault_for_peer)
@@ -577,6 +773,9 @@ fn stage(
         "invalid_arguments",
     )?;
     let (from, _) = references(&message)?;
+    if message.tell_wake_depth.is_some() {
+        require(sender.negotiated_features.iter().any(|feature| feature == TELL_FEATURE), "capability_required")?;
+    }
     require(
         message.id
             == format!(
@@ -646,6 +845,22 @@ fn inbound_message(store: &Store, sender: &Peer, epoch: &str, id: &str) -> Resul
     Ok(message)
 }
 
+// All PA writes, including the wake and image payloads, are uncommitted
+// until the same pair is confirmed under the peer lock. Never wait for it.
+fn publish_images(
+    peers: &PeerStore, sender: &Peer, epoch: &str, tx: rusqlite::Transaction<'_>,
+) -> Result<()> {
+    peers.try_with_snapshot(|state| {
+        let peer = current(state, sender, epoch)?;
+        if peer.host_id != sender.host_id
+            || !peer.negotiated_features.iter().any(|f| f == peers::owner_images::FEATURE)
+        {
+            return Err(PeerError::new("pair_changed", 403));
+        }
+        tx.commit().map_err(|error| peer_error(error.into()))
+    }).map_err(fault_for_peer)
+}
+
 fn commit(
     peers: &PeerStore,
     sender: &Peer,
@@ -665,22 +880,9 @@ fn commit(
         let proof=request(peers,sender,Request::ImageCheck{id:id.into(),digest:hash.into()}).map_err(fault_for_peer)?;
         require(proof["id"]==id && proof["digest"]==hash,"attachmentForwardDenied")?;
     }
-    let result = locked(peers, sender, epoch, || {
-        let mut db = store.connection()?;
-        if !staged.owner_images.is_empty() {
-            let current = message_read(&db,id)?.ok_or_else(|| fault("target_unavailable"))?;
-            if current.state != MessageState::Staged { return Ok(current.receipt()); }
-            let manifest = image_manifest(&current, &sender.host_id)?;
-            let digest = crate::peers::owner_images::staging::reserve(
-                &mut db, &manifest, &sender.peer_id, &to.instance_id, epoch, Utc::now().timestamp(),
-            )?;
-            if let Some(chunk) = crate::peers::owner_images::staging::next_missing(&db,&manifest)? {
-                return Ok(json!({"manifestDigest":digest,"nextChunk":chunk}));
-            }
-        }
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut message = message_read(&tx, id)?.ok_or_else(|| fault("target_unavailable"))?;
-        let active = Contact::local(&Store::read(&tx, &to.assistant_id)?)?;
+    let deliver = |tx: &rusqlite::Transaction<'_>, mut message: Message| -> Result<Value> {
+        require(frozen(&message) == hash, "action_conflict")?;
+        let active = Contact::local(&Store::read(tx, &to.assistant_id)?)?;
         require(
             active.session_id == message.recipient_session,
             "communication_identity_changed",
@@ -691,9 +893,9 @@ fn commit(
                 let manifest=image_manifest(&message,&sender.host_id)?;
                 let now=Utc::now().timestamp();
                 for (ordinal,image) in manifest.images.iter().enumerate() {
-                    let bytes=staging::verified_bytes(&tx,&manifest,ordinal,now)?;
+                    let bytes=staging::verified_bytes(tx,&manifest,ordinal,now)?;
                     // Publish to the recipient namespace only on durable admission.
-                    store_delivered_image(&tx,&message.recipient_session,&message.id,ordinal,&image.sha256,&bytes)?;
+                    store_delivered_image(tx,&message.recipient_session,&message.id,ordinal,&image.sha256,&bytes)?;
                 }
                 // Remove payloads explicitly: this connection may not enable FK cascades.
                 let digest=manifest.digest().map_err(fault_for_peer)?;
@@ -710,11 +912,47 @@ fn commit(
             message.state = MessageState::Delivered;
             message.revision = 2;
             message.updated_at = Utc::now();
-            message_save(&tx, &message)?;
+            message_save(tx, &message)?;
+            if let Some(depth) = message.tell_wake_depth {
+                wake_inbox(tx, &active, &message, Some(depth))?;
+            }
         }
-        tx.commit()?;
         Ok(message.receipt())
-    })?;
+    };
+    let result = if staged.owner_images.is_empty() {
+        locked(peers, sender, epoch, || {
+            let mut db = store.connection()?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let message = message_read(&tx, id)?.ok_or_else(|| fault("target_unavailable"))?;
+            let receipt = deliver(&tx, message)?;
+            tx.commit()?;
+            Ok(receipt)
+        })?
+    } else {
+        use crate::peers::owner_images::staging;
+        let manifest = image_manifest(&staged, &sender.host_id)?;
+        let mut db = store.connection()?;
+        // Leave WAL checkpoint work to connection close / other writers.
+        db.pragma_update(None, "wal_autocheckpoint", 0)?;
+        let (tx, digest) = staging::prepare_reservation(
+            &mut db, &manifest, &sender.peer_id, &to.instance_id, epoch, Utc::now().timestamp(),
+        )?;
+        let message = message_read(&tx, id)?.ok_or_else(|| fault("target_unavailable"))?;
+        require(frozen(&message) == hash, "action_conflict")?;
+        if message.state != MessageState::Staged {
+            // A concurrent Commit won. Discard our provisional reservation.
+            tx.rollback()?;
+            current(&peers.snapshot()?, sender, epoch)?;
+            return Ok(message.receipt());
+        }
+        let receipt = if let Some(chunk) = staging::next_missing(&tx, &manifest)? {
+            json!({"manifestDigest":digest,"nextChunk":chunk})
+        } else {
+            deliver(&tx, message)?
+        };
+        publish_images(peers, sender, epoch, tx)?;
+        receipt
+    };
     if result.get("nextChunk").is_none() { notify(store, &to.assistant_id)?; }
     Ok(result)
 }
@@ -759,10 +997,12 @@ pub(crate) fn tick(peers: &PeerStore, to: &Peer) -> Result<()> {
     }
     let store = Store::open_default()?;
     let db = store.connection()?;
+    send_contact_replies(peers, to, &db)?;
     let origin = crate::management::instance::instance_id();
     let messages = due_messages(&db, &origin, &to.peer_id, Utc::now())?;
     for body in messages {
-        let message: Message = serde_json::from_str(&body)?;
+        let stub: Message = serde_json::from_str(&body)?;
+        let Some(message) = message_read(&db, &stub.id)? else { continue };
         db.execute(
             "UPDATE pa_communication_messages SET last_attempt_ms=?1 WHERE id=?2",
             params![Utc::now().timestamp_millis(), message.id],
@@ -777,24 +1017,107 @@ pub(crate) fn tick(peers: &PeerStore, to: &Peer) -> Result<()> {
     Ok(())
 }
 
+fn send_contact_replies(peers: &PeerStore, to: &Peer, db: &Connection) -> Result<()> {
+    let Some(epoch) = to.owner_pair_epoch.as_deref().filter(|_| to.negotiated_features.iter()
+        .any(|feature| feature == super::super::message_wake::FEATURE)) else {
+        return Ok(());
+    };
+    let now = Utc::now().timestamp();
+    db.execute("DELETE FROM pa_contact_reply_outbox WHERE peer=?1 AND epoch<>?2", params![to.peer_id,epoch])?;
+    let replies = db.prepare("SELECT id,body FROM pa_contact_reply_outbox WHERE peer=?1 AND retry_at<=?2
+        ORDER BY retry_at,id LIMIT 4")?.query_map(params![to.peer_id,now], |row|
+            Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, body) in replies {
+        let reply = serde_json::from_str(&body)?;
+        match request(peers, to, Request::ContactReply(reply)) {
+            Ok(_) | Err(PeerError { status: 403 | 404, .. }) => {
+                db.execute("DELETE FROM pa_contact_reply_outbox WHERE peer=?1 AND id=?2 AND epoch=?3", params![to.peer_id,id,epoch])?;
+            }
+            Err(_) => {
+                db.execute("UPDATE pa_contact_reply_outbox SET retry_at=?4 WHERE peer=?1 AND id=?2 AND epoch=?3",
+                    params![to.peer_id,id,epoch,now+30])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn receive_contact_reply(
+    store: &Store, peer: &Peer, epoch: &str, reply: super::super::message_wake::RemoteReply,
+) -> peers::Result<String> {
+    use crate::peers::tells;
+    let local = crate::management::instance::instance_id();
+    if !peer.negotiated_features.iter().any(|feature| feature == super::super::message_wake::FEATURE)
+        || !peers::names::full_session_id(&reply.assistant_session)
+        || !peers::names::full_session_id(&reply.recipient)
+        || !(1..=180).contains(&reply.id.len())
+        || validated_text(&reply.text, Some("Personal Assistant reply")).is_err()
+    {
+        return Err(PeerError::new("invalid_arguments", 400));
+    }
+    if !super::super::message_wake::origin_matches(&store.connection()?, &peer.peer_id, epoch,
+        &reply.id, &reply.recipient, &reply.assistant_session, reply.director.as_ref())?
+    {
+        return Err(PeerError::new("communication_not_found", 403));
+    }
+    if let Some(director) = &reply.director {
+        if director.session_id != reply.recipient || director.instance_id != local {
+            return Err(PeerError::new("director_required", 403));
+        }
+        super::super::host::read_directory(|roster| verify_seat(roster, director)).map_err(peer_error)?;
+    }
+    let fresh = PeerStore::open()?.snapshot()?;
+    let peer = current(&fresh, peer, epoch)?;
+    peers::asks::validate_inbound(peer, &reply.recipient)?;
+    let directory = crate::asks::directory::Directory::load()
+        .map_err(|_| PeerError::new("persistence_unavailable", 503))?;
+    let target = directory.get(&reply.recipient).ok_or_else(|| PeerError::new("recipient_outside_boundary", 403))?;
+    let depth = reply.depth.filter(|depth| *depth > 0)
+        .filter(|_| tells::wake_refusal(peer, target, || tells::production_target_caps(&reply.recipient)).is_none());
+    let facts = crate::agent_bus::peer_tell::PeerTellFacts {
+        grant_proof: None,
+        peer_id: peer.peer_id.clone(),
+        host: peer.label.clone(),
+        sender_id: reply.assistant_session,
+        sender_name: None,
+        tell_id: reply.id.clone(),
+        contact_wake_depth: depth,
+        wake_downgraded: None,
+    };
+    let message_id = format!("{}{}", crate::agent_bus::peer_tell::MESSAGE_ID_PREFIX,
+        &digest(&("contact-reply", &peer.peer_id, epoch, &reply.id))[..32]);
+    let ledger = crate::management::v2::agent_bus_state::agent_bus_message_repository()?;
+    if let Some(prior) = ledger.peer_tell_by_external_id(
+        &message_id, &peer.peer_id, &facts.sender_id, &reply.recipient,
+    )? {
+        return Ok(prior.message_id);
+    }
+    tells::bus_delivery(&tells::Delivery {
+        target: &reply.recipient,
+        text: &reply.text,
+        facts: &facts,
+        message_id: &message_id,
+        wake: depth.is_some(),
+    })
+}
+
 pub(super) fn due_messages(
     db: &Connection,
     origin: &str,
     target: &str,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
-    let mut sends = db.prepare("SELECT body FROM pa_communication_messages
-        WHERE json_extract(body,'$.sender.instanceId')=?1 AND json_extract(body,'$.recipient.instanceId')=?2
-          AND json_extract(body,'$.state') IN ('queued','final')
+    let mut sends = db.prepare("SELECT body FROM pa_communication_messages WHERE json_extract(body,'$.sender.instanceId')=?1
+          AND json_extract(body,'$.recipient.instanceId')=?2 AND json_extract(body,'$.state') IN ('queued','final')
         ORDER BY last_attempt_ms,seq LIMIT 4")?;
     let mut messages = sends
         .query_map(params![origin, target], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // One receipt slot preserves progress without delaying fresh deliveries
     // behind an arbitrarily large history of unanswered messages.
-    let receipt:Option<String> = db.query_row("SELECT body FROM pa_communication_messages
-        WHERE json_extract(body,'$.sender.instanceId')=?1 AND json_extract(body,'$.recipient.instanceId')=?2
-          AND json_extract(body,'$.state') IN ('delivered','accepted')
+    let receipt:Option<String> = db.query_row("SELECT body FROM pa_communication_messages WHERE json_extract(body,'$.sender.instanceId')=?1
+          AND json_extract(body,'$.recipient.instanceId')=?2 AND json_extract(body,'$.state') IN ('delivered','accepted')
           AND receipt_poll_stopped=0 AND updated_at>=?3 AND last_attempt_ms<=?4
         ORDER BY last_attempt_ms,seq LIMIT 1",
         params![origin,target,(now-Duration::days(30)).timestamp_millis(),
@@ -807,6 +1130,12 @@ fn drive(peers: &PeerStore, to: &Peer, store: &Store, mut message: Message) -> R
     let (from, target) = references(&message)?;
     if message.pair_epoch != to.owner_pair_epoch {
         return block(store, &message, &from, "pair_changed");
+    }
+    if message.tell_wake_depth.is_some() && message.state == MessageState::Queued
+        && !to.negotiated_features.iter().any(|feature| feature == TELL_FEATURE)
+        && !peers.get(&to.peer_id).map_err(fault_for_peer)?.negotiated_features.iter().any(|feature| feature == TELL_FEATURE)
+    {
+        return block(store, &message, &from, TELL_UPGRADE_REQUIRED);
     }
     let epoch = message
         .pair_epoch
@@ -901,6 +1230,26 @@ fn drive(peers: &PeerStore, to: &Peer, store: &Store, mut message: Message) -> R
 
 fn send_image_chunk(peers:&PeerStore,to:&Peer,store:&Store,message:&Message,
     manifest:&crate::peers::owner_images::Manifest,ordinal:usize,offset:u64)->Result<()> {
+    // Final reaches this point only after Commit explicitly returned a
+    // matching manifest and a missing chunk. An uncertain Commit stays Final.
+    let result = transfer_chunk(peers, to, store, message, manifest, ordinal, offset);
+    settle_chunk(store, message, result)
+}
+
+pub(super) fn settle_chunk(store: &Store, message: &Message, result: Result<()>) -> Result<()> {
+    let Err(error) = result else { return Ok(()) };
+    let Some(&super::super::Fault(code)) = error.downcast_ref() else { return Err(error) };
+    let reason = match code {
+        "assistant_required" => "communication_identity_changed",
+        code if permanent_denial(code) => code,
+        _ => return Err(error),
+    };
+    let (from, _) = references(message)?;
+    block(store, message, &from, reason)
+}
+
+fn transfer_chunk(peers:&PeerStore,to:&Peer,store:&Store,message:&Message,
+    manifest:&crate::peers::owner_images::Manifest,ordinal:usize,offset:u64)->Result<()> {
     use base64::{engine::general_purpose::STANDARD,Engine};
     use crate::peers::owner_images::{CHUNK_ROUTE,CHUNK_BYTES};
     let image=manifest.images.get(ordinal).ok_or_else(||fault("invalid_image_chunk"))?;
@@ -917,7 +1266,14 @@ fn send_image_chunk(peers:&PeerStore,to:&Peer,store:&Store,message:&Message,
     let digest=manifest.digest().map_err(fault_for_peer)?;
     let body=json!({"epoch":manifest.pair_epoch,"communicationId":message.id,"manifestDigest":digest,
         "ordinal":ordinal,"offset":offset,"data":STANDARD.encode(&snapshot.bytes[offset as usize..end])});
-    let response=peers::client::call(peers,to,"POST",CHUNK_ROUTE,Some(&body)).map_err(fault_for_peer)?;
+    let response=peers::client::call(peers,to,"POST",CHUNK_ROUTE,Some(&body))
+        .map_err(|error| {
+            if error.retryable || error.status == 429 || error.status >= 500 {
+                anyhow::Error::new(error)
+            } else {
+                fault_for_peer(error)
+            }
+        })?;
     require(response["manifestDigest"]==digest && response["ordinal"]==ordinal && response["nextOffset"]==end,"action_conflict")
 }
 
@@ -963,16 +1319,21 @@ fn handle_delivery_error(
     from: &AssistantRef,
     error: PeerError,
 ) -> Result<()> {
-    match error.code.as_str() {
-        "attachmentForwardDenied" | "pair_changed"
+    if permanent_denial(&error.code) {
+        block(store, message, from, &error.code)
+    } else {
+        Err(fault_for_peer(error))
+    }
+}
+
+fn permanent_denial(code: &str) -> bool {
+    matches!(code, "attachmentForwardDenied" | "pair_changed"
         | "communication_revoked"
         | "communication_not_allowed"
         | "target_unavailable"
         | "communication_identity_changed"
         | "communication_attachment_not_granted"
-        | "communication_inbox_full" => block(store, message, from, &error.code),
-        _ => Err(fault_for_peer(error)),
-    }
+        | "communication_inbox_full")
 }
 
 fn block(store: &Store, snapshot: &Message, from: &AssistantRef, reason: &str) -> Result<()> {
@@ -981,6 +1342,12 @@ fn block(store: &Store, snapshot: &Message, from: &AssistantRef, reason: &str) -
     let mut message =
         message_read(&tx, &snapshot.id)?.ok_or_else(|| fault("communication_not_found"))?;
     if matches!(message.state, MessageState::Queued | MessageState::Final) {
+        // A late Stage/chunk rejection cannot settle a newer Commit.
+        if message.state != snapshot.state || message.revision != snapshot.revision
+            || frozen(&message) != frozen(snapshot)
+        {
+            return Ok(());
+        }
         message.state = MessageState::Blocked;
         message.reason = Some(reason.into());
         message.revision += 1;
@@ -1061,4 +1428,63 @@ fn record_confirmation(
     message_save(&tx, &message)?;
     tx.commit()?;
     notify(store, &from.assistant_id)
+}
+
+#[cfg(test)]
+mod image_publication_tests {
+    use super::*;
+
+    #[test]
+    fn publication_rolls_back_on_pair_contention_and_revocation() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let root = crate::config::paths::runtime_dir().unwrap();
+        let peers = PeerStore::at(root.join("peers"));
+        let mut sender = peers::tests::peer();
+        sender.owner_pair_epoch = Some("epoch".into());
+        sender.owner_pair_confirmed = true;
+        for feature in [FEATURE, peers::pa_scope::FEATURE, peers::owner_images::FEATURE] {
+            sender.negotiated_features.push(feature.into());
+        }
+        let other = peers::tests::peer();
+        peers.with(|state| {
+            state.settings.enabled = true;
+            for peer in [&sender, &other] {
+                state.peers.insert(peer.peer_id.clone(), peer.clone());
+            }
+            Ok(())
+        }).unwrap();
+        let mut db = Connection::open(root.join("publish.sqlite")).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE images(payload BLOB)").unwrap();
+        let reader = Connection::open(root.join("publish.sqlite")).unwrap();
+        let visible = || reader.query_row("SELECT count(*) FROM images", [], |r| r.get::<_, i64>(0)).unwrap();
+        let prepare = |tx: &rusqlite::Transaction<'_>| {
+            tx.execute("INSERT INTO images VALUES(zeroblob(131072))", []).unwrap();
+            assert_eq!(visible(), 0);
+        };
+        let tx = db.transaction().unwrap();
+        prepare(&tx);
+        peers.with(|state| {
+            state.peers.get_mut(&other.peer_id).unwrap().label = "other".into();
+            let err = publish_images(&peers, &sender, "epoch", tx).unwrap_err();
+            assert_eq!(err.downcast_ref::<PeerError>().unwrap().status, 503);
+            Ok(())
+        }).unwrap();
+        assert_eq!(visible(), 0);
+
+        let tx = db.transaction().unwrap();
+        prepare(&tx);
+        peers.with(|state| {
+            state.peers.get_mut(&sender.peer_id).unwrap().owner_pair_epoch = Some("next".into());
+            Ok(())
+        }).unwrap();
+        let err = publish_images(&peers, &sender, "epoch", tx).unwrap_err();
+        assert_eq!(err.to_string(), "pair_changed");
+        assert_eq!(visible(), 0);
+
+        let tx = db.transaction().unwrap();
+        prepare(&tx);
+        let fresh = peers.get(&sender.peer_id).unwrap();
+        publish_images(&peers, &fresh, "next", tx).unwrap();
+        assert_eq!(visible(), 1);
+    }
 }

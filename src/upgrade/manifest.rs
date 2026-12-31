@@ -362,6 +362,11 @@ impl ReleaseManifest {
         self.cutex.artifacts.get(&key).with_context(|| format!("release {} has no {key} build", self.cutex.release))
     }
 
+    /// Select program filenames from the verified release, independently of the asset name.
+    pub fn cutex_program_pair(&self) -> anyhow::Result<super::program_pair::ProgramPair> {
+        super::program_pair::ProgramPair::for_release(&self.cutex.release)
+    }
+
     pub fn native_artifact(&self) -> Option<&Artifact> {
         self.native.as_ref().and_then(|native| native.artifacts.get(&platform_key()))
     }

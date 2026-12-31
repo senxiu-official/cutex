@@ -66,6 +66,7 @@ pub fn record(
                 | "/peer/v1/tells"
                 | "/peer/v1/owner-profile"
                 | "/peer/v1/owner-profile/avatar"
+                | super::owner_pair_upgrade::ROUTE
                 | crate::browser_identities::peer::PATH
         ) || ask_id.is_some_and(|id| {
             route == format!("/peer/v1/asks/{id}") || route == format!("/peer/v1/asks/{id}/ops")

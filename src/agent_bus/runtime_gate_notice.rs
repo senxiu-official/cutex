@@ -65,7 +65,8 @@ fn gate_epoch(state: &crate::asks::store::AskState, target: &str) -> Option<Stri
 pub fn record_hold(repository: &AgentBusMessageRepository, message: &AgentBusMessage,
     target: &str, generation: Option<u64>) -> anyhow::Result<()> {
     let store = crate::asks::store::AskStore::open_default()?;
-    let (paused, resume_queued) = store.inspect(|state| (state.pauses.contains_key(target), crate::asks::control::gate_resume_queued(state, target)))?;
+    let state = store.overview_session(target)?;
+    let (paused, resume_queued) = (state.pauses.contains_key(target), crate::asks::control::gate_resume_queued(&state, target));
     if resume_queued { return Ok(()); }
     if !paused {
         let generation = generation.or_else(|| crate::session::store::shared_session_row(target).ok().flatten()
@@ -79,7 +80,7 @@ pub fn record_hold(repository: &AgentBusMessageRepository, message: &AgentBusMes
             crate::management::v2::asks::publish_pending_notices(&store);
         }
     }
-    if let Some(epoch) = store.inspect(|state| gate_epoch(state, target))? {
+    if let Some(epoch) = gate_epoch(&*store.overview_session(target)?, target) {
         notify_epoch(repository, message, target, &epoch)?;
     }
     Ok(())
@@ -88,7 +89,8 @@ pub fn record_hold(repository: &AgentBusMessageRepository, message: &AgentBusMes
 fn notify_epoch(repository: &AgentBusMessageRepository, message: &AgentBusMessage,
     target: &str, epoch: &str) -> anyhow::Result<()> {
     notify_epoch_with(repository, message, target, epoch, |owner, key, to, text| {
-        alarms::set_system_notice(owner, key, to, text).map(|_| ())
+        let data = serde_json::json!({"kind":"runtimeGate", "code":"runtime_gate", "sourceId":to, "targetId":target});
+        alarms::set_system_notice_with_data(owner, key, to, text, Some(&data)).map(|_| ())
     })
 }
 
@@ -119,7 +121,7 @@ fn notify_epoch_with(repository: &AgentBusMessageRepository, message: &AgentBusM
 /// Cached gate proof can notify, never re-pause a target concurrently resumed.
 pub fn report_existing_hold(repository: &AgentBusMessageRepository, message: &AgentBusMessage, target: &str) -> anyhow::Result<()> {
     let store = crate::asks::store::AskStore::open_default()?;
-    if let Some(epoch) = store.inspect(|state| gate_epoch(state, target))? {
+    if let Some(epoch) = gate_epoch(&*store.overview_session(target)?, target) {
         notify_epoch(repository, message, target, &epoch)?;
     }
     Ok(())
@@ -129,7 +131,7 @@ pub fn report_existing_hold(repository: &AgentBusMessageRepository, message: &Ag
 pub fn report_existing_holds(repository: &AgentBusMessageRepository, messages: &[AgentBusMessage], target: &str) -> anyhow::Result<()> {
     if messages.is_empty() { return Ok(()); }
     let store = crate::asks::store::AskStore::open_default()?;
-    if let Some(epoch) = store.inspect(|state| gate_epoch(state, target))? {
+    if let Some(epoch) = gate_epoch(&*store.overview_session(target)?, target) {
         for message in messages { best_effort(|| notify_epoch(repository, message, target, &epoch)); }
     }
     Ok(())
@@ -140,11 +142,11 @@ pub fn obsolete(alarm: &alarms::Alarm) -> anyhow::Result<bool> {
     if alarm.owner != OWNER { return Ok(false); }
     let store = crate::asks::store::AskStore::open_default()?;
     if let Ok((_source, target, epoch)) = serde_json::from_str::<(String, String, String)>(&alarm.alarm_id) {
-        return store.inspect(|state| gate_epoch(state, &target).as_deref() != Some(&epoch));
+        return Ok(gate_epoch(&*store.overview_session(&target)?, &target).as_deref() != Some(&epoch));
     }
     // Legacy per-message notices may survive an upgrade.
     let (target, message): (String, String) = serde_json::from_str(&alarm.alarm_id)?;
-    if store.inspect(|state| !crate::asks::control::runtime_gate_closed(state, &target))? { return Ok(true); }
+    if !crate::asks::control::runtime_gate_closed(&*store.overview_session(&target)?, &target) { return Ok(true); }
     let repository = crate::management::v2::agent_bus_state::agent_bus_message_repository()?;
     Ok(repository.snapshot_by_message_id(&message)?.is_some_and(|snapshot|
         !matches!(snapshot.state.as_str(), "pending" | "inbox_accepted")))
@@ -178,6 +180,11 @@ mod tests {
 
     #[test]
     fn real_store_dedupes_source_target_epoch_without_read_ack_and_retires_old_epoch() {
+        if crate::test_support::test_runs_in_private_home(
+            "agent_bus::runtime_gate_notice::tests::real_store_dedupes_source_target_epoch_without_read_ack_and_retires_old_epoch",
+        ) {
+            return;
+        }
         let repo = crate::management::v2::agent_bus_state::agent_bus_message_repository().unwrap();
         let target = format!("cutex.{}", uuid::Uuid::new_v4());
         let sender = format!("cutex.{}", uuid::Uuid::new_v4());

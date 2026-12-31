@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Stdout};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -1800,7 +1801,7 @@ impl SelectorModel {
             match result {
                 Ok(()) => {
                     self.recent.remove_archived(id);
-                    self.notice = Some(format!("Closed and archived. Restore history: cutex session restore-native {id}"));
+                    self.notice = Some(format!("Closed and archived. Restore history: tethys-une-core session restore-native {id}"));
                 }
                 Err(error) => self.warning = Some(error.clone()),
             }
@@ -4849,8 +4850,8 @@ pub(crate) fn run() -> anyhow::Result<()> {
             SessionTuiCycleOutcome::NewSession => {
                 selector_model.clear_frozen_agent_view();
                 match shell.handoff(|| -> anyhow::Result<std::process::ExitStatus> {
-                    Ok(std::process::Command::new(std::env::current_exe()?)
-                        .arg("new").status()?)
+                    Ok(checked_operation!(ProcessStart, std::process::Command::new(std::env::current_exe()?)
+                        .arg("new").status())?)
                 })? {
                     Ok(status) => selector_model.notice = Some(format!("New session returned ({status})")),
                     Err(error) => selector_model.warning = Some(format!("New session: {error:#}")),
@@ -5067,7 +5068,7 @@ fn require_interactive_terminal(
     if stdin_is_terminal && stdout_is_terminal {
         Ok(())
     } else {
-        anyhow::bail!("`cutex tui` requires an interactive terminal on stdin and stdout")
+        anyhow::bail!("`tethys-une-core tui` requires an interactive terminal on stdin and stdout")
     }
 }
 
@@ -5080,7 +5081,7 @@ fn spawn_snapshot_refresh() -> anyhow::Result<WorkspaceLoad<SelectorSnapshot>> {
                 load_live_snapshot().map_err(|error| format!("live refresh failed: {error:#}"));
             let _ = sender.send(snapshot);
         })
-        .context("Failed to start Cutex TUI refresh worker")?;
+        .context("Failed to start TethysUNE Core TUI refresh worker")?;
     Ok(WorkspaceLoad::new(receiver))
 }
 
@@ -5105,7 +5106,7 @@ fn spawn_runtime_close(
             };
             let _ = sender.send(result);
         })
-        .context("Failed to start Cutex TUI runtime close worker")?;
+        .context("Failed to start TethysUNE Core TUI runtime close worker")?;
     Ok(receiver)
 }
 
@@ -5264,7 +5265,7 @@ fn apply_provider_views(
                         .values()
                         .any(|grants| grants.keys().any(|sid| sid.as_str() == id))
                     {
-                        roles.push("Operator");
+                        roles.push("Deputy");
                     }
                     if roles.is_empty() && project_id.is_some() {
                         roles.push("Member");
@@ -5817,7 +5818,7 @@ fn cutex_projects_row() -> SelectorRow {
     SelectorRow {
         view: None,
         target: SelectorTarget::CutexProjects,
-        agent: "Cutex Projects".to_string(),
+        agent: "TethysUNE Core Projects".to_string(),
         thread_title: None,
         project: None,
         configured_profile: None,
@@ -6018,7 +6019,7 @@ fn open_terminal() -> anyhow::Result<(CutexTerminal, TerminalRestore, bool)> {
         restore.enhanced_keyboard = true;
     }
     let terminal = Terminal::new(CrosstermBackend::new(stdout))
-        .context("Failed to initialize Cutex TUI terminal")?;
+        .context("Failed to initialize TethysUNE Core TUI terminal")?;
     Ok((terminal, restore, enhanced_keyboard))
 }
 
@@ -6753,7 +6754,7 @@ fn route_selector_key(model: &mut SelectorModel, key: KeyEvent) -> SelectorKeyRo
         }
         if matches!(model.mode, SelectorMode::Agents) && !model.inspector_overview_focused {
             if model.query.value().is_empty() {
-                model.notice = Some("Ctrl+C exits Cutex".into());
+                model.notice = Some("Ctrl+C exits TethysUNE Core".into());
             } else {
                 model.query.reset();
                 model.ensure_selection();
@@ -6764,7 +6765,7 @@ fn route_selector_key(model: &mut SelectorModel, key: KeyEvent) -> SelectorKeyRo
             if !model.recent.query().is_empty() {
                 model.recent.clear_filter();
             } else {
-                model.notice = Some("Ctrl+C exits Cutex".into());
+                model.notice = Some("Ctrl+C exits TethysUNE Core".into());
             }
             return SelectorKeyRoute::Control(None);
         }
@@ -7312,7 +7313,7 @@ fn apply_session_management(
     persist_cutex_session_store_and_im_record(&store, &request.key)?;
     let record = store.sessions.get(&request.key).cloned().with_context(|| {
         format!(
-            "cutex session disappeared after management change: {}",
+            "TethysUNE Core session disappeared after management change: {}",
             request.key
         )
     })?;
@@ -7464,7 +7465,7 @@ fn apply_session_management_to_store(
         .sessions
         .get(&request.key)
         .cloned()
-        .with_context(|| format!("cutex session is not known: {}", request.key))?;
+        .with_context(|| format!("TethysUNE Core session is not known: {}", request.key))?;
     match request.command {
         SessionSettingsCommand::Adopt => {
             if cutex_session_is_managed(&existing) {
@@ -7558,7 +7559,7 @@ fn apply_session_settings_to_store(
     }
     store.sessions.get(&request.key).cloned().with_context(|| {
         format!(
-            "cutex session disappeared after settings update: {}",
+            "TethysUNE Core session disappeared after settings update: {}",
             request.key
         )
     })
@@ -7785,7 +7786,7 @@ fn render_selector(frame: &mut Frame<'_>, model: &SelectorModel) {
         } else if *confirming && *selected == 3 {
             format!("Session: {id}\n\nClose via native archive, then restore this session's history.\nNo runtime is restarted. You can Adopt afterwards.\nSpawned descendants are also closed and remain archived.\n\nEnter: Close and restore history    Esc: Cancel")
         } else if *confirming {
-            format!("Session: {id}\n\nClose the runtime and archive this session and spawned descendants.\nHistory is retained. Restore with:\ncutex session restore-native {id}\n\nEnter: Close and archive    Esc: Cancel")
+            format!("Session: {id}\n\nClose the runtime and archive this session and spawned descendants.\nHistory is retained. Restore with:\ntethys-une-core session restore-native {id}\n\nEnter: Close and archive    Esc: Cancel")
         } else {
             format!("Session: {id}\n\n{} Adopt as managed Agent\n{} Close and archive\n{} Revert history\n\n↑/↓ Select · Enter Open · Esc Back", if *selected == 0 { ">" } else { " " }, if *selected == 1 { ">" } else { " " }, if *selected == 2 { ">" } else { " " })
         };
@@ -7954,7 +7955,7 @@ fn render_selector_contents(frame: &mut Frame<'_>, model: &SelectorModel) {
 
 fn render_header(frame: &mut Frame<'_>, area: Rect, model: &SelectorModel) {
     if matches!(model.mode, SelectorMode::Settings { target: SelectorTarget::GlobalSettings, .. }) {
-        let mut spans = crate::cli_app::session_tui_layout::heading("Cutex","Settings").spans;
+        let mut spans = crate::cli_app::session_tui_layout::heading(cutex::cli::CORE_PRODUCT,"Settings").spans;
         let dirty = model.settings_dirty_count();
         if dirty > 0 { spans.push(Span::styled(format!("  Unsaved: {dirty}"), Style::new().fg(crate::cli_app::session_tui_layout::warning()))); }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -7990,7 +7991,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, model: &SelectorModel) {
         .then_some(Span::styled("  refreshing", Style::new().fg(Color::Yellow)));
     let mut spans = vec![
         Span::styled(
-            "Cutex",
+            cutex::cli::CORE_PRODUCT,
             Style::new().fg(crate::cli_app::session_tui_layout::focus()).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -8104,7 +8105,7 @@ fn render_item_context(frame: &mut Frame<'_>, area: Rect, model: &SelectorModel)
     let title = match &row.target {
         SelectorTarget::RecentSessions => " Recent sessions ",
         SelectorTarget::RetiredSessions => " Archived Agents ",
-        SelectorTarget::CutexProjects => " Cutex Projects ",
+        SelectorTarget::CutexProjects => " TethysUNE Core Projects ",
         SelectorTarget::Projects => " Workspaces ",
         SelectorTarget::Profiles => " Profiles ",
         SelectorTarget::GlobalSettings => " Global settings ",
@@ -8178,7 +8179,7 @@ fn render_recent_context(frame: &mut Frame<'_>, area: Rect, model: &SelectorMode
         }
         RecentLoadState::Failed(message) => format!("Catalog unavailable: {message}"),
     };
-    let mut heading = crate::cli_app::session_tui_layout::heading("Cutex", "Sessions");
+    let mut heading = crate::cli_app::session_tui_layout::heading(cutex::cli::CORE_PRODUCT, "Sessions");
     heading.spans.push(Span::styled(format!(
             " · Alt+Z Archive / Retired · {}/{} · {text}", model.recent.visible_rows().len(), model.recent.rows().len()), Style::new().fg(Color::DarkGray),
     ));
@@ -8228,7 +8229,7 @@ fn render_recent_workspace(frame: &mut Frame<'_>, area: Rect, model: &SelectorMo
             ]),
             Line::from(""),
             Line::from(Span::styled(
-                "Cutex defaults: persistent management; native title is metadata, never a formal Agent name; default runtime; no groups; IM hidden; unpinned.",
+                "TethysUNE Core defaults: persistent management; native title is metadata, never a formal Agent name; default runtime; no groups; IM hidden; unpinned.",
                 Style::new().fg(crate::cli_app::session_tui_layout::focus()),
             )),
             Line::from(""),
@@ -9831,7 +9832,7 @@ fn render_settings_overlay(frame: &mut Frame<'_>, area: Rect, model: &SelectorMo
             let description = match command {
                 SessionSettingsCommand::Adopt => vec![
                     Line::from("Manage future launches with the platform default backend."),
-                    Line::from("Keeps the cutex session and cute-codex history."),
+                    Line::from("Keeps the TethysUNE Core session and cute-codex history."),
                 ],
                 SessionSettingsCommand::Unmanage => vec![
                     Line::from(
@@ -10027,13 +10028,13 @@ fn render_runtime_action_confirmation(frame: &mut Frame<'_>, area: Rect, model: 
             " Confirm close ",
             format!("Close runtime for {}?", row.agent),
             "  Close runtime  ",
-            "The durable Cutex session and cute-codex history are kept.".to_string(),
+            "The durable TethysUNE Core session and cute-codex history are kept.".to_string(),
         ),
         SessionTuiAction::RepairInterruptedHistory => (
             " Confirm history repair ",
             format!("Repair interrupted history for {}?", row.agent),
             "  Repair history  ",
-            "The Agent must be offline. Cutex backs up the rollout, then closes only orphaned turns left without a terminal event.".to_string(),
+            "The Agent must be offline. TethysUNE Core backs up the rollout, then closes only orphaned turns left without a terminal event.".to_string(),
         ),
         SessionTuiAction::RetireSession => (
             " Confirm Archive ",
@@ -11762,7 +11763,7 @@ mod tests {
         assert_eq!(rows[0].name, rows[1].name);
         assert_eq!(rows[0].cwd, rows[1].cwd);
         assert_ne!(rows[0].subject, rows[1].subject);
-        assert_eq!(rows[0].role, "Director/Operator/Member");
+        assert_eq!(rows[0].role, "Director/Deputy/Member");
         assert!(rows
             .iter()
             .all(|r| r.badge.as_ref().unwrap().label == project.presentation.badge_label));
@@ -11802,7 +11803,7 @@ mod tests {
         let rows = views::project_members(&project);
         assert_eq!(rows.len(), 6);
         assert_eq!(rows.iter().filter(|r| r.role == "Director").count(), 1);
-        assert_eq!(rows.iter().filter(|r| r.role == "Operator").count(), 2);
+        assert_eq!(rows.iter().filter(|r| r.role == "Deputy").count(), 2);
         assert_eq!(rows.iter().filter(|r| r.role == "Member").count(), 3);
     }
 
@@ -11995,7 +11996,7 @@ mod tests {
     fn selector_names_permission_projects_and_native_workspaces_unambiguously() {
         let permission_project = cutex_projects_row();
         let native_workspace = projects_row();
-        assert_eq!(permission_project.agent, "Cutex Projects");
+        assert_eq!(permission_project.agent, "TethysUNE Core Projects");
         assert_eq!(permission_project.backend, "permission model");
         assert_eq!(native_workspace.agent, "Workspaces");
         assert_eq!(native_workspace.backend, "Codex catalog");
@@ -17082,7 +17083,7 @@ mod tests {
         model.handle(SelectorEvent::OpenActions);
 
         let actions = rendered_text(96, &model);
-        assert!(actions.contains("Cutex actions"));
+        assert!(actions.contains("TethysUNE Core actions"));
         assert!(actions.contains("ACTION"));
         assert!(actions.contains("DETAILS"));
         assert!(actions.contains("takeover"));

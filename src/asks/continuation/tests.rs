@@ -100,10 +100,10 @@ fn admit(data: &mut ContinuationData, n: u32, now: DateTime<Utc>) {
         )
         .unwrap());
     assert!(data
-        .admission_accepted(&wake, &context(n), &message)
+        .admission_accepted(&wake, &context(n), &message, now)
         .unwrap());
     assert!(!data
-        .admission_accepted(&wake, &context(n), &message)
+        .admission_accepted(&wake, &context(n), &message, now)
         .unwrap());
 }
 fn child(id: &str) -> ChildRef {
@@ -745,14 +745,14 @@ fn only_one_wake_reservation_and_one_admission_survive_a_reload() {
         )
         .unwrap());
     assert!(reload
-        .admission_accepted(&wake, &context(2), "native-2")
+        .admission_accepted(&wake, &context(2), "native-2", at(60))
         .unwrap());
     assert!(!reload
-        .admission_accepted(&wake, &context(2), "native-2")
+        .admission_accepted(&wake, &context(2), "native-2", at(60))
         .unwrap());
     assert_eq!(reload.current.as_ref().unwrap().round_number, 2);
     assert_eq!(
-        reload.admission_accepted(&wake, &context(3), "native-2"),
+        reload.admission_accepted(&wake, &context(3), "native-2", at(60)),
         Err(Error::EvidenceConflict)
     );
 }
@@ -793,7 +793,7 @@ fn unknown_submission_and_running_turn_never_open_another_round() {
         .unwrap());
     assert_eq!(data.current.as_ref().unwrap().round_number, 1);
     assert!(data
-        .admission_accepted(&wake, &context(2), "native-2")
+        .admission_accepted(&wake, &context(2), "native-2", at(60))
         .unwrap());
     assert_eq!(
         data.evaluate(running(), at(100), None),
@@ -950,7 +950,7 @@ fn stop_and_archive_cancel_wakes_but_retain_stages_and_late_evidence() {
     .unwrap();
     data.cancel("stop_fence");
     assert!(data
-        .admission_accepted(&wake, &context(2), "native-2")
+        .admission_accepted(&wake, &context(2), "native-2", at(60))
         .unwrap());
     assert_eq!(data.current.as_ref().unwrap().state, Phase::Cancelled);
     assert_eq!(data.evaluate(idle(), at(100), None), Eligibility::Cancelled);
@@ -986,7 +986,7 @@ fn progressing_wakes_continue_past_32_rounds_and_24_hours() {
         assert_eq!(data.current.as_ref().unwrap().round_number, n);
         declare(&mut data, n, now);
         stage(&mut data, n, now);
-        data.record_wake_progress(true, None);
+        data.record_wake_progress(true, false, None);
     }
     assert_eq!(data.stages.len(), 40);
     assert_eq!(data.current.as_ref().unwrap().state, Phase::Waiting);
@@ -998,27 +998,30 @@ fn progressing_wakes_continue_past_32_rounds_and_24_hours() {
 fn stall_counts_consecutive_empty_wakes_and_preserves_the_plan() {
     let mut data = waiting();
     for n in 2..=STALL_WAKES * 2 {
-        let now = at(i64::from(n - 1) * 60);
+        let now = data.current.as_ref().unwrap().next_wake_at.unwrap();
         admit(&mut data, n, now);
         declare(&mut data, n, now);
         stage(&mut data, n, now);
-        data.record_wake_progress(n == STALL_WAKES, Some("director"));
+        data.record_wake_progress(n == STALL_WAKES, false, Some("director"));
         let record = data.current.as_ref().unwrap();
         if n < STALL_WAKES * 2 {
             assert_eq!(record.state, Phase::Waiting);
+            let delays = [60, 120, 240, 480, 900, 900, 900, 900];
+            assert_eq!(record.next_wake_at, Some(now + Duration::seconds(delays[record.empty_wakes as usize])));
         } else {
             assert_eq!(record.state, Phase::Paused);
             assert_eq!(record.limit_reason, Some(LimitReason::Stall));
             assert_eq!(record.empty_wakes, STALL_WAKES);
         }
     }
-    assert_eq!(data.evaluate(idle(), at(2_000), None), Eligibility::Limited);
+    let review_at = data.stages.last().unwrap().ended_at + Duration::seconds(1);
+    assert_eq!(data.evaluate(idle(), review_at, None), Eligibility::Limited);
     assert!(data.enqueue_limit_notice().is_some());
     let revision = data.current.as_ref().unwrap().revision;
     data.approve_budget(Authority{actor:&Actor::Owner,current_director:None},
-        &ResetRequest{action_id:"resume-stall".into(),expected_revision:revision}, at(2_000)).unwrap();
+        &ResetRequest{action_id:"resume-stall".into(),expected_revision:revision}, review_at).unwrap();
     assert_eq!(data.current.as_ref().unwrap().empty_wakes, 0);
-    assert_eq!(data.evaluate(idle(), at(2_060), None), Eligibility::Ready);
+    assert_eq!(data.evaluate(idle(), review_at + Duration::seconds(60), None), Eligibility::Ready);
 }
 
 #[test]
@@ -1297,13 +1300,14 @@ fn a_foreign_generation_acceptance_cannot_consume_the_reserved_wake() {
                 runtime_generation: 8,
                 ..context(2)
             },
-            "native-2"
+            "native-2",
+            at(60),
         ),
         Err(Error::StaleWake)
     );
     assert_eq!(data, before);
     assert!(data
-        .admission_accepted(&wake, &context(2), "native-2")
+        .admission_accepted(&wake, &context(2), "native-2", at(60))
         .unwrap());
 }
 
@@ -1441,4 +1445,27 @@ fn reset_requires_the_old_notice_to_be_durably_enqueued_and_is_audited() {
     assert_eq!(data.budget_resets[0].previous_epoch, 1);
     assert_eq!(data.budget_resets[0].budget_epoch, 2);
     assert_eq!(data.stages.len(), 1);
+}
+
+#[path = "view_tests.rs"]
+mod public_view;
+
+#[test]
+fn external_exemption_preserves_backoff_and_only_progress_replenishes_it() {
+    let mut data = waiting();
+    data.record_wake_progress(false, false, None);
+    for _ in 0..8 {
+        data.current.as_mut().unwrap().next_wake_at = Some(at(60));
+        data.record_wake_progress(false, true, None);
+        assert_eq!(data.current.as_ref().unwrap().next_wake_at, Some(at(120)));
+        data = serde_json::from_value(serde_json::to_value(&data).unwrap()).unwrap();
+    }
+    data.record_wake_progress(false, false, None);
+    data.record_wake_progress(false, true, None);
+    assert_eq!(data.current.as_ref().unwrap().empty_wakes, 3);
+    data.record_wake_progress(true, false, None);
+    assert_eq!(data.external_credits_used, 0);
+    data.record_wake_progress(false, true, None);
+    assert_eq!(data.external_credits_used, 1);
+    assert_eq!(data.current.as_ref().unwrap().empty_wakes, 0);
 }

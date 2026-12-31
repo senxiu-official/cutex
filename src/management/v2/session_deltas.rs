@@ -171,6 +171,12 @@ mod tests {
     }
     #[test]
     fn included_projections_match_exact_reads_and_preserve_key_only_pages() {
+        // Both projections must see the same latest event cursor, including its sequence.
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::session_deltas::tests::included_projections_match_exact_reads_and_preserve_key_only_pages",
+        ) {
+            return;
+        }
         let _home_lock = crate::config::paths::test_home_env_lock();
         use crate::store::{ApplyBatch, Expect, KeyedStore, Scope};
         let path = crate::session::store::cutex_sessions_path().unwrap();

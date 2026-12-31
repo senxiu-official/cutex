@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn revoked_interrupt_device_is_refused_before_handler_lookup() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::input_interrupt_send::tests::revoked_interrupt_device_is_refused_before_handler_lookup",
+    ) { return; }
+    use crate::management::{client_tokens::VerifiedClientToken, listeners, users};
+    let _ledger = il::pin_enabled(Some(true));
+    let _owner = users::authenticated_owner_request(true);
+    let _input = users::authenticated_owner_input(true);
+    listeners::set_current_client_token(Some(VerifiedClientToken::test_token("removed-device")));
+    for params in [
+        json!({"inputId":"a","expectedRev":1,"expectedTurnId":"T","expectedRuntimeGeneration":7}),
+        json!({"inputIds":["a","b"],"expectedRevs":{"a":1,"b":2},"expectedTurnId":"T","expectedRuntimeGeneration":7}),
+    ] {
+        let error = dispatch(true, "cutex.interrupt", &json!({"native":{"threadId":"t"}}),
+            &params, || panic!("revoked device must not start a runtime")).unwrap_err();
+        assert_eq!(error.code, "owner_authorization_revoked");
+        assert!(!error.retryable && !error.outcome_unknown);
+    }
+    listeners::set_current_client_token(None);
+}
+
+#[test]
 fn ordered_batch_and_submit_selection_are_strict_and_exported() {
     let batch=json!({"inputIds":["a","b"],"expectedRevs":{"a":1,"b":2},"expectedTurnId":"T","expectedRuntimeGeneration":7});
     assert_eq!(InterruptSendMany::parse(&batch,false).unwrap().input_ids,["a","b"]);

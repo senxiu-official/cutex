@@ -58,18 +58,40 @@ fn live_running(pid: u32) -> bool {
     crate::platform::process::process_is_running(pid)
 }
 
-fn live_started(pid: u32) -> Option<DateTime<Utc>> {
-    crate::platform::process::process_started_at(pid).ok()
+#[cfg(target_os = "linux")]
+fn with_linux_probe<T>(
+    read_clock: impl FnOnce() -> (Option<DateTime<Utc>>, Option<u64>),
+    running: impl Fn(u32) -> bool,
+    ticks: impl Fn(u32) -> Option<u64>,
+    probe: impl FnOnce(&HostProbe<'_>) -> T,
+) -> T {
+    let (boot_time, hz) = read_clock();
+    let started = |pid| {
+        crate::platform::process::linux_start_time(ticks(pid)?, boot_time?, hz?).ok()
+    };
+    probe(&HostProbe { boot_time, running: &running, started: &started })
 }
 
-/// Runs `probe` with the real host facts (boot time read once).
+/// One short-lived clock snapshot per scan. PID evidence stays live.
 pub fn with_host_probe<T>(probe: impl FnOnce(&HostProbe<'_>) -> T) -> T {
-    let host = HostProbe {
-        boot_time: crate::platform::process::system_boot_time().ok(),
-        running: &live_running,
-        started: &live_started,
-    };
-    probe(&host)
+    use crate::platform::process;
+    #[cfg(target_os = "linux")]
+    {
+        with_linux_probe(
+            || (process::system_boot_time().ok(), process::linux_clock_hz().ok()),
+            live_running,
+            |pid| process::process_start_ticks(pid).ok(),
+            probe,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        probe(&HostProbe {
+            boot_time: process::system_boot_time().ok(),
+            running: &live_running,
+            started: &|pid| process::process_started_at(pid).ok(),
+        })
+    }
 }
 
 fn recorded_start(binding: &CutexAppServerRuntimeBinding) -> Option<DateTime<Utc>> {
@@ -129,23 +151,22 @@ pub fn binding_is_proven_gone(record: &CutexSessionRecord, host: &HostProbe<'_>)
 /// Boot-aware replacement for `process_is_running(pid)` when `pid` is one of
 /// `record`'s occurrence PIDs (binding, `runtime_pid`, `alden_pid`).
 pub fn occurrence_pid_is_live_with(record: &CutexSessionRecord, pid: u32, host: &HostProbe<'_>) -> bool {
-    if pid == 0 || !(host.running)(pid) {
+    if pid == 0 {
         return false;
     }
     let Some(binding) = record.app_server_runtime.as_ref() else {
         // Legacy record without a binding: plain liveness.
-        return true;
+        return (host.running)(pid);
     };
-    let proof = binding_process(binding, host);
     if pid == binding.pid {
         return !matches!(
-            proof,
+            binding_process(binding, host),
             BindingProcess::PreviousBoot | BindingProcess::Exited | BindingProcess::Reused
         );
     }
     // A companion (TUI / alden) of an occurrence recorded before this boot
     // is a reused PID; otherwise keep the plain check.
-    proof != BindingProcess::PreviousBoot
+    (host.running)(pid) && binding_process(binding, host) != BindingProcess::PreviousBoot
 }
 
 /// [`occurrence_pid_is_live_with`] against the real host.
@@ -198,6 +219,35 @@ mod tests {
         started: &'a dyn Fn(u32) -> Option<DateTime<Utc>>,
     ) -> HostProbe<'a> {
         HostProbe { boot_time: Some(at(BOOT)), running, started }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_batch_reads_one_clock_but_rechecks_each_pid_including_reuse() {
+        use std::cell::Cell;
+        for count in [1, 81, 500] {
+            let boot = at("2026-10-12T06:00:00Z");
+            let clocks = Cell::new(0);
+            let reads = Cell::new(0);
+            let live = Cell::new(0);
+            with_linux_probe(
+                || { clocks.set(clocks.get() + 1); (Some(boot), Some(100)) },
+                |_| { live.set(live.get() + 1); true },
+                |_| {
+                    reads.set(reads.get() + 1);
+                    Some(if reads.get() <= count { 125 } else { 5000 })
+                },
+                |host| {
+                    for pid in 1..=count {
+                        let row = record(pid, "2026-10-12T06:00:01.250Z");
+                        assert!(occurrence_pid_is_live_with(&row, pid, host));
+                    }
+                    let first = record(1, "2026-10-12T06:00:01.250Z");
+                    assert!(!occurrence_pid_is_live_with(&first, 1, host));
+                },
+            );
+            assert_eq!((clocks.get(), reads.get(), live.get()), (1, count + 1, count + 1));
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Model discovery imports bounded catalog metadata. Instructions and tool behavior
 //! are never imported from the response.
+use crate::platform::lock_accounting::checked_operation;
 use crate::config::proxy_outbound::OutboundProxy;
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -7,9 +8,72 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Native Codex 0.154.0 models-manager/prompt.md (Apache-2.0), upstream
-// 6b9826e3aa83b1a5947db50f4332cb9c65f1b340. Same default instructions used
-// by native for unknown models, not instructions supplied by a provider.
+// 6b9826e3aa83b1a5947db50f4332cb9c65f1b340. The neutral derivative changes
+// only identity and attribution wording. See native_model_prompt.NOTICE.
 const NATIVE_MODEL_INSTRUCTIONS: &str = include_str!("native_model_prompt_0_154_0.md");
+const NEUTRAL_MODEL_INSTRUCTIONS: &str = include_str!("native_model_prompt_neutral.md");
+
+fn openai_model_id(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    let slug = id.rsplit('/').next().unwrap_or(&id);
+    id.starts_with("openai/") || slug.starts_with("gpt-") || slug.starts_with("chatgpt-")
+        || slug.starts_with("codex-") || slug == "codex"
+        || ["o1", "o3", "o4"].into_iter().any(|prefix| slug == prefix
+            || slug.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('-')))
+}
+
+pub(super) fn official_openai_endpoint(url: &str) -> bool {
+    url::Url::parse(url).ok()
+        .is_some_and(|url| url.scheme() == "https" && url.host_str() == Some("api.openai.com"))
+}
+
+fn neutral_instructions(text: &str) -> Option<String> {
+    if text.trim_end() == NATIVE_MODEL_INSTRUCTIONS.trim_end()
+        || (text.starts_with("You are a coding agent running in the Codex CLI,")
+            && text.replace("\r\n", "\n").trim_end() == NATIVE_MODEL_INSTRUCTIONS.replace("\r\n", "\n").trim_end())
+    {
+        return Some(NEUTRAL_MODEL_INSTRUCTIONS.to_owned());
+    }
+    // Match the exact older vendored preset. An owner's own instructions
+    // may mention model brands, and those are never edited here.
+    static DEEPSEEK_ORIGINAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let old = DEEPSEEK_ORIGINAL.get_or_init(|| {
+        let catalog: Value = serde_json::from_str(super::preset_spec::DEEPSEEK_MODELS_JSON)
+            .expect("valid bundled DeepSeek catalog");
+        catalog["models"][0]["base_instructions"].as_str().expect("bundled instructions").to_owned()
+    });
+    (text == old).then(|| text.replace("You are Codex, an agent based on GPT-5.", "You are a coding agent.")
+        .replace("As Codex, you are", "You are"))
+}
+
+fn neutralize_row(row: &mut Value) -> bool {
+    let id = row["request_model"].as_str().or_else(|| row["slug"].as_str());
+    if id.is_none_or(openai_model_id) {
+        return false;
+    }
+    let mut changed = false;
+    for field in ["/base_instructions", "/model_messages/instructions_template"] {
+        if let Some(value) = row.pointer_mut(field) {
+            if let Some(text) = value.as_str().and_then(neutral_instructions) {
+                *value = json!(text);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Replace only Cutex's own previously shipped instructions in catalog copies.
+pub(super) fn neutralize_legacy_catalog(catalog: &mut Value) -> bool {
+    let Some(rows) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for row in rows {
+        changed |= neutralize_row(row);
+    }
+    changed
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModelCatalog {
@@ -42,6 +106,29 @@ pub struct DiscoveredModel {
     /// `reasoning` is in `supported_parameters`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_reasoning_levels: Vec<ReasoningLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<ServiceTier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_speed_tiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_service_tier: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningLevel {
+    pub effort: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceTier {
+    pub id: String,
+    pub name: String,
+    pub description: String,
 }
 
 /// OpenRouter's documented Responses reasoning efforts
@@ -170,6 +257,37 @@ fn bounded_text(value: &Value, limit: usize) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+// Native accepts custom effort and tier IDs. Never truncate an ID into a different choice.
+const MAX_CHOICES: usize = 32;
+const MAX_CHOICE_BYTES: usize = 128;
+
+fn choice_id(value: &Value) -> Option<&str> {
+    let id = value.as_str()?;
+    (!id.is_empty() && id.len() <= MAX_CHOICE_BYTES && id.trim() == id
+        && !id.chars().any(char::is_control)).then_some(id)
+}
+
+fn choices<T>(value: &Value, parse: impl Fn(&Value) -> Option<T>, id: impl Fn(&T) -> &str) -> Vec<T> {
+    let mut seen = BTreeSet::new();
+    value.as_array().into_iter().flatten().filter_map(parse)
+        .filter(|item| seen.insert(id(item).to_owned())).take(MAX_CHOICES).collect()
+}
+
+fn reasoning_levels(entry: &Value) -> Vec<ReasoningLevel> {
+    for key in ["supported_reasoning_levels", "supported_reasoning_efforts", "reasoning_efforts"] {
+        let levels = choices(&entry[key], |item| {
+            let effort = choice_id(item.get("effort").unwrap_or(item))?;
+            Some(ReasoningLevel {
+                effort: effort.to_owned(),
+                description: bounded_text(&item["description"], 512)
+                    .unwrap_or_else(|| super::known_models::effort_description(effort).to_owned()),
+            })
+        }, |level| &level.effort);
+        if !levels.is_empty() { return levels; }
+    }
+    Vec::new()
+}
+
 fn id_tokens(id: &str) -> impl Iterator<Item = &str> {
     id.rsplit('/').next().unwrap_or(id).split(|c: char| !c.is_ascii_alphanumeric())
 }
@@ -228,6 +346,17 @@ fn parse_listing(value: &Value, openrouter: bool) -> anyhow::Result<(Vec<String>
                 .map(|items| items.iter().any(|item| item.as_str() == Some("image"))),
             reasoning: openrouter.then(|| entry["supported_parameters"].as_array()
                 .map(|items| items.iter().any(|item| item.as_str() == Some("reasoning")))).flatten(),
+            supported_reasoning_levels: reasoning_levels(entry),
+            default_reasoning_level: ["default_reasoning_level", "default_reasoning_effort"]
+                .into_iter().find_map(|key| choice_id(&entry[key])).map(str::to_owned),
+            service_tiers: choices(&entry["service_tiers"], |item| Some(ServiceTier {
+                id: choice_id(&item["id"])?.to_owned(),
+                name: bounded_text(&item["name"], 200)?,
+                description: bounded_text(&item["description"], 512).unwrap_or_default(),
+            }), |tier| &tier.id),
+            additional_speed_tiers: choices(&entry["additional_speed_tiers"],
+                |item| choice_id(item).map(str::to_owned), String::as_str),
+            default_service_tier: choice_id(&entry["default_service_tier"]).map(str::to_owned),
         };
         if model != DiscoveredModel::default() {
             metadata.insert(id.to_owned(), model);
@@ -271,9 +400,37 @@ fn apply_discovered_metadata(row: &mut Value, model: Option<&DiscoveredModel>, p
                 row["input_modalities"] = if image { json!(["text", "image"]) } else { json!(["text"]) };
             }
         }
-        if model.reasoning == Some(true) && unset(row, "supported_reasoning_levels")
+        let levels = &model.supported_reasoning_levels;
+        let can_default = can_fill("default_reasoning_level", unset(row, "default_reasoning_level"));
+        // A pinned or legacy default must still be selectable after rediscovery.
+        if !levels.is_empty() && can_fill("supported_reasoning_levels", unset(row, "supported_reasoning_levels"))
+            && (can_default || row["default_reasoning_level"].as_str()
+                .is_none_or(|default| levels.iter().any(|level| level.effort == default))) {
+            row["supported_reasoning_levels"] = json!(levels);
+            if can_default && row["default_reasoning_level"].as_str()
+                .is_some_and(|default| !levels.iter().any(|level| level.effort == default)) {
+                row["default_reasoning_level"] = Value::Null;
+            }
+        } else if levels.is_empty() && model.reasoning == Some(true) && unset(row, "supported_reasoning_levels")
             && can_fill("supported_reasoning_levels", true) {
             row["supported_reasoning_levels"] = effort_levels(OPENROUTER_EFFORTS);
+        }
+        if let Some(default) = &model.default_reasoning_level {
+            if can_default && offers_effort(row, default) {
+                row["default_reasoning_level"] = json!(default);
+            }
+        }
+        if !model.service_tiers.is_empty() && can_fill("service_tiers", unset(row, "service_tiers")) {
+            row["service_tiers"] = json!(model.service_tiers);
+        }
+        if !model.additional_speed_tiers.is_empty()
+            && can_fill("additional_speed_tiers", unset(row, "additional_speed_tiers")) {
+            row["additional_speed_tiers"] = json!(model.additional_speed_tiers);
+        }
+        if let Some(default) = &model.default_service_tier {
+            if can_fill("default_service_tier", unset(row, "default_service_tier")) {
+                row["default_service_tier"] = json!(default);
+            }
         }
     }
     let chat = model.and_then(|model| model.chat).unwrap_or_else(|| !non_chat_id(&id));
@@ -286,6 +443,12 @@ fn apply_discovered_metadata(row: &mut Value, model: Option<&DiscoveredModel>, p
             row["model_specialty"] = json!(specialty);
         }
     }
+}
+
+fn offers_effort(row: &Value, default: &str) -> bool {
+    row["supported_reasoning_levels"].as_array().is_none_or(|offered| {
+        offered.is_empty() || offered.iter().any(|level| level["effort"] == default || level == default)
+    })
 }
 
 /// A provider HTTP agent: global timeout, no redirects, the profile's
@@ -308,8 +471,8 @@ pub fn fetch(base: &str, key: &str, proxy: &OutboundProxy) -> anyhow::Result<Mod
     let coding_plan = crate::profiles::providers::preset_models_url(base).is_some();
     ensure!(!key.is_empty() && !key.chars().any(char::is_control), "invalid API credential");
     let agent = provider_agent_with(std::time::Duration::from_secs(20), proxy, true)?;
-    let mut response = agent.get(url.as_str()).header("Authorization", &format!("Bearer {key}"))
-        .header("Accept", "application/json").call()
+    let mut response = checked_operation!(Http, agent.get(url.as_str()).header("Authorization", &format!("Bearer {key}"))
+        .header("Accept", "application/json").call())
         .map_err(|error| {
             if let Some(message) = crate::config::proxy_outbound::proxy_error_message(&error) {
                 return anyhow::anyhow!("model discovery connection failed ({message}); cached models retained");
@@ -401,6 +564,7 @@ pub fn preset_refreshed(catalog: &ModelCatalog, existing: Option<&Value>, select
         }
     }
     ids.extend(extras.difference(&discovered).copied());
+    let openai_source = official_openai_endpoint(&catalog.source_url);
     let rows = ids.into_iter().map(|id| {
         if let Some(old) = existing.and_then(|v| v["models"].as_array())
             .and_then(|rows| rows.iter().find(|row| row["slug"].as_str() == Some(id))) {
@@ -411,7 +575,10 @@ pub fn preset_refreshed(catalog: &ModelCatalog, existing: Option<&Value>, select
             if discovered.contains(id) && row["request_model"].is_null() {
                 apply_discovered_metadata(&mut row, catalog.metadata.get(id), &pinned, tracked);
             }
-            apply_known_model_metadata_overlays(&mut row);
+            apply_discovery_overlays(&mut row, &pinned);
+            if !openai_source {
+                neutralize_row(&mut row);
+            }
             // r290 P13: refreshed unpinned fields update catalog defaults, not owner originals.
             if row.get("context_settings").is_some() {
                 let values=super::model_context::settings_values(&row);
@@ -424,23 +591,45 @@ pub fn preset_refreshed(catalog: &ModelCatalog, existing: Option<&Value>, select
             }
             return row;
         }
-        let mut row = template_row(id);
+        let mut row = template_row_with_instructions(id, openai_source || openai_model_id(id));
         if discovered.contains(id) {
             apply_discovered_metadata(&mut row, catalog.metadata.get(id), &[], true);
         }
-        apply_known_model_metadata_overlays(&mut row);
+        apply_discovery_overlays(&mut row, &[]);
         row
     }).collect::<Vec<_>>();
     (json!({"models": rows}), changes)
 }
 
+// A known slug may have different efforts on a relay. Do not reintroduce an
+// incompatible vendor default or undo an explicit clear after discovery.
+fn apply_discovery_overlays(row: &mut Value, pinned: &[String]) {
+    let cleared = |key: &str| pinned.iter().any(|p| p == key) && super::known_models::unset(row, key);
+    let keep_levels_empty = cleared("supported_reasoning_levels");
+    let keep_default_empty = cleared("default_reasoning_level");
+    let had_default = row["default_reasoning_level"].is_string();
+    apply_known_model_metadata_overlays(row);
+    if keep_levels_empty {
+        row["supported_reasoning_levels"] = json!([]);
+    }
+    if keep_default_empty || (!had_default && row["default_reasoning_level"].as_str()
+        .is_some_and(|default| !offers_effort(row, default))) {
+        row["default_reasoning_level"] = Value::Null;
+    }
+}
+
 /// Native's template row for a model without known metadata: native tool
 /// forms and default instructions, unspecified context and reasoning.
 pub(crate) fn template_row(id: &str) -> Value {
+    template_row_with_instructions(id, openai_model_id(id))
+}
+
+fn template_row_with_instructions(id: &str, openai: bool) -> Value {
+    let instructions = if openai { NATIVE_MODEL_INSTRUCTIONS } else { NEUTRAL_MODEL_INSTRUCTIONS };
     json!({"slug":id,"display_name":id,"description":null,
         "default_reasoning_level":null,"supported_reasoning_levels":[],
         "shell_type":"unified_exec","visibility":"list","supported_in_api":true,
-        "priority":0,"availability_nux":null,"upgrade":null,"model_messages":{"instructions_template":NATIVE_MODEL_INSTRUCTIONS},
+        "priority":0,"availability_nux":null,"upgrade":null,"model_messages":{"instructions_template":instructions},
         "support_verbosity":false,"default_verbosity":null,"apply_patch_tool_type":"freeform",
         "truncation_policy":{"mode":"tokens","limit":10000},"context_window":null,
         "experimental_supported_tools":[]})
@@ -474,7 +663,7 @@ fn apply_known_model_metadata_overlays(row: &mut Value) -> bool {
         row.get("slug").and_then(Value::as_str),
         Some("glm-5.3-flash" | "glm-5.3-flashx")
     );
-    if !image_capable {
+    if !image_capable || row["input_modalities"] == json!([]) {
         return changed;
     }
     // Deliberate overwrite (not fill-only): stale cached text-only rows.
@@ -489,6 +678,51 @@ fn apply_known_model_metadata_overlays(row: &mut Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovered_and_known_models_use_neutral_instructions_unless_openai() {
+        let catalog = ModelCatalog {
+            models: ["deepseek/deepseek-reasoner", "glm-5.3", "moonshotai/kimi-k2.7-code",
+                "custom-model", "openai/gpt-5.5", "gpt-6-astra"].map(str::to_owned).to_vec(),
+            source_url: "https://openrouter.ai/api/v1/models".into(),
+            ..Default::default()
+        };
+        let preset = preset(&catalog, None, None);
+        let rows = preset["models"].as_array().unwrap();
+        for row in &rows[..4] {
+            assert_eq!(row["model_messages"]["instructions_template"], NEUTRAL_MODEL_INSTRUCTIONS);
+            assert_eq!(row["apply_patch_tool_type"], "freeform");
+        }
+        for row in &rows[4..] {
+            assert_eq!(row["model_messages"]["instructions_template"], NATIVE_MODEL_INSTRUCTIONS);
+        }
+        assert_eq!(template_row("glm-5.3")["model_messages"]["instructions_template"], NEUTRAL_MODEL_INSTRUCTIONS);
+        let source = ModelCatalog {
+            models: vec!["new-model".into()], source_url: "https://api.openai.com/v1/models".into(),
+            ..Default::default()
+        };
+        assert_eq!(super::preset(&source, None, None)["models"][0]["model_messages"]["instructions_template"],
+            NATIVE_MODEL_INSTRUCTIONS);
+    }
+
+    #[test]
+    fn old_generated_prompts_change_but_owner_text_model_aliases_and_tools_are_preserved() {
+        let original = NATIVE_MODEL_INSTRUCTIONS;
+        let mut catalog = json!({"models":[
+            {"slug":"relay-custom","base_instructions":original,"model_messages":{"instructions_template":original},"shell_type":"unified_exec"},
+            {"slug":"owner","base_instructions":"You are a custom Codex agent."},
+            {"slug":"alias","request_model":"openai/gpt-5.5","base_instructions":original},
+            {"slug":"gpt-alias","request_model":"deepseek/real-model","base_instructions":original},
+        ]});
+        assert!(neutralize_legacy_catalog(&mut catalog));
+        assert!(!neutralize_legacy_catalog(&mut catalog));
+        assert_eq!(catalog["models"][0]["base_instructions"], NEUTRAL_MODEL_INSTRUCTIONS);
+        assert_eq!(catalog["models"][0]["model_messages"]["instructions_template"], NEUTRAL_MODEL_INSTRUCTIONS);
+        assert_eq!(catalog["models"][0]["shell_type"], "unified_exec");
+        assert_eq!(catalog["models"][1]["base_instructions"], "You are a custom Codex agent.");
+        assert_eq!(catalog["models"][2]["base_instructions"], original);
+        assert_eq!(catalog["models"][3]["base_instructions"], NEUTRAL_MODEL_INSTRUCTIONS);
+    }
     #[test]
     fn discovery_preserves_prefix_deduplicates_and_ignores_remote_instructions() {
         assert_eq!(models_url("https://example.com/api/v1/").unwrap().as_str(), "https://example.com/api/v1/models");
@@ -698,6 +932,135 @@ mod tests {
         }
         crate::profiles::model_variants::validate_bindings(rows).unwrap();
     }
+    #[test]
+    fn discovery_does_not_persist_default_modalities_or_replace_explicit_empty() {
+        let catalog = ModelCatalog {
+            models: vec!["vendor/example".into(), "glm-5.3-flash".into()],
+            ..Default::default()
+        };
+        let existing = json!({"models":[{"slug":"glm-5.3-flash","input_modalities":[]}]});
+        let first = preset(&catalog, Some(&existing), None);
+        assert!(first["models"][0].get("input_modalities").is_none());
+        assert_eq!(first["models"][1]["input_modalities"], json!([]));
+        let mut updated = catalog;
+        updated.metadata.insert("vendor/example".into(), DiscoveredModel { image: Some(false), ..Default::default() });
+        let refreshed = preset(&updated, Some(&first), None);
+        assert_eq!(refreshed["models"][0]["input_modalities"], json!(["text"]));
+        assert_eq!(refreshed["models"][1]["input_modalities"], json!([]));
+    }
+
+    #[test]
+    fn custom_listing_exposes_native_efforts_and_speed_tiers() {
+        let body = json!({"data": [{
+            "id": "custom", "supported_reasoning_levels": [
+                {"effort": "low", "description": "Quick", "tools": ["ignored"]},
+                {"effort": "high", "description": "Thorough"}
+            ],
+            "supported_reasoning_efforts": ["other"], "reasoning_efforts": ["last"],
+            "default_reasoning_level": "high", "default_reasoning_effort": "low",
+            "service_tiers": [{"id": "priority", "name": "Fast", "description": "Lower latency",
+                "instructions": "ignored"}, {"id": "future-tier", "name": "Future"}],
+            "additional_speed_tiers": ["fast"], "default_service_tier": "priority"
+        }]});
+        let (models, metadata) = parse_listing(&body, false).unwrap();
+        let catalog = ModelCatalog { models, metadata, ..Default::default() };
+        let cached: ModelCatalog = serde_json::from_value(json!(catalog)).unwrap();
+        let result = preset(&cached, None, None);
+        crate::profiles::known_models::tests::assert_native_model_rows(&result);
+        let row = &result["models"][0];
+        assert_eq!(row["supported_reasoning_levels"], json!([
+            {"effort":"low","description":"Quick"}, {"effort":"high","description":"Thorough"}]));
+        assert_eq!(row["additional_speed_tiers"], json!(["fast"]));
+        let view = crate::profiles::catalog_api::model_view(row, &Default::default(), &[]);
+        assert_eq!(view["supportedReasoningEfforts"], json!(["low", "high"]));
+        assert_eq!(view["defaultReasoningEffort"], "high");
+        assert_eq!(view["serviceTiers"], json!([
+            {"id":"priority","name":"Fast","description":"Lower latency"},
+            {"id":"future-tier","name":"Future","description":""}]));
+        assert_eq!(view["defaultServiceTier"], "priority");
+    }
+
+    #[test]
+    fn plain_openai_listing_keeps_template_capabilities() {
+        let (models, metadata) = parse_listing(&json!({"object":"list","data":[
+            {"id":"plain","object":"model","created":123,"owned_by":"provider"}
+        ]}), false).unwrap();
+        assert!(metadata.is_empty());
+        let catalog = ModelCatalog { models, metadata, ..Default::default() };
+        assert_eq!(preset(&catalog, None, None)["models"][0], template_row("plain"));
+    }
+
+    #[test]
+    fn custom_choices_accept_aliases_and_bound_unknown_ids_without_truncating_them() {
+        let many: Vec<_> = (0..100).map(|n| format!("tier-{n}")).collect();
+        let body = json!({"data":[
+            {"id":"a", "supported_reasoning_levels":["high","Future-v2","high"],
+             "default_reasoning_effort":"Future-v2", "additional_speed_tiers":many},
+            {"id":"b", "supported_reasoning_levels":[{}, null, "", "bad\nvalue", "x".repeat(129)],
+             "supported_reasoning_efforts":["ultra"], "reasoning_efforts":["last"],
+             "default_reasoning_level":"invalid", "service_tiers":[{},{"id":"bad"}, {"id":"ok","name":"OK",
+                "description":"d".repeat(900)}, {"id":"ok","name":"duplicate"}]},
+            {"id":"c", "reasoning_efforts":["minimal","low"], "additional_speed_tiers":["fast"],
+             "default_service_tier":"x".repeat(129)}
+        ]});
+        let (models, metadata) = parse_listing(&body, false).unwrap();
+        let result = preset(&ModelCatalog { models, metadata, ..Default::default() }, None, None);
+        let rows = &result["models"];
+        let efforts = crate::profiles::reasoning::catalog_efforts(&result, "a").unwrap();
+        assert_eq!(efforts, ["high", "Future-v2"]);
+        assert_eq!(rows[0]["default_reasoning_level"], "Future-v2");
+        assert_eq!(rows[0]["additional_speed_tiers"].as_array().unwrap().len(), MAX_CHOICES);
+        assert_eq!(rows[1]["supported_reasoning_levels"][0]["effort"], "ultra");
+        assert!(rows[1]["default_reasoning_level"].is_null());
+        assert_eq!(rows[1]["service_tiers"].as_array().unwrap().len(), 1);
+        assert_eq!(rows[1]["service_tiers"][0]["description"].as_str().unwrap().len(), 512);
+        assert_eq!(rows[2]["supported_reasoning_levels"][1]["effort"], "low");
+        assert_eq!(rows[2]["additional_speed_tiers"], json!(["fast"]));
+        assert!(rows[2].get("default_service_tier").is_none());
+    }
+
+    #[test]
+    fn rediscovery_preserves_owner_choices_and_refreshes_only_unpinned_fields() {
+        let body = json!({"data":[{"id":"custom", "supported_reasoning_levels":["high"],
+            "default_reasoning_level":"high", "service_tiers":[{"id":"priority","name":"Fast"}],
+            "additional_speed_tiers":["fast"], "default_service_tier":"priority"}]});
+        let (models, metadata) = parse_listing(&body, false).unwrap();
+        let catalog = ModelCatalog { models, metadata, ..Default::default() };
+        let old = json!({"models":[{"slug":"custom", "visibility":"list",
+            "supported_reasoning_levels":[{"effort":"low","description":"Mine"}],
+            "default_reasoning_level":"low", "service_tiers":[{"id":"mine","name":"Mine","description":""}],
+            "additional_speed_tiers":["mine"], "default_service_tier":"mine"}]});
+        assert_eq!(preset(&catalog, Some(&old), None), old);
+        let mut edits = ModelEdits::starting_from(None);
+        edits.pin("custom", &["default_reasoning_level", "service_tiers", "additional_speed_tiers", "default_service_tier"]);
+        let refresh = |edits: &ModelEdits| preset_refreshed(&catalog, Some(&old), None, Some(edits)).0;
+        assert_eq!(refresh(&edits), old, "an incompatible list would orphan the owner's default");
+        edits.forget("custom");
+        edits.pin("custom", &["supported_reasoning_levels"]);
+        let refreshed = refresh(&edits);
+        assert_eq!(refreshed["models"][0]["supported_reasoning_levels"], old["models"][0]["supported_reasoning_levels"]);
+        assert_eq!(refreshed["models"][0]["default_reasoning_level"], "low");
+        assert_eq!(refreshed["models"][0]["default_service_tier"], "priority");
+        edits.forget("custom");
+        assert_eq!(refresh(&edits)["models"][0]["default_reasoning_level"], "high");
+    }
+
+    #[test]
+    fn relay_levels_do_not_inherit_an_incompatible_vendor_default_or_undo_a_clear() {
+        let (models, metadata) = parse_listing(&json!({"data":[
+            {"id":"glm-5.3", "supported_reasoning_levels":["low"]}
+        ]}), false).unwrap();
+        let catalog = ModelCatalog { models, metadata, ..Default::default() };
+        let mut previous = preset(&catalog, None, None);
+        assert!(previous["models"][0]["default_reasoning_level"].is_null());
+        previous["models"][0]["supported_reasoning_levels"] = json!([]);
+        let mut edits = ModelEdits::starting_from(None);
+        edits.pin("glm-5.3", &["supported_reasoning_levels", "default_reasoning_level"]);
+        let refreshed = preset_refreshed(&catalog, Some(&previous), None, Some(&edits)).0;
+        assert_eq!(refreshed["models"][0]["supported_reasoning_levels"], json!([]));
+        assert!(refreshed["models"][0]["default_reasoning_level"].is_null());
+    }
+
     #[test]
     fn openrouter_metadata_fills_new_and_unset_rows_only() {
         // Shape of https://openrouter.ai/docs/api-reference/models/get-models.

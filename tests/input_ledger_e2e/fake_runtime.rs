@@ -102,6 +102,8 @@ pub struct Script {
     /// Complete a turn this fake started (`turn/start`, an inbox input)
     /// after this long.
     pub auto_complete_after: Option<Duration>,
+    /// End the active turn just before the fake checks a steer target.
+    pub complete_before_steer: bool,
     /// An after-turn inbox input waiting behind a turn starts its own turn
     /// this long after that turn completed (when still idle).
     pub inbox_turn_delay: Duration,
@@ -160,6 +162,7 @@ impl Default for Script {
             external_status_by_text: Vec::new(),
             history_unreadable: false,
             auto_complete_after: None,
+            complete_before_steer: false,
             inbox_turn_delay: Duration::from_millis(500),
             final_message: true,
             probe_delay: Duration::ZERO,
@@ -176,6 +179,8 @@ pub struct Call {
     pub at: Instant,
     pub method: String,
     pub params: Value,
+    /// Runtime decision, independent of whether the caller saw the reply.
+    pub owner_result: Option<Result<(), Value>>,
 }
 
 struct Peer {
@@ -211,6 +216,7 @@ struct State {
     me: Weak<Mutex<State>>,
     turns: Vec<Value>,
     calls: Vec<Call>,
+    next_start_reply: Option<mpsc::Receiver<()>>,
     peers: Vec<Peer>,
     script: Script,
     /// Claude busy inputs of the active turn: (messageId, clientId).
@@ -257,6 +263,7 @@ impl FakeRuntime {
                 me: me.clone(),
                 turns: Vec::new(),
                 calls: Vec::new(),
+                next_start_reply: None,
                 peers: Vec::new(),
                 script,
                 pending_claude: Vec::new(),
@@ -297,6 +304,13 @@ impl FakeRuntime {
 
     pub fn calls(&self) -> Vec<Call> {
         self.state.lock().unwrap().calls.clone()
+    }
+
+    /// Hold one reply after emitting turn/started. Other RPCs stay live.
+    pub fn hold_next_start_reply(&self) -> mpsc::Sender<()> {
+        let (release, wait) = mpsc::channel();
+        assert!(self.state.lock().unwrap().next_start_reply.replace(wait).is_none());
+        release
     }
 
     pub fn calls_of(&self, method: &str) -> Vec<Call> {
@@ -765,7 +779,7 @@ fn handle(ctx: &Ctx, request: Value, tx: &mpsc::Sender<String>) {
     let method = request["method"].as_str().unwrap_or("").to_string();
     let params = request.get("params").cloned().unwrap_or(Value::Null);
     let mut state = ctx.state.lock().unwrap();
-    state.calls.push(Call { at: Instant::now(), method: method.clone(), params: params.clone() });
+    state.calls.push(Call { at: Instant::now(), method: method.clone(), params: params.clone(), owner_result: None });
     let script = state.script.clone();
     // Claude: only the probe before the submit (the input is not in the inbox
     // yet); the status read after the submit is answered at once.
@@ -844,7 +858,9 @@ fn handle(ctx: &Ctx, request: Value, tx: &mpsc::Sender<String>) {
         "claude/input/status" => local_status(ctx, &state, &params),
         "turn/start" | "turn/steer" | "claude/input/submit" => {
             delay = if method == "turn/steer" { script.steer_delay } else { script.start_delay };
-            start_or_steer(ctx, &mut state, &method, &params, &script)
+            let result = start_or_steer(ctx, &mut state, &method, &params, &script);
+            state.calls.last_mut().unwrap().owner_result = Some(result.as_ref().map(|_| ()).map_err(Clone::clone));
+            result
         }
         "turn/interrupt" => {
             complete_locked(&mut state, "interrupted");
@@ -875,6 +891,17 @@ fn handle(ctx: &Ctx, request: Value, tx: &mpsc::Sender<String>) {
         "claude/thread/inspect" => Ok(json!({"threadId": ctx.thread, "nativeSession": {"session_id": "fixture-native"}})),
         _ => Ok(json!({})),
     };
+    if method == "turn/start" {
+        if let Some(wait) = state.next_start_reply.take() {
+            drop(state);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = wait.recv_timeout(Duration::from_secs(20));
+                reply(&tx, &id, outcome, delay);
+            });
+            return;
+        }
+    }
     drop(state);
     reply(tx, &id, outcome, delay);
 }
@@ -943,6 +970,9 @@ fn start_or_steer(ctx: &Ctx, state: &mut State, method: &str, params: &Value, sc
     }
     let steer = method == "turn/steer";
     if steer {
+        if script.complete_before_steer {
+            complete_locked(state, "completed");
+        }
         if ctx.kind == Kind::Claude && !script.claude_same_turn_steering {
             return Err(json!({"code": -32009, "message": "steer unavailable"}));
         }

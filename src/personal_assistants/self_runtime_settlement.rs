@@ -331,10 +331,11 @@ mod tests {
     fn owner_cancels_only_the_exact_uncommitted_runtime_change() {
         const CASE: &str = "personal_assistants::self_runtime_settlement::tests::owner_cancels_only_the_exact_uncommitted_runtime_change";
         const CHILD: &str = "CUTEX_PA_RUNTIME_CANCEL_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::config::env::var_os(CHILD).is_none() {
             let _lock = crate::config::paths::test_home_env_lock();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", CASE, "--test-threads=1"])
+                .env_remove(crate::config::env::current_name(CHILD).as_ref())
                 .env(CHILD, "1")
                 .output()
                 .unwrap();

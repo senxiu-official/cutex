@@ -1,10 +1,13 @@
 //! Read-only discovery and reference authority for owner-triggered runtime pruning.
+use crate::platform::lock_accounting::checked_operation;
 #[path = "runtime_prune_budget.rs"]
 pub(super) mod budget;
 #[path = "runtime_prune_path_index.rs"]
 mod path_index;
 #[path = "runtime_prune_timing.rs"]
 pub(super) mod timing;
+#[path = "runtime_prune_sizes.rs"]
+pub(super) mod sizes;
 #[cfg(test)]
 use crate::session::model::CutexSessionStore;
 use crate::upgrade::layout::Layout;
@@ -14,6 +17,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+pub(super) const RUNTIME_COMPONENTS: &[(&str, &str)] = &[
+    ("claude", "claude-runtime"),
+    ("dsh", "dsh-runtime"),
+    ("kimi", "kimi-runtime"),
+    ("antigravity", crate::runtime::antigravity::COMPONENT),
+];
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,12 +36,20 @@ pub struct Version {
     #[serde(flatten)]
     pub claude_display: Option<crate::components::claude_runtime::DisplayVersion>,
     pub bytes: u64,
-    /// Directory sizes are advisory and are not recursively walked by the plan.
+    /// Directory sizes are advisory: the plan walks them within a bounded allowance and caches
+    /// them by filesystem identity; a directory that did not fit stays estimated.
     pub bytes_estimated: bool,
     pub can_prune: bool,
     pub blocked_reasons: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_process_inspection: Option<super::runtime_prune_processes::UnresolvedClaude>,
+    /// Agents whose pins or upgrade undo records keep this version (pins first, at most
+    /// [`MAX_REFERENCES`]); `reference_count` is exact.
+    pub references: Vec<Reference>,
+    pub reference_count: usize,
+    /// Undo records `discardUndo` may remove so the version can go.
+    #[serde(skip)]
+    pub undo: Vec<UndoRecord>,
     #[serde(skip)]
     pub targets: Vec<PathBuf>,
     #[serde(skip)]
@@ -40,6 +58,59 @@ pub struct Version {
 
 pub struct Inventory {
     pub versions: Vec<Version>,
+}
+
+pub const MAX_REFERENCES: usize = 20;
+
+/// Who keeps a version, for the owner's cleanup panel: no paths, no credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reference {
+    pub cutex_session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub archived: bool,
+    /// `pin`: the agent runs, or next starts, on this version. `undo`: only the undo record
+    /// of an earlier upgrade of that agent keeps it.
+    pub via: &'static str,
+}
+
+/// An upgrade undo record the owner may give up (`discardUndo`). Never serialized.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UndoRecord {
+    /// The ACP repin history of one session (`runtime/acp-repin-previous`).
+    AcpPrevious { session_id: String, file: PathBuf },
+    /// `previous-deployment.json` in a Claude state directory.
+    ClaudePrevious { file: PathBuf },
+    /// A moved item of a revertable runtime-package upgrade run.
+    PackageRun { run_id: String, session_id: String },
+}
+
+/// Reference paths with the agent (and undo record) each belongs to.
+#[derive(Default)]
+struct Attributed {
+    entries: Vec<(PathBuf, usize)>,
+    refs: Vec<(Reference, Option<UndoRecord>)>,
+}
+
+impl Attributed {
+    fn add(&mut self, reference: Reference, undo: Option<UndoRecord>, paths: impl IntoIterator<Item = PathBuf>) {
+        let index = self.refs.len();
+        let before = self.entries.len();
+        self.entries.extend(paths.into_iter().map(|path| (path, index)));
+        if self.entries.len() > before {
+            self.refs.push((reference, undo));
+        }
+    }
+}
+
+fn reference(id: &str, row: Option<&crate::session::store::RuntimeReferences>, via: &'static str) -> Reference {
+    Reference {
+        cutex_session_id: id.to_owned(),
+        name: row.and_then(|row| row.name.clone()).filter(|name| !name.trim().is_empty()),
+        archived: row.is_some_and(|row| row.archived),
+        via,
+    }
 }
 
 pub(super) fn executable_sha() -> anyhow::Result<String> {
@@ -241,16 +312,21 @@ struct SessionPaths {
 }
 
 fn session_references(
+    home: &Path,
+    layout: Option<&Layout>,
     store: &crate::session::store::RuntimeReferenceSnapshot,
     live: &mut SessionPaths,
     archived: &mut SessionPaths,
+    repin_undo: &mut Vec<PathBuf>,
+    attributed: &mut Attributed,
 ) -> anyhow::Result<()> {
     let mut bundles = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
-    let mut claude_states = BTreeMap::<PathBuf, (Vec<PathBuf>, Vec<PathBuf>)>::new();
+    // State directory -> (pending pins, previous (undo) pins, data references).
+    let mut claude_states = BTreeMap::<PathBuf, (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)>::new();
     let mut pins = Vec::new();
     let mut data = Vec::new();
     // All durable rows, including hidden, paused, offline and restorable retired rows.
-    for record in store.values() {
+    for (id, record) in store {
         budget::check()?;
         let paths = if record.archived {
             &mut *archived
@@ -263,9 +339,7 @@ fn session_references(
                 bundle(&contract.bundle_manifest, &mut artifacts)?;
                 bundles.insert(contract.bundle_manifest.clone(), artifacts);
             }
-            paths
-                .pins
-                .extend(bundles[&contract.bundle_manifest].iter().cloned());
+            pins.extend(bundles[&contract.bundle_manifest].iter().cloned());
             paths.data.insert(contract.native_home.clone());
         }
         if let Some(session) = &record.claude_session {
@@ -276,32 +350,63 @@ fn session_references(
             references(&serde_json::to_value(&session.deployment)?, &mut pins);
             // Shared state directories and their missing pins need only one lookup per inspection.
             if !claude_states.contains_key(&session.state_dir) {
-                let (mut state_pins, mut state_data) = (Vec::new(), Vec::new());
-                for name in [
-                    crate::runtime::claude_pin::PENDING_FILE,
-                    crate::runtime::claude_pin::PREVIOUS_FILE,
-                ] {
-                    if let Some(value) = optional_json(&session.state_dir.join(name))? {
-                        references(&value, &mut state_pins);
-                        data_references(&value, &mut state_data);
-                    }
+                let (mut pending, mut previous, mut state_data) = (Vec::new(), Vec::new(), Vec::new());
+                if let Some(value) = optional_json(&session.state_dir.join(crate::runtime::claude_pin::PENDING_FILE))? {
+                    references(&value, &mut pending);
+                    data_references(&value, &mut state_data);
                 }
-                claude_states.insert(session.state_dir.clone(), (state_pins, state_data));
+                if let Some(value) = optional_json(&session.state_dir.join(crate::runtime::claude_pin::PREVIOUS_FILE))? {
+                    references(&value, &mut previous);
+                    data_references(&value, &mut state_data);
+                }
+                claude_states.insert(session.state_dir.clone(), (pending, previous, state_data));
             }
-            let (state_pins, state_data) = &claude_states[&session.state_dir];
-            paths.pins.extend(state_pins.iter().cloned());
+            let (pending, previous, state_data) = &claude_states[&session.state_dir];
+            pins.extend(pending.iter().cloned());
             paths.data.extend(state_data.iter().cloned());
+            if !previous.is_empty() {
+                repin_undo.extend(previous.iter().cloned());
+                attributed.add(
+                    reference(id, Some(record), "undo"),
+                    Some(UndoRecord::ClaudePrevious { file: session.state_dir.join(crate::runtime::claude_pin::PREVIOUS_FILE) }),
+                    previous.iter().cloned(),
+                );
+            }
         }
         if let Some(session) = &record.dsh_session {
             data.push(session.state_dir.clone());
             references(&serde_json::to_value(session)?, &mut pins);
+            if let Some(layout) = layout {
+                if session.flavor == crate::runtime::dsh::AcpFlavor::Antigravity
+                    && crate::upgrade::layout::valid_label(&session.deployment_version)
+                {
+                    pins.push(crate::components::version_dir(
+                        layout, crate::runtime::antigravity::COMPONENT, &session.deployment_version,
+                    ));
+                }
+            }
         }
         data.push(PathBuf::from(&record.cwd));
         if let Some(binding) = &record.profile_binding {
             references(&serde_json::to_value(binding)?, &mut pins);
         }
+        attributed.add(reference(id, Some(record), "pin"), None, pins.iter().cloned());
         paths.pins.extend(pins.drain(..));
         paths.data.extend(data.drain(..));
+    }
+    for adapter in super::acp_runtime_repin::adapter_references_at(home)? {
+        let row = store.get(&adapter.session_id);
+        if adapter.undo {
+            repin_undo.push(adapter.path.clone());
+            attributed.add(
+                reference(&adapter.session_id, row, "undo"),
+                Some(UndoRecord::AcpPrevious { session_id: adapter.session_id.clone(), file: adapter.file }),
+                [adapter.path],
+            );
+        } else {
+            attributed.add(reference(&adapter.session_id, row, "pin"), None, [adapter.path.clone()]);
+            live.pins.insert(adapter.path);
+        }
     }
     Ok(())
 }
@@ -312,7 +417,7 @@ fn selected(
     out: &mut Vec<PathBuf>,
     data: &mut Vec<PathBuf>,
 ) -> anyhow::Result<()> {
-    for kind in ["light", "claude", "dsh", "kimi"] {
+    for kind in ["light", "claude", "dsh", "kimi", "antigravity"] {
         if let Some(value) = optional_json(&home.join(kind).join("deployment.json"))? {
             references(&value, out);
             data_references(&value, data);
@@ -324,7 +429,7 @@ fn selected(
             let state = value
                 .as_object()
                 .context("invalid component selection state")?;
-            for name in ["claude-runtime", "dsh-runtime", "kimi-runtime"] {
+            for &(_, name) in RUNTIME_COMPONENTS {
                 if let Some(entry) = state.get(name) {
                     let version = entry
                         .get("selected")
@@ -389,22 +494,46 @@ fn rollback(home: &Path, layout: Option<&Layout>, out: &mut Vec<PathBuf>) -> any
             out.push(layout.release_dir(&previous));
         }
     }
+    Ok(())
+}
+
+/// Runtime-package runs: a running run keeps everything it names (`out`, reported as
+/// `rollback`); a revertable upgrade keeps each moved agent's previous bundle until the owner
+/// reverts, discards that undo, or it ages out (`undo`, reported as `upgrade_undo`).
+fn package_runs(
+    home: &Path,
+    store: &crate::session::store::RuntimeReferenceSnapshot,
+    out: &mut Vec<PathBuf>,
+    undo: &mut Vec<PathBuf>,
+    attributed: &mut Attributed,
+) -> anyhow::Result<()> {
+    use super::runtime_packages::{revert_items, revertable, reverted_agents, RunState, Selection};
     let runs = home.join("package-upgrade-runs");
-    if runs.exists() {
-        let mut all = Vec::new();
-        for entry in std::fs::read_dir(runs)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "json") {
-                all.push(serde_json::from_value::<super::runtime_packages::Run>(
-                    read_json(&path)?,
-                )?);
-            }
+    if !runs.exists() {
+        return Ok(());
+    }
+    let mut all = Vec::new();
+    for entry in checked_operation!(DirectoryScan, std::fs::read_dir(runs))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            all.push(serde_json::from_value::<super::runtime_packages::Run>(read_json(&path)?)?);
         }
-        for run in &all {
-            if run.state == super::runtime_packages::RunState::Running
-                || super::runtime_packages::revertable(run, &all, chrono::Utc::now())
-            {
-                contracts(&serde_json::to_value(run)?, out)?;
+    }
+    let now = chrono::Utc::now();
+    for run in &all {
+        if run.state == RunState::Running {
+            contracts(&serde_json::to_value(run)?, out)?;
+        } else if revertable(run, &all, now) {
+            let plan = revert_items(run, &reverted_agents(run, &all), &Selection::All);
+            for (session_id, source) in &plan.sources {
+                let mut paths = Vec::new();
+                contracts(&source.previous_contract, &mut paths)?;
+                undo.extend(paths.iter().cloned());
+                attributed.add(
+                    reference(session_id, store.get(session_id), "undo"),
+                    Some(UndoRecord::PackageRun { run_id: run.run_id.clone(), session_id: session_id.clone() }),
+                    paths,
+                );
             }
         }
     }
@@ -417,7 +546,7 @@ fn direct_children(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
     let mut paths = Vec::new();
-    for entry in std::fs::read_dir(root)? {
+    for entry in checked_operation!(DirectoryScan, std::fs::read_dir(root))? {
         budget::check()?;
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -516,7 +645,7 @@ pub fn tree_bytes(path: &Path) -> anyhow::Result<u64> {
     }
     ensure!(metadata.is_dir(), "special runtime artifact");
     let mut bytes = 0u64;
-    for entry in std::fs::read_dir(path)? {
+    for entry in checked_operation!(DirectoryScan, std::fs::read_dir(path))? {
         bytes = bytes
             .checked_add(tree_bytes(&entry?.path())?)
             .context("runtime size overflow")?;
@@ -547,6 +676,9 @@ fn candidate(
         can_prune: false,
         blocked_reasons: Vec::new(),
         claude_process_inspection: None,
+        references: Vec::new(),
+        reference_count: 0,
+        undo: Vec::new(),
         targets,
         target_identities: Vec::new(),
     }
@@ -636,11 +768,7 @@ pub(super) fn inspect_reference_snapshot(
         }
     }
     if let Some(layout) = layout {
-        for (kind, component) in [
-            ("claude", "claude-runtime"),
-            ("dsh", "dsh-runtime"),
-            ("kimi", "kimi-runtime"),
-        ] {
+        for &(kind, component) in RUNTIME_COMPONENTS {
             for path in direct_children(&crate::components::components_dir(layout).join(component))?
             {
                 let label = path
@@ -694,8 +822,10 @@ pub(super) fn inspect_reference_snapshot(
     // Keep generic inspection_failed for existing clients, and report which
     // authority was unavailable without exposing paths or credential metadata.
     let selected_complete = selected(home, layout, &mut chosen, &mut data).is_ok();
-    let pins_complete = session_references(store, &mut live, &mut archived).is_ok();
-    let rollback_complete = rollback(home, layout, &mut recovery).is_ok();
+    let (mut repin_undo, mut package_undo, mut attributed) = (Vec::new(), Vec::new(), Attributed::default());
+    let pins_complete = session_references(home, layout, store, &mut live, &mut archived, &mut repin_undo, &mut attributed).is_ok();
+    let rollback_complete = rollback(home, layout, &mut recovery).is_ok()
+        && package_runs(home, store, &mut recovery, &mut package_undo, &mut attributed).is_ok();
     drop(authority_stage);
     let all_targets = versions
         .iter()
@@ -734,6 +864,9 @@ pub(super) fn inspect_reference_snapshot(
             .collect(),
     );
     let data = index(data);
+    let repin_undo = index(repin_undo);
+    let package_undo = index(package_undo);
+    let attributed_paths = attributed.entries.iter().map(|(path, owner)| (normalized(path), *owner)).collect::<Vec<_>>();
     let unresolved = processes.as_ref().is_ok_and(|paths| {
         paths
             .iter()
@@ -761,6 +894,7 @@ pub(super) fn inspect_reference_snapshot(
     }
     drop(index_stage);
     let _eligibility_stage = timing::stage("eligibility");
+    let mut sizing = sizes::Walk::default();
     for version in &mut versions {
         budget::check()?;
         version.id = candidate(
@@ -787,8 +921,17 @@ pub(super) fn inspect_reference_snapshot(
         hash.update(version.id.as_bytes());
         let mut protected_by_other = false;
         let mut protected_by_archived = false;
+        let (mut by_repin_undo, mut by_package_undo, mut by_recovery) = (false, false, false);
+        let mut owners = BTreeSet::new();
         for target in &version.targets {
             let canonical = normalized(target);
+            for (path, owner) in &attributed_paths {
+                if path.starts_with(&canonical) || canonical.starts_with(path) {
+                    owners.insert(*owner);
+                }
+            }
+            by_repin_undo |= repin_undo.either(&canonical);
+            by_package_undo |= package_undo.either(&canonical);
             let managed = roots.iter().any(|root| canonical.starts_with(root));
             if !managed {
                 reasons.insert("unmanaged");
@@ -832,6 +975,7 @@ pub(super) fn inspect_reference_snapshot(
             protected_by_archived |=
                 archived_pins.either(&canonical) || archived_data.descendant(&canonical);
             if recovery.either(&canonical) {
+                by_recovery = true;
                 reasons.insert("rollback");
             }
             match &processes {
@@ -856,6 +1000,8 @@ pub(super) fn inspect_reference_snapshot(
                     version.target_identities.push(identity);
                     if metadata.is_file() {
                         version.bytes = version.bytes.saturating_add(metadata.len());
+                    } else if let Some(bytes) = preview.then(|| sizing.size(target, identity)).flatten() {
+                        version.bytes = version.bytes.saturating_add(bytes);
                     } else {
                         version.bytes_estimated = true;
                     }
@@ -875,6 +1021,34 @@ pub(super) fn inspect_reference_snapshot(
         if pins_complete && selected_complete && protected_by_archived && !protected_by_other {
             reasons.insert("pinned_archived_only");
         }
+        // Undo records of earlier upgrades: older clients keep reading `pinned` (ACP / Claude
+        // repin) and `rollback` (runtime-package runs).
+        if by_repin_undo {
+            reasons.extend(["pinned", "repin_undo"]);
+        }
+        if by_package_undo {
+            reasons.extend(["rollback", "upgrade_undo"]);
+        }
+        if (by_repin_undo || by_package_undo)
+            && !protected_by_other
+            && !protected_by_archived
+            && !by_recovery
+            && reasons.iter().all(|reason| matches!(*reason, "pinned" | "rollback" | "repin_undo" | "upgrade_undo"))
+        {
+            reasons.insert("undo_only");
+        }
+        let mut refs = owners.into_iter().map(|owner| &attributed.refs[owner]).collect::<Vec<_>>();
+        refs.sort_by_key(|(reference, _)| (reference.via != "pin", reference.archived, reference.name.clone()));
+        version.undo = Vec::new();
+        for undo in refs.iter().filter_map(|(_, undo)| undo.as_ref()) {
+            if !version.undo.contains(undo) {
+                version.undo.push(undo.clone());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let unique = refs.into_iter().map(|(reference, _)| reference).filter(|reference| seen.insert((reference.cutex_session_id.clone(), reference.via))).collect::<Vec<_>>();
+        version.reference_count = unique.len();
+        version.references = unique.into_iter().take(MAX_REFERENCES).cloned().collect();
         version.blocked_reasons = reasons.into_iter().map(str::to_owned).collect();
         if version
             .blocked_reasons

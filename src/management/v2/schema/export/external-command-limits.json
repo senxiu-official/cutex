@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:external-command-limits",
+  "description": "Owner settings for command-based continuation waits. Both concurrency limits apply at admission and launch. Existing deadlines and running commands survive a decrease. Only a new declaration uses the new timeout ceiling.",
+  "$defs": {
+    "partialLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "perAgent": { "type": "integer", "minimum": 1, "maximum": 64, "default": 2 },
+        "perHost": { "type": "integer", "minimum": 1, "maximum": 256, "default": 8 },
+        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 3600 }
+      }
+    },
+    "limits": {
+      "$ref": "#/$defs/partialLimits",
+      "required": ["perAgent", "perHost", "timeoutSeconds"]
+    },
+    "settings": {
+      "type": "object",
+      "required": ["externalCommandLimits"],
+      "properties": { "externalCommandLimits": { "$ref": "#/$defs/limits" } }
+    },
+    "patch": {
+      "description": "The limits portion of a partial PATCH /v2/settings. Omitted limits keep their current values.",
+      "type": "object",
+      "required": ["externalCommandLimits"],
+      "properties": { "externalCommandLimits": { "$ref": "#/$defs/partialLimits" } }
+    },
+    "patchResult": {
+      "$ref": "#/$defs/settings",
+      "required": ["changed", "restartRequired"],
+      "properties": {
+        "changed": { "type": "boolean" },
+        "restartRequired": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

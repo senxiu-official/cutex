@@ -166,7 +166,23 @@ fn exported_directory_never_reexports_remote_cache_or_mirror_targets() {
         .with_state(|current| *current = state)
         .unwrap();
 
+    let copies = crate::asks::store::whole_state_copies_on_this_thread;
+    let before = copies();
     let exported = routes::exported(&peer).unwrap();
+    assert_eq!(copies(), before, "a directory export must not copy the entire AskState");
+    assert_eq!(exported["agents"][0]["status"], "offline");
+    let asks = crate::asks::store::AskStore::open_default().unwrap();
+    for (paused, busy, expected) in [(false, false, "idle"), (false, true, "busy"), (true, true, "offline")] {
+        asks.with_state(|state| {
+            let presence = state.presence.entry(local.to_owned()).or_default();
+            presence.online = true;
+            presence.paused = paused;
+            presence.busy = busy;
+        }).unwrap();
+        let before = copies();
+        assert_eq!(routes::exported(&peer).unwrap()["agents"][0]["status"], expected);
+        assert_eq!(copies(), before);
+    }
     let listed = exported["agents"].as_array().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["cutexSessionId"], local);

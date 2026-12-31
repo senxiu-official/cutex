@@ -20,6 +20,7 @@
 //! the warm codex config app-server is stopped so the next `skills/list`
 //! re-scans.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
@@ -204,7 +205,7 @@ fn resolve_entry(roots: &Roots, path: &str) -> Result<(&'static str, PathBuf, &'
             return Ok((kind, root.join(rel), "directory"));
         }
         // A link in the root pointing at the skill elsewhere: move the link.
-        if let Ok(entries) = std::fs::read_dir(&root) {
+        if let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(&root)) {
             for entry in entries.flatten() {
                 let is_link = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false)
                     || std::fs::read_link(entry.path()).is_ok();
@@ -245,7 +246,7 @@ fn view(record: &Value, archive_dir: &Path) -> Value {
 /// Active archive records, newest first.
 pub fn list(roots: &Roots) -> Result<Value, ArchiveError> {
     let mut records = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&roots.archive_dir) {
+    if let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(&roots.archive_dir)) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with('.') || !entry.path().is_dir() {
@@ -274,7 +275,7 @@ fn sanitize(name: &str) -> String {
 
 fn find_by_request(roots: &Roots, request_id: &str, field: &str, restored: bool) -> Option<Value> {
     let dir = if restored { roots.archive_dir.join(RESTORED_DIR) } else { roots.archive_dir.clone() };
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+    checked_operation!(DirectoryScan, std::fs::read_dir(dir)).ok()?.flatten().find_map(|entry| {
         let path = if restored { entry.path() } else { entry.path().join(RECORD_FILE) };
         read_record(&path).filter(|record| record[field].as_str() == Some(request_id))
     })
@@ -286,20 +287,51 @@ pub fn archive(roots: &Roots, request_id: &str, path: &str) -> Result<Value, Arc
         return Ok(json!({ "archive": view(&record, &roots.archive_dir), "replayed": true }));
     }
     let (root_kind, entry, entry_kind) = resolve_entry(roots, path)?;
-    let name = entry.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let record = archive_entry(&roots.archive_dir, request_id, root_kind, &entry, &entry, entry_kind)?;
+    Ok(json!({ "archive": view(&record, &roots.archive_dir), "replayed": false }))
+}
+
+pub(super) fn archive_replaced_claude_skill(archive_dir: &Path, old: &Path, original: &Path) -> anyhow::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let metadata = std::fs::symlink_metadata(old)?;
+    let entry_kind = if metadata.is_symlink() || std::fs::read_link(old).is_ok() {
+        "link"
+    } else if metadata.is_dir() {
+        "directory"
+    } else {
+        anyhow::bail!("the previous skill is not a directory or link");
+    };
+    archive_entry(archive_dir, &uuid::Uuid::new_v4().to_string(), "claudeHome", old, original, entry_kind)
+        .map_err(|error| anyhow::anyhow!("{}", error.message))?;
+    Ok(())
+}
+
+fn archive_entry(
+    archive_dir: &Path,
+    request_id: &str,
+    root_kind: &str,
+    entry: &Path,
+    original: &Path,
+    entry_kind: &str,
+) -> Result<Value, ArchiveError> {
+    let name = original.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
     let at = now();
-    crate::management::client_tokens::ensure_private_dir(&roots.archive_dir)
+    crate::management::client_tokens::ensure_private_dir(archive_dir)
         .map_err(|e| err(500, "skill_archive_io_failed", format!("{e:#}"), json!({})))?;
     let stamp = at.format("%Y%m%dT%H%M%SZ").to_string();
     let base = format!("{stamp}-{}", sanitize(&name));
     let (id, slot) = (1..1000)
         .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
-        .map(|id| (id.clone(), roots.archive_dir.join(id)))
+        .map(|id| (id.clone(), archive_dir.join(id)))
         .find(|(_, slot)| std::fs::symlink_metadata(slot).is_err())
         .ok_or_else(|| err(500, "skill_archive_io_failed", "no free archive slot", json!({})))?;
     std::fs::create_dir(&slot).map_err(|e| io_err("create archive slot", e))?;
-    let (skill_name, description) = front_matter(&entry.join("SKILL.md"));
-    let link_target = std::fs::read_link(&entry).ok().map(|t| display(&t));
+    let (skill_name, description) = if root_kind == "claudeHome" && entry_kind == "link" {
+        (None, None)
+    } else {
+        front_matter(&entry.join("SKILL.md"))
+    };
+    let link_target = std::fs::read_link(entry).ok().map(|t| display(&t));
     let record = json!({
         "schemaVersion": 1,
         "id": id,
@@ -308,8 +340,8 @@ pub fn archive(roots: &Roots, request_id: &str, path: &str) -> Result<Value, Arc
         "description": description,
         "scope": "user",
         "root": root_kind,
-        "originalPath": display(&entry),
-        "skillMdPath": display(&entry.join("SKILL.md")),
+        "originalPath": display(original),
+        "skillMdPath": display(&original.join("SKILL.md")),
         "entryKind": entry_kind,
         "linkTarget": link_target,
         "archivedAt": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -321,12 +353,12 @@ pub fn archive(roots: &Roots, request_id: &str, path: &str) -> Result<Value, Arc
         let _ = std::fs::remove_dir(&slot);
         return Err(error);
     }
-    if let Err(error) = std::fs::rename(&entry, slot.join(ENTRY_NAME)) {
+    if let Err(error) = std::fs::rename(entry, slot.join(ENTRY_NAME)) {
         let _ = std::fs::remove_file(&record_path);
         let _ = std::fs::remove_dir(&slot);
         return Err(io_err("move the skill into the archive", error));
     }
-    Ok(json!({ "archive": view(&record, &roots.archive_dir), "replayed": false }))
+    Ok(record)
 }
 
 pub fn restore(roots: &Roots, request_id: &str, id: &str) -> Result<Value, ArchiveError> {
@@ -343,14 +375,27 @@ pub fn restore(roots: &Roots, request_id: &str, id: &str) -> Result<Value, Archi
         };
     };
     let original = record["originalPath"].as_str().map(PathBuf::from).unwrap_or_default();
+    let is_current_root = if record["root"] == "claudeHome" {
+        roots.archive_dir.parent().and_then(Path::parent).is_some_and(|home| {
+            let skill_dir = crate::runtime::claude::structure::USER_SKILLS_DIR;
+            let root = home.join(skill_dir);
+            original.parent().is_some_and(|parent| {
+                let actual = root.canonicalize().ok();
+                let expected = home.canonicalize().ok().map(|home| home.join(skill_dir));
+                actual == expected && actual.as_deref().is_some_and(|path| display(path) == display(parent))
+            })
+        })
+    } else {
+        roots.user_roots().iter().any(|(_, root)| original.starts_with(root) && original != *root)
+    };
     let parent_ok = original.is_absolute()
         && !original.components().any(|c| matches!(c, std::path::Component::ParentDir))
-        && roots.user_roots().iter().any(|(_, root)| original.starts_with(root) && original != *root);
+        && is_current_root;
     if !parent_ok {
         return Err(err(
             409,
             "skill_root_changed",
-            "the original location is no longer a user skills root of this host's CODEX_HOME",
+            "the original location is no longer a user skills root on this host",
             json!({ "originalPath": record["originalPath"] }),
         ));
     }

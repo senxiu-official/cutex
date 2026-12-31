@@ -38,6 +38,12 @@ struct Sink {
 
 #[test]
 fn journal_failure_mid_turn_keeps_two_runtime_transports_connected_and_clears_finished_turns() {
+    // Both transports need a stable media store throughout the injected failure.
+    if crate::test_support::test_runs_in_private_home(
+        "app_server::manager::live_ingress_tests::journal_failure_mid_turn_keeps_two_runtime_transports_connected_and_clears_finished_turns",
+    ) {
+        return;
+    }
     use crate::management::v2::{
         model::*, repository::EventRepository, runtime_journal::RuntimeJournal,
     };
@@ -355,6 +361,18 @@ impl AppServerRuntimeEventSink for Sink {
 #[test]
 fn live_native_receive_is_once_per_connection_owned_or_unowned_and_never_diagnostic() {
     use super::super::single_writer::{Ledger, ProcessIdentity, Role};
+    // The worker and journal both open the default media store. Keep their
+    // HOME stable across the whole connection, including disconnect.
+    if crate::test_support::test_runs_in_private_home(
+        "app_server::manager::live_ingress_tests::live_native_receive_is_once_per_connection_owned_or_unowned_and_never_diagnostic",
+    ) {
+        return;
+    }
+    // Recovering the active turn consults the bus after thread/turns/list,
+    // while the peer waits for go. Create the private home's empty SQLite
+    // schema and admission index before starting that handshake.
+    let bus = crate::management::v2::agent_bus_state::agent_bus_message_repository().unwrap();
+    assert!(!bus.admission_started_turn("cutex.live-test", "t").unwrap());
     for capability in [
         Some(json!(true)),
         Some(json!(false)),

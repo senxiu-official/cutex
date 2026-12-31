@@ -164,7 +164,7 @@ pub fn record_reviewed_relaunch_default(target: &str, requester: &str, ask_id: &
     let result = AskStore::open_default()
         .and_then(|store| store.with_state(|state| record_reviewed_relaunch(state, target, requester, ask_id, reviewed_action)));
     if let Err(error) = result {
-        eprintln!("asks: could not record the reviewed relaunch of {target}: {error:#}");
+        eprintln!("delegation: could not record the reviewed relaunch of {target}: {error:#}");
     }
 }
 
@@ -226,14 +226,76 @@ pub const OWNER_ACTION_EVENT: &str = "cutex/ask/ownerActionRequired";
 /// What a wake refusal means for the requester (tool results, texts).
 pub fn never_detail(reason: &str) -> &'static str {
     match reason {
-        "ownerStopped" => "it was taken offline by the owner or a host upgrade; an explicit online action is required from the owner or an authorized project manager (its Director, or a permitted operator)",
+        "ownerStopped" => "it was taken offline by the owner or a host upgrade; an explicit online action is required from the owner or an authorized project manager (its Director, or a permitted Deputy)",
         "ownerPaused" => "the owner paused its delegations",
-        "ownerStartRequired" => "automatic wake needs an eligible prior launch review or current managed-online authority; the owner can bring it online, or an authorized project Director or permitted operator can use member_runtime(change=\"online\", cutex_session_id=\"<target>\")",
+        // A whole-agent pause is not a failed wake and needs no online action (owner 2026-12-28, delegation-21edbd);
+        // Receipts name who paused it ([`paused_by`]) and, offline, promise no start ([`paused_offline_detail`]).
+        "agentPaused" => "it is paused; when it is resumed the normal start rules apply",
+        "ownerStartRequired" => "automatic wake needs an eligible prior launch review or current managed-online authority; the owner can bring it online, or an authorized project Director or permitted Deputy can use member_runtime(change=\"online\", cutex_session_id=\"<target>\")",
         "archived" => "it is archived",
         "policy" => "it is neither your child nor an agent of your project",
         "budget" => "the runtime budget of its domain is used up",
         _ => "the wake failed",
     }
+}
+
+
+/// Who keeps `target` paused, for an agent's delegation views (`target_pause`): its whole-agent pause
+/// (owner, director, Personal Assistant or host maintenance; `phase`, `at`) or else a project pause (`by`
+/// owner or director, from who requested it). None when nothing pauses it. The delegation pause (`ownerPaused`) is
+/// the hold's own and is not repeated.
+pub fn target_pause(state: &AskState, target: &str) -> Option<serde_json::Value> {
+    if let Some(pause) = state.presence.get(target).and_then(|presence| presence.agent_pause.as_ref()) {
+        let by = if pause.by == "director" { "director" }
+            else if pause.by == super::agent_pause::PA_ACTOR { super::agent_pause::PA_ACTOR }
+            else if super::agent_pause::is_maintenance_pause(pause) { "maintenance" } else { "owner" };
+        return Some(json!({"scope": "agent", "by": by, "phase": pause.phase, "at": pause.at}));
+    }
+    state.project_control.projects.values()
+        .find(|project| project.pause_id.is_some() && project.members.contains(target) && !project.excluded_session_ids.contains(target))
+        .map(|project| {
+            let owner = project.requested_by.as_ref().is_none_or(|actor| actor.kind == super::routing_policy::ActorKind::Owner);
+            json!({"scope": "project", "projectId": project.project_id, "by": if owner { "owner" } else { "director" }, "phase": "paused"})
+        })
+}
+
+/// Who paused the target, for a receipt.
+pub fn paused_by(pause: &serde_json::Value) -> &'static str {
+    match pause["by"].as_str() {
+        Some("director") => "its Director paused it",
+        Some(super::agent_pause::PA_ACTOR) => "a Personal Assistant paused it",
+        Some("maintenance") => "it is paused for host maintenance",
+        _ => "the owner paused it",
+    }
+}
+
+/// The receipt wording for a paused online target: who paused it, and that the delegation starts on resume.
+pub fn paused_detail(pause: &serde_json::Value) -> String {
+    format!("{}; the delegation starts when it is resumed", paused_by(pause))
+}
+
+/// The same for an offline paused target: once resumed it is started only as the normal rules allow (an
+/// explicit-launch or owner-stopped target still needs the owner, who is then asked), so no start is promised.
+pub fn paused_offline_detail(pause: &serde_json::Value) -> String {
+    format!("{}; when it is resumed the normal start rules apply (cutex starts it if it may, otherwise the owner is asked)", paused_by(pause))
+}
+
+/// An agent's view of a still-unstarted delegation to a paused target (receipt, `view=details`, `agent_list`
+/// rows): `target_pause` says who paused it, and a hold that only reflects the pause (busy at a tool boundary,
+/// queued with no hold, offline) reads `targetPaused` instead. Stored holds are unchanged.
+pub fn annotate_target_pause(state: &AskState, ask: &AskRecord, view: &mut serde_json::Value) {
+    if !ask.is_open() || !matches!(ask.execution, ExecutionState::Queued | ExecutionState::Admitted) || ask.remote.is_some() {
+        return;
+    }
+    let Some(pause) = target_pause(state, &ask.target_cutex_session_id) else { return };
+    match ask.hold {
+        None | Some(Hold::TargetBusy { .. }) => view["hold"] = json!({"reason": "targetPaused", "by": pause["by"]}),
+        // Keep that it is offline too.
+        Some(Hold::Blocked { by: BlockedReason::RuntimeDown }) =>
+            view["hold"] = json!({"reason": "targetPaused", "by": pause["by"], "underlying": "runtimeDown"}),
+        _ => {}
+    }
+    view["target_pause"] = pause;
 }
 
 /// `target` is offline and cutex can't bring it online (`reason`: a wake
@@ -313,7 +375,7 @@ pub fn record_owner_action_default(target: &str, reason: &str, detail: &str) {
     let result = AskStore::open_default()
         .and_then(|store| store.with_state(|state| record_owner_action(state, target, reason, Some(detail), Utc::now())));
     if let Err(error) = result {
-        eprintln!("asks: could not record that {target} needs the owner: {error:#}");
+        eprintln!("delegation: could not record that {target} needs the owner: {error:#}");
     }
 }
 
@@ -345,6 +407,22 @@ pub fn note_owner_runtime_action(state: &mut AskState, session: &str, offline: b
     }
 }
 
+pub(crate) fn record_owner_activity(state: &mut AskState, session: &str, now: DateTime<Utc>) {
+    let presence = state.presence.entry(session.into()).or_default();
+    presence.last_owner_activity_at = Some(presence.last_owner_activity_at.map_or(now, |last| last.max(now)));
+}
+
+pub fn note_owner_activity(session: &str) {
+    note_owner_activity_at(session, Utc::now());
+}
+
+pub(crate) fn note_owner_activity_at(session: &str, at: DateTime<Utc>) {
+    let Ok(store) = AskStore::open_default() else { return; };
+    if let Err(error) = store.note_owner_activity(session, at) {
+        eprintln!("agent wake: owner activity for {session} was not recorded: {error:#}");
+    }
+}
+
 pub fn note_owner_runtime_action_default(session: &str, offline: bool) {
     let Ok(store) = AskStore::open_default() else {
         return;
@@ -353,8 +431,11 @@ pub fn note_owner_runtime_action_default(session: &str, offline: bool) {
     if !offline && !matches!(store.peek(), Ok(Some(_))) {
         return;
     }
-    if let Err(error) = store.with_state(|state| note_owner_runtime_action(state, session, offline)) {
-        eprintln!("asks: could not record the owner runtime action for {session}: {error:#}");
+    if let Err(error) = store.with_state(|state| {
+        note_owner_runtime_action(state, session, offline);
+        record_owner_activity(state, session, Utc::now());
+    }) {
+        eprintln!("delegation: could not record the owner runtime action for {session}: {error:#}");
     }
 }
 
@@ -435,10 +516,10 @@ pub fn prune_stale_owner_marks_at_startup() {
     match result {
         Ok(stale) => {
             for (id, why) in stale {
-                eprintln!("asks: cleared the stale owner-stop mark of {id} ({why:?})");
+                eprintln!("delegation: cleared the stale owner-stop mark of {id} ({why:?})");
             }
         }
-        Err(error) => eprintln!("asks: owner-stop mark cleanup warning: {error:#}"),
+        Err(error) => eprintln!("delegation: owner-stop mark cleanup warning: {error:#}"),
     }
 }
 
@@ -447,6 +528,47 @@ mod tests {
     use super::*;
     use crate::asks::children::{provenance, AgentFacts};
     use crate::asks::store::tests::{new_ask, REQUESTER, TARGET};
+
+    #[test]
+    fn a_paused_target_reads_as_paused_never_as_a_failed_wake() {
+        // delegation-21edbd (owner 2026-12-28).
+        assert_eq!(never_detail("agentPaused"), "it is paused; when it is resumed the normal start rules apply");
+        let mut state = AskState::default();
+        let now = Utc::now();
+        assert!(target_pause(&state, TARGET).is_none());
+        crate::asks::agent_pause::pause(&mut state, TARGET, "director", Some(REQUESTER), now);
+        let pause = target_pause(&state, TARGET).unwrap();
+        assert_eq!(pause["by"], "director");
+        // No live runtime to wait for: the pause is in effect at once.
+        assert_eq!(pause["phase"], "paused");
+        assert_eq!(paused_detail(&pause), "its Director paused it; the delegation starts when it is resumed");
+        assert!(paused_offline_detail(&pause).starts_with("its Director paused it; when it is resumed the normal start rules apply"));
+        assert!(!paused_offline_detail(&pause).contains("starts when"));
+        // A host-maintenance pause (stored as the owner's) reads as maintenance (review of 7b5a4156a, P3-3).
+        let maintenance = "cutex.maintenance-target";
+        crate::asks::agent_pause::pause_with_id(&mut state, maintenance, "owner", None, now,
+            Some(&crate::asks::agent_pause::maintenance_pause_id()));
+        let pause = target_pause(&state, maintenance).unwrap();
+        assert_eq!(pause["by"], "maintenance");
+        assert!(paused_detail(&pause).starts_with("it is paused for host maintenance;"));
+        let (ask, _) = state.create_ask(new_ask("p", "x"), now).unwrap();
+        let mut view = json!({"hold": null});
+        annotate_target_pause(&state, &ask, &mut view);
+        assert_eq!(view["hold"], json!({"reason": "targetPaused", "by": "director"}));
+        assert_eq!(view["target_pause"]["scope"], "agent");
+        // Offline (runtimeDown): still said (review of 7b5a4156a, P3-3).
+        let mut ask = ask;
+        ask.hold = Some(Hold::Blocked { by: BlockedReason::RuntimeDown });
+        let mut view = json!({});
+        annotate_target_pause(&state, &ask, &mut view);
+        assert_eq!(view["hold"], json!({"reason": "targetPaused", "by": "director", "underlying": "runtimeDown"}));
+        // A hold of its own (e.g. waiting for approval) is kept.
+        ask.hold = Some(Hold::WaitingForApproval);
+        let mut view = json!({"hold": "kept"});
+        annotate_target_pause(&state, &ask, &mut view);
+        assert_eq!(view["hold"], "kept");
+        assert!(view["target_pause"].is_object());
+    }
 
     fn facts(id: &str, created_by: Option<&str>, project: Option<&str>) -> AgentFacts {
         AgentFacts {
@@ -459,6 +581,24 @@ mod tests {
 
     /// Acceptance §12.3 item 10 (part): auto-wake respects the policy, an
     /// owner-stopped target and the runtime budget.
+    #[test]
+    fn wake_pair_uses_each_endpoints_latest_owner_activity() {
+        use crate::asks::store::tests::{REQUESTER, TARGET, temp_store};
+
+        let (store, path) = temp_store("wake-owner-activity");
+        let first = Utc::now();
+        let second = first + chrono::Duration::milliseconds(1);
+        let unrelated = second + chrono::Duration::milliseconds(1);
+        assert_eq!(store.latest_pair_owner_activity(REQUESTER, TARGET).unwrap(), None);
+        store.note_owner_activity(REQUESTER, first).unwrap();
+        assert_eq!(store.latest_pair_owner_activity(REQUESTER, TARGET).unwrap(), Some(first));
+        store.note_owner_activity(TARGET, second).unwrap();
+        store.note_owner_activity(TARGET, first).unwrap();
+        store.note_owner_activity("unrelated", unrelated).unwrap();
+        assert_eq!(store.latest_pair_owner_activity(TARGET, REQUESTER).unwrap(), Some(second));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn auto_wake_policy() {
         let mut state = AskState::default();
@@ -481,7 +621,7 @@ mod tests {
         assert_eq!(decide(&state, &peers, &ask, false, 6, &offline), WakeDecision::Never("ownerStopped"));
         let detail = never_detail("ownerStopped");
         assert!(detail.contains("taken offline by the owner or a host upgrade"));
-        assert!(detail.contains("explicit online action") && detail.contains("Director") && detail.contains("permitted operator"));
+        assert!(detail.contains("explicit online action") && detail.contains("Director") && detail.contains("permitted Deputy"));
         note_owner_runtime_action(&mut state, TARGET, false);
         // Budget: one runtime already woken in the domain and still online.
         record_wake(&mut state, "other", "project:alpha", now);
@@ -562,7 +702,7 @@ mod tests {
         assert_eq!(decide(&state, &eligible, &ask, false, 6, &offline), WakeDecision::Never("ownerStopped"));
         note_owner_runtime_action(&mut state, TARGET, false);
         assert_eq!(decide(&state, &eligible, &ask, false, 6, &offline), relaunch, "owner online again: eligible");
-        state.pauses.insert(TARGET.into(), AdmissionPause { stop_answer_authorized: false,
+        state.pauses.insert(TARGET.into(), AdmissionPause { pause_id: None, stop_answer_authorized: false,
             cutex_session_id: TARGET.into(), by: PausedBy::Owner,
             since: now_rfc3339(now), origin: Some("ownerPause".into()), stop_hold: false, runtime_generation: None,
         });

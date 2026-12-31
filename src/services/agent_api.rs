@@ -2,7 +2,7 @@
 //! `POST /api/services/v1` after it authenticated the MCP caller. The caller's
 //! durable session is the owner; its current project is the project.
 //!
-//! Body: `{"op": "register"|"update"|"restart"|"unregister"|"list", "args": {...}}` with
+//! Body: `{"op": "register"|"update"|"restart"|"stop"|"touch"|"unregister"|"list", "args": {...}}` with
 //! camelCase args (the MCP adapter translates). Always answers JSON
 //! `{ok: true, ...}` or `{ok: false, code, detail}`.
 //!
@@ -79,8 +79,21 @@ fn rejected(error: ServicesError) -> Value {
 fn snapshots(store: &ServiceStore) -> BTreeMap<String, RuntimeSnapshot> {
     match super::supervisor::global() {
         Some(supervisor) => supervisor.snapshots(),
-        None => store.load_state(),
+        None => store.load_view_state(),
     }
+}
+
+fn record_view(store: &ServiceStore, record: &ServiceRecord) -> Value {
+    let state = snapshots(store);
+    let mut view = service_view(record, state.get(&record.slug));
+    let traffic = super::traffic::snapshot_for(record);
+    let activity = super::usage::load_snapshot(store);
+    super::usage::augment(&mut view, record, super::usage::last(&activity.activity, record), traffic.last_traffic_at.as_deref());
+    if let Ok(registry) = store.load() {
+        super::lifecycle::for_store(store).augment_view(record, &registry.settings,
+            traffic.last_traffic_at.as_deref(), traffic.active_connections, activity.current, &mut view);
+    }
+    view
 }
 
 fn after_change() {
@@ -244,7 +257,11 @@ const OWNER_ORGANISATION_FIELDS: [&str; 6] = [
 /// The agent view of a record: owner organisation removed, and how it runs
 /// shown only to agents that may manage it (its registrant; for a project
 /// service also the project's current Director).
-fn redact_for(caller: &Caller, record: &ServiceRecord, mut view: Value) -> Value {
+fn redact_for(caller: &Caller, record: &ServiceRecord, view: Value) -> Value {
+    redact_with_access(may_manage(record, caller), view)
+}
+
+fn redact_with_access(manage: bool, mut view: Value) -> Value {
     if let Some(object) = view.as_object_mut() {
         // Agent callers never receive the owner's login helper, including
         // the current Director and the original registrant.
@@ -253,7 +270,7 @@ fn redact_for(caller: &Caller, record: &ServiceRecord, mut view: Value) -> Value
             object.remove(field);
         }
     }
-    if !may_manage(record, caller) {
+    if !manage {
         if let Some(object) = view.as_object_mut() {
             for field in PRIVATE_VIEW_FIELDS {
                 object.remove(field);
@@ -503,7 +520,7 @@ fn removal_gate(policy: &AgentServicePolicy, caller: &Caller, record: &ServiceRe
 
 fn needs_project_release_confirmation(caller: &Caller, record: &ServiceRecord) -> bool {
     matches!(caller, Caller::Agent { cutex_session_id, .. }
-        if record.owner_scope == ServiceOwnerScope::Project
+        if record.project_id.is_some()
             && record.lifetime == super::store::ServiceLifetime::Persistent
             && !record.archived
             && record.owner_cutex_session_id.as_deref() != Some(cutex_session_id.as_str()))
@@ -707,7 +724,9 @@ pub fn handle_with_policy(
             }
             // services-project-scope: an explicit project scope needs one
             // project; a sole-project Director's new services default to it.
-            if request.owner_scope.as_deref() == Some("project") && policy.project_ambiguous {
+            if request.owner_scope.as_deref() == Some("project") && policy.project_ambiguous
+                && registry.services.get(&request.slug).is_none_or(|record| record.owner_scope != ServiceOwnerScope::Project)
+            {
                 return rejected(ServicesError::new(
                     409,
                     "director_project_ambiguous",
@@ -807,17 +826,19 @@ pub fn handle_with_policy(
                 }
             }
             let expected = registry.services.get(&request.slug);
+            let candidate = match store.prepare_register_port(&request) {
+                Ok(candidate) => candidate,
+                Err(error) => return rejected(error),
+            };
             match super::authority::commit(caller, policy.revalidate_authority, |fresh| {
-                store.register_if_unchanged(request, fresh, expected)
+                store.register_if_unchanged(request, fresh, expected, candidate)
             }) {
                 Ok((record, created)) => {
+                    if let Err(error) = super::usage::record(store, &record, chrono::Utc::now(), "register") {
+                        return rejected(error);
+                    }
                     after_change();
-                    let state = snapshots(store);
-                    let view = redact_for(
-                        caller,
-                        &record,
-                        service_view(&record, state.get(&record.slug)),
-                    );
+                    let view = redact_for(caller, &record, record_view(store, &record));
                     let mut result = json!({"ok": true, "created": created, "service": view, "link": view["link"]});
                     if reveal {
                         result["reveal"] = json!(super::reveal::request(&record, cutex_session_id));
@@ -915,10 +936,12 @@ pub fn handle_with_policy(
                 store.update_if_unchanged(&slug, request, fresh, expected)
             }) {
                 Ok(record) => {
+                    if let Err(error) = super::usage::record(store, &record, chrono::Utc::now(), "update") {
+                        return rejected(error);
+                    }
                     after_change();
-                    let state = snapshots(store);
                     with_notes(
-                        json!({"ok": true,"service":redact_for(caller,&record,service_view(&record,state.get(&record.slug)))}),
+                        json!({"ok": true,"service":redact_for(caller,&record,record_view(store,&record))}),
                         notes,
                     )
                 }
@@ -938,9 +961,47 @@ pub fn handle_with_policy(
                 store.request_restart_with_reason(&slug, fresh, reason.as_deref())
             }) {
                 Ok(record) => {
+                    if let Err(error) = super::usage::record(store, &record, chrono::Utc::now(), "restart") {
+                        return rejected(error);
+                    }
+                    after_change();
+                    json!({"ok": true, "slug": slug, "restartRequested": true, "service": redact_for(caller,&record,record_view(store,&record))})
+                }
+                Err(error) => rejected(error),
+            }
+        }
+        "touch" => {
+            let SlugArgs { slug, reason } = match serde_json::from_value(args) {
+                Ok(args) => args,
+                Err(error) => return parse_error(error),
+            };
+            let result = super::authority::commit(caller, policy.revalidate_authority, |fresh| {
+                store.authorize_touch(&slug, fresh, reason.as_deref())
+            }).and_then(|record| {
+                super::usage::record(store, &record, chrono::Utc::now(), "touch")?;
+                Ok(record)
+            });
+            match result {
+                Ok(record) => {
+                    let view = record_view(store, &record);
+                    json!({"ok":true,"slug":slug,"lastUsedAt":view["lastUsedAt"],"lastUseKind":view["lastUseKind"],
+                        "idleStopAt":view["idleStopAt"],"idleReclaimAt":view["idleReclaimAt"]})
+                }
+                Err(error) => rejected(error),
+            }
+        }
+        "stop" => {
+            let SlugArgs { slug, reason } = match serde_json::from_value(args) {
+                Ok(args) => args,
+                Err(error) => return parse_error(error),
+            };
+            match super::authority::commit(caller, policy.revalidate_authority, |fresh| {
+                store.request_stop(&slug, fresh, reason.as_deref())
+            }) {
+                Ok(record) => {
                     after_change();
                     let state = snapshots(store);
-                    json!({"ok": true, "slug": slug, "restartRequested": true, "service": redact_for(caller,&record,service_view(&record,state.get(&record.slug)))})
+                    json!({"ok": true, "slug": slug, "stopped": true, "service": redact_for(caller,&record,service_view(&record,state.get(&record.slug)))})
                 }
                 Err(error) => rejected(error),
             }
@@ -958,13 +1019,17 @@ pub fn handle_with_policy(
                 Ok(record) => record,
                 Err(error) => return rejected(error),
             };
+            if !may_manage(&expected, caller) {
+                return rejected(ServicesError::new(403, "not_service_owner", "Service management access is required"));
+            }
             if let Err(refusal) = pass(removal_gate(policy, caller, &expected), &mut notes) {
                 return refusal;
             }
             match super::authority::commit(caller, policy.revalidate_authority, |fresh| {
                 store.remove_if_unchanged_with_reason(&slug, fresh, &expected, reason.as_deref())
             }) {
-                Ok(_) => {
+                Ok(removed) => {
+                    super::usage::retire(store, &removed);
                     after_change();
                     with_notes(json!({"ok": true, "slug": slug, "removed": true}), notes)
                 }
@@ -984,17 +1049,21 @@ pub fn handle_with_policy(
                 owner: mine.then(|| cutex_session_id.clone()),
                 ..Default::default()
             };
-            // This expands list visibility only. Never substitute a selected
-            // project into Caller: may_manage and redaction keep their authority.
-            let pa_projects = crate::personal_assistants::resource_access::projects(cutex_session_id);
+            let (pa_projects, pa_managed) = crate::personal_assistants::resource_access::read_access(cutex_session_id);
+            let access = super::store::ManagementAccess::for_list(super::authority::current_pa_projects(pa_managed));
+            let activity = super::usage::load_snapshot(store);
+            let life = super::lifecycle::for_store(store);
             let services: Vec<Value> = list_views(&registry, &snapshots(store), &filter)
                 .into_iter()
                 .filter_map(|view| {
                     let record = registry.services.get(view["slug"].as_str()?)?;
-                    let manage = may_manage(record, caller);
+                    let manage = access.permits(record, caller);
                     let pa_read = record.project_id.as_ref().is_some_and(|project| pa_projects.contains(project));
                     (manage || policy.visible(cutex_session_id, record) || pa_read).then(|| {
-                        let mut view = redact_for(caller, record, view);
+                        let mut view = redact_with_access(manage, view);
+                        let traffic = super::traffic::snapshot_for(record);
+                        super::usage::augment(&mut view, record, super::usage::last(&activity.activity, record), traffic.last_traffic_at.as_deref());
+                        life.augment_view(record, &registry.settings, traffic.last_traffic_at.as_deref(), traffic.active_connections, activity.current, &mut view);
                         view["youMayManage"] = json!(manage);
                         view
                     })
@@ -1013,6 +1082,12 @@ mod tests {
     const S1: &str = "cutex.00000000-0000-0000-0000-000000000001";
     const S2: &str = "cutex.00000000-0000-0000-0000-000000000002";
 
+    // These tests exercise policy, ownership and registry state. No service
+    // listens here. The store tests cover OS probing and commit-time binding.
+    fn fixture_store(dir: impl Into<std::path::PathBuf>, host: &str) -> ServiceStore {
+        ServiceStore::new(dir, host).with_port_probe(|_| true)
+    }
+
     fn agent(session: &str) -> Caller {
         Caller::Agent {
             cutex_session_id: session.into(),
@@ -1026,7 +1101,7 @@ mod tests {
             "cutex-services-agent-tile-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let store = ServiceStore::new(&dir, "agenthost");
+        let store = fixture_store(&dir, "agenthost");
         let call =
             |caller: &Caller, body: Value| handle_with(&store, caller, body.to_string().as_bytes());
         let registered = call(
@@ -1061,7 +1136,9 @@ mod tests {
             "cutex-services-agent-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let store = ServiceStore::new(&dir, "agenthost");
+        // Registry ownership does not require binding the host's real ports.
+        // Reserve the first candidate and make later probes deterministic.
+        let store = fixture_store(&dir, "agenthost").with_port_probe(|port| port > 24400);
         let call =
             |caller: &Caller, body: Value| handle_with(&store, caller, body.to_string().as_bytes());
         let registered = call(
@@ -1072,7 +1149,7 @@ mod tests {
         assert_eq!(registered["created"], true);
         assert_eq!(registered["service"]["ownerCutexSessionId"], S1);
         assert_eq!(registered["service"]["projectId"], "proj");
-        assert!(registered["service"]["port"].as_u64().unwrap() >= 24400);
+        assert!(registered["service"]["port"].as_u64().unwrap() > 24400);
         // Idempotent re-register by the owner agent.
         let again = call(
             &agent(S1),
@@ -1129,10 +1206,12 @@ mod tests {
             json!({"op": "update", "args": {"slug": "dev-web", "path": "/health", "displayName": "Dev web"}}),
         );
         assert_eq!(updated["service"]["path"], "/health");
-        call(
+        let other = call(
             &agent(S2),
             json!({"op": "register", "args": {"slug": "other"}}),
         );
+        assert_eq!(other["ok"], true, "{other}");
+        assert_ne!(other["service"]["port"], registered["service"]["port"]);
         let all = call(&agent(S1), json!({"op": "list"}));
         assert_eq!(all["services"].as_array().unwrap().len(), 2);
         let mine = call(&agent(S1), json!({"op": "list", "args": {"mine": true}}));
@@ -1182,11 +1261,16 @@ mod tests {
 
     #[test]
     fn listing_respects_the_project_boundary_and_redacts_other_agents_processes() {
+        if crate::test_support::test_runs_in_private_home(
+            "services::agent_api::tests::listing_respects_the_project_boundary_and_redacts_other_agents_processes",
+        ) {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!(
             "cutex-services-boundary-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let store = ServiceStore::new(&dir, "agenthost");
+        let store = fixture_store(&dir, "agenthost");
         let open = AgentServicePolicy::permissive();
         let call = |caller: &Caller, body: Value, policy: &AgentServicePolicy| {
             handle_with_policy(&store, caller, body.to_string().as_bytes(), policy)
@@ -1293,7 +1377,8 @@ mod tests {
         }
         assert_eq!(peer_web["port"], own_web["port"]);
         assert_eq!(peer_web["idleStopAt"], own_web["idleStopAt"]);
-        assert_eq!(super::super::lifecycle::parse_time(own_web["idleStopAt"].as_str().unwrap()), Some(started + chrono::Duration::hours(24)));
+        let last_used = super::super::lifecycle::parse_time(own_web["lastUsedAt"].as_str().unwrap()).unwrap();
+        assert_eq!(super::super::lifecycle::parse_time(own_web["idleStopAt"].as_str().unwrap()), Some(last_used + chrono::Duration::hours(24)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1303,7 +1388,7 @@ mod tests {
             "cutex-services-approval-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let store = ServiceStore::new(dir.join("services"), "agenthost");
+        let store = fixture_store(dir.join("services"), "agenthost");
         let approvals = ApprovalStore::at(dir.join("approvals.json"));
         let policy = AgentServicePolicy {
             boundary: None,
@@ -1388,7 +1473,7 @@ mod tests {
     fn persistent_lifetime_and_managed_execution_share_one_exact_approval() {
         let dir =
             std::env::temp_dir().join(format!("cutex-lifetime-approval-{}", uuid::Uuid::new_v4()));
-        let store = ServiceStore::new(dir.join("services"), "host");
+        let store = fixture_store(dir.join("services"), "host");
         let approvals = ApprovalStore::at(dir.join("approvals.json"));
         let policy = AgentServicePolicy {
             boundary: None,
@@ -1450,7 +1535,7 @@ mod tests {
         std::fs::create_dir_all(&other_cwd).unwrap();
         let cwd = cwd.to_string_lossy().into_owned();
         let other_cwd = other_cwd.to_string_lossy().into_owned();
-        let store = ServiceStore::new(dir.join("services"), "host");
+        let store = fixture_store(dir.join("services"), "host");
         let approvals = ApprovalStore::at(dir.join("approvals.json"));
         let policy = gated_policy(&dir);
         let call = |session: &str, body: Value| {
@@ -1572,7 +1657,7 @@ mod tests {
         assert!(managed_within_envelope(&record,None));
         // The owner can always register a supervised service directly.
         let dir = std::env::temp_dir().join(format!("service-tool-envelope-{}", uuid::Uuid::new_v4()));
-        let store = ServiceStore::new(&dir,"host");
+        let store = fixture_store(&dir, "host");
         // The desktop's owner path registers directly in the store, bypassing
         // the agent-only policy dispatcher.
         let made = store.register(serde_json::from_value(json!({
@@ -1622,7 +1707,7 @@ mod tests {
     #[test]
     fn a_holding_service_call_proceeds_when_the_owner_approves() {
         let dir = std::env::temp_dir().join(format!("cutex-services-wait-{}", uuid::Uuid::new_v4().simple()));
-        let store = ServiceStore::new(dir.join("services"), "host");
+        let store = fixture_store(dir.join("services"), "host");
         let path = dir.join("approvals.json");
         let mut policy = gated_policy(&dir);
         let hold = |millis: u64| {
@@ -1688,7 +1773,7 @@ mod tests {
     #[test]
     fn persistent_approval_ask_gates_explicit_and_default_persistent() {
         let dir = std::env::temp_dir().join(format!("cutex-persist-ask-{}", uuid::Uuid::new_v4()));
-        let store = ServiceStore::new(dir.join("services"), "host");
+        let store = fixture_store(dir.join("services"), "host");
         let approvals = ApprovalStore::at(dir.join("approvals.json"));
         let policy = gated_policy(&dir);
         let call = |body: Value| {
@@ -1731,7 +1816,7 @@ mod tests {
     #[test]
     fn persistent_approval_off_grants_lifetime_and_keeps_the_managed_gate() {
         let dir = std::env::temp_dir().join(format!("cutex-persist-off-{}", uuid::Uuid::new_v4()));
-        let store = ServiceStore::new(dir.join("services"), "host");
+        let store = fixture_store(dir.join("services"), "host");
         let approvals = ApprovalStore::at(dir.join("approvals.json"));
         let policy = gated_policy(&dir);
         let call = |body: Value| {
@@ -1839,7 +1924,7 @@ mod tests {
     fn remote_access_nonregistrant_content_changes_close_grant() {
         let dir = std::env::temp_dir().join(format!("cutex-remote-content-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = ServiceStore::new(dir.join("home").join("services"), "fixture").with_port_probe(|_| true);
+        let store = fixture_store(dir.join("home").join("services"), "fixture");
         let member = in_project(S1, "proj");
         let director = in_project(S3, "proj");
         let request = || RegisterRequest {
@@ -1896,9 +1981,22 @@ mod tests {
     }
 
     #[test]
+    fn agent_stop_checks_authority_and_preserves_manual_stop_on_touch() {
+        let dir = std::env::temp_dir().join(format!("cutex-stop-{}", uuid::Uuid::new_v4()));
+        let store = fixture_store(&dir, "fixture");
+        let call = |session, body: Value| handle_with(&store, &agent(session), &serde_json::to_vec(&body).unwrap());
+        assert_eq!(call(S1, json!({"op":"register","args":{"slug":"fixture","runtime":"managed","command":"unused"}}))["ok"], true);
+        assert_eq!(call(S2, json!({"op":"stop","args":{"slug":"fixture"}}))["code"], "not_service_owner");
+        assert_eq!(call(S1, json!({"op":"stop","args":{"slug":"fixture","reason":"done"}}))["stopped"], true);
+        assert_eq!(call(S1, json!({"op":"touch","args":{"slug":"fixture"}}))["lastUseKind"], "touch");
+        assert_eq!(call(S1, json!({"op":"restart","args":{"slug":"fixture"}}))["code"], "service_stopped");
+        assert!(store.get("fixture").unwrap().stopped);
+    }
+
+    #[test]
     fn project_services_follow_the_current_director() {
         let dir = std::env::temp_dir().join(format!("cutex-services-project-{}", uuid::Uuid::new_v4().simple()));
-        let store = ServiceStore::new(&dir, "agenthost");
+        let store = fixture_store(&dir, "agenthost");
         let open = AgentServicePolicy::permissive();
         let call = |caller: &Caller, body: Value, policy: &AgentServicePolicy| {
             handle_with_policy(&store, caller, body.to_string().as_bytes(), policy)
@@ -1931,11 +2029,11 @@ mod tests {
             assert_eq!(find(&listing, "board")["youMayManage"], true);
             assert_eq!(find(&listing, "board")["command"], "serve --token t {port}");
             assert!(find(&listing, "board").get("loginLinkCommand").is_none());
-            assert_eq!(find(&listing, "mine")["youMayManage"], false);
-            assert!(find(&listing, "mine").get("command").is_none());
+            assert_eq!(find(&listing, "mine")["youMayManage"], true);
+            assert_eq!(find(&listing, "mine")["command"], "x {port}");
             assert_eq!(call(&old_director, update("board", "Board"), &open)["ok"], true);
             assert_eq!(call(&old_director, restart.clone(), &open)["ok"], true);
-            assert_eq!(call(&old_director, update("mine", "x"), &open)["code"], "not_service_owner");
+            assert_eq!(call(&old_director, update("mine", "Session service"), &open)["ok"], true);
             // Re-registering it keeps the registrant and project.
             let again = call(&old_director, board.clone(), &open);
             assert_eq!(again["ok"], true, "{again}");
@@ -2003,7 +2101,7 @@ mod tests {
     #[test]
     fn removing_another_agents_persistent_project_service_asks_the_owner() {
         let dir = std::env::temp_dir().join(format!("cutex-services-project-rm-{}", uuid::Uuid::new_v4().simple()));
-        let store = ServiceStore::new(dir.join("services"), "host");
+        let store = fixture_store(dir.join("services"), "host");
         let approvals = ApprovalStore::at(dir.join("approvals.json"));
         let policy = gated_policy(&dir);
         for (slug, lifetime, registrant) in [("board", "persistent", S1), ("preview", "ephemeral", S1), ("own", "persistent", S3)] {
@@ -2058,7 +2156,7 @@ mod tests {
     #[test]
     fn reregister_compares_the_effective_replacement_env() {
         let dir = std::env::temp_dir().join(format!("cutex-project-env-{}", uuid::Uuid::new_v4()));
-        let store = ServiceStore::new(dir.join("services"), "host");
+        let store = fixture_store(dir.join("services"), "host");
         let approvals = ApprovalStore::at(dir.join("approvals.json"));
         let policy = gated_policy(&dir);
         let original = json!({"slug":"board","runtime":"managed","command":"serve {port}",
@@ -2097,7 +2195,7 @@ mod tests {
     #[test]
     fn nonregistrant_downgrade_requires_one_exact_owner_approval() {
         let dir = std::env::temp_dir().join(format!("cutex-project-downgrade-{}", uuid::Uuid::new_v4()));
-        let store = ServiceStore::new(dir.join("services"), "host");
+        let store = fixture_store(dir.join("services"), "host");
         let approvals = ApprovalStore::at(dir.join("approvals.json"));
         let director = in_project(S3, "proj");
         crate::director_address::with_authority_snapshot(&directed_by(S3), || {
@@ -2146,7 +2244,7 @@ mod tests {
     #[test]
     fn unregister_refuses_a_replacement_created_during_owner_approval() {
         let dir = std::env::temp_dir().join(format!("cutex-project-remove-replaced-{}", uuid::Uuid::new_v4()));
-        let store = ServiceStore::new(dir.join("services"), "host");
+        let store = fixture_store(dir.join("services"), "host");
         let approvals = ApprovalStore::at(dir.join("approvals.json"));
         let original = json!({"slug":"board","displayName":"Original","lifetime":"persistent",
             "ownerScope":"project","projectId":"proj","ownerCutexSessionId":S1});
@@ -2160,7 +2258,7 @@ mod tests {
         let replacement = original.clone();
         policy.waiter = Some(crate::approvals::Waiter::new(5, Some("t".into()), None, Some(1), move || {
             if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                let other = ServiceStore::new(&services_dir, "host");
+                let other = fixture_store(&services_dir, "host");
                 other.remove("board", &Caller::Owner).unwrap();
                 let mut replacement = replacement.clone();
                 replacement["displayName"] = json!("Replacement");
@@ -2192,7 +2290,7 @@ mod tests {
     fn managed_approval_retry_binds_the_inherited_service_baseline() {
         for op in ["register", "update"] {
             let dir = std::env::temp_dir().join(format!("cutex-service-approval-basis-{}", uuid::Uuid::new_v4()));
-            let store = ServiceStore::new(dir.join("services"), "host");
+            let store = fixture_store(dir.join("services"), "host");
             let approvals = ApprovalStore::at(dir.join("approvals.json"));
             let policy = gated_policy(&dir);
             store.register(serde_json::from_value(json!({
@@ -2255,7 +2353,7 @@ mod tests {
         std::fs::write(outside.join("blank.html"), "<html></html>").unwrap();
         std::fs::write(scratch.join("blank.html"), "<html></html>").unwrap();
         let _reset = static_fixture(&[(S1, &workspace), (S2, &scratch)], &home);
-        let store = ServiceStore::new(home.join("services"), "host");
+        let store = fixture_store(home.join("services"), "host");
         let approvals = ApprovalStore::at(base.join("approvals.json"));
         let policy = gated_policy(&base);
         let call = |caller: &Caller, body: Value| {

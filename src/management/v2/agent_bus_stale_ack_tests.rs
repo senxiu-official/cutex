@@ -94,6 +94,10 @@ fn make_claude_task(f: &Fixture, id: &str, evidence: &mut Evidence) {
 // request_uncertain state. The canonical notice stays after_turn even when the
 // native ingress froze Soon; neither representation may be rewritten on close.
 fn failed_claude_task_delivery_fixture(f: &Fixture, id: &str, delivery: Delivery) -> Evidence {
+    failed_task_with_view(f, id, delivery, false)
+}
+
+fn failed_task_with_view(f: &Fixture, id: &str, delivery: Delivery, legacy: bool) -> Evidence {
     use sha2::{Digest, Sha256};
 
     let mut evidence = f.seed(id, "failed", false);
@@ -103,6 +107,11 @@ fn failed_claude_task_delivery_fixture(f: &Fixture, id: &str, delivery: Delivery
             let stored = store.messages.get_mut(id).unwrap();
             let envelope = stored.snapshot.external_input.as_mut().unwrap();
             envelope.message.delivery = delivery.clone();
+            if legacy {
+                let data = envelope.view.as_mut().unwrap().data.as_object_mut().unwrap();
+                data.remove("kind").unwrap();
+                data.remove("code").unwrap();
+            }
             envelope.semantic_sha256 = envelope.digest();
             evidence.semantic_sha256 = envelope.semantic_sha256.clone();
             let mut metadata = json!({"nativeExternalInput": true});
@@ -146,6 +155,32 @@ fn failed_claude_task_delivery_fixture(f: &Fixture, id: &str, delivery: Delivery
         native_attempt_id: Some(evidence.attempt_id.clone()),
     });
     evidence
+}
+
+#[test]
+fn pre_kind_task_settlement_reopens_with_original_identity_and_no_redelivery() {
+    for delivery in [Delivery::Soon, Delivery::AfterTurn] {
+        let f = Fixture::new();
+        let id = "historical-task";
+        let evidence = failed_task_with_view(&f, id, delivery, true);
+        let original = f.stored(id);
+        assert!(evidence_bound(&original, &evidence));
+        f.repo.observe_settlement(id, Some(evidence.clone()), evidence.observed_at).unwrap();
+        let request = f.request(id, "historical-task-close");
+        assert!(f.repo.close_settlement(&request, "owner", &evidence, evidence.observed_at)
+            .unwrap().unwrap().changed);
+        let reopened = AgentBusMessageRepository::open_read_only(&f.root);
+        let row = reopened.get(id).unwrap().unwrap();
+        assert!(settlement_closed(&row));
+        assert_eq!(row.snapshot, original.snapshot);
+        let scan = reopened.native_receipt_scan(TO).unwrap();
+        assert_eq!(scan.invalid_rows, 0);
+        assert_eq!(scan.envelopes, vec![original.snapshot.external_input.clone().unwrap()],
+            "late receipt observation must remain possible");
+        assert!(reopened.suppress_native_delivery(TO, id).unwrap());
+        assert!(reopened.pending_v2().unwrap().is_empty());
+        assert!(!reopened.settlement_replay(&request, "owner").unwrap().unwrap().unwrap().changed);
+    }
 }
 
 #[test]

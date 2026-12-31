@@ -3,7 +3,7 @@ use chrono::{Duration, Utc};
 
 #[test]
 fn approval_consumer_child() {
-    let Some(path) = std::env::var_os("CUTEX_S10_APPROVAL_CHILD") else {
+    let Some(path) = crate::config::env::var_os("CUTEX_S10_APPROVAL_CHILD") else {
         return;
     };
     let path = PathBuf::from(path);
@@ -15,7 +15,7 @@ fn approval_consumer_child() {
         .to_string_lossy()
         .starts_with("s10-approvals-"));
     let store = ApprovalStore::at(&path);
-    let id = std::env::var("CUTEX_S10_APPROVAL_ID").unwrap();
+    let id = crate::config::env::var("CUTEX_S10_APPROVAL_ID").unwrap();
     let record = store.peek_id(&id).unwrap().unwrap();
     let now = timestamp(&record.created_at).unwrap() + Duration::seconds(2);
     let _: Option<Result<(), ()>> = store
@@ -47,7 +47,9 @@ fn two_process_browser_consumers_admit_once_after_durable_commit() {
                 "approvals::sql_tests::approval_consumer_child",
                 "--nocapture",
             ])
+            .env_remove("TETHYS_UNE_S10_APPROVAL_CHILD")
             .env("CUTEX_S10_APPROVAL_CHILD", &store.path)
+            .env_remove("TETHYS_UNE_S10_APPROVAL_ID")
             .env("CUTEX_S10_APPROVAL_ID", &record.approval_id)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

@@ -101,6 +101,10 @@ pub fn catalog_model(model: &str) -> KimiModel {
     let mut support_efforts = Vec::new();
     let mut default_effort = None;
     let mut context = 262_144u64;
+    if matches!(model, "k3.1-pro" | "kimi-k3.1-pro") {
+        // K3.1 Pro rejects requests that explicitly disable thinking.
+        capabilities.push("always_thinking".into());
+    }
     if let Some(known) = known {
         if known.image {
             capabilities.push("image_in".into());
@@ -210,9 +214,12 @@ impl KimiDeployment {
         crate::config::atomic::write_private_pretty_json_atomic(&deployment_path()?, self, "Kimi deployment")
     }
     pub fn selected() -> anyhow::Result<Self> {
-        let value: Self = serde_json::from_slice(&std::fs::read(deployment_path()?).context("Kimi Code runtime is not installed; install the kimi-runtime component")?)?;
+        let value = Self::read()?;
         value.validate()?;
         Ok(value)
+    }
+    pub(crate) fn read() -> anyhow::Result<Self> {
+        Ok(serde_json::from_slice(&std::fs::read(deployment_path()?).context("Kimi Code runtime is not installed; install the kimi-runtime component")?)?)
     }
 }
 
@@ -286,6 +293,10 @@ pub const EFFORTS: &[&str] = &["off", "on", "low", "medium", "high", "max"];
 /// Preallocates the app-server thread id (not Kimi's session id, which Kimi
 /// mints at the first start), so an unstarted agent can join a Project.
 pub fn create_agent(request: KimiCreate) -> anyhow::Result<CutexSessionRecord> {
+    create_agent_before_commit(request, || Ok(()))
+}
+
+fn create_agent_before_commit(request: KimiCreate, before_commit: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<CutexSessionRecord> {
     let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
     let KimiCreate { name, cwd, profile, model, reasoning_effort, mut options, managed, created_by, permissions, sandbox_mode, approval_policy, mut profile_binding } = request;
     ensure!(!name.trim().is_empty() && name.trim() == name && name.chars().count() <= 128 && !name.chars().any(char::is_control), "valid Kimi agent name required");
@@ -295,7 +306,9 @@ pub fn create_agent(request: KimiCreate) -> anyhow::Result<CutexSessionRecord> {
         ensure!(EFFORTS.contains(&effort.as_str()), "unsupported Kimi reasoning effort {effort}");
     }
     validate_options(&options)?;
-    let deployment = KimiDeployment::selected()?;
+    let deployment = crate::agent_management::verify_claim_outside_host_fence(
+        "probe selected Kimi deployment", KimiDeployment::read, KimiDeployment::selected,
+    )?;
     options.rg = deployment.rg.clone();
     if let Some(binding) = profile_binding.as_mut() {
         binding.runtime_package_version = Some(deployment.version.clone());
@@ -346,7 +359,9 @@ pub fn create_agent(request: KimiCreate) -> anyhow::Result<CutexSessionRecord> {
         api_key_env: String::new(),
         spike: false,
     });
-    crate::session::store::with_locked_session_rows(&crate::session::store::cutex_sessions_path()?, |rows| {
+    let path = crate::session::store::cutex_sessions_path()?;
+    before_commit()?;
+    crate::session::store::with_locked_session_rows(&path, |rows| {
         ensure!(!managed || !rows.sessions().any(|(_, other)| !other.is_retired() && other.formal_agent_name == record.formal_agent_name), "agent name already exists");
         rows.insert_session(id, record.clone());
         rows.commit().map(drop)
@@ -366,6 +381,15 @@ pub fn create_profile_variant(
     created_by: Option<crate::session::model::SessionCreatedBy>,
     overrides: crate::runtime::dsh::DshCreateOverrides,
 ) -> anyhow::Result<CutexSessionRecord> {
+    create_profile_variant_before_commit(name, cwd, profile, variant, managed, created_by, overrides, || Ok(()))
+}
+
+pub fn create_profile_variant_before_commit(
+    name: &str, cwd: &Path, profile: &str, variant: Option<&str>, managed: bool,
+    created_by: Option<crate::session::model::SessionCreatedBy>,
+    overrides: crate::runtime::dsh::DshCreateOverrides,
+    before_commit: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<CutexSessionRecord> {
     let store = crate::profiles::settings_api::load_store()?;
     let account = crate::profiles::lookup::find_account(&store, profile)?.context("Kimi profile missing")?;
     let plan = crate::profiles::runtime_variants::plan(account, variant).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
@@ -375,7 +399,7 @@ pub fn create_profile_variant(
         "variant_runtime_unavailable: Kimi Code is not available on this host ({})", reason.unwrap_or(status.as_str()));
     let (default_model, default_effort) = plan.kimi_options();
     let model = overrides.model.as_deref().map(str::trim).filter(|model| !model.is_empty()).map(str::to_string).or(default_model)
-        .context("model_required: the Kimi profile has no default model; pass a model")?;
+        .ok_or(crate::profiles::ProfileModelUnset)?;
     crate::profiles::kimi::validate_model(&model)?;
     let effort = match &overrides.reasoning_effort {
         Some(effort) => Some(effort.trim().to_string()).filter(|effort| !effort.is_empty() && !crate::profiles::reasoning::is_default(effort)),
@@ -385,7 +409,7 @@ pub fn create_profile_variant(
         crate::profiles::kimi::validate_effort(effort)?;
     }
     let binding = plan.binding(Some(model.clone()), effort.clone(), None);
-    create_agent(KimiCreate {
+    create_agent_before_commit(KimiCreate {
         name: name.into(),
         cwd: cwd.into(),
         profile: Some(account.name.clone()),
@@ -398,7 +422,7 @@ pub fn create_profile_variant(
         sandbox_mode: overrides.sandbox_mode,
         approval_policy: overrides.approval_policy,
         profile_binding: Some(binding),
-    })
+    }, before_commit)
 }
 
 pub fn validate_options(options: &KimiOptions) -> anyhow::Result<()> {
@@ -428,19 +452,20 @@ pub fn validate_options(options: &KimiOptions) -> anyhow::Result<()> {
 /// | danger-full-access + other | mode `yolo` (Ask When Needed): only sensitive files and dangerous commands ask |
 /// | workspace-write (default) | mode `default` (Always Ask): reads and edits in the workspace run, commands and everything else ask |
 /// | read-only | mode `default` + a `PreToolUse` hook refusing every tool outside [`READ_ONLY_TOOLS`]; the adapter declines any ask |
-/// | approval never (other sandboxes) | asks are refused at once by the adapter (no owner prompt) |
+/// | approval never (workspace-write) | the current ACP adapter automatically approves verified workspace file edits |
 ///
 /// Kimi Code 2.3.3 parses `[[permission.rules]]` but never applies them (its
 /// rule state is only filled at runtime), so the rules are kept for later
-/// versions while read-only is enforced by the hook (see [`read_only_hook`]).
+/// versions. Read-only also uses a native allowlist and [`read_only_hook`].
 pub fn permission_mapping(record: &CutexSessionRecord) -> (&'static str, &'static str, Vec<(&'static str, &'static str)>) {
     use crate::agent_management::envelope::{ApprovalStrictness, SandboxLevel};
     let (sandbox, approval) = crate::runtime::args::effective_runtime_permission_defaults(record);
     let never = approval.as_deref().and_then(ApprovalStrictness::parse) == Some(ApprovalStrictness::Never);
-    let mut rules = vec![("allow", "mcp__cutex__*")];
+    let adapter_policy = super::dsh::supports_tool_permissions(record);
+    let mut rules = Vec::new();
     let mode = match sandbox.as_deref().and_then(SandboxLevel::parse) {
-        Some(SandboxLevel::FullAccess) if never => "auto",
-        Some(SandboxLevel::FullAccess) => "yolo",
+        Some(SandboxLevel::FullAccess) if never && !adapter_policy => "auto",
+        Some(SandboxLevel::FullAccess) if !adapter_policy => "yolo",
         Some(SandboxLevel::ReadOnly) => {
             rules.extend([("deny", "Write"), ("deny", "Edit")]);
             "default"
@@ -457,7 +482,7 @@ pub fn permission_mapping(record: &CutexSessionRecord) -> (&'static str, &'stati
 /// later Kimi version adds.
 pub const READ_ONLY_TOOLS: &[&str] = &[
     "Read", "Grep", "Glob", "ReadMediaFile", "SetTodoList", "TodoList", "TaskList", "TaskOutput", "WaitFor",
-    "WebSearch", "FetchURL", "ExitPlanMode", "GetGoal", "select_tools", "NotifyUser", "mcp__cutex__.*",
+    "WebSearch", "FetchURL", "ExitPlanMode", "GetGoal", "select_tools", "NotifyUser",
 ];
 
 /// Whether the agent's cutex sandbox is read-only.
@@ -473,12 +498,9 @@ pub fn read_only(record: &CutexSessionRecord) -> bool {
 /// before any owner ask and before the tool runs. The command works in `sh` and
 /// `cmd.exe` (Kimi spawns hooks with `shell: true`); its `exit 2` does not
 /// depend on the message (`&`: in the background in `sh`, sequential in
-/// `cmd`), and it has no `;` (a separator in `sh`). A hook that cannot start
-/// or times out lets the call through (Kimi's rule): the adapter still
-/// declines every ask, so only tools Kimi runs without asking (reads, and
-/// edits inside a git workspace) depend on the hook alone.
-pub fn read_only_hook() -> toml::Table {
-    let matcher = format!("^(?!({})$)", READ_ONLY_TOOLS.join("|"));
+/// `cmd`), and it has no `;` (a separator in `sh`).
+fn read_only_hook(enabled: &[String]) -> toml::Table {
+    let matcher = format!("^(?!({})$)", enabled.join("|"));
     [
         ("event".to_string(), toml::Value::String("PreToolUse".into())),
         ("matcher".to_string(), toml::Value::String(matcher)),
@@ -561,7 +583,7 @@ fn pin_scratch_project_root_in(config: &Path, cwd: &Path) -> anyhow::Result<()> 
                         || name == crate::management::v2::human_sessions::SCRATCH_DIR_NAME
                 })
         });
-    if !scratch || !cwd.is_dir() {
+    if !(scratch || crate::management::v2::storage_directories::is_registered_workspace(config, cwd)) || !cwd.is_dir() {
         return Ok(());
     }
     let marker = cwd.join(".git");
@@ -625,7 +647,7 @@ pub struct KimiLaunchParts {
 
 /// Writes the agent's private `KIMI_CODE_HOME` for this start (config.toml,
 /// AGENTS.md, shared login links). Never writes a key or token.
-pub fn write_home(record: &CutexSessionRecord) -> anyhow::Result<KimiLaunchParts> {
+pub fn write_home(record: &CutexSessionRecord, cutex_tools: &[String]) -> anyhow::Result<KimiLaunchParts> {
     let session = session(record)?;
     let options = options(session)?;
     pin_scratch_project_root(Path::new(&record.cwd))?;
@@ -649,7 +671,7 @@ pub fn write_home(record: &CutexSessionRecord) -> anyhow::Result<KimiLaunchParts
     };
     let (mode, approval_policy, rules) = permission_mapping(record);
     let read_only = read_only(record);
-    let config = config_table(&resolved, &declared, &model, &rules, read_only);
+    let config = config_table(&resolved, &declared, &model, &rules, read_only, cutex_tools);
     let image_models = image_models(&config);
     let text = format!("# Written by cutex at every start of this agent; edits are replaced.\n{}", toml::to_string(&config)?);
     crate::config::atomic::write_private_bytes_atomic(&session.patch, text.as_bytes())?;
@@ -668,6 +690,9 @@ pub fn write_home(record: &CutexSessionRecord) -> anyhow::Result<KimiLaunchParts
     let redaction = match resolved.account() {
         Some(account) => {
             if let Err(error) = account_tokens::ensure_fresh(&account) {
+                if matches!(error, account_tokens::TokenError::LoggedOut(_)) {
+                    anyhow::bail!("{error}");
+                }
                 eprintln!("kimi: the account {} token was not refreshed before the start: {error}", account.account_id);
             }
             account_tokens::remember_current(&account);
@@ -684,7 +709,7 @@ fn strings(values: &[impl AsRef<str>]) -> toml::Value {
 
 /// The agent's `config.toml`: the credential's tables, the declared models,
 /// cutex's switches and the permission rules.
-pub fn config_table(resolved: &credential::ResolvedCredential, models: &[KimiModel], default_model: &str, rules: &[(&str, &str)], read_only: bool) -> toml::Table {
+pub fn config_table(resolved: &credential::ResolvedCredential, models: &[KimiModel], default_model: &str, rules: &[(&str, &str)], read_only: bool, cutex_tools: &[String]) -> toml::Table {
     let mut config = resolved.config.clone();
     config.insert("default_model".into(), toml::Value::String(default_model.into()));
     config.insert("default_permission_mode".into(), toml::Value::String("manual".into()));
@@ -729,7 +754,10 @@ pub fn config_table(resolved: &credential::ResolvedCredential, models: &[KimiMod
     permission.insert("rules".into(), toml::Value::Array(rules));
     config.insert("permission".into(), toml::Value::Table(permission));
     if read_only {
-        config.insert("hooks".into(), toml::Value::Array(vec![toml::Value::Table(read_only_hook())]));
+        let mut enabled: Vec<String> = READ_ONLY_TOOLS.iter().map(|name| name.to_string()).collect();
+        enabled.extend_from_slice(cutex_tools);
+        config["tools"].as_table_mut().unwrap().insert("enabled".into(), strings(&enabled));
+        config.insert("hooks".into(), toml::Value::Array(vec![toml::Value::Table(read_only_hook(&enabled))]));
     } else {
         config.remove("hooks");
     }
@@ -754,15 +782,7 @@ pub fn image_models(config: &toml::Table) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The ACP switches every Kimi child gets (Phase-0 facts: no inotify watchers,
-/// no telemetry, no Kimi cron, no self-update, no region marker).
-pub const KIMI_SWITCHES: &[(&str, &str)] = &[
-    ("KIMI_CODE_WATCH", "0"),
-    ("KIMI_DISABLE_TELEMETRY", "1"),
-    ("KIMI_DISABLE_CRON", "1"),
-    ("KIMI_CODE_NO_AUTO_UPDATE", "1"),
-    ("KIMI_CODE_REGION_MARKER", "off"),
-];
+pub use super::privacy::KIMI_SWITCHES;
 
 pub fn native_schema() -> Value {
     use sha2::Digest;
@@ -788,7 +808,26 @@ mod tests;
 mod memory_injection_switch_tests {
     use super::*;
     #[test]
+    fn memory_injection_enabled_includes_sharing_rules_and_sources() {
+        if crate::test_support::test_runs_in_private_home(
+            "runtime::kimi::memory_injection_switch_tests::memory_injection_enabled_includes_sharing_rules_and_sources",
+        ) {
+            return;
+        }
+        let fixture = crate::memory::switch_test_support::enabled();
+        let (text, sources, snapshot) = instructions_with_snapshot(&fixture.record);
+        crate::memory::switch_test_support::assert_enabled(&text.unwrap());
+        assert!(sources.contains(&fixture.cwd.join("AGENTS.md")));
+        assert!(snapshot.is_some());
+    }
+
+    #[test]
     fn memory_injection_disabled_kimi_keeps_agents_source_without_index_or_idle_snapshot() {
+        if crate::test_support::test_runs_in_private_home(
+            "runtime::kimi::memory_injection_switch_tests::memory_injection_disabled_kimi_keeps_agents_source_without_index_or_idle_snapshot",
+        ) {
+            return;
+        }
         let fixture = crate::memory::switch_test_support::disabled();
         let (text, sources, snapshot) = instructions_with_snapshot(&fixture.record);
         crate::memory::switch_test_support::assert_disabled(&text.unwrap());

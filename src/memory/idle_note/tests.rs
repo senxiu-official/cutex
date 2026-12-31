@@ -1,4 +1,5 @@
-use super::transport::{triggers_turn, Hook, Route};
+use super::transport::{Hook, Route};
+use crate::app_server::pre_turn_notes::triggers_turn;
 use super::*;
 use crate::agent_management::ProjectId;
 use serde_json::json;
@@ -70,6 +71,16 @@ fn seventy_minute_boundary_busy_and_clock_rollback() {
         );
         assert!(!state.eligible(-1, Some(0), false), "{runtime}");
     }
+}
+
+#[test]
+fn idle_notice_only_points_to_the_changed_index() {
+    let current = snapshot("- [topic](topic.md) — example\n");
+    let text = note_text(&snapshot(""), &current).unwrap();
+    assert_eq!(text, format!(
+        "Cutex memory notice: MEMORY.md changed since the index you last saw.\nRead the current index before relying on project memory: {}\nAdded/changed index lines (excerpt):\n{}",
+        current.path, current.index
+    ));
 }
 
 #[test]
@@ -251,12 +262,22 @@ fn steer_and_passive_admissions_never_trigger_a_note() {
             "claude/input/submit",
             json!({"threadId":"t","metadata":{"deliveryMode":"passive"}}),
         ),
+        ("thread/externalInput/submitBatch", json!({"threadId":"t"})),
+        ("thread/externalInput/submitBatch", json!({"threadId":"t","triggerId":null})),
+        ("thread/externalInput/submitBatch", json!({"threadId":"t","triggerId":""})),
+        ("thread/externalInput/submitBatch", json!({"threadId":"t","triggerId":"  "})),
+        ("thread/externalInput/submitBatch", json!({"threadId":"t","triggerId":7})),
+        ("thread/externalInput/submitBatch", json!({"threadId":"another","triggerId":"delegation"})),
     ] {
         assert!(!triggers_turn(
             &json!({"method":method,"params":params}),
             "t"
         ));
     }
+    assert!(triggers_turn(
+        &json!({"method":"thread/externalInput/submitBatch","params":{"threadId":"t","triggerId":"delegation"}}),
+        "t"
+    ));
     for method in [
         "turn/start",
         "dsh/input/submit",
@@ -340,11 +361,11 @@ fn all_four_runtime_submissions_are_passive_service_context_not_owner_input() {
 
 #[test]
 fn state_process_probe() {
-    let Ok(path) = std::env::var("CUTEX_IDLE_PROBE_HOME") else {
+    let Ok(path) = crate::config::env::var("CUTEX_IDLE_PROBE_HOME") else {
         return;
     };
     let store = NoteStore::open(Path::new(&path)).unwrap();
-    if std::env::var("CUTEX_IDLE_PROBE_PHASE").as_deref() == Ok("reserve") {
+    if crate::config::env::var("CUTEX_IDLE_PROBE_PHASE").as_deref() == Ok("reserve") {
         store.launch("s", snapshot("old\n"), 0, false).unwrap();
         store
             .reserve("s", snapshot("new\n"), IDLE_AFTER_MS, Some(0), false)
@@ -369,7 +390,9 @@ fn a_process_restart_retains_pending_and_a_confirmed_revision_without_false_repe
                 "memory::idle_note::tests::state_process_probe",
                 "--test-threads=1",
             ])
+            .env_remove("TETHYS_UNE_IDLE_PROBE_HOME")
             .env("CUTEX_IDLE_PROBE_HOME", &path)
+            .env_remove("TETHYS_UNE_IDLE_PROBE_PHASE")
             .env("CUTEX_IDLE_PROBE_PHASE", phase)
             .status()
             .unwrap();

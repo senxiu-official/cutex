@@ -10,7 +10,7 @@
       "required": ["approvalId", "kind", "reason", "requesterCutexSessionId", "summary", "requestSha256", "state", "createdAt"],
       "properties": {
         "approvalId": { "type": "string" },
-        "kind": { "enum": ["managed_service", "service_lifetime", "agent_profile", "ask_delivery", "browser_claim", "browser_open", "workflow_run", "static_root"] },
+        "kind": { "enum": ["personal_assistant_permanent_delete", "managed_service", "service_lifetime", "agent_profile", "ask_delivery", "browser_claim", "browser_open", "workflow_run", "static_root"] },
         "reason": { "type": "string" },
         "requesterCutexSessionId": { "type": "string" },
         "requesterName": { "type": "string" },
@@ -29,6 +29,18 @@
         "matchedRuleId": { "type": "string" },
         "autoDecision": { "type": "boolean" },
         "ruleRevision": { "type": "integer", "minimum": 1 }
+      },
+      "if": { "properties": { "kind": { "const": "workflow_run" } } },
+      "then": {
+        "properties": {
+          "details": {
+            "type": "object",
+            "properties": {
+              "reason": { "type": "string", "minLength": 1, "maxLength": 300 },
+              "initiated": { "enum": ["owner_request", "agent_proposal"] }
+            }
+          }
+        }
       }
     },
     "approvalDecider": {

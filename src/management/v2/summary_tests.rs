@@ -54,6 +54,50 @@ fn preview_collapses_whitespace_and_truncates() {
 }
 
 #[test]
+fn tick_only_copies_and_compares_sessions_touched_by_the_reducer() {
+    for size in [100, 10_000] {
+        let base = (0..size).map(|i| {
+            (format!("cutex.{i}"), Arc::new(AgentProjection {
+                preview: Some(format!("preview-{i}")),
+                board_plan: Some(BoardPlan {
+                    thread_id: "thread".into(), runtime_generation: 1, turn_id: None,
+                    progress: json!({"done": 1}), updated_at: "2026-10-08T00:00:00Z".into(),
+                }),
+                unread_turns: 1, ..Default::default()
+            }))
+        }).collect::<ProjectionSnapshot>();
+        let mut tick = ProjectionChanges::new(&base);
+        let host = envelope(super::super::services::HOST_EVENT_SESSION_ID, None, None);
+        assert!(tick.apply(&host).is_none());
+        assert!(tick.edits.is_empty());
+        let id = "cutex.0";
+        tick.mark_read(id, "2026-10-08T00:00:00Z");
+        assert_eq!(tick.edits.len(), 1);
+        let event = envelope(id, Some(json!({"method":"turn/completed",
+            "params":{"turn":{"id":"turn","status":"completed"}}})), None);
+        for _ in 0..2 {
+            assert_eq!(tick.apply(&event).unwrap().1["preview"], "preview-0");
+        }
+        assert_eq!(tick.get(id).unwrap().unread_turns, 2);
+        assert_eq!(base.get(id).unwrap().unread_turns, 1);
+        assert_eq!(tick.edits.len(), 1);
+        let changes = tick.into_changes();
+        assert_eq!(changes.len(), 1);
+        assert!(changes[id].board_plan.is_some());
+
+        let mut tick = ProjectionChanges::new(&base);
+        tick.apply(&envelope(id, None, None));
+        assert!(tick.into_changes().is_empty());
+        let mut resync = ProjectionChanges::new(&base);
+        resync.apply(&event);
+        resync.clear_unread();
+        let cleared = resync.into_changes();
+        assert_eq!(cleared.len(), size);
+        assert!(cleared.values().all(|row| row.unread_turns == 0));
+    }
+}
+
+#[test]
 fn reduce_tracks_preview_turns_and_unread() {
     let mut projections = HashMap::new();
     let message = envelope(
@@ -121,6 +165,49 @@ fn command_titles_strip_shell_wrappers_and_truncate() {
         native_need(&json!({"id":1,"method":"item/commandExecution/requestApproval","params":{"command":"pwsh -Command 'npm run build'"}})),
         Some(("approval", "npm run build".to_string()))
     );
+}
+
+#[test]
+fn hidden_workflow_approvals_are_actionable_without_listing_the_step_session() {
+    use crate::workflows::store::StepSource;
+    let sessions = vec![session("cutex.author", true, None)];
+    let pending = |id: &str, generation: u64, method: &str| {
+        (id.to_owned(), generation, json!({
+            "id": 17, "method": method, "params": {"command": "cargo test", "reason": "Write file"}
+        }), "2026-12-23T01:00:00Z".to_owned())
+    };
+    let step = |label: &str| StepSource {
+        run_id: "wr-42".into(), name: "Review".into(), step_key: format!("{label}#1"),
+        project_id: Some("demo".into()), call_index: 0, label: Some(label.into()),
+    };
+    let mut sources = NeedSources::default();
+    collect_native_needs(&mut sources, &sessions, vec![
+        pending("cutex.codex", 7, "item/commandExecution/requestApproval"),
+        pending("cutex.claude", 9, "item/fileChange/requestApproval"),
+        pending("cutex.codex", 6, "item/fileChange/requestApproval"),
+        pending("cutex.other", 7, "item/commandExecution/requestApproval"),
+        pending("cutex.offline", 7, "item/commandExecution/requestApproval"),
+    ], |id| match id {
+        "cutex.codex" => Some((step("Check"), 7)),
+        "cutex.claude" => Some((step("Fix"), 9)),
+        _ => None,
+    });
+    let summary = synthesize(&sessions, &HashMap::new(), &BTreeMap::new(), &sources, &HashMap::new());
+    assert_eq!(summary.agents.len(), 1);
+    assert_eq!(summary.agents[0]["needs"], json!([]));
+    assert_eq!(summary.needs_you_count, 2);
+    let needs = workflow_needs(&summary.attention_unlisted);
+    assert_eq!(needs.len(), 2);
+    for (id, label, generation) in [("cutex.codex", "Check", 7), ("cutex.claude", "Fix", 9)] {
+        let need = needs.iter().find(|need| need["activityLink"]["target"]["sessionId"] == id).unwrap();
+        assert_eq!(need["activityLink"]["target"]["requestId"], 17);
+        assert_eq!(need["workflowStep"]["runId"], "wr-42");
+        assert_eq!(need["workflowStep"]["runtimeGeneration"], generation);
+        assert_eq!(need["workflowStep"]["label"], label);
+        assert!(need["title"].as_str().unwrap().starts_with(&format!("Workflow Review · {label}:")));
+        assert!(need["itemKey"].is_string());
+    }
+    assert_ne!(needs[0]["itemKey"], needs[1]["itemKey"]);
 }
 
 #[test]
@@ -251,7 +338,7 @@ fn session(id: &str, online: bool, active: Option<&str>) -> Value {
         "lifecycle": "active",
         "createdAt": "2026-10-07T00:00:00Z",
         "updatedAt": "2026-10-08T00:09:00Z",
-        "runtime": {"status": if online {"online"} else {"offline"}, "activeTurnId": active, "lastEventAt": "2026-10-08T00:09:00Z", "runtimeGeneration": 1},
+        "runtime": {"status": if online {"online"} else {"offline"}, "activeTurnId": active, "workState": if active.is_some() {"generating"} else {"idle"}, "lastEventAt": "2026-10-08T00:09:00Z", "runtimeGeneration": 1},
         "activity": {"lastOutput": {"displayText": "fallback   text"}, "lastConversationAt": "2026-10-08T00:05:00Z"},
     })
 }
@@ -325,6 +412,68 @@ fn synthesize_builds_rows_status_needs_and_counts() {
     assert_eq!(synthesis.asks_count, 1);
     // cutex.need + the approval of an unlisted agent.
     assert_eq!(synthesis.needs_you_count, 2);
+}
+
+#[test]
+fn b34_disconnection_overrides_stale_idle_and_turn_in_summary() {
+    for active in [None, Some("t")] {
+        let mut value = session("s", true, active);
+        value["runtime"]["appServerConnected"] = json!(false);
+        value["runtime"]["connectionReason"] = json!("runtime_disconnected");
+        value["runtime"]["lastError"] = json!("private transport detail");
+        let row = agent_row(&value, None, &[], None).unwrap();
+        assert_eq!(row["status"], "offline");
+        assert_eq!(row["workState"], "unknown");
+        assert!(row["attentionRunning"].is_null());
+        assert_eq!(row["runtimeStatus"], "offline");
+        assert_eq!(row["runtimeGeneration"], 1);
+        assert_eq!(row["appServerConnected"], false);
+        assert_eq!(row["connectionReason"], "runtime_disconnected");
+        assert!(!row.to_string().contains("private transport detail"));
+    }
+}
+
+#[test]
+fn summary_uses_foreground_evidence_even_if_turn_identity_lingers() {
+    for (work, busy) in [("generating", true), ("toolExecuting", true), ("idle", false),
+        ("held", false), ("unknown", false)] {
+        let mut value = session("s", true, Some("turn"));
+        value["runtime"]["workState"] = json!(work);
+        value["runtime"]["threadStatus"] = json!("active");
+        let row = agent_row(&value, None, &[], None).unwrap();
+        assert_eq!(row["workState"], work);
+        assert_eq!(row["status"] == "working", busy);
+        if work == "unknown" { assert_eq!(row["status"], "unknown"); }
+        assert_eq!(row["attentionRunning"].is_object(), busy);
+    }
+}
+
+#[test]
+fn unknown_legacy_display_requires_a_live_recent_work_gap() {
+    let mut value = session("s", true, Some("t"));
+    value["runtime"]["workState"] = json!("unknown");
+    value["runtime"]["legacyWorkingGap"] = json!(true);
+    let project = |v: &Value| agent_row(v, None, &[], None).unwrap();
+    assert_eq!(project(&value)["status"], "unknown");
+    assert!(project(&value)["attentionRunning"].is_null());
+    value["runtime"]["observedForegroundTurn"] = json!(true);
+    assert_eq!(project(&value)["status"], "working");
+    value["runtime"]["legacyWorkingGap"] = json!(false);
+    assert_eq!(project(&value)["status"], "unknown");
+    assert_eq!(project(&value)["attentionRunning"]["turnId"], "t");
+    value["runtime"]["legacyWorkingGap"] = json!(true);
+    value["runtime"]["status"] = json!("offline");
+    assert_eq!(project(&value)["status"], "offline");
+    assert!(project(&value)["attentionRunning"].is_null());
+}
+
+#[test]
+fn b3_regression_held_turn_is_not_working() {
+    let mut value = session("s", true, Some("held-turn"));
+    value["runtime"]["workState"] = json!("held");
+    let row = agent_row(&value, None, &[], None).unwrap();
+    assert_eq!(row["status"], "idle");
+    assert!(row["attentionRunning"].is_null());
 }
 
 #[test]
@@ -588,7 +737,7 @@ fn system_notices_are_records_not_needs_or_phone_messages() {
 }
 
 /// A daemon context for the summary thread: registry + offline runtimes only.
-fn bench_context() -> ManagementRequestContext {
+pub(super) fn bench_context() -> ManagementRequestContext {
     ManagementRequestContext {
         explicit_launch_action: |_, _| panic!("unexpected runtime action"),
         promote_quick_chat: |_, _, _| panic!("unexpected quick chat promotion"),
@@ -610,7 +759,7 @@ fn bench_context() -> ManagementRequestContext {
         handle_user_input: |_| panic!("unexpected user input"),
         flush_user_input_queue: |_, _, _| panic!("unexpected queue flush"),
         steer_user_input_queue: |_, _, _| panic!("unexpected queue steer"),
-        interrupt_active_turn: |_, _, _| panic!("unexpected interrupt"),
+        interrupt_active_turn: |_, _, _, _| panic!("unexpected interrupt"),
         load_bootstrap_state: |_, _, _| panic!("unexpected bootstrap"),
         load_latest_plan: |_| panic!("unexpected plan"),
         // r290 P6
@@ -709,7 +858,7 @@ fn bench_store(sessions: usize, receipts: usize) -> crate::session::model::Cutex
 fn idle_paths_bench() {
     use std::time::Instant;
     let env = |key: &str, default: usize| {
-        std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        crate::config::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     };
     let (sessions, receipts) = (env("CUTEX_PERF_BENCH_SESSIONS", 500), env("CUTEX_PERF_BENCH_RECEIPTS", 2000));
     let _home = crate::profiles::lifecycle::tests::TestHome::new();
@@ -774,6 +923,196 @@ fn idle_paths_bench() {
     );
 }
 
+/// Keep replay and attention checkpoints durable, including on a journal
+/// that still carries text deltas from a legacy runtime.
+#[test]
+fn streaming_ticks_advance_checkpoints_without_rebuilding_every_agent() {
+    use super::super::model::{AppServerSchema, AppServerSchemaChannel, PendingEvent};
+    let _home = crate::profiles::lifecycle::tests::TestHome::new();
+    let agent = "cutex.agent-000";
+    crate::session::store::save_cutex_session_store(&bench_store(6, 0)).unwrap();
+    let repo = super::super::repository::management_v2_repository().unwrap();
+    let dir = TempDir::new("tick-streaming");
+    let hub = Hub::new(Journal::open(&dir.0.join("summary.sqlite3")).unwrap());
+    let mut state = TickState::default();
+    tick(&hub, bench_context(), &mut state).unwrap();
+    let append = |method: &str| {
+        let e = envelope(
+            agent,
+            Some(json!({"method":method,"params":{"delta":"text"}})),
+            None,
+        );
+        repo.append(PendingEvent {
+            cutex_session_id: e.cutex_session_id,
+            host_id: crate::platform::host::current_host_name(),
+            source: e.source,
+            schema: Some(AppServerSchema {
+                protocol: "codex-app-server".into(),
+                major_version: 2,
+                version: "test".into(),
+                sha256: "0".repeat(64),
+                channel: AppServerSchemaChannel::Experimental,
+                capabilities: json!({}),
+                extensions: Vec::new(),
+            }),
+            correlation: EventCorrelation {
+                runtime_generation: Some(1),
+                ..Default::default()
+            },
+            native: e.native,
+            cutex: None,
+        })
+        .unwrap()
+    };
+    use crate::asks::overview_cost::{cpu_us, io_bytes};
+    for force in [true, false] {
+        let mut cpu = 0;
+        let mut io = 0;
+        for method in [
+            "item/agentMessage/delta",
+            "item/reasoning/textDelta",
+            "item/reasoning/summaryTextDelta",
+            "item/commandExecution/outputDelta",
+            "item/fileChange/outputDelta",
+            "thread/tokenUsage/updated",
+        ] {
+            let event = append(method);
+            assert!(streaming_fragment(&event));
+            let mut projection = HashMap::new();
+            assert!(reduce(&mut projection, &event).is_none() && projection.is_empty());
+            assert!(attention::source_change(&event).is_none());
+            let at = Instant::now();
+            state.last_full = Some(at);
+            // Dirty forces the former one-collection-per-tick workload.
+            if force {
+                hub.dirty.store(true, Ordering::SeqCst);
+            }
+            let start = cpu_us();
+            let before = io_bytes();
+            tick(&hub, bench_context(), &mut state).unwrap();
+            cpu += cpu_us() - start;
+            io += io_bytes() - before;
+            assert_eq!(state.last_full != Some(at), force);
+            let kept = state.persisted.as_ref().unwrap();
+            assert_eq!(kept.checkpoint, Some((event.stream_id, event.cursor)));
+            let persisted = Persisted::load(&hub.lock()).unwrap();
+            assert_eq!(persisted.checkpoint, kept.checkpoint);
+            assert_eq!(persisted.attention_fence, kept.attention_fence);
+        }
+        println!("six streaming replay ticks: forced={force} cpu_us={cpu} read_bytes={io}");
+    }
+    for method in ["item/completed", "turn/completed", "future/unknown"] {
+        append(method);
+        let at = Instant::now() - Duration::from_millis(100);
+        state.last_full = Some(at);
+        tick(&hub, bench_context(), &mut state).unwrap();
+        assert_ne!(state.last_full, Some(at));
+    }
+    let pages = state.replay_pages;
+    tick(&hub, bench_context(), &mut state).unwrap();
+    assert_eq!(state.replay_pages, pages, "an unchanged journal needs no page read");
+    let next = append("turn/completed");
+    tick(&hub, bench_context(), &mut state).unwrap();
+    assert!(state.replay_pages > pages);
+    assert_eq!(state.persisted.as_ref().unwrap().checkpoint, Some((next.stream_id, next.cursor)));
+    state.last_full = Some(Instant::now() - FULL_REFRESH);
+    let previous = state.last_full;
+    tick(&hub, bench_context(), &mut state).unwrap();
+    assert_ne!(state.last_full, previous);
+}
+
+#[test]
+fn idle_summary_coalesces_reads_and_shutdown_wins_a_pending_wake() {
+    let dir = TempDir::new("summary-shutdown");
+    let hub = Arc::new(Hub::new(Journal::open(&dir.0.join("summary.sqlite3")).unwrap()));
+    let (sender, wake) = mpsc::sync_channel(1);
+    hub.wake.set(sender).unwrap();
+    let worker = SummaryWorker(hub.clone());
+    hub.dirty.store(false, Ordering::SeqCst);
+    for id in ["cutex.a", "cutex.b"] {
+        hub.queue_read(id.into(), "2026-10-15T00:00:00Z".into());
+    }
+    wake.try_recv().expect("a read wakes the worker");
+    assert!(matches!(wake.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(hub.take_reads().len(), 2);
+    hub.signal();
+    drop(worker);
+    assert!(!wait_for_tick(&hub, &wake, Duration::from_secs(30)));
+}
+
+#[test]
+fn idle_summary_reuses_unchanged_session_records() {
+    let _home = crate::profiles::lifecycle::tests::TestHome::new();
+    crate::session::store::save_cutex_session_store(&bench_store(6, 0)).unwrap();
+    let context = bench_context();
+    let registry = (context.load_registry)().unwrap();
+    let inputs = || super::super::session::summary_inputs(&registry, context.load_runtime_status).unwrap();
+    let probe = crate::session::store::keep_management_wal_open().unwrap().unwrap();
+    let revision = probe().unwrap();
+    let first = inputs();
+    assert_eq!(first.len(), 6);
+    let (second, cost) = crate::store::metrics::measure(inputs);
+    assert_eq!(first, second);
+    assert_eq!(cost.bytes_read, 0, "idle summary reread session rows again: {cost:?}");
+    let mut store = crate::session::store::load_cutex_session_store().unwrap();
+    store.sessions.remove("cutex.agent-002");
+    crate::session::store::save_cutex_session_store(&store).unwrap();
+    assert_ne!(probe().unwrap(), revision, "a fresh read must see another connection's commit");
+    assert_eq!(inputs().len(), 5, "do not reuse a stale revision");
+}
+
+#[test]
+fn published_summary_views_share_history_and_follow_only_committed_cursors() {
+    for count in [100, 10_000] {
+        let dir = TempDir::new("published-history");
+        let path = dir.0.join("summary.sqlite3");
+        let hub = Hub::new(Journal::open(&path).unwrap());
+        let history = (0..count).map(|i| (format!("agent-{i}"), AgentProjection {
+            preview: Some(format!("history-{i}")), ..Default::default()
+        })).collect::<HashMap<_, _>>();
+        let event = [("cutex/summary/agentChanged".into(), json!({"id":"agent-0"}))];
+        hub.append(&history, None, &[], &event).unwrap();
+        let (old, stream, cursor) = hub.lock().projection_view().unwrap();
+        assert_eq!(old.len(), count);
+        assert_eq!(cursor, Some(1));
+        let changed = HashMap::from([("agent-0".to_owned(), AgentProjection {
+            unread_turns: 7, ..Default::default()
+        })]);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| hub.append(&changed, None, &[], &event).unwrap());
+            for _ in 0..8 {
+                let (view, current_stream, seq) = hub.lock().projection_view().unwrap();
+                assert_eq!(stream, current_stream);
+                assert!(Arc::ptr_eq(&view["agent-1"], &old["agent-1"]));
+                assert!(matches!((seq, view["agent-0"].unread_turns), (Some(1), 0) | (Some(2), 7)));
+            }
+            writer.join().unwrap();
+        });
+        let (next, _, seq) = hub.lock().projection_view().unwrap();
+        assert_eq!(seq, Some(2));
+        assert_eq!(next["agent-0"].unread_turns, 7);
+        assert_eq!(old["agent-0"].unread_turns, 0);
+        assert!(Arc::ptr_eq(&next["agent-1"], &old["agent-1"]));
+
+        hub.lock().db.execute_batch("CREATE TEMP TRIGGER abort_summary BEFORE INSERT ON events
+            BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+        assert!(hub.append(&HashMap::from([("agent-0".to_owned(), AgentProjection::default())]),
+            None, &[], &event).is_err());
+        let (after, _, seq) = hub.lock().projection_view().unwrap();
+        assert_eq!(seq, Some(2));
+        assert_eq!(after["agent-0"].unread_turns, 7);
+        assert_eq!(hub.lock().load_projections().unwrap()["agent-0"].unread_turns, 7);
+
+        Connection::open(&path).unwrap().execute(
+            "UPDATE agents SET projection=NULL WHERE id='agent-0'", [],
+        ).unwrap();
+        let (repaired, _, seq) = hub.lock().projection_view().unwrap();
+        assert_eq!(seq, Some(2));
+        assert!(!repaired.contains_key("agent-0"));
+        assert_eq!(repaired.len(), count - 1);
+    }
+}
+
 /// PERF-04: the summary thread reads the journal state once and then keeps
 /// it; after every commit (only changed projections / rows written) the
 /// kept state equals what a fresh read of the journal returns.
@@ -788,6 +1127,11 @@ fn tick_keeps_the_journal_state_it_commits() {
         let kept = state.persisted.as_ref().expect("state kept after a good tick");
         let fresh = Persisted::load(&hub.lock()).unwrap();
         assert_eq!(kept.projections, fresh.projections);
+        let disk = hub.lock().load_projections().unwrap();
+        assert_eq!(kept.projections.len(), disk.len());
+        for (id, value) in &disk {
+            assert_eq!(kept.projections.get(id).map(Arc::as_ref), Some(value));
+        }
         assert_eq!(kept.rows, fresh.rows);
         assert_eq!(kept.checkpoint, fresh.checkpoint);
         assert_eq!(kept.initialized, fresh.initialized);
@@ -1109,10 +1453,12 @@ fn attention_running_turn_invalidates_snapshot_and_clears_on_finish() {
     let rows = |session: &Value| BTreeMap::from([("cutex.a".into(), agent_row(session, None, &[], None).unwrap())]);
     let idle = rows(&session);
     journal.commit(&HashMap::new(), Some(RowsUpdate { previous: &BTreeMap::new(), next: &idle }), &[], &[]).unwrap();
+    session["runtime"]["workState"] = json!("generating");
     session["runtime"]["activeTurnId"] = json!("new-turn");
     session["runtime"]["activeTurnObservedAt"] = json!("2026-11-26T02:00:01Z");
     session["activity"] = json!({"lastTurnStartedAt": "2026-11-26T02:00:01Z"});
     let running = rows(&session);
+    session["runtime"]["workState"] = json!("idle");
     session["runtime"]["activeTurnId"] = Value::Null;
     let finished = rows(&session);
     let commit = |journal: &mut Journal, previous, next| {
@@ -1121,10 +1467,64 @@ fn attention_running_turn_invalidates_snapshot_and_clears_on_finish() {
         journal.attention_snapshot("owner").unwrap()["agents"][0].clone()
     };
     let started = commit(&mut journal, &idle, &running);
-    assert_eq!(started["running"], json!({"turnId":"new-turn","observedAt":"2026-11-26T02:00:01.000Z"}));
+    assert_eq!(started["running"], json!({"turnId":"new-turn","observedAt":"2026-11-26T02:00:01.000Z","ownerInput":false}));
     let finished = commit(&mut journal, &running, &finished);
     assert_eq!(finished["running"], Value::Null);
     assert_eq!(finished["lastTurnStartedAt"], "2026-11-26T02:00:01.000Z");
+}
+
+#[test]
+fn attention_owner_origin_tracks_context_and_personal_read_cursor() {
+    let dir = TempDir::new("attention-owner-origin");
+    let path = dir.0.join("summary.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let agent = "cutex.a";
+    let rows = BTreeMap::from([(agent.to_owned(), json!({
+        "needs": [], "attentionRunning": {"turnId":"steer","observedAt":null}
+    }))]);
+    journal.commit(&HashMap::new(), Some(RowsUpdate { previous: &BTreeMap::new(), next: &rows }), &[], &[]).unwrap();
+    let snapshot = |j: &Journal, person| j.attention_snapshot(person).unwrap()["agents"][0].clone();
+    let input = |turn, kind, state, origin| envelope(agent, None, Some((
+        crate::management::v2::input_ledger::STATE_CHANGED_EVENT, json!({
+            "cutexSessionId":agent,"record":{"cutexSessionId":agent,"turnId":turn,"kind":kind,"state":state,
+                "origin":{"kind":origin}}
+        })
+    )));
+    let end = |turn, status| envelope(agent, Some(json!({
+        "method":"turn/completed","params":{"threadId":"thread","turn":{"id":turn,"status":status}}
+    })), None);
+    let apply = |journal: &mut Journal, events: Vec<EventEnvelope>| {
+        let changes: Vec<_> = events.iter().filter_map(attention::source_change).collect();
+        journal.commit_tick(&HashMap::new(), None, &[], &[], AttentionTick { changes: &changes, ..Default::default() }).unwrap()
+    };
+    assert_eq!(snapshot(&journal, "owner")["running"]["ownerInput"], false);
+    assert!(apply(&mut journal, vec![input("steer", "owner", "sending", "backend"),
+        input("steer", "delegationStart", "inContext", "backend")]).is_empty());
+    let changed = apply(&mut journal, vec![input("steer", "owner", "accepted", "android")]);
+    assert!(changed.iter().any(|event| event.name == attention::CHANGED && event.data["agentIds"] == json!([agent])));
+    assert!(apply(&mut journal, vec![input("steer", "owner", "inContext", "android")]).is_empty());
+    drop(journal);
+    let mut journal = Journal::open(&path).unwrap();
+    assert_eq!(snapshot(&journal, "owner")["running"]["ownerInput"], true);
+    apply(&mut journal, vec![end("steer", "completed"), end("ask", "completed")]);
+    let after_ask = snapshot(&journal, "owner");
+    assert_eq!(after_ask["unreadTurns"], 2);
+    assert_eq!(after_ask["unreadOwnerTurns"], 1);
+    assert_eq!(after_ask["latest"]["ownerInput"], false);
+    apply(&mut journal, vec![end("typed", "failed"), input("typed", "owner", "inContext", "tui"),
+        input("interrupted", "owner", "inContext", "other"), end("interrupted", "interrupted")]);
+    let recent = snapshot(&journal, "owner");
+    assert_eq!(recent["unreadTurns"], 3);
+    assert_eq!(recent["unreadOwnerTurns"], 2);
+    assert_eq!(recent["latest"]["ownerInput"], true);
+    let read = attention::Mutation::parse(attention::READ_PATH, &serde_json::to_vec(&json!({
+        "reads":[{"agentId":agent,"through":recent["latest"]["through"]}]
+    })).unwrap()).unwrap();
+    journal.attention_mutation("owner", &read).unwrap();
+    let read = snapshot(&journal, "owner");
+    assert_eq!(read["unreadTurns"], 0);
+    assert_eq!(read["unreadOwnerTurns"], 0);
+    assert_eq!(snapshot(&journal, "other")["unreadOwnerTurns"], 2);
 }
 
 #[test]

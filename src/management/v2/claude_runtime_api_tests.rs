@@ -84,6 +84,23 @@ fn direction_compares_release_numbers() {
 }
 
 #[test]
+fn claude_r70_selection_retains_existing_r68_and_r69_pins() {
+    let f = fixture();
+    let login = f.root.join("shared-login");
+    let target = install_runtime(&f.root, "claude-r70", &login);
+    for previous in ["claude-r68", "claude-r69"] {
+        let existing = install_runtime(&f.root, previous, &login);
+        existing.install().unwrap();
+        let id = agent(&f, previous).cutex_session_id;
+        let shown = view(&record(&id), &Ok(target.clone()));
+        assert_eq!(shown["current"]["release"], previous);
+        assert_eq!(shown["selected"]["release"], "claude-r70");
+        assert_eq!(shown["direction"], "upgrade");
+        assert_eq!(pin(&id), existing);
+    }
+}
+
+#[test]
 fn offline_agent_upgrades_now_and_then_reports_nothing_to_do() {
     let f = fixture();
     let id = agent(&f, "offline-upgrade").cutex_session_id;
@@ -251,9 +268,13 @@ fn session_resources_carry_the_pin_and_the_list_the_selected_release() {
     }));
     assert_ne!(claude_stamps(&store()).pending[&id], installed.pending[&id], "the watcher sees the pending repin");
 
+    let marker = crate::runtime::claude_pin::pending_marker().unwrap();
+    let deferred_marker = std::fs::read(&marker).unwrap();
+
     // The next fresh start applies it.
     set_runtime_pid(&id, None);
     crate::runtime::claude_pin::apply_pending_at_start(record(&id)).unwrap();
+    assert_ne!(std::fs::read(marker).unwrap(), deferred_marker, "removal wakes other watchers");
     assert_eq!(revision(&project(&id)), json!({
         "release": "claude-r19", "displayVersion": "2.1.331-r19", "cliVersion": "2.1.331", "sdkVersion": "0.2.188",
         "pendingRelease": null, "pendingDisplayVersion": null,

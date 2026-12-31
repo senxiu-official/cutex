@@ -188,7 +188,7 @@ pub(crate) fn sync_one(
     });
     let ask = state.asks[id].clone();
     approval_event(state, &ask, &approval);
-    if first {
+    if first && super::stall::current(&ask).is_none() {
         delivery::record_state_delivery(state, &ask, "continuationPaused", now);
     }
 }
@@ -344,7 +344,12 @@ pub fn list(state: &AskState, ctx: Option<&RoutingContext>, pending_only: bool) 
             } else {
                 ask.bounded_continuation.approval.as_ref()?
             };
-            Some(view(ask, ctx, approval))
+            let mut card = view(ask, ctx, approval);
+            // Historical cards must not describe a later budget's pause.
+            card["continuation"] = super::view::summary(state, ask)
+                .filter(|v| v["budgetEpoch"] == approval.budget_epoch)
+                .unwrap_or(Value::Null);
+            Some(card)
         })
         .collect()
 }

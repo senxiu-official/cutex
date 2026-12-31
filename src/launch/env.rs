@@ -82,6 +82,8 @@ pub fn profile_launch_envs(
             context.host_id.clone(),
         ));
     }
+    // Inherited-environment launches (Native and Claude here): the daemon's value or the default (child_defaults).
+    crate::launch::child_defaults::extend_missing(&mut envs);
 
     envs
 }
@@ -161,6 +163,7 @@ pub fn claude_launch_envs(
         effective_proxy_config(account, &global_config),
         Some(&account.runtime),
     ));
+    envs.extend(crate::runtime::privacy::CLAUDE.iter().map(|&(k, v)| (k.into(), v.into())));
     envs
 }
 
@@ -272,6 +275,25 @@ mod tests {
             CUTEX_CLAUDE_USAGE_REFRESH_SECONDS_ENV_VAR.to_string(),
             "120".to_string()
         )));
+    }
+
+    #[test]
+    fn inherited_environment_launches_get_the_dotnet_defaults() {
+        let config = CodezConfig::default();
+        let context = LaunchEnvContext {
+            global_config: &config, desktop_notify_url: None,
+            agent_bus_url: "http://127.0.0.1:1".into(), host_id: "test-host".into(),
+        };
+        for kind in ["claude", "codex"] {
+            let account: StoredAccount = serde_json::from_value(serde_json::json!({
+                "id": format!("{kind}-dotnet"), "name": kind, "cli_kind": kind
+            })).unwrap();
+            let envs = profile_launch_envs(&account, "/unused/auth", "/unused/config", "/unused/status",
+                None, None, false, &[], &context);
+            for (key, value) in crate::launch::child_defaults::agent_child_env_defaults() {
+                assert!(envs.contains(&(key.clone(), value)), "{kind}: {key}");
+            }
+        }
     }
 
     #[test]

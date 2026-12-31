@@ -1,5 +1,6 @@
 /** Pure projection of committed native facts; no stream chunks or usage estimates. */
 import { acpResultBlocks, parseArguments, todoPlan, toolResultItem, toolStartItem } from './toolItems.mjs';
+import { policyDeniedItem } from './toolPermissions.mjs';
 
 export const nativeTurnId = (sessionId, turn) => `${sessionId}:turn:${turn}`;
 
@@ -138,14 +139,15 @@ export function externalItem(id, frame) {
 }
 
 /** A committed user message: its external inputs as their own items, then the owner's part (if any). */
-function userItems(id, content, inputs) {
+function userItems(id, content, inputs, clientId) {
   const blocks = userContent(content, inputs);
   const first = blocks[0];
   const { frames, rest } = first?.type === 'text' && !first.dshAttachment ? splitExternalFrames(first.text) : { frames: [] };
-  if (!frames.length) return [{ id, type: 'userMessage', content: blocks }];
+  const owner = { id, type: 'userMessage', ...(clientId ? { clientId } : {}) };
+  if (!frames.length) return [{ ...owner, content: blocks }];
   const remaining = [...(rest.trim() ? [{ type: 'text', text: rest }] : []), ...blocks.slice(1)];
   return [...frames.map((frame, index) => externalItem(`${id}:external:${index}`, frame)),
-    ...(remaining.length ? [{ id, type: 'userMessage', content: remaining }] : [])];
+    ...(remaining.length ? [{ ...owner, content: remaining }] : [])];
 }
 
 const eventTime = event => Number.isSafeInteger(event?.time) ? event.time : null;
@@ -156,7 +158,7 @@ function callOf(call) {
 }
 
 /** context is reconstructed by TimelineStore from transactionally saved facts. */
-export function projectNativeEvent({ sessionId, event, updates }, { turn, toolCall, items = [], inputs } = {}) {
+export function projectNativeEvent({ sessionId, event, updates }, { turn, toolCall, items = [], inputs, clientId, policyDenials } = {}) {
   if (!['turn/start', 'user/message', 'assistant/message', 'tool/call', 'tool/result', 'todo/write', 'llm/retry', 'turn/end'].includes(event.type)) return [];
   // Facts outside any committed turn (e.g. an inherited fork seed) stay raw in
   // native_events; projecting them would need an invented turn.
@@ -178,7 +180,7 @@ export function projectNativeEvent({ sessionId, event, updates }, { turn, toolCa
     // ...) is model input, not something the owner wrote; Codex keeps its
     // environment context out of the timeline as well.
     if (!isOwnerInput(event)) return [];
-    return userItems(data.id, data.content, inputs).map(item => itemEvent('item/completed', item));
+    return userItems(data.id, data.content, inputs, clientId).map(item => itemEvent('item/completed', item));
   }
   if (event.type === 'assistant/message') {
     const message = object(data.message) ? data.message : {};
@@ -213,9 +215,10 @@ export function projectNativeEvent({ sessionId, event, updates }, { turn, toolCa
     // prefix) is still shown rather than refusing every later event.
     const call = callOf(toolCall) ?? { name: 'unknown', args: {} };
     const started = eventTime(toolCall), finished = eventTime(event);
-    const item = toolResultItem(call.name, call.args, callId, { isError: update.status === 'failed',
+    const item = policyDeniedItem(toolResultItem(call.name, call.args, callId, { isError: update.status === 'failed',
       blocks: acpResultBlocks(update.content), meta: data.meta,
-      durationMs: started !== null && finished !== null ? finished - started : null });
+      durationMs: started !== null && finished !== null ? finished - started : null }),
+    Object.hasOwn(policyDenials ?? {}, callId) ? policyDenials[callId] : undefined);
     return item ? [itemEvent('item/completed', item)] : [];
   }
   if (event.type === 'todo/write') {

@@ -22,6 +22,7 @@
 //! `(project_id[, session_id][, kind prefix], seq)` indexes. Only new files and new `cutex/...` events:
 //! older releases ignore both.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::net::TcpStream;
@@ -1043,7 +1044,8 @@ impl Journal {
     }
 
     /// Journal `rows` (duplicates ignored) and the meta values; returns the
-    /// rows written, with their cursors. Nothing is ever deleted.
+    /// rows written, with their cursors. Deleted project identities ignore
+    /// delayed facts from earlier projector passes.
     fn commit(&mut self, rows: &[Normalized], meta: &[(&str, String)]) -> anyhow::Result<Vec<(i64, ProjectEvent)>> {
         let now = chrono::Utc::now().timestamp();
         let tx = self.db.transaction()?;
@@ -1051,7 +1053,9 @@ impl Journal {
         for Normalized { dedupe, row } in rows {
             let at = chrono::DateTime::parse_from_rfc3339(&row.at).map(|t| t.timestamp()).unwrap_or(now);
             let inserted = tx.execute(
-                "INSERT OR IGNORE INTO events(project_id, session_id, at, kind, dedupe, row) VALUES(?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO events(project_id, session_id, at, kind, dedupe, row)
+                 SELECT ?1,?2,?3,?4,?5,?6
+                 WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='projectDelete:' || ?1)",
                 params![row.project_id, row.cutex_session_id, at, row.kind, dedupe, serde_json::to_string(row)?],
             )?;
             if inserted == 1 {
@@ -1200,11 +1204,9 @@ impl LiveFacts {
     /// Read one delegation from the ask store (loaded once per tick).
     fn ask<T>(&self, ask_id: &str, read: impl FnOnce(&crate::asks::model::AskRecord) -> Option<T>) -> Option<T> {
         let mut cell = self.asks.borrow_mut();
-        let state = cell.get_or_insert_with(|| {
-            crate::asks::store::AskStore::open_default().and_then(|store| store.snapshot()).ok()
-        });
+        let state = cell.get_or_insert_with(|| Some(Default::default()));
         if !state.as_ref()?.asks.contains_key(ask_id) {
-            let ask=crate::asks::store::AskStore::open_default().and_then(|store|store.lookup_ask(ask_id)).ok()??;
+            let ask=crate::asks::store::AskStore::open_default().and_then(|store|store.overview_ask(ask_id)).ok()??;
             state.as_mut()?.asks.insert(ask_id.to_owned(),ask.into());
         }
         read(state.as_ref()?.asks.get(ask_id)?)
@@ -1265,7 +1267,7 @@ struct TickState {
 
 /// Start the project-log thread (daemon only; once).
 pub fn start() -> anyhow::Result<()> {
-    let path = crate::config::paths::runtime_dir()?.join("project-events").join("journal.sqlite3");
+    let path = journal_path()?;
     let hub = Arc::new(Hub::new(Journal::open(&path)?));
     if HUB.set(hub.clone()).is_err() {
         return Ok(());
@@ -1285,9 +1287,46 @@ pub fn start() -> anyhow::Result<()> {
                     }
                 }
             }
-            std::thread::sleep(TICK);
+            checked_operation!(RetrySleep, std::thread::sleep(TICK));
         }
     })?;
+    Ok(())
+}
+
+fn journal_path() -> anyhow::Result<std::path::PathBuf> {
+    Ok(crate::config::paths::runtime_dir()?.join("project-events").join("journal.sqlite3"))
+}
+
+pub(super) fn project_delete_inventory(
+    project_id: &str,
+) -> anyhow::Result<(u64, u64, i64)> {
+    let path = journal_path()?;
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0, 0)),
+        Err(error) => return Err(error.into()),
+    }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(2))?;
+    let (count, bytes, watermark): (i64, i64, i64) = db.query_row(
+        "SELECT count(*), coalesce(sum(length(CAST(row AS BLOB))), 0), coalesce(max(seq), 0)
+         FROM events WHERE project_id=?1",
+        [project_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok((u64::try_from(count)?, u64::try_from(bytes)?, watermark))
+}
+
+pub(super) fn remove_deleted_project(project_id: &str) -> anyhow::Result<()> {
+    let mut journal = Journal::open(&journal_path()?)?;
+    let tx = journal.db.transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO meta (key,value) VALUES ('projectDelete:' || ?1,'1')",
+        [project_id],
+    )?;
+    tx.execute("DELETE FROM events WHERE project_id=?1", [project_id])?;
+    tx.execute("DELETE FROM floors WHERE project_id=?1", [project_id])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1598,6 +1637,7 @@ fn handle_page(
 }
 
 fn write_row(stream: &mut impl Write, seq: i64, row: &ProjectEvent) -> anyhow::Result<()> {
+    let _push = super::control_timing::http::push();
     write!(stream, "id: {}\nevent: {STREAM_EVENT}\ndata: {}\n\n", format_cursor(seq), serde_json::to_string(row)?)?;
     stream.flush()?;
     Ok(())
@@ -1658,8 +1698,7 @@ fn handle_stream(
         }
         (receiver, lagged, backlog)
     };
-    stream.write_all(crate::http::server::sse_response_head().as_bytes())?;
-    stream.flush()?;
+    super::server::write_sse_headers(stream)?;
     let mut matching = |row: &ProjectEvent| row_matches(row, &kinds, session_id.as_deref()) && visible(row);
     let watch = crate::management::listeners::RevocationWatch::for_stream(stream)?;
     stream_rows(
@@ -1681,6 +1720,7 @@ pub fn stream_rows(
     mut watch: crate::management::listeners::RevocationWatch,
     visible: &mut dyn FnMut(&ProjectEvent) -> bool,
 ) -> anyhow::Result<()> {
+    let replay = super::control_timing::http::replay();
     let mut last = None;
     for (seq, row) in &backlog {
         if visible(row) {
@@ -1688,14 +1728,11 @@ pub fn stream_rows(
         }
         last = Some(*seq);
     }
+    drop(replay);
     let mut last_write = Instant::now();
     loop {
-        if watch.disconnected()? { return Ok(()); }
-        if let Some(token_id) = watch.revoked() {
-            crate::management::listeners::write_revoked_frame(stream, &token_id)?;
-            return Ok(());
-        }
-        match receiver.recv_timeout(crate::management::listeners::STREAM_TICK) {
+        if !watch.continue_stream(stream)? { return Ok(()); }
+        match checked_operation!(ThreadWait, receiver.recv_timeout(crate::management::listeners::STREAM_TICK)) {
             Ok((seq, row)) => {
                 if last.is_some_and(|last| seq <= last) {
                     continue;

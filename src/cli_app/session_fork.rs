@@ -30,9 +30,12 @@
 //! 5. when adoption gave the fork a home of its own, delete the copy native
 //!    left in the source's home: it is no session's history, but it kept the
 //!    source's rollouts referenced, so deleting the source was refused.
+use cutex::platform::lock_accounting::checked_operation;
 use cutex::catalog::{CatalogEndpoint, CatalogError};
 use cutex::management::control_plane::HumanManagementPrincipal;
+use cutex::management::v2::managed_worktrees::{self, WorktreeReservation};
 use cutex::management::v2::session_fork::{default_fork_name, SessionForkRequest};
+use cutex::management::v2::session_coordination::{OperationLane, OperationReservation};
 use cutex::management::v2::user_input::UserInputExecutionError;
 use cutex::session::model::CutexSessionRecord;
 use serde_json::{json, Value};
@@ -251,6 +254,72 @@ fn target_creation_defaults(
     }
 }
 
+pub(super) fn resolve_fork_overrides(
+    request: &SessionForkRequest,
+    target: Option<&cutex::profiles::model::StoredAccount>,
+    source_profile: Option<&str>,
+    default_model: Option<&str>,
+    default_effort: Option<&str>,
+) -> Result<Option<(String, Option<String>)>, UserInputExecutionError> {
+    if request.model.is_none() && request.reasoning_effort.is_none() {
+        return Ok(None);
+    }
+    let unavailable = || error(
+        "fork_model_unavailable", "The account model catalog is unavailable", true, json!({}),
+    );
+    let source_account;
+    let account = match target {
+        Some(account) => account,
+        None => {
+            let profile = source_profile.ok_or_else(unavailable)?;
+            source_account = cutex::profiles::store::account_by_key(profile)
+                .map_err(|_| unavailable())?.ok_or_else(unavailable)?;
+            &source_account
+        }
+    };
+    let catalog = cutex::profiles::catalog_api::models_resource(account).map_err(|_| unavailable())?;
+    let model = request.model.as_deref().or(default_model).ok_or_else(unavailable)?;
+    resolve_catalog_selection(&catalog, request, model, default_model, default_effort).map(Some)
+}
+
+fn resolve_catalog_selection(
+    catalog: &Value,
+    request: &SessionForkRequest,
+    model: &str,
+    default_model: Option<&str>,
+    default_effort: Option<&str>,
+) -> Result<(String, Option<String>), UserInputExecutionError> {
+    let lookup = |model: &str| {
+        let rows = catalog["models"].as_array()?;
+        rows.iter().find(|row| row["id"] == model).or_else(|| {
+            let mut aliases = rows.iter().filter(|row| row["requestModel"] == model);
+            aliases.next().filter(|_| aliases.next().is_none())
+        })
+    };
+    let row = lookup(model).ok_or_else(|| error(
+        "fork_model_unavailable", "The selected model is unavailable for the account", false,
+        json!({"model":model}),
+    ))?;
+    let offers = |effort: &str| row["supportedReasoningEfforts"].as_array()
+        .is_some_and(|levels| levels.iter().any(|level| level == effort));
+    let effort = match request.reasoning_effort.as_deref() {
+        Some(effort) if !offers(effort) => return Err(error(
+            "fork_reasoning_unavailable", "The selected model does not offer this reasoning effort",
+            false, json!({"model":model,"reasoningEffort":effort}),
+        )),
+        Some(effort) => Some(effort),
+        None => default_model.and_then(lookup)
+            .filter(|default| default["id"] == row["id"])
+            .and(default_effort)
+            .filter(|effort| offers(effort))
+            .or_else(|| row["defaultReasoningEffort"].as_str().filter(|effort| offers(effort))),
+    };
+    Ok((
+        row["id"].as_str().unwrap_or(model).into(),
+        effort.map(str::to_owned),
+    ))
+}
+
 fn durable_agent(record: &CutexSessionRecord) -> bool {
     record.agent_enabled
         && record.registration_class == cutex::agent_bus::model::AgentRegistrationClass::Persistent
@@ -266,7 +335,12 @@ struct Forked {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn fork_native(record: &CutexSessionRecord, source_thread: &str, after_turn_id: Option<&str>) -> Result<Forked, UserInputExecutionError> {
+fn fork_native(
+    record: &CutexSessionRecord,
+    source_thread: &str,
+    after_turn_id: Option<&str>,
+    mut worktree: Option<&mut WorktreeReservation>,
+) -> Result<Forked, UserInputExecutionError> {
     let home = super::session_history::native_home_for(Some(record))
         .map_err(|e| failed("resolving the native home", e, json!({})))?;
     let mut endpoint = super::session_history::isolated_endpoint(Some(record), &home)
@@ -277,9 +351,15 @@ fn fork_native(record: &CutexSessionRecord, source_thread: &str, after_turn_id: 
     // to the runtime; one that finished in between is complete in storage.
     mark_live_turn(&mut turns, live_turn_id(record, source_thread).as_deref());
     let mut boundary = fork_boundary(&turns, after_turn_id)?;
+    if let Some(worktree) = &mut worktree {
+        managed_worktrees::mark_native_started(worktree)?;
+    }
     let mut retries = 0;
     let response = loop {
         let mut params = json!({ "threadId": source_thread, "excludeTurns": true });
+        if let Some(worktree) = &worktree {
+            params["cwd"] = json!(worktree.cwd());
+        }
         if let Some(turn) = &boundary.last_turn_id {
             params["lastTurnId"] = json!(turn);
         }
@@ -342,13 +422,24 @@ fn fork_native(record: &CutexSessionRecord, source_thread: &str, after_turn_id: 
         .map(cutex::agent_management::strip_verbatim_prefix)
         .map(|cwd| cwd.to_string())
         .unwrap_or_else(|| record.cwd.clone());
+    if let Some(worktree) = &worktree {
+        let stored_cwd = read.pointer("/thread/cwd").and_then(Value::as_str);
+        let matches = worktree.cwd().canonicalize().is_ok_and(|expected| {
+            stored_cwd.and_then(|path| std::path::Path::new(path).canonicalize().ok()).as_ref() == Some(&expected)
+                && std::path::Path::new(&cwd).canonicalize().ok().as_ref() == Some(&expected)
+        });
+        if !matches {
+            return Err(failed("verifying the forked thread", "native did not persist the requested worktree cwd",
+                json!({ "threadId": thread })));
+        }
+    }
     // Graceful shutdown: closing stdin lets the native flush the new rollout.
     drop(endpoint);
     Ok(Forked { home, thread, cwd, through_turn_id: boundary.through_turn_id })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn fork_native(_: &CutexSessionRecord, _: &str, _: Option<&str>) -> Result<Forked, UserInputExecutionError> {
+fn fork_native(_: &CutexSessionRecord, _: &str, _: Option<&str>, _: Option<&mut WorktreeReservation>) -> Result<Forked, UserInputExecutionError> {
     Err(unsupported("session fork requires a local Linux or Windows runtime"))
 }
 
@@ -381,7 +472,7 @@ fn follow_up(id: &str, method: &str, extra: Value) -> Result<(), String> {
                         || error.message.contains("store revision conflict")) =>
             {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50 * attempt)));
             }
             Err(error) => return Err(error.message),
         }
@@ -396,7 +487,7 @@ pub(crate) fn fork_for_management(
     let _runtime_reference = cutex::runtime::reference_guard::acquire_shared().map_err(|e| failed("runtime reference fence", e, json!({})))?;
     let lane = cutex::management::v2::user_input::session_input_lock(cutex_session_id)
         .map_err(|error| failed("reserving fork source", error, json!({})))?;
-    let operation = lane.reserve()
+    let operation = if request.resume_target.is_some() { lane.try_lock() } else { lane.reserve() }
         .map_err(|error| failed("reserving fork source", error, json!({})))?;
     let store = cutex::session::store::load_cutex_session_store()
         .map_err(|e| failed("loading the session store", e, json!({})))?;
@@ -409,6 +500,25 @@ pub(crate) fn fork_for_management(
         )
     })?;
     let source = store.sessions[&key].clone();
+    if (request.recover_claude_receipt.is_some() || request.resume_target.is_some())
+        && source.claude_session.is_none()
+    {
+        return Err(unsupported("Claude fork recovery requires a Claude source"));
+    }
+    if let Some((code, message, retryable)) =
+        cutex::session::same_service_history_replay_error(&source.cutex_session_id)
+            .map_err(|e| failed("checking fork history", e, json!({})))?
+    {
+        return Err(error(code, message, retryable, json!({})));
+    }
+    if cutex::management::v2::workspace_migrations::ensure_lifecycle_unheld(&source).is_err() {
+        return Err(super::management_context::workspace_migration_pending());
+    }
+    if request.worktree.is_some() && !cutex::runtime::lifecycle::cutex_session_host_is_local(
+        &source.host_id, &cutex::platform::host::current_host_name(),
+    ) {
+        return Err(unsupported("a session can only be forked on its own host"));
+    }
     if let Some(profile) = request.profile.as_deref().or(source.profile.as_deref()) {
         use cutex::management::v2::feature_profiles::{require_agent_id, AgentRefusal};
         require_agent_id(profile).map_err(|_| AgentRefusal.user_input_error())?;
@@ -419,18 +529,36 @@ pub(crate) fn fork_for_management(
     let _name_scope = cutex::agent_names::mutation_scope::enter(
         cutex::agent_names::NameScope::for_project(name_project.as_ref().map(|project|project.as_str())),
     );
+    cutex::management::v2::session_fork::check_source_obligations(&source.cutex_session_id)?;
+    if request.reminder_policy.is_limited() && !cutex::session::fork::fork_supports_limited_reminder(&source) {
+        return Err(error(
+            "fork_reminder_policy_unsupported", "This runtime cannot confirm fork reminder delivery",
+            false, json!({}),
+        ));
+    }
+    if (request.model.is_some() || request.reasoning_effort.is_some())
+        && !cutex::session::fork::model_overrides_supported(&source)
+    {
+        return Err(error(
+            "fork_model_overrides_unsupported", "This runtime cannot override model settings on fork",
+            false, json!({}),
+        ));
+    }
     if source.dsh_session.is_some() {
-        cutex::management::v2::session_fork::check_source_obligations(&source.cutex_session_id)?;
+        if request.worktree.is_some() {
+            return Err(managed_worktrees::error(
+                "worktree_runtime_unsupported", "this runtime does not support forking into a managed worktree", false,
+            ));
+        }
         return super::dsh_structure::fork(principal, &source, request, operation);
     }
-    let _operation = operation;
     let target = request
         .profile
         .as_deref()
         .map(|profile| cutex::management::v2::profile_switch::fork_target(&source, profile))
         .transpose()?;
     if source.claude_session.is_some() {
-        return super::claude_structure::fork(principal, &source, request, target.as_ref());
+        return super::claude_structure::fork(principal, cutex_session_id, &source, request, target.as_ref(), (&lane, operation));
     }
     if source.is_retired() {
         return Err(unsupported("restore the archived session before forking it"));
@@ -491,13 +619,34 @@ pub(crate) fn fork_for_management(
     };
 
     // Resolve the target model/effort before producing any native history.
-    let defaults = fork_creation_defaults(&source, target.as_ref())
+    let mut defaults = fork_creation_defaults(&source, target.as_ref())
         .map_err(|e| failed("resolving target profile defaults", e, json!({})))?;
     let target_profile = target
         .as_ref()
         .map(|p| p.name.as_str())
         .or(source.profile.as_deref());
-    let forked = fork_native(&source, &source_thread, request.after_turn_id.as_deref())?;
+    if let Some((model, effort)) = resolve_fork_overrides(
+        request, target.as_ref(), source.profile.as_deref(),
+        defaults.as_ref().map(|values| values.model.as_str()),
+        defaults.as_ref().and_then(|values| values.reasoning.as_deref()),
+    )? {
+        defaults = Some(target_creation_defaults(
+            &source, target_profile.expect("validated account has a profile"), &model, effort,
+        ));
+    }
+    let (mut worktree, operation) = prepare_fork_worktree(
+        cutex_session_id, &source, request, &name, (&lane, operation),
+    )?;
+    let forked = fork_native(&source, &source_thread, request.after_turn_id.as_deref(), worktree.as_mut())
+        .map_err(|mut failure| {
+            if worktree.as_ref().is_some_and(|tree| tree.native_started())
+                && failure.code == "session_fork_failed"
+            {
+                failure.outcome_unknown = true;
+            }
+            failure
+        })?;
+    drop(operation);
     let thread = forked.thread.clone();
     let partial = |step: &str, message: String, id: Option<&str>| {
         error(
@@ -507,6 +656,29 @@ pub(crate) fn fork_for_management(
             json!({ "threadId": thread, "cutexSessionId": id, "step": step }),
         )
     };
+    // Adoption publishes the new agent to the owner roster. Commit the
+    // creation-time preference and provenance before it can be started.
+    let expected_id = cutex::session::identity::default_cutex_session_id_for_codex_session(&thread);
+    if cutex::session::store::shared_session_row(&expected_id)
+        .map_err(|e| partial("checking fork identity", format!("{e:#}"), None))?
+        .is_some()
+    {
+        return Err(partial("checking fork identity", "the new native ID is already registered".into(), None));
+    }
+    let (history_bytes, size_warning) = cutex::session::fork::optional_history_bytes(
+        cutex::session::fork::codex_history_bytes(&forked.home, &thread),
+    );
+    let origin = cutex::session::fork::ForkOrigin {
+        source_session_id: key.clone(),
+        source_profile: source.profile.clone(),
+        target_profile: target_profile.map(str::to_owned),
+        history_bytes: history_bytes.unwrap_or(0),
+        cold_cache: target
+            .as_ref()
+            .is_some_and(|target| Some(target.name.as_str()) != source.profile.as_deref()),
+    };
+    cutex::session::fork::save_with_reminder(&expected_id, &origin, request.reminder_policy)
+        .map_err(|e| partial("saving fork boundary", format!("{e:#}"), None))?;
     if let Ok(config) = cutex::config::store::load_codez_config_checked() {
         if let Err(e) = cutex::notify::session::session(
             &thread,
@@ -534,29 +706,12 @@ pub(crate) fn fork_for_management(
     )
     .map_err(|e| partial("adoption", e.to_string(), None))?;
     let new_id = adopted.adopted.record.cutex_session_id.clone();
+    if new_id != expected_id {
+        return Err(partial("adoption", "the adopted session ID differs from the fork ID".into(), Some(&new_id)));
+    }
     if let Some(message) = &adopted.error {
         return Err(partial("roster import", message.clone(), Some(&new_id)));
     }
-    let new_record = &adopted.adopted.record;
-    let home = new_record
-        .explicit_launch
-        .as_ref()
-        .map(|launch| launch.native_home.as_path())
-        .unwrap_or(&forked.home);
-    let (history_bytes, size_warning) = cutex::session::fork::optional_history_bytes(
-        cutex::session::fork::codex_history_bytes(home, &thread),
-    );
-    let origin = cutex::session::fork::ForkOrigin {
-        source_session_id: key.clone(),
-        source_profile: source.profile.clone(),
-        target_profile: target_profile.map(str::to_owned),
-        history_bytes: history_bytes.unwrap_or(0),
-        cold_cache: target
-            .as_ref()
-            .is_some_and(|target| Some(target.name.as_str()) != source.profile.as_deref()),
-    };
-    cutex::session::fork::save(&new_id, &origin)
-        .map_err(|e| partial("saving fork boundary", format!("{e:#}"), Some(&new_id)))?;
     // Adopted into a home of its own (step 5): drop the source-home copy.
     super::session_delete::release_fork_copy(&source, &forked.home, &thread);
     follow_up(&new_id, "cutex/session/visibility/show", json!({}))
@@ -605,9 +760,131 @@ pub(crate) fn fork_for_management(
     }))
 }
 
+pub(super) fn prepare_fork_worktree<'lane>(
+    scope: &str,
+    source: &CutexSessionRecord,
+    request: &SessionForkRequest,
+    name: &str,
+    (lane, operation): (&'lane OperationLane, OperationReservation<'lane>),
+) -> Result<(Option<WorktreeReservation>, OperationReservation<'lane>), UserInputExecutionError> {
+    let Some(options) = &request.worktree else { return Ok((None, operation)) };
+    // The worktree request guard keeps this request unique. Git does not
+    // require the source session lane, so a slow checkout must not block input.
+    drop(operation);
+    let worktree = managed_worktrees::prepare(
+        scope, &request.request_id, name, std::path::Path::new(&source.cwd), options,
+    )?;
+    let operation = lane.reserve()
+        .map_err(|err| failed("reserving fork source after checkout", err, json!({})))?;
+    let current = cutex::session::store::shared_session_row(&source.cutex_session_id)
+        .map_err(|err| failed("reading fork source after checkout", err, json!({})))?;
+    if current.as_ref().is_some_and(|row| {
+        cutex::management::v2::workspace_migrations::ensure_lifecycle_unheld(row).is_err()
+    }) {
+        return Err(super::management_context::workspace_migration_pending());
+    }
+    if !current.is_some_and(|current| current.durable_revision() == source.durable_revision()
+        && current.app_server_thread_id() == source.app_server_thread_id())
+    {
+        return Err(error("worktree_conflict", "the source session changed during checkout", false,
+            json!({ "cwd": worktree.cwd() })));
+    }
+    cutex::management::v2::session_fork::check_source_obligations(&source.cutex_session_id)?;
+    Ok((Some(worktree), operation))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_overrides_use_the_effective_account_catalog() {
+        let catalog = json!({"models":[
+            {"id":"default", "requestModel":"native-default", "supportedReasoningEfforts":["high","low"]},
+            {"id":"alternate", "requestModel":"native-alt", "supportedReasoningEfforts":["low"],
+                "defaultReasoningEffort":"low"},
+        ]});
+        let base = SessionForkRequest::default();
+        let select = |request: &SessionForkRequest, model: &str| {
+            resolve_catalog_selection(&catalog, request, model, Some("native-default"), Some("high"))
+        };
+        assert_eq!(select(&base, "default").unwrap(), ("default".into(), Some("high".into())));
+        assert_eq!(select(&base, "alternate").unwrap(), ("alternate".into(), Some("low".into())));
+        assert_eq!(select(&base, "native-alt").unwrap(), ("alternate".into(), Some("low".into())));
+        assert_eq!(select(&base, "missing").unwrap_err().code, "fork_model_unavailable");
+        let low = SessionForkRequest { reasoning_effort: Some("low".into()), ..base.clone() };
+        assert_eq!(select(&low, "native-default").unwrap(), ("default".into(), Some("low".into())));
+        let high = SessionForkRequest { reasoning_effort: Some("high".into()), ..base };
+        assert_eq!(select(&high, "native-alt").unwrap_err().code, "fork_reasoning_unavailable");
+    }
+
+    #[test]
+    fn fork_creation_preserves_named_model_ids_and_their_context_windows() {
+        use cutex::config::global_settings::ConfigValueUpdate;
+        use cutex::profiles::{catalog_api, model_variants};
+
+        const BASE: &str = "gpt-6-astra";
+        let mut rows = vec![json!({
+            "slug":BASE,"display_name":"Base","context_window":1000000,"max_context_window":1000000,
+            "supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}],"default_reasoning_level":"low",
+        })];
+        for (name, window) in [("Astra [400K]", 400_000), ("Astra [285K]", 285_000)] {
+            let patch = catalog_api::ModelPatch {
+                request_model: ConfigValueUpdate::Set(BASE.into()),
+                context_window: ConfigValueUpdate::Set(window),
+                ..Default::default()
+            };
+            model_variants::patch_row(&mut rows, name, &patch, true).unwrap();
+        }
+        model_variants::validate_bindings(&rows).unwrap();
+        let models: Vec<_> = rows.iter()
+            .map(|row| catalog_api::model_view(row, &Default::default(), &[]))
+            .collect();
+        let catalog = json!({"models":models});
+        let source = CutexSessionRecord::new_at(
+            "cutex.source".into(), None, "host".into(), "/tmp".into(),
+            Some("source-profile".into()), "2026-10-24T00:00:00Z".into(),
+        ).unwrap();
+        for (id, window, expected_effort) in [
+            (BASE, 1_000_000, "high"),
+            ("Astra [400K]", 400_000, "low"),
+            ("Astra [285K]", 285_000, "low"),
+        ] {
+            let request = SessionForkRequest {
+                model: Some(id.into()),
+                profile: Some("target-profile".into()),
+                ..Default::default()
+            };
+            let (selected, effort) =
+                resolve_catalog_selection(&catalog, &request, id, Some(BASE), Some("high")).unwrap();
+            let defaults = target_creation_defaults(&source, "target-profile", &selected, effort);
+            assert_eq!(defaults.profile, "target-profile");
+            assert_eq!(defaults.model, id);
+            assert_eq!(defaults.reasoning.as_deref(), Some(expected_effort));
+            let chosen = models.iter().find(|entry| entry["id"] == defaults.model).unwrap();
+            assert_eq!(chosen["effective"]["contextWindow"], window);
+        }
+
+        let request = SessionForkRequest { reasoning_effort: Some("high".into()), ..Default::default() };
+        let selected = resolve_catalog_selection(
+            &catalog, &request, "Astra [400K]", Some("Astra [400K]"), Some("low"),
+        ).unwrap();
+        assert_eq!(selected, ("Astra [400K]".into(), Some("high".into())));
+    }
+
+    #[test]
+    fn fork_explicit_model_revalidates_inherited_effort() {
+        let catalog = json!({"models":[
+            {"id":"alias","requestModel":"native","supportedReasoningEfforts":["low"],"defaultReasoningEffort":"low"},
+        ]});
+        let request = SessionForkRequest { model: Some("alias".into()), ..Default::default() };
+        let select = |request: &SessionForkRequest| {
+            resolve_catalog_selection(&catalog, request, "alias", Some("native"), Some("high"))
+        };
+        assert_eq!(select(&request).unwrap(), ("alias".into(), Some("low".into())));
+        let explicit = SessionForkRequest { reasoning_effort: Some("high".into()), ..request };
+        assert_eq!(select(&explicit).unwrap_err().code, "fork_reasoning_unavailable");
+    }
 
     #[test]
     fn adopted_codex_fork_measurement_failure_is_a_warning_not_an_error() {

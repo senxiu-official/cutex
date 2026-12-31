@@ -1,6 +1,7 @@
-//! `cutex upgrade …` and `cutex service …` (docs/backend-upgrade.md).
+//! `tethys-une-core upgrade …` and `cutex service …` (docs/backend-upgrade.md).
 
-use std::time::Duration;
+use cutex::platform::lock_accounting::checked_operation;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use cutex::cli::args::{ComponentCommand, ServiceCommand, UpgradeCommand};
@@ -14,8 +15,8 @@ use cutex::upgrade::state::{self, OperationLock, PackageRun, Phase, Settings, St
 fn layout() -> anyhow::Result<Layout> {
     Layout::detect().with_context(|| {
         format!(
-            "this cutex does not run from a managed install (set {} or run `cutex service install`)",
-            cutex::upgrade::layout::INSTALL_BASE_ENV
+            "TethysUNE Core does not run from a managed install (set {} or run `tethys-une-core service install`)",
+            "TETHYS_UNE_INSTALL_BASE"
         )
     })
 }
@@ -34,6 +35,23 @@ fn explain(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+fn configured_source(value: String) -> anyhow::Result<Option<String>> {
+    cutex::upgrade::source::Source::parse(&value)?;
+    Ok((value != cutex::upgrade::source::LEGACY_DEFAULT_SOURCE).then_some(value))
+}
+
+#[cfg(test)]
+#[test]
+fn bridge_config_preserves_nonexact_pins() {
+    use cutex::upgrade::source::LEGACY_DEFAULT_SOURCE as OLD;
+    assert_eq!(configured_source(OLD.into()).unwrap(), None);
+    for raw in [format!("{OLD}/"), format!("{OLD}/mirror"), format!(" {OLD}"),
+                "https://mirror.invalid/releases".into()] {
+        assert_eq!(configured_source(raw.clone()).unwrap(), Some(raw));
+    }
+    assert!(configured_source(format!("{OLD}?v=1")).is_err());
+}
+
 fn package_run(text: Option<String>) -> anyhow::Result<Option<PackageRun>> {
     text.map(|t| {
         PackageRun::parse(&t).with_context(|| format!("--package-run {t}: after, during or none"))
@@ -41,11 +59,110 @@ fn package_run(text: Option<String>) -> anyhow::Result<Option<PackageRun>> {
     .transpose()
 }
 
+// A repeated apply can return an in-progress switch without resuming it.
+// Observe only. A PID can be reused, and a concurrent recovery can hold the
+// operation lock with the previous runner's PID still in the receipt.
+fn recovery_notice(
+    run: &state::Run,
+    locked: bool,
+    liveness: impl FnOnce(u32) -> Option<bool>,
+    last_notice: &mut Option<Instant>,
+    now: Instant,
+) -> anyhow::Result<Option<String>> {
+    let id = &run.run_id;
+    let phase = run.phase.as_str();
+    if !locked {
+        let reason = match run.runner_pid {
+            Some(pid) => match liveness(pid) {
+                Some(true) => format!("PID {pid} is live but may have been reused"),
+                None => format!("cannot verify runner PID {pid}"),
+                Some(false) => format!("runner PID {pid} has exited"),
+            },
+            None => "no runner PID is recorded".into(),
+        };
+        bail!(
+            "stopped following run {id} ({phase}): the operation lock is free and {reason}. \
+             Check `tethys-une-core upgrade status --json` before taking further action"
+        );
+    }
+    Ok(progress_notice(run, "the operation lock is held", last_notice, now))
+}
+
+fn progress_notice(
+    run: &state::Run,
+    reason: &str,
+    last_notice: &mut Option<Instant>,
+    now: Instant,
+) -> Option<String> {
+    if last_notice.is_some_and(|at| now.duration_since(at) < Duration::from_secs(30)) {
+        return None;
+    }
+    *last_notice = Some(now);
+    Some(format!(
+        "following run {} ({}): {reason}. \
+         Ctrl+C stops following without cancelling the run. \
+         Check `tethys-une-core upgrade status --json` for progress",
+        run.run_id, run.phase.as_str()
+    ))
+}
+
 /// Print phase changes until the run is terminal.
-fn follow(layout: &Layout, run_id: &str) -> anyhow::Result<()> {
+fn follow(layout: &Layout, initial: &state::Run) -> anyhow::Result<()> {
+    follow_with(layout, initial, || {
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
+    })
+}
+
+fn follow_with(layout: &Layout, initial: &state::Run, wait: impl FnMut()) -> anyhow::Result<()> {
+    follow_observed(
+        layout,
+        initial,
+        wait,
+        Instant::now,
+        control::reconcile_followed_run,
+        cutex::platform::process::process_liveness,
+        |message| eprintln!("{message}"),
+    )
+}
+
+fn follow_observed(
+    layout: &Layout,
+    initial: &state::Run,
+    mut wait: impl FnMut(),
+    now: impl Fn() -> Instant,
+    mut reconcile: impl FnMut(&Layout, &state::Run) -> Option<state::Run>,
+    liveness: impl Fn(u32) -> Option<bool>,
+    mut notice: impl FnMut(String),
+) -> anyhow::Result<()> {
+    let run_id = initial.run_id.as_str();
+    // start_with returns the launcher PID, which may exit before the
+    // detached runner takes the lock. Give it the full dispatch grace.
+    let started = now();
+    let grace = Duration::from_secs(control::RUNNER_START_GRACE_SECS as u64);
+    let rejoining = initial.kind == state::RunKind::Apply
+        && matches!(
+            initial.phase,
+            Phase::Swapping | Phase::Starting | Phase::WaitingReady
+        );
+    let mut last_notice = None;
     let mut seen = 0;
     loop {
-        if let Some(run) = state::read_run(layout, run_id) {
+        // Read the receipt after the lock probe so a runner that finished
+        // and released the lock gets its terminal result reported first.
+        let tick = now();
+        let overdue = initial.phase == Phase::Queued && tick.duration_since(started) >= grace;
+        let locked = (rejoining || overdue)
+            .then(|| OperationLock::try_held(layout))
+            .transpose()?;
+        let mut current = state::try_read_run(layout, run_id)?;
+        if !rejoining && !current.as_ref().is_some_and(|r| r.phase.terminal()) {
+            // A reserved operation stays pending even if launch failed.
+            // The controller owns loss decisions and publishes state first.
+            if let Some(run) = reconcile(layout, initial).filter(|r| r.run_id == run_id) {
+                current = Some(run);
+            }
+        }
+        if let Some(run) = &current {
             for entry in run.timeline.iter().skip(seen) {
                 println!(
                     "{}  {}{}",
@@ -75,18 +192,46 @@ fn follow(layout: &Layout, run_id: &str) -> anyhow::Result<()> {
                 bail!("run {run_id} ended {}", run.phase.as_str());
             }
         }
-        if control::reconcile_lost_run(layout)
-            .is_some_and(|r| r.run_id == run_id && r.phase.terminal())
-        {
-            continue;
+        if let Some(locked) = locked {
+            let run = current.as_ref().unwrap_or(initial);
+            let message = if overdue && !locked {
+                // Only stop the observer. The reservation and any later
+                // handoff remain owned by the original upgrade controller.
+                let pid = run.runner_pid.or(initial.runner_pid);
+                match pid.filter(|&pid| liveness(pid) != Some(false)) {
+                    Some(pid) => progress_notice(
+                        run,
+                        &format!("operation lock free, PID {pid} may still be running"),
+                        &mut last_notice,
+                        tick,
+                    ),
+                    None => bail!(
+                        "stopped following run {run_id} ({}): no lock holder or live runner \
+                         after the startup grace. This command did not cancel the upgrade. \
+                         Check `tethys-une-core upgrade status --json` and {} before taking further action",
+                        run.phase.as_str(),
+                        layout.run_dir(run_id).join("runner.log").display()
+                    ),
+                }
+            } else {
+                recovery_notice(run, locked, &liveness, &mut last_notice, tick)?
+            };
+            if let Some(message) = message {
+                notice(message);
+            }
         }
-        std::thread::sleep(Duration::from_secs(1));
+        wait();
     }
 }
+
+#[cfg(test)]
+#[path = "upgrade_cli_recovery_tests.rs"]
+mod recovery_tests;
 
 pub(super) fn run_upgrade(command: UpgradeCommand) -> anyhow::Result<()> {
     let keys = cutex::upgrade::keys::trusted_keys();
     match command {
+        UpgradeCommand::MaintenanceKit => cutex::maintenance::serve_kit(),
         UpgradeCommand::Selftest { json } => {
             let result = control::selftest();
             if json {
@@ -108,7 +253,7 @@ pub(super) fn run_upgrade(command: UpgradeCommand) -> anyhow::Result<()> {
                 return print(&view);
             }
             if view["managed"] != true {
-                println!("unmanaged: this cutex was deployed by hand; `cutex upgrade` does not change it");
+                println!("unmanaged: TethysUNE Core was deployed by hand; `tethys-une-core upgrade` does not change it");
                 return Ok(());
             }
             println!(
@@ -146,7 +291,10 @@ pub(super) fn run_upgrade(command: UpgradeCommand) -> anyhow::Result<()> {
         }
         UpgradeCommand::Check => {
             let layout = layout()?;
-            let settings = Settings::load(&layout);
+            stage::require_public_upgrade(&layout).map_err(explain)?;
+            let lock = OperationLock::try_acquire(&layout)?
+                .context("another upgrade operation is running")?;
+            let settings = Settings::for_check(&layout, &lock)?;
             let available = stage::check(
                 &layout,
                 &settings.source()?,
@@ -165,12 +313,14 @@ pub(super) fn run_upgrade(command: UpgradeCommand) -> anyhow::Result<()> {
         }
         UpgradeCommand::Stage { release } => {
             let layout = layout()?;
+            stage::require_public_upgrade(&layout).map_err(explain)?;
+            let available = State::try_load(&layout)?.available;
             let release = release
-                .or_else(|| State::load(&layout).available.map(|a| a.release))
-                .context("no release given and none available (run `cutex upgrade check`)")?;
-            let _lock = OperationLock::try_acquire(&layout)?
+                .or_else(|| available.map(|a| a.release))
+                .context("no release given and none available (run `tethys-une-core upgrade check`)")?;
+            let lock = OperationLock::try_acquire(&layout)?
                 .context("another upgrade operation is running")?;
-            let settings = Settings::load(&layout);
+            let settings = Settings::for_check(&layout, &lock)?;
             let staged = stage::stage(
                 &layout,
                 &settings.source()?,
@@ -222,7 +372,7 @@ pub(super) fn run_upgrade(command: UpgradeCommand) -> anyhow::Result<()> {
             if no_follow {
                 return Ok(());
             }
-            follow(&layout, &run.run_id)
+            follow(&layout, &run)
         }
         UpgradeCommand::Cancel => {
             let layout = layout()?;
@@ -258,7 +408,7 @@ pub(super) fn run_upgrade(command: UpgradeCommand) -> anyhow::Result<()> {
             if no_follow {
                 return Ok(());
             }
-            follow(&layout, &run.run_id)
+            follow(&layout, &run)
         }
         UpgradeCommand::History { limit, json } => {
             let layout = layout()?;
@@ -301,7 +451,23 @@ pub(super) fn run_upgrade(command: UpgradeCommand) -> anyhow::Result<()> {
             max_wait_secs,
         } => {
             let layout = layout()?;
-            let mut settings = Settings::load(&layout);
+            let changing_source = channel.is_some() || source.is_some() || clear_source;
+            let changing = changing_source || check_interval_hours.is_some() || auto_stage.is_some()
+                || auto_apply.is_some() || package.is_some() || package_run_batch.is_some() || max_wait_secs.is_some();
+            let _guard = if changing {
+                Some(OperationLock::try_acquire(&layout)?.context("another upgrade operation is running")?)
+            } else {
+                None
+            };
+            if changing_source {
+                if let Some(id) = cutex::upgrade::identity::pending_runner(&layout)? {
+                    bail!("finish upgrade {id} before changing its source or channel");
+                }
+                if let Some(run) = State::try_load(&layout)?.run.filter(state::Run::blocks_upgrade) {
+                    bail!("finish upgrade {} before changing its source or channel", run.run_id);
+                }
+            }
+            let mut settings = Settings::try_load(&layout)?;
             let mut changed = false;
             if let Some(channel) = channel {
                 settings.channel = cutex::build_info::normalize_channel(&channel)
@@ -310,8 +476,7 @@ pub(super) fn run_upgrade(command: UpgradeCommand) -> anyhow::Result<()> {
                 changed = true;
             }
             if let Some(source) = source {
-                cutex::upgrade::source::Source::parse(&source)?;
-                settings.source = Some(source);
+                settings.source = configured_source(source)?;
                 changed = true;
             }
             if clear_source {
@@ -357,7 +522,7 @@ pub(super) fn run_upgrade(command: UpgradeCommand) -> anyhow::Result<()> {
             let layout = layout()?;
             let run = control::execute(&layout, &run_id)?;
             eprintln!(
-                "cutex upgrade: {} finished {}",
+                "tethys-une-core upgrade: {} finished {}",
                 run.run_id,
                 run.phase.as_str()
             );
@@ -395,8 +560,9 @@ pub(super) fn run_service(command: ServiceCommand) -> anyhow::Result<()> {
                     .to_path_buf(),
                 release: service::build_release_label(),
                 names: service::ServiceNames::for_install()?,
+                cutex_home: None,
             };
-            let actions = service::install(&options, &RealExec)?;
+            let actions = service::install_manual(&options, &RealExec)?;
             for action in &actions {
                 println!("{}{action}", if dry_run { "would " } else { "" });
             }
@@ -554,7 +720,7 @@ pub(super) fn run_component(command: ComponentCommand) -> anyhow::Result<()> {
                 return print(&view);
             }
             if view["managed"] != true {
-                println!("unmanaged: this cutex was deployed by hand; components are set up by hand on this host");
+                println!("unmanaged: TethysUNE Core was deployed by hand; components are set up by hand on this host");
             }
             for c in view["components"].as_array().into_iter().flatten() {
                 let text = |key: &str| c[key].as_str().unwrap_or("-").to_string();

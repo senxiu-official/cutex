@@ -274,6 +274,7 @@ mod tests {
         assert!(validate_env_source_name("DSH_PROFILE_API_KEY").is_err());
         assert!(validate_env_source_name("MY_DEEPSEEK_KEY").is_ok());
         assert!(validate_env_source_name("CUTEX_X").is_err());
+        assert!(validate_env_source_name("TETHYS_UNE_X").is_err());
     }
 
     /// Rotation and removal keep earlier values for redaction (bounded),

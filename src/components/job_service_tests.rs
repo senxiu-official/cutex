@@ -4,7 +4,7 @@
 use super::*;
 use crate::upgrade::layout::{InstallRecord, CUTEX_EXE, FACADE_EXE, INSTALL_SCHEMA};
 use crate::upgrade::service::fake::FakeExec;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 const V1: &str = "0.1.0";
 const V2: &str = "0.1.1";
@@ -16,6 +16,7 @@ struct Fixture {
     _guard: std::sync::MutexGuard<'static, ()>,
     previous_home: Option<std::ffi::OsString>,
     root: PathBuf,
+    home: PathBuf,
     layout: Layout,
 }
 
@@ -25,6 +26,7 @@ impl Drop for Fixture {
             Some(home) => unsafe { std::env::set_var("HOME", home) },
             None => unsafe { std::env::remove_var("HOME") },
         }
+        let _ = std::fs::remove_dir_all(&self.home);
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -55,31 +57,29 @@ fn unpack(layout: &Layout, version: &str) -> PathBuf {
 
 fn fixture() -> Fixture {
     let guard = crate::config::paths::test_home_env_lock();
-    // The full UUID plus HOME/.cutex/runtime/job-service/v1/job-service.sock
-    // exceeds the Unix socket limit even under a short marked test home.
-    // Allocate exclusively so a short random suffix can never reuse a fixture.
-    let root = loop {
-        let name = format!("cjs-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let path = std::env::temp_dir().join(name);
-        match std::fs::create_dir(&path) {
-            Ok(()) => break path,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => panic!("create private Job Service test fixture: {error}"),
-        }
+    // Only HOME contributes to the socket address. Keep the executable
+    // fixture under the harness scratch directory in case /tmp is noexec.
+    let root = std::env::temp_dir().join(format!("cjs-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture {
+        _guard: guard,
+        previous_home: std::env::var_os("HOME"),
+        layout: Layout::at(root.join("b")),
+        root,
+        home: crate::test_support::short_socket_test_directory(),
     };
-    let home = root.join("home");
+    let home = &fixture.home;
+    let layout = &fixture.layout;
     std::fs::create_dir_all(home.join(".cutex/codex-home")).unwrap();
     std::fs::write(home.join(".cutex/codex-home/config.toml"), b"").unwrap();
     // A test home has a bus port of its own (test port guard: never 24260).
     std::fs::write(home.join(".cutex/config.json"), br#"{"agent_bus_port":41260}"#).unwrap();
-    let previous_home = std::env::var_os("HOME");
-    unsafe { std::env::set_var("HOME", &home) };
-    let layout = Layout::at(root.join("b"));
+    unsafe { std::env::set_var("HOME", home) };
     let release = "0.1.1";
     let dir = layout.release_dir(release);
     write_exe(&dir.join(CUTEX_EXE), b"#!/bin/sh\n");
     write_exe(&dir.join(FACADE_EXE), b"facade");
-    crate::upgrade::layout::point_current(&layout, release).unwrap();
+    crate::upgrade::layout::point_current(layout, release).unwrap();
     for (version, cli) in [("0.160.0-r52", "old-cli"), ("0.162.1-r53", "new-cli")] {
         let n = layout.native_dir(version);
         write_exe(&n.join("codex-app-server"), format!("srv-{version}").as_bytes());
@@ -96,7 +96,7 @@ fn fixture() -> Fixture {
             created_at: "2026-10-16T00:00:00Z".into(),
             active_release: release.into(),
             previous_release: None,
-            unit_dir: Some(root.join("cutex-units").display().to_string()),
+            unit_dir: Some(fixture.root.join("cutex-units").display().to_string()),
             task_name: None,
             extra: Default::default(),
         })
@@ -125,9 +125,9 @@ fn fixture() -> Fixture {
     crate::launch::local_deployment::LocalDeployment { native_home: codex_home, bundle_manifest: manifest.canonicalize().unwrap(), job_mcp: None }
         .install()
         .unwrap();
-    unpack(&layout, V1);
-    unpack(&layout, V2);
-    Fixture { _guard: guard, previous_home, root, layout }
+    unpack(layout, V1);
+    unpack(layout, V2);
+    fixture
 }
 
 fn code(error: &anyhow::Error) -> &'static str {
@@ -248,6 +248,11 @@ fn jobs(paths: &Paths, value: Value) {
 
 #[test]
 fn plan_pins_the_version_binary_and_always_offers_nci() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::job_service::tests::plan_pins_the_version_binary_and_always_offers_nci",
+    ) {
+        return;
+    }
     let f = fixture();
     let plan = handler().plan(&f.layout, &super::super::version_dir(&f.layout, NAME, V1)).unwrap();
     assert!(plan.binary.ends_with(format!("components/job-service/{V1}/cutex-job-service")), "{}", plan.binary.display());
@@ -267,7 +272,29 @@ fn plan_pins_the_version_binary_and_always_offers_nci() {
 }
 
 #[test]
+fn changed_launcher_and_unreadable_selection_do_not_become_fresh_pins() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::job_service::tests::changed_launcher_and_unreadable_selection_do_not_become_fresh_pins",
+    ) {
+        return;
+    }
+    let f = fixture();
+    let h = handler();
+    let dir = super::super::version_dir(&f.layout, NAME, V1);
+    let plan = h.plan(&f.layout, &dir).unwrap();
+    std::fs::write(&plan.launcher.path, b"bad-cli").unwrap();
+    assert!(h.plan(&f.layout, &dir).unwrap_err().to_string().contains("launcher changed"));
+    std::fs::write(crate::config::paths::runtime_dir().unwrap().join("light/deployment.json"), b"broken").unwrap();
+    assert!(h.pins_checked(&f.layout).is_err());
+}
+
+#[test]
 fn refusals_name_what_is_missing() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::job_service::tests::refusals_name_what_is_missing",
+    ) {
+        return;
+    }
     let f = fixture();
     let h = handler();
     // A binary that differs from its receipt.
@@ -287,6 +314,11 @@ fn refusals_name_what_is_missing() {
 
 #[test]
 fn prepare_creates_private_credentials_once_and_refuses_foreign_units() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::job_service::tests::prepare_creates_private_credentials_once_and_refuses_foreign_units",
+    ) {
+        return;
+    }
     let f = fixture();
     let h = handler();
     let exec = FakeExec::default();
@@ -325,6 +357,11 @@ fn prepare_creates_private_credentials_once_and_refuses_foreign_units() {
 
 #[test]
 fn select_restarts_selects_and_defers_while_jobs_run() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::job_service::tests::select_restarts_selects_and_defers_while_jobs_run",
+    ) {
+        return;
+    }
     let f = fixture();
     let h = handler();
     let exec = FakeExec::default();
@@ -397,6 +434,11 @@ fn select_restarts_selects_and_defers_while_jobs_run() {
 
 #[test]
 fn ended_follow_up_process_blocks_restart_select_and_remove_until_natural_exit() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::job_service::tests::ended_follow_up_process_blocks_restart_select_and_remove_until_natural_exit",
+    ) {
+        return;
+    }
     let f = fixture();
     let paths = Paths::current().unwrap();
     let exec = FakeExec::default();
@@ -433,6 +475,11 @@ fn ended_follow_up_process_blocks_restart_select_and_remove_until_natural_exit()
 
 #[test]
 fn a_service_cutex_did_not_install_is_external() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::job_service::tests::a_service_cutex_did_not_install_is_external",
+    ) {
+        return;
+    }
     let f = fixture();
     let h = handler();
     let paths = Paths::current().unwrap();
@@ -448,6 +495,11 @@ fn a_service_cutex_did_not_install_is_external() {
 
 #[test]
 fn service_uninstall_removes_our_unit_only() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::job_service::tests::service_uninstall_removes_our_unit_only",
+    ) {
+        return;
+    }
     let f = fixture();
     let h = handler();
     let exec = FakeExec::default();
@@ -462,15 +514,47 @@ fn service_uninstall_removes_our_unit_only() {
 }
 
 #[test]
+fn recorded_service_family_changes_ordering_only_and_rejects_mixed_units() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::job_service::tests::recorded_service_family_changes_ordering_only_and_rejects_mixed_units",
+    ) {
+        return;
+    }
+    let f = fixture();
+    let dir = super::super::version_dir(&f.layout, NAME, V1);
+    let original = handler().plan(&f.layout, &dir).unwrap();
+    let mut record = f.layout.read_install().unwrap();
+    record.extra.insert("busUnit".into(), json!(crate::upgrade::service::NEW_BUS_UNIT));
+    f.layout.write_install(&record).unwrap();
+    assert!(handler().plan(&f.layout, &dir).is_err());
+    record.extra.insert("managementUnit".into(), json!(crate::upgrade::service::NEW_MANAGEMENT_UNIT));
+    f.layout.write_install(&record).unwrap();
+    let new = handler().plan(&f.layout, &dir).unwrap();
+    assert_eq!(new.unit_name, JOB_UNIT);
+    assert_eq!(new.unit_name, original.unit_name);
+    assert_eq!(new.argv, original.argv);
+    assert!(new.unit_text.contains("After=tethys-une-agent-bus.service"));
+    let unset = new.unit_text.lines().find_map(|line| line.strip_prefix("UnsetEnvironment=")).unwrap();
+    for key in ["CUTEX_AGENT_BUS_TOKEN", "TETHYS_UNE_AGENT_BUS_TOKEN", "TETHYS_UNE_MANAGEMENT_TOKEN"] {
+        assert!(unset.split_whitespace().any(|name| name == key));
+    }
+}
+
+#[test]
 fn unit_paths_with_spaces_and_percent() {
     let argv = vec!["/tmp/a b/cutex-job-service".to_string(), "serve".into(), "/x/50%".into()];
     let text = unit_text(&argv, Path::new("/tmp/a b/v1"), "cutex-agent-bus.service");
     assert!(text.contains("\nWorkingDirectory=/tmp/a b/v1\n"), "{text}");
-    assert!(text.contains("ExecStart=\"/tmp/a b/cutex-job-service\" serve /x/50%%\n"), "{text}");
+    assert!(text.contains("ExecStart=\"/tmp/a b/cutex-job-service\" serve \"/x/50%%\"\n"), "{text}");
 }
 
 #[test]
 fn drill_label_renames_the_unit() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::job_service::tests::drill_label_renames_the_unit",
+    ) {
+        return;
+    }
     let name = |label: Option<&str>| {
         let _guard = crate::config::paths::test_home_env_lock();
         let env = crate::upgrade::service::TEST_SERVICE_NAME_ENV;

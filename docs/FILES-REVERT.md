@@ -53,8 +53,10 @@ partialTurns}` says when that advisory scan was incomplete.
 ## Execution and recovery
 
 Execution serializes all file reverts in a daemon and all cooperating daemons
-sharing the same Cutex home with a file lock. Under that lock it reloads the
-session (a changed native thread binding -> `history_changed`, an active turn
+sharing the same Cutex home with a file lock. If either lock is held, execution
+returns `revert_busy` immediately, before recovery and workspace writes. The
+caller can retry with the same request ID and digest. Under the lock Cutex
+reloads the session (a changed native thread binding -> `history_changed`, an active turn
 -> `session_busy`), re-reads the complete turn, rebuilds the plan (the digest
 covers the turn's changes and the files' current content), checks session
 activity again, and rechecks every file before writing.
@@ -102,6 +104,7 @@ is returned; Cutex does not automatically send it to the agent.
 | `history_changed` | 409 | The native thread binding changed before execution |
 | `session_not_found` | 404 | The session disappeared before execution |
 | `turn_in_progress` / `session_busy` | 409 | Target turn running / execution while session active |
+| `revert_busy` | 409 | Another execution holds the revert lock. This request has not started and may be retried |
 | `plan_changed` | 409 | Digest or write-time hash changed; `details` holds a fresh preview when available |
 | `revert_conflict` | 409 | A selected file blocks execution; none are written |
 | `nothing_to_revert` | 409 | No applicable completed changes |

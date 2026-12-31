@@ -134,6 +134,13 @@ mod tests {
     mod session_reconcile_tests;
     mod session_start_menu_tests;
 
+    fn legacy_launch_fixture() -> crate::cli_app::fixture_env::Aliases {
+        crate::cli_app::fixture_env::Aliases::legacy_only(&[
+            CUTEX_CODEX_BIN_ENV_VAR, CUTEX_ALDEN_BIN_ENV_VAR,
+            CUTEX_AGENT_ID_ENV_VAR, CUTEX_AGENT_NAME_ENV_VAR, CUTEX_AGENT_GROUPS_ENV_VAR,
+        ])
+    }
+
     fn env_lock() -> &'static crate::cli_app::test_home::TestEnvironmentLock {
         crate::cli_app::test_home::environment_lock()
     }
@@ -2026,7 +2033,7 @@ request_max_retries = 7
         let old_home = std::env::var_os("HOME");
         let old_codex_home = std::env::var_os("CODEX_HOME");
         let legacy_home = temp_home.join(".codex-codez");
-        let new_home = temp_home.join(".cutex").join("codex-home");
+        let new_home = temp_home.join(".tethys-une").join("codex-home");
 
         fs::create_dir_all(&legacy_home).expect("legacy codex home should be created");
         fs::write(legacy_home.join("marker.txt"), "demo").expect("legacy marker should be written");
@@ -2065,7 +2072,7 @@ request_max_retries = 7
         let old_home = std::env::var_os("HOME");
         let old_codex_home = std::env::var_os("CODEX_HOME");
         let legacy_root = temp_home.join(".codez-cli");
-        let new_root = temp_home.join(".cutex");
+        let new_root = temp_home.join(".tethys-une");
 
         fs::create_dir_all(&legacy_root).expect("legacy root should be created");
         fs::write(legacy_root.join("config.json"), "{\"demo\":true}\n")
@@ -2143,7 +2150,7 @@ request_max_retries = 7
         assert_eq!(
             files.auth_path,
             temp_home
-                .join(".cutex")
+                .join(".tethys-une")
                 .join("profiles")
                 .join("demo-id")
                 .join("auth.json")
@@ -2151,7 +2158,7 @@ request_max_retries = 7
         assert_eq!(
             files.config_path,
             temp_home
-                .join(".cutex")
+                .join(".tethys-une")
                 .join("profiles")
                 .join("demo-id")
                 .join("config.toml")
@@ -2641,6 +2648,7 @@ base_url = "https://api.deepseek.com/"
         let temp_home = std::env::temp_dir().join(format!("codez-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
         let old_path = std::env::var_os("PATH");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         fs::create_dir_all(temp_home.join("bin")).expect("temp bin should be created");
         let cute_codex = temp_home.join("bin").join("cute-codex");
@@ -2696,6 +2704,7 @@ base_url = "https://api.deepseek.com/"
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("codez-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         fs::create_dir_all(&temp_home).expect("temp home should be created");
         unsafe {
@@ -2719,12 +2728,12 @@ base_url = "https://api.deepseek.com/"
             .envs
             .iter()
             .any(|(key, value)| key == CODEX_AUTH_FILE_ENV_VAR
-                && path_ends_with(value, "/.cutex/profiles/demo-id/auth.json")));
+                && path_ends_with(value, "/.tethys-une/profiles/demo-id/auth.json")));
         assert!(launch
             .envs
             .iter()
             .any(|(key, value)| key == CODEX_CONFIG_FILE_ENV_VAR
-                && path_ends_with(value, "/.cutex/profiles/demo-id/config.toml")));
+                && path_ends_with(value, "/.tethys-une/profiles/demo-id/config.toml")));
 
         match old_cutex_codex_bin {
             Some(value) => unsafe { std::env::set_var(CUTEX_CODEX_BIN_ENV_VAR, value) },
@@ -2784,6 +2793,7 @@ base_url = "https://api.deepseek.com/"
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("cutex-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         let old_notify_idle = std::env::var_os(CODEX_NOTIFY_IDLE_TIMEOUT_ENV_VAR);
         let old_notify_composer = std::env::var_os(CODEX_NOTIFY_COMPOSER_IDLE_TIMEOUT_ENV_VAR);
@@ -2988,6 +2998,7 @@ base_url = "https://api.deepseek.com/"
     #[test]
     fn docker_runtime_skips_sandbox_bypass_for_non_codex_binary() {
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         unsafe {
             std::env::set_var(CUTEX_CODEX_BIN_ENV_VAR, "/tmp/sh");
@@ -3040,6 +3051,7 @@ base_url = "https://api.deepseek.com/"
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("codez-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         fs::create_dir_all(&temp_home).expect("temp home should be created");
         unsafe {
@@ -3091,6 +3103,7 @@ base_url = "https://api.deepseek.com/"
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("cutex-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         fs::create_dir_all(temp_home.join(".cutex")).expect("temp cutex home should be created");
         unsafe {
@@ -3138,6 +3151,7 @@ base_url = "https://api.deepseek.com/"
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("cutex-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         fs::create_dir_all(temp_home.join(".cutex")).expect("temp cutex home should be created");
         unsafe {
@@ -3211,6 +3225,7 @@ base_url = "https://api.deepseek.com/"
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("cutex-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         fs::create_dir_all(temp_home.join(".cutex")).expect("temp cutex home should be created");
         unsafe {
@@ -3284,6 +3299,7 @@ requires_openai_auth = false
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("cutex-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         let old_cutex_alden_bin = std::env::var_os(CUTEX_ALDEN_BIN_ENV_VAR);
         let old_cute_alden_active = std::env::var_os("CUTE_ALDEN_SESSION_ACTIVE");
@@ -3338,6 +3354,7 @@ requires_openai_auth = false
         let temp_key = Uuid::new_v4().simple().to_string();
         let temp_home = std::env::temp_dir().join(format!("ch-{}", &temp_key[..8]));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         let old_cutex_alden_bin = std::env::var_os(CUTEX_ALDEN_BIN_ENV_VAR);
         let old_thread_id = std::env::var_os("CODEX_THREAD_ID");
@@ -3709,6 +3726,7 @@ requires_openai_auth = false
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("cutex-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         let old_cutex_alden_bin = std::env::var_os(CUTEX_ALDEN_BIN_ENV_VAR);
         let old_thread_id = std::env::var_os("CODEX_THREAD_ID");
@@ -4163,6 +4181,7 @@ requires_openai_auth = false
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("cutex-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         let old_cutex_alden_bin = std::env::var_os(CUTEX_ALDEN_BIN_ENV_VAR);
         fs::create_dir_all(temp_home.join(".cutex")).expect("temp cutex home should be created");
@@ -4205,6 +4224,7 @@ requires_openai_auth = false
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("codez-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         fs::create_dir_all(&temp_home).expect("temp home should be created");
         unsafe {
@@ -4245,6 +4265,7 @@ requires_openai_auth = false
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("cutex-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         fs::create_dir_all(temp_home.join(".cutex")).expect("temp cutex home should be created");
         unsafe {
@@ -4298,6 +4319,7 @@ requires_openai_auth = false
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let temp_home = std::env::temp_dir().join(format!("cutex-home-{}", Uuid::new_v4()));
         let old_home = std::env::var_os("HOME");
+        let _aliases = legacy_launch_fixture();
         let old_cutex_codex_bin = std::env::var_os(CUTEX_CODEX_BIN_ENV_VAR);
         fs::create_dir_all(temp_home.join(".cutex")).expect("temp cutex home should be created");
         unsafe {

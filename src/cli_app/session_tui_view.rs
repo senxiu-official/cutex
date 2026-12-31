@@ -484,7 +484,7 @@ pub(super) fn project_members(project: &CutexProjectWorkspace) -> Vec<AgentSessi
             project
                 .agent_operators
                 .iter()
-                .map(|m| (&m.member, "Operator")),
+                .map(|m| (&m.member, "Deputy")),
         )
         .chain(project.active_agents.iter().map(|m| (m, "Member")))
     {
@@ -1074,7 +1074,7 @@ fn inspector_lines(row: &AgentSessionView) -> Vec<Line<'static>> {
         ),
         field("Host", cutex::management::connections::display(&row.host), Style::new()),
         field("Host identity", if row.host.is_empty(){"N/A".into()}else{row.host.clone()}, Style::new().fg(Color::Gray)),
-        field("Cutex Project", row.project.label(), Style::new()),
+        field("TethysUNE Core Project", row.project.label(), Style::new()),
     ];
     if row.runtime_version.is_some() {
         lines.extend([

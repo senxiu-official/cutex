@@ -190,6 +190,10 @@ fn fit_body(view: &mut StructuredView, body: &str, sections: BodySections) -> Re
     Ok(())
 }
 
+pub(super) fn is_request_notice(text: &str) -> bool {
+    text.starts_with(PREFIX)
+}
+
 pub(super) fn current_creation_notice(store: &Store, text: &str, target: &str) -> Result<bool> {
     let Some((encoded, _)) = text.strip_prefix(PREFIX).and_then(|message| message.split_once('\n')) else {
         return Ok(true);
@@ -204,15 +208,20 @@ pub(super) fn current_creation_notice(store: &Store, text: &str, target: &str) -
     {
         return Ok(false);
     }
-    super::host::read_directory(|snapshot| Ok(super::host::seat(snapshot, &request.project_id)
-        .is_ok_and(|seat| seat == request.director)))
+    super::host::read_directory(|snapshot| {
+        let project = crate::agent_management::ProjectId::new(&request.project_id)?;
+        if snapshot.project_tombstones.contains_key(&project) {
+            return Ok(false);
+        }
+        match super::host::seat(snapshot, &request.project_id) {
+            Ok(seat) => Ok(seat == request.director),
+            Err(error) if error.downcast_ref::<super::Fault>().is_some_and(|fault| fault.0 == "project_inactive") => Ok(false),
+            Err(error) => Err(error),
+        }
+    })
 }
 
-/// Call only after the runtime bridge has authenticated the durable alarm.
-/// A user-created alarm containing the same text has a different owner, and
-/// ordinary Bus messages never enter this projection. This remains service
-/// ingress; its Owner reference is not a new OwnerInstruction for the Director.
-pub fn alarm_context(alarm: &Alarm, target: &str) -> Result<Option<(String, StructuredView)>> {
+fn request_alarm<'a>(alarm: &'a Alarm, target: &str) -> Result<Option<(Header, &'a str)>> {
     if alarm.owner != super::host::NOTICE_OWNER || alarm.to != target {
         return Ok(None);
     }
@@ -227,6 +236,17 @@ pub fn alarm_context(alarm: &Alarm, target: &str) -> Result<Option<(String, Stru
         alarm.alarm_id == format!("{}-{}", header.request_id, header.request_revision),
         "invalid_request_notice",
     )?;
+    Ok(Some((header, body)))
+}
+
+/// Call only after the runtime bridge has authenticated the durable alarm.
+/// A user-created alarm containing the same text has a different owner, and
+/// ordinary Bus messages never enter this projection. This remains service
+/// ingress; its Owner reference is not a new OwnerInstruction for the Director.
+pub fn alarm_context(alarm: &Alarm, target: &str) -> Result<Option<(String, StructuredView)>> {
+    let Some((header, body)) = request_alarm(alarm, target)? else {
+        return Ok(None);
+    };
     let mut data = json!({
         "requestId":header.request_id,"requestRevision":header.request_revision,
         "assistantId":header.assistant_id,"assistantName":header.assistant_name,
@@ -268,6 +288,42 @@ pub fn alarm_context(alarm: &Alarm, target: &str) -> Result<Option<(String, Stru
     }
     view.canonical_json()?;
     Ok(Some((text, view)))
+}
+
+/// A bounded display projection of an authenticated pending alarm. Delivery
+/// still checks the live seat and request; the preview carries no action data.
+pub(crate) fn queue_notice(alarm: &Alarm) -> Result<Option<Value>> {
+    if let Some((header, body)) = request_alarm(alarm, &alarm.to)? {
+        // An initial project task is rechecked against its current seat at
+        // delivery. Until then, its queue row only identifies the notice.
+        let title = if header.source_ref.starts_with(CREATION_SOURCE_PREFIX) {
+            None
+        } else if let Some(sections) = &alarm.system_notice_data {
+            let sections: BodySections = serde_json::from_value(sections.clone())?;
+            sections.outcome.and_then(|range| body.get(range)).map(|goal| single_line(goal, 160))
+        } else if header.stop_requested.is_none() {
+            body.lines().find(|line| !line.trim().is_empty()).map(|line| single_line(line, 160))
+        } else {
+            None
+        };
+        return Ok(Some(json!({
+            "kind": "paRequest",
+            "code": "personal_assistant_request",
+            "title": title,
+            "stopRequested": header.stop_requested.is_some(),
+        })));
+    }
+    Ok(update_alarm(alarm, &alarm.to)?.map(|update| json!({
+        "kind": "paRequestUpdate",
+        "code": UPDATE_EVENT_TYPE,
+        "title": single_line(&update.title, 160),
+        "projectName": single_line(&update.project_name, 120),
+        "update": match update.update {
+            UpdateKind::Response { response } => json!({"kind": "response", "response": response}),
+            UpdateKind::Withdrawal { stop_outcome } => json!({"kind": "withdrawal", "stopOutcome": stop_outcome}),
+            UpdateKind::DirectorChanged { .. } => json!({"kind": "directorChanged"}),
+        },
+    })))
 }
 
 #[cfg(test)]
@@ -344,6 +400,7 @@ mod tests {
             last_error: None,
             last_attempt: None,
             system_notice_data: data.map(|data| serde_json::from_str(&data).unwrap()),
+            retirement: None,
         }
     }
 
@@ -675,9 +732,7 @@ pub(super) fn freeze_update(
     Ok(format!("{UPDATE_PREFIX}{}", serde_json::to_string(&header)?))
 }
 
-/// The stored alarm transports the notification. The verified request response
-/// names the Director who actually authored the update.
-pub fn update_alarm_context(alarm: &Alarm, target: &str) -> Result<Option<(String, StructuredView)>> {
+fn update_alarm(alarm: &Alarm, target: &str) -> Result<Option<UpdateHeader>> {
     if alarm.owner != super::host::NOTICE_OWNER || alarm.to != target {
         return Ok(None);
     }
@@ -690,6 +745,16 @@ pub fn update_alarm_context(alarm: &Alarm, target: &str) -> Result<Option<(Strin
             && (!director_authored || crate::role_revision::CutexSessionId::new(update.sender_id.as_str()).is_ok()),
         "invalid_request_notice",
     )?;
+    Ok(Some(update))
+}
+
+/// The stored alarm transports the notification. The verified request response
+/// names the Director who actually authored the update.
+pub fn update_alarm_context(alarm: &Alarm, target: &str) -> Result<Option<(String, StructuredView)>> {
+    let Some(update) = update_alarm(alarm, target)? else {
+        return Ok(None);
+    };
+    let director_authored = update.sender_id != REQUEST_SERVICE;
     let state = serde_json::to_value(update.state)?;
     let kind = serde_json::to_value(&update.update)?;
     let report_outcome = serde_json::to_value(update.report_outcome)?;

@@ -168,8 +168,10 @@ fn unknown_stale_future_unobserved_and_no_work_never_alert() {
         assert!(alerts::profile_note(&view, "p", "d", 1001).is_none());
     }
     view = view_for_alert();
-    view.windows[0].reset_at = Some(1001);
-    assert!(alerts::profile_note(&view, "p", "d", 1001).is_none());
+    for reset in [1000, 1001] {
+        view.windows[0].reset_at = Some(reset);
+        assert!(alerts::profile_note(&view, "p", "d", 1001).is_none());
+    }
     view.windows.clear();
     assert!(alerts::profile_note(&view, "p", "d", 1001).is_none());
     view = view_for_alert();
@@ -191,10 +193,13 @@ fn multiple_windows_share_one_note_and_each_cycle_is_deduplicated() {
     fable.label = Some("Fable 7d".into());
     view.windows.extend([weekly, fable]);
     let first = alerts::profile_note(&view, "p", "d", 1001).unwrap();
-    assert_eq!(first.text.matches("[额度提醒]").count(), 1);
+    let facts = first.facts.as_ref().unwrap();
+    assert_eq!(facts.profile, "A");
+    assert_eq!(facts.windows.len(), 3);
     for label in ["5h", "7d", "Fable 7d"] {
-        assert!(first.text.contains(label));
+        assert!(facts.windows.iter().any(|w| w.label.as_deref().unwrap_or(&w.id) == label));
     }
+    assert!(first.text.starts_with("[profile_quota_notice] A / "));
     {
         let outbox = alerts::Outbox::open(&root).unwrap();
         outbox.enqueue(&first, 1001).unwrap();
@@ -228,10 +233,10 @@ fn multiple_windows_share_one_note_and_each_cycle_is_deduplicated() {
         .enqueue(&alerts::profile_note(&view, "p", "d", 1004).unwrap(), 1004)
         .unwrap();
     assert_eq!(outbox.pending().unwrap().len(), 1); // A genuinely new 5h low cycle can alert once.
-    let text = &outbox.pending().unwrap()[0].text;
-    assert!(text.contains("5h"));
-    assert!(!text.contains("7d"));
-    assert!(!text.contains("Fable")); // Already-reported windows are not repeated in the new note.
+    let pending = outbox.pending().unwrap();
+    let windows = &pending[0].facts.as_ref().unwrap().windows;
+    assert_eq!(windows.len(), 1); // Already-reported windows are not repeated in the new note.
+    assert_eq!(windows[0].label.as_deref().unwrap_or(&windows[0].id), "5h");
     drop(outbox);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -240,6 +245,7 @@ fn multiple_windows_share_one_note_and_each_cycle_is_deduplicated() {
 fn only_low_exhausted_or_imminent_real_forecasts_alert() {
     let mut view = view_for_alert();
     view.windows[0].remaining_percent = Some(10.0);
+    view.windows[0].reset_at = Some(3000);
     assert!(alerts::profile_note(&view, "p", "d", 1001).is_none());
     view.windows[0].forecast = Forecast {
         state: "runsOut".into(),
@@ -247,6 +253,11 @@ fn only_low_exhausted_or_imminent_real_forecasts_alert() {
         percent_per_hour: Some(10.0),
     };
     assert!(alerts::profile_note(&view, "p", "d", 1001).is_some());
+    for reset in [2800, 2801] {
+        view.windows[0].reset_at = Some(reset);
+        assert!(alerts::profile_note(&view, "p", "d", 1001).is_none());
+    }
+    view.windows[0].reset_at = Some(3000);
     view.windows[0].forecast.runs_out_at = Some(2802);
     assert!(alerts::profile_note(&view, "p", "d", 1001).is_none());
     view.windows[0].forecast.state = "unknown".into();
@@ -256,8 +267,8 @@ fn only_low_exhausted_or_imminent_real_forecasts_alert() {
     view.windows[0].remaining_percent = None;
     assert!(alerts::profile_note(&view, "p", "d", 1001)
         .unwrap()
-        .text
-        .contains("已用完"));
+        .facts
+        .is_some_and(|facts| facts.windows[0].state == crate::agent_bus::quota_notice::WindowState::Exhausted));
 }
 
 #[test]
@@ -553,10 +564,18 @@ fn forecast_needs_a_measured_span_and_warns_before_the_reset() {
         balance: None,
         reset_at: g.reset_at,
     };
-    let f = forecast(&g, &[point], "a", 10000);
+    let f = forecast(&g, std::slice::from_ref(&point), "a", 10000);
     assert_eq!(f.state, "runsOut");
     assert_eq!(f.runs_out_at, Some(11200));
     assert_eq!(forecast(&g, &[], "a", 10000).state, "unknown");
+    let mut point = point;
+    for reset in [11000, 11200] {
+        g.reset_at = Some(reset);
+        point.reset_at = g.reset_at;
+        let after_reset = forecast(&g, std::slice::from_ref(&point), "a", 10000);
+        assert_eq!(after_reset.state, "lasts");
+        assert_eq!(after_reset.runs_out_at, None);
+    }
     let mut v = view_for_alert();
     v.windows[0].remaining_percent = Some(50.0);
     v.windows[0].forecast = f;

@@ -51,21 +51,28 @@ fn exclusive(path: &Path) -> anyhow::Result<Connection> {
 
 pub(super) fn reclaimable(home: &Path, relative: &Path) -> anyhow::Result<u64> {
     allowed(relative)?;
-    let _path_guard = super::storage_cleanup_fs::pin_regular(home, relative)?;
+    let path_guard = super::storage_cleanup_fs::pin_regular(home, relative)?;
     // Preview must test SQLite availability too, not just agent runtime state.
     // Drop immediately after metadata queries; execute repeats this preflight.
     let db = exclusive(&home.join(relative))?;
+    path_guard.verify()?;
     let pages: i64 = db.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
     let page_size: i64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
     Ok(u64::try_from(pages)?.saturating_mul(u64::try_from(page_size)?))
 }
 
 pub(super) fn compact(home: &Path, relative: &Path) -> anyhow::Result<u64> {
+    crate::platform::lock_accounting::check_slow_operation(
+        crate::platform::lock_accounting::SlowOperation::SqliteMaintenance,
+    );
     allowed(relative)?;
-    let _path_guard = super::storage_cleanup_fs::pin_regular(home, relative)?;
+    let path_guard = super::storage_cleanup_fs::pin_regular(home, relative)?;
     let path = home.join(relative);
     let before = size(&path);
     let mut db = exclusive(&path)?;
+    // Before any write: the file SQLite opened by path and now holds
+    // exclusively must still be the regular file pinned above.
+    path_guard.verify()?;
     let started = std::time::Instant::now();
     db.progress_handler(
         1_000,

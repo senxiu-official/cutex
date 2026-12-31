@@ -1,7 +1,10 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::net::IpAddr;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
@@ -28,10 +31,19 @@ use super::agent_bus_runtime;
 use super::app_server_runtime;
 use super::management_context;
 
+mod daemon_instance;
+pub(super) mod restore;
+use restore::Next;
+pub(super) use daemon_instance::{acquire_daemon_instance, acquire_instance_lock};
+
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 const GREEN: &str = "\x1b[32m";
 const DIM: &str = "\x1b[2m";
+
+static ACP_STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
+static MANAGEMENT_SERVER_RETURNED: AtomicBool = AtomicBool::new(false);
+static ACP_CLEANUP: Mutex<()> = Mutex::new(());
 
 pub(crate) fn run_command(command: ManagementCommand) -> anyhow::Result<()> {
     match command {
@@ -39,8 +51,8 @@ pub(crate) fn run_command(command: ManagementCommand) -> anyhow::Result<()> {
             arm_windows_hosted_launcher_guard()?;
             cmd_management_serve(port, &bind, token)
         }
-        ManagementCommand::Pair { label, user, scope, port, json } => {
-            cmd_management_pair(label.as_deref(), user.as_deref(), scope.as_deref(), port, json)
+        ManagementCommand::Pair { label, user, scope, include_tailnet, port, json } => {
+            cmd_management_pair(label.as_deref(), user.as_deref(), scope.as_deref(), include_tailnet, port, json)
         }
         ManagementCommand::Schema {
             command: cutex::cli::args::ManagementSchemaCommand::Export { out },
@@ -115,7 +127,7 @@ fn cmd_management_client_token(command: ManagementClientTokenCommand) -> anyhow:
             if value["pending"] == true {
                 eprintln!(
                     "note: this token is pending: it connects but sees nothing until the host owner \
-                     assigns it (Settings → Users on an owner device, or `cutex management users assign`)"
+                     assigns it (Settings → Users on an owner device, or `tethys-une-core management users assign`)"
                 );
             }
             serde_json::to_string(&value)?
@@ -178,13 +190,16 @@ fn issue_client_token(
 }
 
 /// `POST /v2/pairing-codes` body of `cutex management pair`.
-fn pair_request_body(label: Option<&str>, user: Option<&str>, scope: Option<&str>) -> serde_json::Value {
+fn pair_request_body(label: Option<&str>, user: Option<&str>, scope: Option<&str>, include_tailnet: bool) -> serde_json::Value {
     let mut body = serde_json::json!({ "label": label });
     if let Some(user) = user {
         body["userId"] = serde_json::json!(user);
     }
     if let Some(scope) = scope {
         body["scope"] = serde_json::json!(scope);
+    }
+    if include_tailnet {
+        body["includeTailnet"] = serde_json::json!(true);
     }
     body
 }
@@ -221,7 +236,7 @@ fn owner_command(
             let state = users.persons_snapshot()?;
             let Some(public_key) = persons::resolve_owner_key(&state, &key) else {
                 anyhow::bail!(
-                    "{key} is not one of the owner's person keys (see `cutex management owner show`)"
+                    "{key} is not one of the owner's person keys (see `tethys-une-core management owner show`)"
                 );
             };
             users.set_owner_person(&public_key, "cli").map_err(message)?;
@@ -465,6 +480,7 @@ fn cmd_management_pair(
     label: Option<&str>,
     user: Option<&str>,
     scope: Option<&str>,
+    include_tailnet: bool,
     port: Option<u16>,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -473,7 +489,7 @@ fn cmd_management_pair(
     validate_management_port(port)?;
     let root = management_root_credential(&config, None)
         .map_err(|error| anyhow::anyhow!("{error}; pairing needs management_api_token"))?;
-    let body = serde_json::to_vec(&pair_request_body(label, user, scope))?;
+    let body = serde_json::to_vec(&pair_request_body(label, user, scope, include_tailnet))?;
     let response = management_http_json(
         &management_base_url(port),
         "POST",
@@ -498,7 +514,7 @@ fn cmd_management_pair(
     println!("Expires:      {}", response["expiresAt"].as_str().unwrap_or_default());
     if urls.is_empty() {
         eprintln!(
-            "warning: no remote listener is up (set management_listen to include \"tailscale\" and restart the management service); the phone cannot reach this host yet"
+            "warning: no pairing addresses in the QR. Enter the address of a trusted USB or SSH forwarding connection with the code. To include configured Tailscale addresses, pass --include-tailnet."
         );
     } else {
         println!("Addresses:    {}", urls.join("  "));
@@ -559,6 +575,10 @@ pub(crate) fn cmd_management_serve(
     // r219: archive state of the removed Task Service / Release rotation / seats
     // (docs/r219-removals.md §4) before anything opens it. Never fatal.
     let _migration_guard = cutex::peers::strip::daemon_guard()?;
+    // Install before any startup worker can publish a runtime binding.
+    if let Err(error) = install_acp_shutdown_hook() {
+        eprintln!("ACP shutdown hook unavailable: {error:#}");
+    }
     // Native events of runtimes other processes connected too are journaled
     // once: this process takes them over (app_server::single_writer).
     cutex::app_server::single_writer::claim_owner_role();
@@ -579,10 +599,16 @@ pub(crate) fn cmd_management_serve(
     // 2026-10-15: notification presets `legacy` removed; absent / legacy
     // tables are stored as `default` once (record in archive/). Never fatal.
     cutex::config::notification_levels::run_legacy_migration_on_startup("management serve");
+    cutex::member_requests::migrate_legacy_selection()?;
+    let _pa_wal = cutex::personal_assistants::Store::keep_daemon_wal_open();
+    let _session_wal = cutex::session::store::keep_management_wal_open().unwrap_or_else(|error| {
+        eprintln!("session WAL warm-up unavailable: {error:#}");
+        None
+    });
     super::asks_runtime::warm_short_id_indexes();
     let configured = load_codez_config();
     let config = agent_bus_config::ensure_agent_bus_config(true, configured.agent_bus_port)?;
-    agent_bus_runtime::ensure_agent_bus_running(&config, true)?;
+    agent_bus_runtime::ensure_management_agent_bus_running(&config)?;
     let port = port.unwrap_or_else(|| cutex::management::service::management_port(&load_codez_config()));
     validate_management_port(port)?;
     cutex::management::listeners::set_default_listen_port(port);
@@ -646,11 +672,21 @@ pub(crate) fn cmd_management_serve(
             if let Err(error) = recover_runtime_connections(&recovery_config) {
                 eprintln!("app-server runtime adoption warning: {error:#}");
             }
+            // Pin replies are owner input. Admit them beside the runtime
+            // observers and owner-input queue, after reconnecting live bindings.
+            if let Err(error) = cutex::management::v2::owner_pins::spawn_replies(
+                super::management_context::management_request_context(),
+            ) {
+                eprintln!("owner pin reply worker warning: {error:#}");
+            }
             // Runtimes other processes start from now on (Agent Management
             // runs in the Agent Bus service) are adopted as they appear.
             app_server_runtime::observe_late_runtimes(&current_host_name());
         })?;
-    super::claude_runtime::spawn_observer()?;
+    let _claude_observer = super::claude_runtime::spawn_observer()?;
+    cutex::management::v2::session_fork::start_claude_recovery(
+        management_context::management_request_context(),
+    )?;
     if let Err(error) = cutex::management::v2::journal_watch::start_watcher() {
         eprintln!("shared journal watcher warning: {error:#}");
     }
@@ -658,6 +694,15 @@ pub(crate) fn cmd_management_serve(
     // r271: owner inputs held behind a busy host authority fence.
     if let Err(error) = super::owner_admission::spawn() {
         eprintln!("owner admission worker warning: {error:#}");
+    }
+    // Before accepting any management requests, restart durable controls.
+    cutex::management::v2::delegations::control_queue::start();
+    // owner-ingress-v1: owner messages persisted before the session lane.
+    // Without its workers the HTTP route keeps the synchronous path.
+    if let Err(error) = cutex::management::v2::owner_ingress::spawn(
+        management_context::management_request_context(),
+    ) {
+        eprintln!("owner ingress worker warning: {error:#}");
     }
     // Asks (委托): admission scheduler and Management v2 ask events.
     if let Err(error) = super::asks_runtime::spawn_scheduler() {
@@ -691,7 +736,7 @@ pub(crate) fn cmd_management_serve(
     // The worker lock keeps a concurrently running `cutex notify run` and
     // this one from both delivering.
     if cutex::notify::outbound::embedded_worker_wanted(
-        std::env::var(cutex::notify::outbound::EMBEDDED_WORKER_ENV).ok().as_deref(),
+        cutex::config::env::var(cutex::notify::outbound::EMBEDDED_WORKER_ENV).ok().as_deref(),
         cutex::upgrade::layout::Layout::detect().is_some(),
     ) {
         if let Err(error) = cutex::notify::outbound::spawn_embedded_worker() {
@@ -703,13 +748,230 @@ pub(crate) fn cmd_management_serve(
     cutex::management::v2::usage::catalog::start_refresher();
     cutex::management::v2::usage::start_index_catch_up();
     cutex::management::v2::usage::external::start_scanner();
+    cutex::agent_management::start_roster_audit_exporter();
     cutex::management::v2::owner_rotation_api::start_driver(management_context::management_request_context());
+    if let Err(error) = management_context::start_project_member_recovery() {
+        eprintln!("project member recovery unavailable: {error}");
+    }
     cutex::personal_assistants::recovery::start(management_context::management_request_context())?;
     cutex::personal_assistants::calendar_subscription::start_worker()?;
     // Workflow runs (approvals, Agent Bus submissions, drivers, retention).
     cutex::management::v2::workflows_api::start(management_context::management_request_context());
+    #[cfg(feature = "external-subagents")]
+    cutex::management::v2::external_subagents_api::start(management_context::management_request_context());
+    #[cfg(not(feature = "external-subagents"))]
+    cutex::management::v2::capabilities::external_subagents_warning::check_at_startup();
     cutex::management::v2::prime_job_capabilities();
-    run_management_server(&listen, token, agent_management_admin_token)
+    let result = run_management_server(&listen, token, agent_management_admin_token);
+    MANAGEMENT_SERVER_RETURNED.store(true, Ordering::SeqCst);
+    let cleanup = clear_owned_acp_bindings();
+    if let Err(error) = &cleanup {
+        eprintln!("acp_daemon_shutdown_cleanup_failed: {error:#}");
+    }
+    result.and(cleanup)
+}
+
+fn request_acp_shutdown() {
+    cutex::app_server::runtime::begin_acp_daemon_shutdown();
+    ACP_STOP_SIGNAL.store(true, Ordering::SeqCst);
+}
+
+fn install_acp_shutdown_hook() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        extern "C" fn stop(_: libc::c_int) {
+            request_acp_shutdown();
+        }
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            if unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) } == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler};
+        unsafe extern "system" fn stop(event: u32) -> i32 {
+            if !matches!(event, CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_C_EVENT | CTRL_SHUTDOWN_EVENT) {
+                return 0;
+            }
+            request_acp_shutdown();
+            // CTRL_CLOSE returns control to the kernel, which then ends the process.
+            if matches!(event, CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT) {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+            }
+            1
+        }
+        if unsafe { SetConsoleCtrlHandler(Some(stop), 1) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    std::thread::Builder::new().name("cutex-acp-shutdown".into()).spawn(|| {
+        while !ACP_STOP_SIGNAL.load(Ordering::SeqCst) {
+            if MANAGEMENT_SERVER_RETURNED.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let cleanup = clear_owned_acp_bindings();
+        if MANAGEMENT_SERVER_RETURNED.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Err(error) = &cleanup {
+            eprintln!("acp_daemon_shutdown_cleanup_failed: {error:#}");
+        }
+        std::process::exit(if cleanup.is_ok() { 0 } else { 1 });
+    })?;
+    Ok(())
+}
+
+fn clear_owned_acp_bindings() -> anyhow::Result<()> {
+    use cutex::app_server::runtime::{
+        begin_acp_daemon_shutdown, for_each_acp_shutdown_session, forget_acp_daemon_transport,
+        owns_acp_daemon_transport,
+    };
+    begin_acp_daemon_shutdown();
+    let _cleanup = ACP_CLEANUP.lock().map_err(|_| anyhow::anyhow!("ACP shutdown cleanup lock poisoned"))?;
+    let lane_deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let mut failures = Vec::new();
+    for_each_acp_shutdown_session(|id| {
+        let result = (|| -> anyhow::Result<()> {
+            let lane = cutex::management::v2::session_coordination::session_lane(&id)?;
+            let _reservation = lane.lock_with_timeout(lane_deadline.saturating_duration_since(Instant::now()))?;
+            let Some(record) = cutex::session::store::shared_session_row(&id)? else { return Ok(()) };
+            let Some(binding) = record.app_server_runtime.as_ref().filter(|binding| owns_acp_daemon_transport(binding)) else { return Ok(()) };
+            forget_acp_daemon_transport(&binding.endpoint, binding.pid);
+            app_server_runtime::retire_orphaned_acp(&record, binding)
+        })();
+        if let Err(error) = result {
+            failures.push(format!("{id}: {error:#}"));
+        }
+    })?;
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join(", "));
+    Ok(())
+}
+
+const WORKSPACE_RESTORE_WAIT: Duration = Duration::from_secs(30 * 60);
+pub(super) const WORKSPACE_RESTORE_TIMEOUT: &str = "workspace_migration_wait_timeout";
+
+fn acp_restore_target(record: &cutex::session::model::CutexSessionRecord) -> bool {
+    cutex::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, &current_host_name())
+        && !cutex::agent_management::agent_execution_blocked(record)
+        && record.dsh_session.as_ref().is_some_and(cutex::runtime::dsh::uses_daemon_transport)
+        && !record.app_server_runtime.as_ref().is_some_and(cutex::app_server::runtime::owns_acp_daemon_transport)
+}
+
+fn restore_acp_online_intent() -> anyhow::Result<()> {
+    use cutex::session::{runtime_intent, store::shared_session_row};
+    let Some(restore_epoch) = cutex::platform::restore_epoch::current() else {
+        eprintln!("acp_daemon_restore_skipped: no restore identity");
+        return Ok(());
+    };
+    let state = runtime_intent::load()?;
+    let ids = state.intents.keys()
+        .filter(|id| state.acp_restore_pending(&restore_epoch, id)).cloned().collect();
+    let deferred = |id: &str, reason: Option<&str>| {
+        // A busy lane can precede the first record check. The intent list
+        // also contains ordinary runtimes, which this worker cannot restore.
+        if reason.is_some() && !shared_session_row(id)?.as_deref().is_some_and(acp_restore_target) {
+            runtime_intent::set_restore_deferred(&restore_epoch, id, Some(&state.intents[id]), None)?;
+            return Ok(false);
+        }
+        runtime_intent::set_restore_deferred(&restore_epoch, id, Some(&state.intents[id]), reason)
+    };
+    restore::run(ids, "acp_daemon_restore_failed", deferred, |id, attempt| {
+        let still_intended = || -> anyhow::Result<bool> {
+            let current = runtime_intent::load()?;
+            Ok(current.intents.get(id) == state.intents.get(id)
+                && current.acp_restore_pending(&restore_epoch, id)
+                && !cutex::app_server::runtime::acp_daemon_stopping())
+        };
+        let maintenance = runtime_intent::reserve_boot_online_admission()?;
+        // Serialize the final migration observation and failure with owner
+        // actions. Release this probe before the ordinary reference -> lane
+        // launch path, which has its own fresh owner-stop and pause fences.
+        let lane = cutex::management::v2::user_input::session_input_lock(id)?;
+        let reservation = match lane.try_lock() {
+            Ok(guard) => guard,
+            Err(cutex::management::v2::session_coordination::ReservationError::WouldBlock) => return Ok(Next::Busy),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(record) = shared_session_row(id)? else { return Ok(Next::Done); };
+        if !acp_restore_target(&record) {
+            return Ok(Next::Done);
+        }
+        let Some(_maintenance) = maintenance else { return Ok(Next::Maintenance); };
+        if let Some(token) = record.workspace_migration_id.filter(|_| {
+            cutex::management::v2::workspace_migrations::blocks_runtime(&record)
+        }) {
+            if !still_intended()? { return Ok(Next::Done); }
+            return attempt.held(token, || {
+                if migration_timeout_eligible(&record)? {
+                    runtime_intent::note_acp_restore_failure(
+                        &restore_epoch, id, &state.intents[id], WORKSPACE_RESTORE_TIMEOUT,
+                    )?;
+                }
+                Ok(())
+            });
+        }
+        drop(reservation);
+        restore_acp_agent(still_intended, || {
+            super::management_context::automatic_online_if_intended(id, still_intended)
+        })
+    });
+    Ok(())
+}
+
+/// Called with the session lane held. Runtime-intent writers additionally
+/// compare the pending epoch (and exact ACP intent) at the point of mutation.
+pub(super) fn migration_timeout_eligible(
+    record: &cutex::session::model::CutexSessionRecord,
+) -> anyhow::Result<bool> {
+    let id = &record.cutex_session_id;
+    let stopped = cutex::asks::store::AskStore::open_default()?.inspect(|state| {
+        state.owner_offline.contains(id) || cutex::asks::agent_pause::is_paused(state, id)
+    })?;
+    Ok(!stopped
+        && !cutex::session::runtime_intent::record_online_with(record, management_context::load_app_server_runtime_status)
+        && !cutex::app_server::runtime::acp_daemon_stopping())
+}
+
+fn run_boot_online_intent() -> anyhow::Result<()> {
+    use cutex::session::runtime_intent;
+    let Some(epoch) = cutex::platform::restore_epoch::current() else { return Ok(()); };
+    let ids = runtime_intent::pending_boot_online(&epoch)?.into_iter().collect();
+    let deferred = |id: &str, reason: Option<&str>| {
+        runtime_intent::set_restore_deferred(&epoch, id, None, reason)
+    };
+    restore::run(ids, "boot auto-online unavailable", deferred, |id, attempt| {
+        management_context::boot_online_management_v2_session(&epoch, id, attempt)
+    });
+    Ok(())
+}
+
+pub(super) fn restore_admission_busy(
+    error: &cutex::management::v2::user_input::UserInputExecutionError,
+) -> bool {
+    !error.outcome_unknown && error.retryable
+        && matches!(error.code.as_str(), "admission_deferred" | "admission_busy")
+}
+
+pub(super) fn restore_acp_agent(
+    still_intended: impl FnOnce() -> anyhow::Result<bool>,
+    start: impl FnOnce() -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError>,
+) -> anyhow::Result<Next> {
+    if !still_intended()? {
+        return Ok(Next::Done);
+    }
+    match start() {
+        Ok(_) => Ok(Next::Done),
+        Err(error) if matches!(error.code.as_str(), "agent_paused" | "owner_stopped") => Ok(Next::Done),
+        // A hold appeared during admission. Obtain its ID on the next pass.
+        Err(error) if error.code == "workspace_migration_in_progress" => Ok(Next::Busy),
+        Err(error) if restore_admission_busy(&error) => Ok(Next::Busy),
+        Err(error) if error.retryable => Ok(Next::RetryStart(format!("{} {}", error.code, error.message))),
+        Err(error) => anyhow::bail!("{} {}", error.code, error.message),
+    }
 }
 
 fn recover_runtime_connections(config: &CodezConfig) -> anyhow::Result<()> {
@@ -738,12 +1000,50 @@ fn run_management_server(
     token: Option<String>,
     agent_management_admin_token: Option<String>,
 ) -> anyhow::Result<()> {
-    cutex::management::server::run_management_server_on(
+    cutex::management::v2::workspace_migrations::install(management_context::workspace_migration_runtime())?;
+    // Static loopback bind failures are fatal and on_ready runs only after
+    // binding succeeded. Never send the stored root credential off host.
+    let maintenance_loopback = listen.iter().find_map(|spec| match spec {
+        cutex::management::listeners::ListenSpec::Socket(socket) if socket.ip().is_loopback() => Some(*socket),
+        _ => None,
+    });
+    let maintenance_credential = agent_management_admin_token.clone();
+    cutex::management::server::run_management_server_on_ready(
         listen,
         token,
         agent_management_admin_token,
         register_management_handoff,
         management_context::management_request_context(),
+        || {
+            if let Err(error) = std::thread::Builder::new().name("cutex-native-version-backfill".into()).spawn(|| {
+                if let Err(error) = cutex::launch::native_managed::backfill_installed_versions() {
+                    eprintln!("native version backfill unavailable: {error:#}");
+                }
+            }) {
+                eprintln!("native version backfill worker unavailable: {error:#}");
+            }
+            if let Err(error) = cutex::management::v2::maintenance_api::start_watcher(
+                management_context::management_request_context(),
+                maintenance_loopback,
+                maintenance_credential,
+            ) {
+                eprintln!("maintenance watcher warning: {error:#}");
+            }
+            if let Err(error) = std::thread::Builder::new().name("cutex-boot-online".into()).spawn(|| {
+                if let Err(error) = run_boot_online_intent() {
+                    eprintln!("boot auto-online unavailable: {error:#}");
+                }
+            }) {
+                eprintln!("boot auto-online worker unavailable: {error:#}");
+            }
+            if let Err(error) = std::thread::Builder::new().name("cutex-acp-restore".into()).spawn(|| {
+                if let Err(error) = restore_acp_online_intent() {
+                    eprintln!("acp_daemon_restore_failed: {error:#}");
+                }
+            }) {
+                eprintln!("ACP startup restore unavailable: {error:#}");
+            }
+        },
     )
 }
 
@@ -757,12 +1057,12 @@ fn register_management_handoff(bind_addr: IpAddr, port: u16) {
     }
     let owner_host = current_host_name().to_ascii_lowercase();
     let url = management_health_url(bind_addr, port);
-    let _ = Command::new("bridgeboard")
+    let _ = checked_operation!(ProcessStart, Command::new("bridgeboard")
         .arg("handoff")
         .arg("--id")
         .arg(MANAGEMENT_BRIDGE_ID)
         .arg("--title")
-        .arg("cutex management API")
+        .arg("TethysUNE Core management API")
         .arg("--port")
         .arg(port.to_string())
         .arg("--owner-host")
@@ -780,7 +1080,7 @@ fn register_management_handoff(bind_addr: IpAddr, port: u16) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status());
 }
 
 pub(crate) fn cmd_management_remote_up(
@@ -791,7 +1091,7 @@ pub(crate) fn cmd_management_remote_up(
     token: Option<&str>,
     show_ssh_fallback: bool,
 ) -> anyhow::Result<()> {
-    cutex::config::instance::refuse_in_instance("`cutex management remote-up` (Bridgeboard tunnel)")?;
+    cutex::config::instance::refuse_in_instance("`tethys-une-core management remote-up` (Bridgeboard tunnel)")?;
     let config = load_codez_config();
     let local_port = local_port.unwrap_or(DEFAULT_MANAGEMENT_REMOTE_TUNNEL_PORT);
     let remote_port = remote_port.unwrap_or(DEFAULT_MANAGEMENT_PORT);
@@ -813,6 +1113,94 @@ pub(crate) fn cmd_management_remote_up(
 
 #[cfg(test)]
 mod cli_tests {
+    use super::restore::{retry_with_clock, Next};
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn workspace_restore_rechecks_after_unrelated_slow_start() {
+        let clock = Cell::new(Instant::now());
+        let advance = |delay| clock.set(clock.get() + delay);
+        let token = uuid::Uuid::new_v4();
+        let mut held = true;
+        let mut tried = Vec::new();
+        let mut started = Vec::new();
+        let mut failed = Vec::new();
+        retry_with_clock(
+            vec!["waiting".into(), "slow".into()], "fixture", super::WORKSPACE_RESTORE_WAIT,
+            |id, attempt| {
+                tried.push(id.to_owned());
+                if id == "waiting" && held {
+                    return attempt.held(token, || { failed.push(id.to_owned()); Ok(()) });
+                }
+                if id == "slow" {
+                    held = false;
+                    advance(super::WORKSPACE_RESTORE_WAIT + Duration::from_secs(1));
+                }
+                started.push(id.to_owned());
+                Ok(Next::Done)
+            },
+            || clock.get(), advance,
+        );
+        assert!(failed.is_empty(), "stale migration timeout: {failed:?}");
+        assert_eq!(tried, ["waiting", "slow", "waiting"]);
+        assert_eq!(started, ["slow", "waiting"]);
+    }
+
+    #[test]
+    fn acp_startup_recovery_retries_a_workspace_hold_without_blocking_other_agents() {
+        use cutex::management::v2::user_input::UserInputExecutionError;
+        let mut held = cutex::session::model::CutexSessionRecord::new(
+            "cutex.acp-held".into(), None, "fixture".into(), ".".into(), None,
+        ).unwrap();
+        held.runtime_backend = cutex::session::model::CutexSessionRuntimeBackend::Antigravity;
+        held.workspace_migration_id = Some(uuid::Uuid::new_v4());
+        let mut started = Vec::new();
+        let clock = Cell::new(Instant::now());
+        retry_with_clock(vec!["cutex.acp-held".into(), "cutex.acp-ready".into()], "fixture", super::WORKSPACE_RESTORE_WAIT, |id, _| {
+            super::restore_acp_agent(|| Ok(true), || {
+                if id == held.cutex_session_id
+                    && cutex::management::v2::workspace_migrations::blocks_runtime(&held)
+                {
+                    return Err(UserInputExecutionError {
+                        stage: "runtime".into(), code: "workspace_migration_in_progress".into(),
+                        message: "migration holds session".into(), retryable: true,
+                        details: serde_json::json!({}), outcome_unknown: false,
+                    });
+                }
+                started.push(id.to_owned());
+                if id == "cutex.acp-ready" {
+                    held.workspace_migration_id = None;
+                }
+                Ok(serde_json::json!({"status": "online"}))
+            })
+        }, || clock.get(), |delay| clock.set(clock.get() + delay));
+        assert_eq!(started, ["cutex.acp-ready", "cutex.acp-held"]);
+    }
+
+    #[test]
+    fn workspace_restore_deadline_reports_only_deferred_sessions() {
+        let mut tried = Vec::new();
+        let mut timed_out = Vec::new();
+        retry_with_clock(
+            vec!["held".into(), "ready".into()], "fixture", std::time::Duration::ZERO,
+            |id, attempt| {
+                tried.push(id.to_owned());
+                if id == "held" {
+                    attempt.held(uuid::Uuid::new_v4(), || {
+                        timed_out.push(id.to_owned());
+                        Ok(())
+                    })
+                } else {
+                    Ok(Next::Done)
+                }
+            },
+            Instant::now, |_| panic!("zero budget should never sleep"),
+        );
+        assert_eq!(tried, ["held", "ready"]);
+        assert_eq!(timed_out, ["held"]);
+    }
+
     use clap::Parser;
 
     use cutex::cli::args::Cli;
@@ -927,12 +1315,12 @@ mod cli_tests {
         };
         assert_eq!((user.as_deref(), json), (Some("u-0123456789ab"), true));
         assert_eq!(
-            super::pair_request_body(Some("phone"), Some("u-0123456789ab"), None),
+            super::pair_request_body(Some("phone"), Some("u-0123456789ab"), None, false),
             serde_json::json!({ "label": "phone", "userId": "u-0123456789ab" })
         );
-        assert_eq!(super::pair_request_body(None, None, None), serde_json::json!({ "label": null }));
+        assert_eq!(super::pair_request_body(None, None, None, false), serde_json::json!({ "label": null }));
         assert_eq!(
-            super::pair_request_body(None, None, Some("read")),
+            super::pair_request_body(None, None, Some("read"), false),
             serde_json::json!({ "label": null, "scope": "read" })
         );
         let cli = Cli::try_parse_from(["cutex", "management", "pair", "--scope", "chat"]).unwrap();
@@ -944,6 +1332,16 @@ mod cli_tests {
         };
         assert_eq!(scope.as_deref(), Some("chat"));
         assert!(Cli::try_parse_from(["cutex", "management", "pair", "--scope", "admin"]).is_err());
+        let cli = Cli::try_parse_from(["cutex", "management", "pair", "--include-tailnet"]).unwrap();
+        let cutex::cli::args::CommandKind::Management {
+            command: cutex::cli::args::ManagementCommand::Pair { include_tailnet, .. },
+        } = cli.command.unwrap() else {
+            panic!("pair should parse");
+        };
+        assert_eq!(
+            super::pair_request_body(None, None, None, include_tailnet),
+            serde_json::json!({ "label": null, "includeTailnet": true })
+        );
     }
 
     #[test]
@@ -1023,7 +1421,7 @@ pub(crate) fn run_relay(command: cutex::cli::args::RelayCommand) -> anyhow::Resu
             let qr=result["qr"].as_str().context("daemon returned no QR invitation")?;
             println!("{}",qrcode::QrCode::new(qr.as_bytes())?.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build());
             println!("{qr}");
-            println!("Invite {}  user={}  scope={}  expires={}\nCompare the phone code, then: cutex relay approve {} --short-code <code>",result["inviteId"],result["userId"],result["scope"],result["expiresAt"],result["inviteId"].as_str().unwrap_or(""));
+            println!("Invite {}  user={}  scope={}  expires={}\nCompare the phone code, then: tethys-une-core relay approve {} --short-code <code>",result["inviteId"],result["userId"],result["scope"],result["expiresAt"],result["inviteId"].as_str().unwrap_or(""));
         }
         RelayCommand::Approve{invite_id,short_code,..}=>{
             if short_code.len()!=6||!short_code.bytes().all(|b|b.is_ascii_digit()){anyhow::bail!("short code must have six digits")}

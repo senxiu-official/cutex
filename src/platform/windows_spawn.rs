@@ -81,6 +81,7 @@ impl DetachedChild {
         Ok(ExitStatus::from_raw(code))
     }
     pub fn wait(&mut self) -> anyhow::Result<ExitStatus> {
+        crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessWait);
         ensure!(unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0,
             "failed to wait for detached runtime");
         self.status()
@@ -91,6 +92,7 @@ impl DetachedChild {
     }
     /// TerminateProcess on this exact process only (its children live on).
     pub fn terminate(&self) -> anyhow::Result<()> {
+        crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessStop);
         check(unsafe { TerminateProcess(self.process.as_raw_handle(), 1) })
     }
 }
@@ -132,6 +134,7 @@ pub fn spawn_detached_in_job(command: &Command, log: &File, job: &OwnedHandle) -
 }
 
 fn spawn_detached_with_job(command: &Command, log: &File, job: Option<&OwnedHandle>) -> anyhow::Result<DetachedChild> {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessStart);
     ensure!(std::path::Path::new(command.get_program()).is_absolute(), "detached executable must be absolute");
     let program = wide(command.get_program())?;
     let mut commandline = Vec::new();
@@ -205,9 +208,9 @@ mod tests {
 
     #[test]
     fn spawn_probe_child() {
-        let Ok(path) = std::env::var("CUTEX_SPAWN_PROBE") else { return; };
-        let handle = std::env::var("CUTEX_SPAWN_EXTRA_HANDLE").unwrap().parse::<usize>().unwrap() as HANDLE;
-        let challenge = std::env::var("CUTEX_SPAWN_CHALLENGE").unwrap();
+        let Ok(path) = crate::config::env::var("CUTEX_SPAWN_PROBE") else { return; };
+        let handle = crate::config::env::var("CUTEX_SPAWN_EXTRA_HANDLE").unwrap().parse::<usize>().unwrap() as HANDLE;
+        let challenge = crate::config::env::var("CUTEX_SPAWN_CHALLENGE").unwrap();
         let mut written = 0;
         // A reused numeric handle is not proof of inheritance. Only bytes
         // received on the parent's original pipe can prove object identity.
@@ -221,8 +224,8 @@ mod tests {
             "challengeWriteSucceeded": wrote,
             "challengeBytesWritten": written,
             "cwd": std::env::current_dir().unwrap(),
-            "value": std::env::var("CUTEX_SPAWN_VALUE").unwrap(),
-            "removed": std::env::var_os("CUTEX_SPAWN_REMOVED").is_none(),
+            "value": crate::config::env::var("CUTEX_SPAWN_VALUE").unwrap(),
+            "removed": crate::config::env::var_os("CUTEX_SPAWN_REMOVED").is_none(),
         })).unwrap()).unwrap();
         eprintln!("spawn fixture stderr");
     }
@@ -249,10 +252,15 @@ mod tests {
             let log = File::create(&log_path).unwrap();
             let mut command = Command::new(std::env::current_exe().unwrap());
             command.args(["--exact", "platform::windows_spawn::tests::spawn_probe_child", "--nocapture"])
+                .env_remove("TETHYS_UNE_SPAWN_PROBE")
                 .env("CUTEX_SPAWN_PROBE", &path)
+                .env_remove("TETHYS_UNE_SPAWN_EXTRA_HANDLE")
                 .env("CUTEX_SPAWN_EXTRA_HANDLE", (write.as_raw_handle() as usize).to_string())
+                .env_remove("TETHYS_UNE_SPAWN_CHALLENGE")
                 .env("CUTEX_SPAWN_CHALLENGE", &challenge)
+                .env_remove("TETHYS_UNE_SPAWN_VALUE")
                 .env("CUTEX_SPAWN_VALUE", "unicode 测试 with spaces \" and trailing \\")
+                .env_remove("TETHYS_UNE_SPAWN_REMOVED")
                 .env_remove("CUTEX_SPAWN_REMOVED").current_dir(&root);
             let status = if whitelist {
                 spawn_detached(&command, &log).unwrap().wait().unwrap()
@@ -309,7 +317,7 @@ mod tests {
 
     #[test]
     fn console_probe_grandchild() {
-        let Ok(path) = std::env::var("CUTEX_CONSOLE_GRANDCHILD") else { return; };
+        let Ok(path) = crate::config::env::var("CUTEX_CONSOLE_GRANDCHILD") else { return; };
         std::fs::write(path, serde_json::to_vec(&console_evidence()).unwrap()).unwrap();
     }
 
@@ -318,11 +326,13 @@ mod tests {
     // gets a brand-new visible console).
     #[test]
     fn console_probe_child() {
-        let Ok(path) = std::env::var("CUTEX_CONSOLE_CHILD") else { return; };
+        let Ok(path) = crate::config::env::var("CUTEX_CONSOLE_CHILD") else { return; };
         let grandchild_path = format!("{path}.grandchild");
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "platform::windows_spawn::tests::console_probe_grandchild", "--nocapture"])
+            .env_remove("TETHYS_UNE_CONSOLE_CHILD")
             .env_remove("CUTEX_CONSOLE_CHILD")
+            .env_remove("TETHYS_UNE_CONSOLE_GRANDCHILD")
             .env("CUTEX_CONSOLE_GRANDCHILD", &grandchild_path)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .status().unwrap();
@@ -340,7 +350,8 @@ mod tests {
         let log = File::create(root.join("child.log")).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", "platform::windows_spawn::tests::console_probe_child", "--nocapture"])
-            .env("CUTEX_CONSOLE_CHILD", &path).env_remove("CUTEX_CONSOLE_GRANDCHILD");
+            .env_remove("TETHYS_UNE_CONSOLE_CHILD")
+            .env("CUTEX_CONSOLE_CHILD", &path).env_remove("TETHYS_UNE_CONSOLE_GRANDCHILD").env_remove("CUTEX_CONSOLE_GRANDCHILD");
         assert!(spawn_detached(&command, &log).unwrap().wait().unwrap().success());
         let evidence: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(evidence["status"], 0, "{evidence}");
@@ -362,7 +373,7 @@ mod tests {
     // launcher that re-execs the base interpreter, as the Claude adapter does).
     #[test]
     fn venv_python_launcher_gets_hidden_console() {
-        let Ok(python) = std::env::var("CUTEX_CONSOLE_VENV_PYTHON") else { return; };
+        let Ok(python) = crate::config::env::var("CUTEX_CONSOLE_VENV_PYTHON") else { return; };
         let root = std::env::temp_dir().join(format!("cutex-spawn-venv-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("evidence.json");

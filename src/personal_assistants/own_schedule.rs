@@ -58,6 +58,31 @@ pub enum OwnScheduleOperation {
     },
 }
 
+/// Ordinary scheduler mutations shared by conversation and settings-authorized PA tools.
+pub(crate) enum ScheduleMutation<'a> {
+    Create {
+        message: &'a str,
+        rule: &'a crate::schedules::Rule,
+        enabled: bool,
+    },
+    Update {
+        id: &'a str,
+        expected_revision: u64,
+        message: &'a str,
+        rule: &'a crate::schedules::Rule,
+        enabled: bool,
+    },
+    Resume {
+        id: &'a str,
+        expected_revision: u64,
+    },
+    Stop {
+        id: &'a str,
+        expected_revision: u64,
+        delete: bool,
+    },
+}
+
 impl OwnScheduleOperation {
     fn name(&self) -> &'static str {
         match self {
@@ -66,6 +91,32 @@ impl OwnScheduleOperation {
             Self::Pause { .. } => "pause",
             Self::Delete { .. } => "delete",
             Self::SetBriefTimes { .. } => "setBriefTimes",
+        }
+    }
+
+    fn schedule_mutation(&self) -> ScheduleMutation<'_> {
+        use OwnScheduleOperation::*;
+        match self {
+            Create { message, rule } => ScheduleMutation::Create {
+                message,
+                rule,
+                enabled: true,
+            },
+            Update { id, expected_revision, message, rule, enabled } => ScheduleMutation::Update {
+                id,
+                expected_revision: *expected_revision,
+                message,
+                rule,
+                enabled: *enabled,
+            },
+            Pause { id, expected_revision } | Delete { id, expected_revision } => {
+                ScheduleMutation::Stop {
+                    id,
+                    expected_revision: *expected_revision,
+                    delete: matches!(self, Delete { .. }),
+                }
+            }
+            SetBriefTimes { .. } => unreachable!("brief writes use the PA store"),
         }
     }
 }
@@ -282,7 +333,7 @@ pub fn execute(
         &key.schedule,
         &key.digest,
         target,
-        &request.operation,
+        request.operation.schedule_mutation(),
         origin.as_ref(),
         reply,
         now,
@@ -428,10 +479,11 @@ mod tests {
         const CASE: &str =
             "personal_assistants::own_schedule::tests::own_schedule_receipts_and_authority";
         const CHILD: &str = "CUTEX_PA_OWN_SCHEDULE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::config::env::var_os(CHILD).is_none() {
             let _lock = crate::config::paths::test_home_env_lock();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", CASE, "--test-threads=1"])
+                .env_remove(crate::config::env::current_name(CHILD).as_ref())
                 .env(CHILD, "1")
                 .output()
                 .unwrap();

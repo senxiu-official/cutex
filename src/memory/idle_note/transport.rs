@@ -4,6 +4,7 @@ use crate::app_server::client::{
     AppServerClientError, AppServerEvent, AppServerHandle, RequestHook,
 };
 use crate::app_server::external_input::{Delivery, Envelope, Message, Source, SourceKind};
+use crate::app_server::pre_turn_notes::{is_turn_input_method, triggers_turn};
 use crate::app_server::protocol::{RpcResponse, RpcResponseOutcome};
 use crate::session::model::CutexSessionRuntimeBackend;
 use anyhow::{Context, Result};
@@ -50,35 +51,9 @@ impl Environment for LiveEnvironment {
     fn binding(&self, session: &str, thread: &str, generation: u64) -> Result<bool> {
         Ok(
             crate::session::store::shared_session_row(session)?.is_some_and(|r| {
-                r.runtime_generation == generation && r.app_server_thread_id() == Some(thread)
+                r.memory_injection && r.runtime_generation == generation && r.app_server_thread_id() == Some(thread)
             }),
         )
-    }
-}
-
-fn candidate_method(method: &str) -> bool {
-    matches!(
-        method,
-        "turn/start"
-            | "dsh/input/submit"
-            | "claude/input/submit"
-            | "thread/inter_agent_message"
-            | "thread/externalInput/submit"
-    )
-}
-
-pub fn triggers_turn(message: &Value, thread: &str) -> bool {
-    let method = message["method"].as_str().unwrap_or("");
-    let p = &message["params"];
-    if !candidate_method(method) || p["threadId"] != thread {
-        return false;
-    }
-    match method {
-        "turn/start" | "dsh/input/submit" => true,
-        "thread/externalInput/submit" => p["message"]["delivery"] != "passive",
-        "thread/inter_agent_message" => p["deliveryMode"] != "passive",
-        "claude/input/submit" => p["metadata"]["deliveryMode"] != "passive",
-        _ => false,
     }
 }
 
@@ -228,6 +203,9 @@ impl Hook {
             return Ok(None);
         }
         if status == "context_persisted" {
+            if pending.id.starts_with("memory-index-correction-") {
+                crate::memory::store::history::acknowledge(&self.session,&pending.id,false)?;
+            }
             self.store
                 .delivered(&self.session, &pending.id, self.environment.now())?;
             return Ok(None);
@@ -267,6 +245,23 @@ impl Hook {
         Ok(!stamp.is_some_and(|s| s.busy))
     }
     fn before_turn(&self, handle: &AppServerHandle) -> Result<()> {
+        // A correction is passive, but never subject to the ordinary 70-minute quiet period.
+        if let Some(row)=self.store.get(&self.session)? {
+            let dir=std::path::Path::new(&row.value.launch.path).parent().context("invalid memory path")?;
+            if let Some((id,_,false))=crate::memory::store::history::correction(&self.session,dir)? {
+                if !self.binding_current()? {return Ok(())}
+                let Some(current)=self.environment.snapshot(&self.session)? else{return Ok(())};
+                if current.project!=row.value.launch.project || current.path!=row.value.launch.path{return Ok(())}
+                let note=self.store.correction(&self.session,&id,current)?;
+                if let Some((_,status))=self.reconcile(handle)? {
+                    if matches!(status.as_str(),"unknown"|"not_found") && self.binding_current()? {
+                        let (method,params)=self.submission(&note);
+                        let _=handle.request(method,params)?;
+                    }
+                }
+                return Ok(())
+            }
+        }
         // Reconcile first, including after daemon restart. Lost replies are not
         // permission to allocate another ID or resend a pending known input.
         let pending = self.reconcile(handle)?;
@@ -327,7 +322,7 @@ impl RequestHook for Hook {
         method: &str,
         response: &Result<RpcResponse, AppServerClientError>,
     ) {
-        if candidate_method(method)
+        if is_turn_input_method(method)
             && response
                 .as_ref()
                 .is_ok_and(|r| matches!(r.outcome, RpcResponseOutcome::Result(_)))
@@ -385,6 +380,9 @@ impl RequestHook for Hook {
 }
 
 pub fn install(handle: &AppServerHandle, session: &str, thread: &str, generation: u64) {
+    crate::memory::identity_note::install(handle, session, thread, generation);
+    crate::project_agendas::transport::install(handle,session,thread,generation);
+    crate::owner_variables::notices::install(handle, session, thread, generation);
     best_effort(session, || {
         let record = crate::session::store::shared_session_row(session)?
             .context("memory session missing")?;

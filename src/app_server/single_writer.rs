@@ -658,6 +658,12 @@ impl ConnectionOwnership {
         }
     }
 
+    /// Launchers continue watching for owner changes. An owner only has
+    /// periodic work until its initial handoff has settled.
+    pub(super) fn needs_handoff_poll(&self) -> bool {
+        self.role == Role::Launcher || !self.settled
+    }
+
     /// No event arrived for a while: notice an owner change or a passed cut.
     pub fn poll(&mut self) {
         self.poll_at(now_ms());

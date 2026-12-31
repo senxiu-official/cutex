@@ -39,7 +39,8 @@ fn child(root: &Path, role: &str) -> Child {
     Command::new(std::env::current_exe().unwrap())
         .args(["--exact", TEST, "--nocapture"])
         .env("HOME", root)
-        .env_remove("CUTEX_HOME")
+        .env_remove("TETHYS_UNE_HOME").env_remove("CUTEX_HOME")
+        .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME")
         .env("CUTEX_TEST_PRIVATE_HOME", root)
         .env("CUTEX_OCCURRENCE_FIXTURE_ROLE", role)
         .spawn()
@@ -48,8 +49,9 @@ fn child(root: &Path, role: &str) -> Child {
 fn handlers() -> cutex::agent_bus::server::AgentBusRequestHandlers {
     cutex::agent_bus::server::AgentBusRequestHandlers {
         personal_assistant_project_activity: |_| anyhow::bail!("unused project activity fixture"),
-        pa_read_accepts_images: |_,_,_| false,
+        pa_read_image_capability: |_,_,_| cutex::app_server::external_input::ImageCapability::RuntimeUnsupported,
         personal_assistant_runtime_status: |_| Ok(None),
+        pa_management_context: || unreachable!("unused PA settings fixture"),
         personal_assistant_director_runtime: |_,_| anyhow::bail!("unused PA Director runtime fixture"),
         plan_pa_project_director: |_, _, _, _| anyhow::bail!("unused PA project Director planner"),
         personal_assistant_standalone_archive: |_, _| anyhow::bail!("unused PA standalone archive"),
@@ -163,7 +165,36 @@ fn offline_hint(port: u16, record: &cutex::session::model::CutexSessionRecord) {
         }),
     );
 }
+fn stalled_gate(root: &Path) {
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = stopping.clone();
+    let installing = thread::spawn(move || {
+        let bus = cutex::agent_bus::client::AgentBusHttpClient::from_config(&cutex::config::store::load_codez_config());
+        observe_with_bus(SESSION, &bus, &stop)
+    });
+    wait_for(|| root.join("gate-entered").exists());
+    assert!(observed_connection::snapshot(SESSION).is_none(), "proof before gate ack");
+    let same = thread::spawn(|| disconnect_observer(SESSION));
+    wait_for(|| observer_install::waiting(SESSION) == Some(1));
+    // This is a real second-session teardown while the adapter still withholds
+    // the first session's gate response. A global lock would time out here.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let other = thread::spawn(move || tx.send(disconnect_observer("cutex.unrelated")).unwrap());
+    rx.recv_timeout(Duration::from_secs(3)).expect("unrelated observer blocked by gate").unwrap();
+    other.join().unwrap();
+    assert!(!same.is_finished());
+    stopping.store(true, Ordering::Release);
+    std::fs::write(root.join("gate-release"), b"ack").unwrap();
+    let error = installing.join().unwrap().unwrap_err();
+    assert!(error.to_string().contains("observer stopping"), "{error:#}");
+    same.join().unwrap().unwrap();
+    assert!(observed_connection::snapshot(SESSION).is_none());
+    assert!(manager().status(SESSION).unwrap().is_none());
+    assert_eq!(observer_install::waiting(SESSION), None);
+}
+
 fn observer(root: &Path, role: &str) {
+    if role == "a" { stalled_gate(root); }
     observe(SESSION).unwrap();
     assert!(manager().status(SESSION).unwrap().unwrap().connected);
     let diagnostics = with_state(|state| state.snapshot(Instant::now()));
@@ -194,7 +225,7 @@ fn observer(root: &Path, role: &str) {
                 DELIVERY_WAKE_TARGETS.lock().unwrap().insert(SESSION.into(),identity);
                 let mut healthy=HashSet::from([SESSION.to_owned()]);
                 let began=Instant::now();
-                deliver_woken(SESSION, &mut healthy, &bus, &mut HashMap::new());
+                deliver_woken(SESSION, &mut healthy, &bus, &mut DeliveryAttempts::default());
                 assert!(healthy.contains(SESSION),"diagnostic timeout disabled immediate delivery wake");
                 // Diagnostic retry is five seconds away; delivery did not wait.
                 assert!(began.elapsed() < Duration::from_secs(5));
@@ -204,7 +235,7 @@ fn observer(root: &Path, role: &str) {
                 let checks=observed_connection::delivery_checks_on_thread();
                 let clones=cutex::session::model::whole_store_clones_on_this_thread();
                 let hot=Instant::now();
-                for _ in 0..5 {deliver_messages(SESSION,&bus,&mut HashMap::new()).unwrap();}
+                for _ in 0..5 {deliver_messages(SESSION,&bus,&mut DeliveryAttempts::default()).unwrap();}
                 assert_eq!(observed_connection::delivery_checks_on_thread()-checks,5,"one real gate per delivery visit");
                 assert_eq!(cutex::session::model::whole_store_clones_on_this_thread()-clones,0);
                 eprintln!("verified Claude delivery hot path: 5 real gates, 0 whole-store clones, {} us",hot.elapsed().as_micros());
@@ -213,7 +244,7 @@ fn observer(root: &Path, role: &str) {
             "deliver" => {
                 observe(SESSION).unwrap();
                 let bus = cutex::agent_bus::client::AgentBusHttpClient::from_config(&cutex::config::store::load_codez_config());
-                deliver_messages(SESSION, &bus, &mut HashMap::new()).unwrap();
+                deliver_messages(SESSION, &bus, &mut DeliveryAttempts::default()).unwrap();
                 "delivered"
             }
             "replacement-rejected" => {
@@ -221,7 +252,7 @@ fn observer(root: &Path, role: &str) {
                 assert!(manager().status(SESSION).unwrap().is_none_or(|status|!status.connected));
                 assert!(observed_connection::snapshot(SESSION).is_none());
                 let bus = cutex::agent_bus::client::AgentBusHttpClient::from_config(&cutex::config::store::load_codez_config());
-                assert!(deliver_messages(SESSION,&bus,&mut HashMap::new()).is_err());
+                assert!(deliver_messages(SESSION,&bus,&mut DeliveryAttempts::default()).is_err());
                 "rejected"
             }
             "dropped" => {
@@ -237,6 +268,9 @@ fn observer(root: &Path, role: &str) {
                 let old = observed_connection::snapshot(SESSION);
                 observe(SESSION).unwrap();
                 if let Some(old) = old { detach_observed_proof(SESSION,&old).unwrap(); }
+                let installed = observed_connection::snapshot(SESSION).unwrap();
+                disconnect_if_inactive(SESSION).unwrap();
+                assert_eq!(observed_connection::snapshot(SESSION).as_ref(), Some(&installed));
                 assert!(manager().status(SESSION).unwrap().unwrap().connected);
                 "recovered"
             }
@@ -280,7 +314,7 @@ fn observer(root: &Path, role: &str) {
                 assert!(manager().status(SESSION).unwrap().unwrap().connected);
                 assert!(observed_connection::snapshot(SESSION).is_none());
                 let bus = cutex::agent_bus::client::AgentBusHttpClient::from_config(&cutex::config::store::load_codez_config());
-                let error=deliver_messages(SESSION,&bus,&mut HashMap::new()).unwrap_err();
+                let error=deliver_messages(SESSION,&bus,&mut DeliveryAttempts::default()).unwrap_err();
                 assert!(error.to_string().contains("exact authenticated observer connection"));
                 "blocked"
             }
@@ -295,7 +329,7 @@ fn observer(root: &Path, role: &str) {
                 assert!(observed_connection::snapshot(SESSION).is_some());
                 assert!(observed_connection::current(&record).unwrap().is_none());
                 let bus = cutex::agent_bus::client::AgentBusHttpClient::from_config(&cutex::config::store::load_codez_config());
-                assert!(deliver_messages(SESSION,&bus,&mut HashMap::new()).is_err());
+                assert!(deliver_messages(SESSION,&bus,&mut DeliveryAttempts::default()).is_err());
                 "recovering"
             }
             "exit" => {
@@ -313,14 +347,122 @@ fn command(root: &Path, role: &str, step: usize, text: &str) {
     std::fs::rename(pending, root.join(format!("command-{role}-{step}"))).unwrap();
     wait_for(|| root.join(format!("reply-{role}-{step}")).is_file());
 }
+
+// Only the spawned CLI needs this home. Never switch the parent process's
+// HOME while its other tests are using the default session and Ask stores.
+fn occurrence_home(prefix: &str) -> PathBuf {
+    // A sibling fixture can temporarily replace HOME and then delete it.
+    // Capture the outer marked root under its guard, never across child IO.
+    let root = {
+        let _env = crate::cli_app::test_home::environment_lock().lock().unwrap();
+        let outer = PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("marked private test HOME"));
+        assert!(outer.join(".cutex-test-private-home").is_file());
+        outer.join(format!("{prefix}-{}", uuid::Uuid::new_v4()))
+    };
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".cutex-test-private-home"), b"isolated fixture").unwrap();
+    root
+}
+
+#[test]
+fn stalled_reconnect_allows_other_session_offline() {
+    let root = occurrence_home("claude-stop");
+    let mut children = Children(vec![child(&root, "stop")]);
+    let status = children.0[0].wait().unwrap();
+    let finished = root.join("stop-passed").is_file();
+    drop(children);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(status.success());
+    assert!(finished);
+}
+
+fn stalled_stop(root: &Path) {
+    use crate::cli_app::management_context::mutate_management_v2_session;
+    const OTHER: &str = "cutex.unrelated";
+    let mut other = fixture_record(root);
+    other.cutex_session_id = OTHER.into();
+    other.current_runtime_agent_id = None;
+    other.runtime_pid = None;
+    let adapter = other.claude_session.as_mut().unwrap();
+    adapter.state_dir = root.join("other-state");
+    std::fs::create_dir_all(&adapter.state_dir).unwrap();
+    adapter.thread_id = uuid::Uuid::new_v4().to_string();
+    adapter.connection_id = Some("other".into());
+    let mut store = cutex::session::store::load_cutex_session_store().unwrap();
+    store.sessions.insert(OTHER.into(), other);
+    cutex::session::store::save_cutex_session_store(&store).unwrap();
+
+    let installing = thread::spawn(|| observe(SESSION));
+    wait_for(|| root.join("gate-entered").is_file());
+    let offline = |id: &'static str| mutate_management_v2_session(
+        id, "cutex/runtime/offline", json!({"expectedRuntimeGeneration":1}),
+    );
+    let same = thread::spawn(move || offline(SESSION));
+    wait_for(|| observer_install::waiting(SESSION) == Some(1) || same.is_finished());
+    if same.is_finished() {
+        panic!("early stop result {:?}", same.join().unwrap());
+    }
+    let lane = cutex::management::v2::user_input::session_input_lock(SESSION).unwrap();
+    assert!(lane.try_lock().is_err(), "lost target session reservation");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    let unrelated = thread::spawn(move || tx.send(offline(OTHER)).unwrap());
+    let progress = rx.recv_timeout(Duration::from_secs(3));
+    eprintln!("other session offline during gate stall {:?} {:?}", started.elapsed(), progress);
+    assert!(!same.is_finished());
+    std::fs::write(root.join("gate-release"), b"ack").unwrap();
+    unrelated.join().unwrap();
+    assert_eq!(same.join().unwrap().unwrap()["status"], "offline");
+    assert_eq!(progress.expect("global mutation blocked by reconnect").unwrap()["status"], "offline");
+    let error = installing.join().unwrap().unwrap_err();
+    assert!(error.to_string().contains("occurrence changed"), "{error:#}");
+    assert!(observed_connection::snapshot(SESSION).is_none());
+    assert!(manager().status(SESSION).unwrap().is_none());
+    assert_eq!(observer_install::waiting(SESSION), None);
+    // The other CLI can change just the generation or just the connection
+    // while our local close waits. Leave even an already-offline replacement
+    // and its connection proof untouched.
+    for change in ["generation", "connection", "ticket"] {
+        let mut stopped = fixture_record(root);
+        stopped.runtime_pid = None;
+        stopped.current_runtime_agent_id = None;
+        save_record(&stopped);
+        let guard = observer_install::reserve(SESSION).unwrap();
+        let close = thread::spawn(|| mutate_management_v2_session(
+            SESSION, "cutex/runtime/close", json!({"expectedRuntimeGeneration":1}),
+        ));
+        wait_for(|| observer_install::waiting(SESSION) == Some(1) || close.is_finished());
+        assert!(!close.is_finished());
+        assert!(lane.try_lock().is_err());
+        let mut replacement = fixture_record(root);
+        match change {
+            "generation" => {
+                stopped.runtime_generation = 2;
+                replacement.runtime_generation = 2;
+            }
+            "connection" => {
+                stopped.claude_session.as_mut().unwrap().connection_id = Some("two".into());
+                replacement.claude_session = stopped.claude_session.clone();
+                replacement.current_runtime_agent_id = Some("claude.two".into());
+            }
+            _ => {}
+        }
+        save_record(&stopped);
+        let proof = observed_connection::prepare(&replacement).unwrap();
+        observed_connection::remember(SESSION, proof.clone());
+        drop(guard);
+        let error = close.join().unwrap().unwrap_err();
+        assert!(error.message.contains("after close"), "{error:?}");
+        assert!(observed_connection::forget_if(SESSION, &proof), "{change}");
+    }
+    std::fs::write(root.join("stop-passed"), b"passed").unwrap();
+}
+
 #[test]
 fn two_cli_observers_keep_native_authority_across_transport_failures() {
     let role = std::env::var("CUTEX_OCCURRENCE_FIXTURE_ROLE").ok();
     if role.is_none() {
-        let root = PathBuf::from(std::env::var_os("HOME").expect("marked private test HOME"))
-            .join(format!("claude-two-cli-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join(".cutex-test-private-home"), b"isolated fixture").unwrap();
+        let root = occurrence_home("claude-two-cli");
         let mut children = Children(vec![child(&root, "orchestrator")]);
         let status = children.0[0].wait().unwrap();
         let finished = root.join("fixture-passed").is_file();
@@ -369,6 +511,7 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
                     Some("fixture-root"),
                     None,
                     handlers(),
+                    None,
                 ) {
                     cutex::http::server::write_http_response(
                         &mut stream,
@@ -397,6 +540,7 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
     let (timeouts, drops, methods) = (timeout_new.clone(), drop_sockets.clone(), calls.clone());
     let (logical_server, native_server) = (logical.clone(), native_state.clone());
     let accepts_server = accepts.clone();
+    let gate_root = root.clone();
     thread::spawn(move || {
         for stream in adapter.incoming() {
             let stream = stream.unwrap();
@@ -413,6 +557,7 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
             let methods = methods.clone();
             let (logical, native) = (logical_server.clone(), native_server.clone());
             let epoch = drops.load(Ordering::SeqCst);
+            let gate_root = gate_root.clone();
             thread::spawn(move || {
                 stream
                     .set_read_timeout(Some(Duration::from_millis(80)))
@@ -456,7 +601,14 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
                     let result = match method {
                         "initialize" => json!({"userAgent":"fixture","capabilities":{}}),
                         "claude/capabilities" => {
-                            json!({"implementation":"cute-claude-app-server","runtimeId":"adapter","backend":"claude-subscription-sdk","persistentRuntime":true,"ensureThread":"claude/thread/ensure"})
+                            json!({"implementation":"cute-claude-app-server","runtimeId":"adapter","backend":"claude-subscription-sdk","persistentRuntime":true,"ensureThread":"claude/thread/ensure","toolGate":"claude/toolGate/set"})
+                        }
+                        "claude/toolGate/set" => {
+                            assert_eq!(request["params"]["threadId"], THREAD);
+                            assert_eq!(request["params"]["held"], true);
+                            std::fs::write(gate_root.join("gate-entered"), b"entered").unwrap();
+                            wait_for(|| gate_root.join("gate-release").is_file());
+                            json!({"threadId":THREAD,"held":true})
                         }
                         "claude/runtime/status" => {
                             let state = native.load(Ordering::SeqCst);
@@ -464,6 +616,8 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
                                 "connectionId":logical.lock().unwrap().clone(), "ownerTaskAlive":state == 0 || state == 3,
                                 "processExitConfirmed":state == 1, "nativeConnectionGeneration":state + 1})
                         }
+                        "claude/runtime/close" => json!({"threadId":THREAD,"state":"offline","processExitConfirmed":true}),
+                        "claude/server/shutdown" => json!({}),
                         "claude/tasks/list" => json!({"tasks":[],"completeInventory":true}),
                         "claude/input/submit" => json!({"threadId":THREAD,"messageId":request["params"]["messageId"],
                             "durable":true,"receiptScope":"local-inbox","state":"queued"}),
@@ -499,6 +653,10 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
     std::fs::write(dir.join("rpc-token"), b"fixture-adapter").unwrap();
     save_record(&record);
     cutex::runtime::claude::refresh_mcp_binding(SESSION).unwrap();
+    if role.as_deref() == Some("stop") {
+        stalled_stop(&root);
+        return;
+    }
     let binding = std::fs::read(dir.join("cutex-mcp-binding.json")).unwrap();
     // Genuine old mtimes use authenticated status rather than remaining stuck.
     let before_birth: std::time::SystemTime =
@@ -565,6 +723,7 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
             None,
             None,
             handlers(),
+            None,
         )
         .unwrap();
     });

@@ -7,7 +7,7 @@
 //!   (calls, spreads, template interpolation, variables) and reads it as JSON;
 //! - compiles the body once inside QuickJS without running it (syntax errors);
 //! - warns when a `meta.phases` title never appears as a literal in the body;
-//! - collects literal `profile:` / `model:` options for the approval card.
+//! - collects literal `account:` / `model:` options for the approval card.
 //!
 //! Diagnostics read `{path}:L{line}:C{col} {message}` so an agent can edit its
 //! draft and resubmit.
@@ -61,7 +61,7 @@ pub struct CheckedScript {
     pub meta: ScriptMeta,
     /// The wrapped body handed to the exec child (`export` blanked out).
     pub body: String,
-    /// Literal `profile: "…"` values in agent() options.
+    /// Literal `account` values (including legacy `profile`) in agent() options.
     pub profiles: Vec<String>,
     /// Literal `model: "…"` values in agent() options and meta phases.
     pub models: Vec<String>,
@@ -302,23 +302,133 @@ fn parse_meta(source: &str, open: usize, value: Value) -> Result<ScriptMeta, Dia
     Ok(ScriptMeta { name, description, when_to_use: string_field(&value, "whenToUse"), phases })
 }
 
-/// Literal `key: "value"` occurrences in the body (approval card facts).
-fn literal_options(body: &str, key: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+#[derive(Default)]
+struct PlanOptions {
+    profiles: Vec<String>,
+    models: Vec<String>,
+    dynamic: bool,
+}
+
+/// Hints for the initial plan only. QuickJS has checked syntax, but this
+/// scanner deliberately does not try to interpret arbitrary JS expressions.
+/// A call outside the plan must wait for a decision on its actual account.
+fn literal_options(body: &str) -> PlanOptions {
+    let unknown = PlanOptions { dynamic: true, ..Default::default() };
+    // Index matching delimiters once so a prompt expression, a schema or a
+    // nested call can be skipped as a unit when splitting arguments and fields.
     let mut lexer = Lexer::new(body, 0);
-    let mut window: Vec<Tok> = Vec::new();
-    while let Ok(Some((_, tok))) = lexer.next() {
-        window.push(tok);
-        if window.len() > 3 {
-            window.remove(0);
+    let mut tokens = Vec::new();
+    let mut stack = Vec::new();
+    let mut close = Vec::new();
+    loop {
+        let (start, mut tok) = match lexer.next() {
+            Ok(Some(pair)) => pair,
+            Ok(None) => break,
+            Err(_) => return unknown,
+        };
+        match tok {
+            // A slash can be a regexp or division. Neither a regexp body
+            // nor a template substitution can safely be tokenized here.
+            Tok::Other('/' | '\\') | Tok::Template { .. } => return unknown,
+            Tok::Str(_) if body[start..lexer.at].contains('\\') => tok = Tok::Other('\\'),
+            _ => {}
         }
-        if let [Tok::Ident(k), Tok::Punct(':'), Tok::Str(value)] = window.as_slice() {
-            if *k == key && !out.contains(value) {
-                out.push(value.clone());
+        let i = tokens.len();
+        close.push(i);
+        match tok {
+            Tok::Other('(') | Tok::Punct('{' | '[') => stack.push(i),
+            Tok::Other(')') | Tok::Punct('}' | ']') => {
+                let Some(open) = stack.pop() else { return unknown };
+                close[open] = i;
+            }
+            _ => {}
+        }
+        tokens.push(tok);
+    }
+    if !stack.is_empty() {
+        return unknown;
+    }
+    let (tokens, close) = (tokens.as_slice(), close.as_slice());
+    let entries = |open: usize| {
+        let mut pos = open + 1;
+        let end = close[open];
+        std::iter::from_fn(move || {
+            if pos >= end {
+                return None;
+            }
+            let start = pos;
+            while pos < end && tokens[pos] != Tok::Punct(',') {
+                pos = close[pos] + 1;
+            }
+            let entry = start..pos;
+            pos += 1;
+            Some(entry)
+        })
+    };
+    let mut plan = PlanOptions::default();
+    for (i, pair) in tokens.windows(2).enumerate() {
+        if !matches!(pair, [Tok::Ident("agent"), Tok::Other('(')])
+            || (i > 0 && matches!(tokens[i - 1], Tok::Other('.') | Tok::Ident("new")))
+        {
+            continue;
+        }
+        let mut args = entries(i + 1);
+        let Some(prompt) = args.next() else { continue };
+        if matches!(tokens.get(prompt.start), Some(Tok::Spread)) {
+            plan.dynamic = true;
+            continue;
+        }
+        let Some(mut opts) = args.next() else { continue };
+        while !opts.is_empty() && tokens[opts.start] == Tok::Other('(') && close[opts.start] + 1 == opts.end {
+            opts = opts.start + 1..opts.end - 1;
+        }
+        if opts.is_empty() || tokens[opts.start] != Tok::Punct('{') || close[opts.start] + 1 != opts.end {
+            plan.dynamic = true;
+            continue;
+        }
+        let (mut account, mut model) = (None, None);
+        let mut dynamic = false;
+        for field in entries(opts.start) {
+            // A spread, computed key or shorthand can change the final value.
+            let [key, Tok::Punct(':'), value @ ..] = &tokens[field] else {
+                dynamic = true;
+                break;
+            };
+            let key = match key {
+                Tok::Ident(name) => *name,
+                Tok::Str(name) => name.as_str(),
+                _ => {
+                    dynamic = true;
+                    break;
+                }
+            };
+            let target = match key {
+                "account" | "profile" => &mut account,
+                "model" => &mut model,
+                _ => continue,
+            };
+            let [Tok::Str(text)] = value else {
+                dynamic = true;
+                break;
+            };
+            if target.replace(text).is_some() {
+                dynamic = true;
+                break;
+            }
+        }
+        if dynamic {
+            plan.dynamic = true;
+            continue;
+        }
+        for (value, out) in [(account, &mut plan.profiles), (model, &mut plan.models)] {
+            if let Some(name) = value {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
             }
         }
     }
-    out
+    plan
 }
 
 fn body_mentions(body: &str, title: &str) -> bool {
@@ -371,8 +481,10 @@ pub fn check(source: &str) -> Result<CheckedScript, Vec<Diagnostic>> {
             warnings.push(diag(source, open, format!("meta phase \"{}\" never appears in a phase() call or {{phase:}} option", phase.title)));
         }
     }
-    let profiles = literal_options(after_meta, "profile");
-    let mut models = literal_options(after_meta, "model");
+    let PlanOptions { profiles, mut models, dynamic } = literal_options(after_meta);
+    if dynamic {
+        warnings.push(diag(source, close, "Some step options could not be determined before execution. Each additional account requires approval before use."));
+    }
     for phase in &meta.phases {
         if let Some(model) = &phase.model {
             if !models.contains(model) {
@@ -382,6 +494,40 @@ pub fn check(source: &str) -> Result<CheckedScript, Vec<Diagnostic>> {
     }
     Ok(CheckedScript { meta, body, profiles, models, warnings })
 }
+
+#[cfg(test)]
+pub(super) const OPTION_CASES: &[(usize, &str, &[&str], &[&str], bool)] = &[
+    (1, r#"return {account:'invoice-001'}"#, &[], &[], false),
+    (2, r#"agent('x', {account:'A'})"#, &["A"], &[], false),
+    (3, r#"agent('x', {'account':'A'})"#, &["A"], &[], false),
+    (4, r#"agent('x', {"profile":'B'})"#, &["B"], &[], false),
+    (5, r#"agent(foo(1,2), {schema:{account:'C'}, profile:'B',model:'M'})"#, &["B"], &["M"], false),
+    (6, r#"const opts={profile:'B'}; return await agent('x',opts)"#, &[], &[], true),
+    (7, r#"const opts={profile:'B'}; return await agent('x',{...opts})"#, &[], &[], true),
+    (8, r#"const opts={account:'A'}; return await agent('x',{...opts,account:'C'})"#, &[], &[], true),
+    (9, r#"agent('x',{...{profile:'B'}})"#, &[], &[], true),
+    (10, r#"/*agent('x',{account:'A'})*/ //profile:'B'
+ return 1"#, &[], &[], false),
+    (11, r#"agent(/*,*/ foo(1,2), (({ /*foo*/account: /*bar*/'A', /* profile:'B' */})))"#, &["A"], &[], false),
+    (12, r#"data.agent('x',{account:'A'})"#, &[], &[], false),
+    (13, r#"return await agent('x',{account:'A'+'B'})"#, &[], &[], true),
+    (14, r#"return await agent('x',{account:`A`})"#, &[], &[], true),
+    (15, r#"return await agent('x',{account:`A${42}`})"#, &[], &[], true),
+    (16, r#"return await agent('x',{account:('A')})"#, &[], &[], true),
+    (17, r#"const x=/agent('x',{account:'A'})/; return true"#, &[], &[], true),
+    (18, r#"return await agent('x'.replace(/[,)]/g,''),{profile:'B'})"#, &[], &[], true),
+    (19, r#"return await agent('x',{account:'A',profile:'B'})"#, &[], &[], true),
+    (20, r#"const account='A'; return await agent('x',{account})"#, &[], &[], true),
+    (21, r#"return agent('x', {account:'A',schema:{properties:{model:'MM'}}})"#, &["A"], &[], false),
+    (22, r#"const opts={profile:'B'};return await agent('x',{...opts,model:'M'})"#, &[], &[], true),
+    (23, r#"return await agent('x', {profile:'B', label:'ok'})"#, &["B"], &[], false),
+    (24, r#"return {data: {account:'invoice', model:'order'}}"#, &[], &[], false),
+    (25, r#"return await agent('x', {account: 'A', ...{account:'B'}})"#, &[], &[], true),
+    (26, r#"return await agent('x'.replace(/[,)]/g,''),{account:'B'})"#, &[], &[], true),
+    (27, "return agent(String(6 / 2), {account:'A'})", &[], &[], true),
+    (28, "return `text ${await agent('x', {account:'A'})}`", &[], &[], true),
+    (29, "return `agent('x', {account:'A'})`", &[], &[], true),
+];
 
 #[cfg(test)]
 mod tests {
@@ -400,6 +546,36 @@ mod tests {
         assert!(checked.warnings[0].message.contains("Judge"));
         assert!(checked.body.starts_with(BODY_PREFIX));
         assert!(!checked.body.contains("export const"));
+    }
+
+    #[test]
+    fn only_top_level_options_of_agent_calls_go_on_the_approval_card() {
+        let checked = check(r#"
+            export const meta = { name: "facts", description: "facts" }
+            const invoice = {account: 'invoice-001', model: 'item'}
+            other.agent('ignore', {account: 'customer'})
+            // agent('ignored', {profile: 'comment'})
+            await agent(format(invoice, [1, 2]), {
+                schema: {properties: {account: 'data', profile: 'data', model: 'data'}},
+                'account': 'A', "model": 'm',
+            })
+            await agent('second', ({"profile": 'B'}))
+            await agent('dynamic', {account: 'prefix' + args.suffix})
+            return {profile: 'customer', account: 'invoice-002'}
+        "#).unwrap();
+        assert_eq!(checked.profiles, ["A", "B"]);
+        assert_eq!(checked.models, ["m"]);
+    }
+
+    #[test]
+    fn javascript_option_syntax_and_business_data() {
+        for &(id, body, accounts, models, dynamic) in OPTION_CASES {
+            let script = format!("export const meta = {{name:'probe',description:'probe'}}\n{body}");
+            let checked = check(&script).unwrap();
+            assert_eq!(literal_options(body).dynamic, dynamic, "case {id}: {body}");
+            assert_eq!(checked.profiles, accounts, "case {id}: {body}");
+            assert_eq!(checked.models, models, "case {id}: {body}");
+        }
     }
 
     #[test]

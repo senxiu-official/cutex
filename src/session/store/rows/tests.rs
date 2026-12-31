@@ -80,6 +80,26 @@ fn revision(path: &Path) -> u64 {
 }
 
 #[test]
+fn prepared_writer_rejects_a_busy_lock_and_a_stale_revision() {
+    let (root, path) = seeded("prepared-import");
+    let busy = PreparedSessionRows::read(&path).unwrap();
+    let stale = PreparedSessionRows::read(&path).unwrap();
+    with_locked_session_rows(&path, |rows| {
+        assert!(matches!(busy.try_with_current(|_| -> anyhow::Result<()> { panic!("busy writer ran") })?, PreparedSessionAccess::WriterBusy));
+        rows.session_mut("cutex.a").unwrap().note = Some("new note".into());
+        rows.commit()?;
+        Ok(())
+    }).unwrap();
+    assert!(matches!(stale.try_with_current(|_| -> anyhow::Result<()> { panic!("stale writer ran") }).unwrap(), PreparedSessionAccess::RevisionChanged));
+    let current = PreparedSessionRows::read(&path).unwrap();
+    let PreparedSessionAccess::Current(note) =
+        current.try_with_current(|rows| Ok(rows.session("cutex.a").unwrap().note.clone())).unwrap()
+    else { panic!("current writer did not run"); };
+    assert_eq!(note.as_deref(), Some("new note"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_row_commit_writes_only_touched_rows_in_one_revision() {
     let (root, path) = seeded("touched");
     let full_reads = sqlite::FULL_READS.with(|count| count.get());
@@ -359,7 +379,9 @@ fn spawn_child(path: &Path, id: usize) -> std::process::Child {
             "--nocapture",
             "--test-threads=1",
         ])
+        .env_remove(crate::config::env::current_name(CHILD_ENV).as_ref())
         .env(CHILD_ENV, path)
+        .env_remove("TETHYS_UNE_SESSION_ROWS_TEST_ID")
         .env("CUTEX_SESSION_ROWS_TEST_ID", id.to_string())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -433,10 +455,10 @@ fn mixed_rounds(path: &Path, id: usize) -> Vec<u64> {
 #[test]
 #[ignore = "child process of mixed_row_and_whole_store_writers_in_several_processes_lose_nothing"]
 fn child_mixed_writer() {
-    let Some(path) = std::env::var_os(CHILD_ENV).map(PathBuf::from) else {
+    let Some(path) = crate::config::env::var_os(CHILD_ENV).map(PathBuf::from) else {
         return;
     };
-    let id: usize = std::env::var("CUTEX_SESSION_ROWS_TEST_ID")
+    let id: usize = crate::config::env::var("CUTEX_SESSION_ROWS_TEST_ID")
         .unwrap()
         .parse()
         .unwrap();
@@ -499,4 +521,33 @@ fn mixed_row_and_whole_store_writers_in_several_processes_lose_nothing() {
     assert!(sessions.iter().all(|(_, rev)| *rev <= top));
     assert!(receipts.iter().all(|(_, _, rev)| *rev <= top));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn metadata_commit_tracks_target_not_unrelated_receipts_or_sessions() {
+    let (_root, path) = seeded("metadata-row");
+    let mut edited = load_cutex_session_store_from_path(&path).unwrap();
+    let before = edited.sessions.get("cutex.a").unwrap().clone();
+    let after = edited.sessions.get_mut("cutex.a").unwrap();
+    after.note = Some("local".into());
+    after.bump_durable_revision().unwrap();
+    after.updated_at = "2026-10-09T00:02:00Z".into();
+    let stale = edited.clone();
+    with_locked_session_rows(&path, |rows| {
+        rows.session_mut("cutex.b").unwrap().note = Some("other".into());
+        rows.insert_receipt::<NativeStopReceipts>("other", stop_receipt(9));
+        rows.commit()
+    }).unwrap();
+    let (_, counts) = crate::store::metrics::measure(|| {
+        save_metadata_row(&path, &edited, "cutex.a", &before, None).unwrap()
+    });
+    assert_eq!(counts.whole_state_copies, 0);
+    let current = load_cutex_session_store_from_path(&path).unwrap();
+    assert_eq!(current.sessions.get("cutex.a").unwrap().note.as_deref(), Some("local"));
+    assert_eq!(current.sessions.get("cutex.b").unwrap().note.as_deref(), Some("other"));
+    assert_eq!(current.native_stop_receipts.get("other"), Some(&stop_receipt(9)));
+    assert_eq!(current.store_revision.get(), 3);
+    assert_eq!(edited.store_revision.get(), 1);
+    let error = save_metadata_row(&path, &stale, "cutex.a", &before, None).unwrap_err();
+    assert!(error.is::<CutexSessionStoreRevisionConflict>());
 }

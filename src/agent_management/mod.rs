@@ -30,6 +30,8 @@ mod human_config;
 pub use human_config::*;
 mod human_runtime;
 pub use human_runtime::*;
+mod launch_lock;
+pub use launch_lock::*;
 #[cfg(target_os = "linux")]
 mod migration;
 #[cfg(target_os = "linux")]
@@ -38,12 +40,15 @@ mod model;
 mod names;
 #[cfg(target_os = "linux")]
 pub use migration::*;
+pub(crate) mod member_scope;
 mod projects;
 mod provider;
+pub mod profile_scope;
 pub(crate) use provider::project_helper::ArchiveAuthorizationBoundary;
 mod runtime_package;
 mod stock_runtime;
 mod session_delete;
+pub(crate) use session_delete::store_references as session_delete_references_in;
 pub mod pending_forget;
 mod sparse;
 mod name_projection;
@@ -55,6 +60,7 @@ pub use roster_sql::{
     export_previous as export_roster_previous, import_legacy as import_roster_legacy,
     read_committed as read_committed_roster, status as roster_status, ExportReport as RosterExportReport,
     ImportReport as RosterImportReport,
+    start_roster_audit_exporter,
 };
 mod store;
 

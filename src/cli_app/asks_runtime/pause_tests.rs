@@ -24,9 +24,24 @@ fn setup() -> (crate::cli_app::test_home::IsolatedTestHome, Vec<String>) {
 
 fn submit(id:&str)->SubmitOutcome {
     ManagementAskRuntime::default().submit_exclusive(id,1,&Submission {
-        message_id:format!("{id}:attempt-1"),source_agent:Some("cutex.external-requester".into()),
+        delegation_source_v1: false, message_id:format!("{id}:attempt-1"),source_agent:Some("cutex.external-requester".into()),
         event_type:"ASK",text:"pause regression".into(),asks:vec!["ask-pause".into()],attempt:Some(1),view:None,
     })
+}
+
+#[test]
+fn native_submit_rechecks_a_pause_written_during_input_preparation() {
+    let (_home, ids) = setup();
+    let id = &ids[0];
+    let lane = app_server_user_input::session_input_lock(id).unwrap();
+    let _operation = lane.reserve().unwrap();
+    assert!(pause_admission_outcome_in_lane(id).is_none());
+    let result = submit_native_after_preparation(id, || {
+        let store = AskStore::open_default()?;
+        store.with_state(|state| cutex::asks::agent_pause::pause(state, id, "director", None, Utc::now()))?;
+        Ok(())
+    }, |()| -> anyhow::Result<()> { panic!("paused submission reached the runtime") }).unwrap();
+    assert_eq!(result, Err(SubmitOutcome::Busy { reason: "agent_paused".into() }));
 }
 
 fn context()->cutex::asks::routing_policy::RoutingContext {

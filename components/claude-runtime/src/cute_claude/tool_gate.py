@@ -27,6 +27,18 @@ HOLD_MARGIN = 600
 MAX_LISTED = 64
 EXPIRED = ('The agent stayed paused too long; this tool call was not run. Call it again if it is still needed.')
 ENDED = 'The turn ended while the agent was paused; this tool call was not run.'
+STOP_REASON = ('Cutex quota guard paused this agent. Stop now; your parent will decide what to do '
+               'after the quota resets.')
+# wait() outcome for a subagent call while the gate stops subagents; the hook answers STOP_OUTPUT.
+STOPPED = 'stopped'
+
+
+def stop_output() -> dict:
+    # `continue: false` alone ends the subagent only after this tool call ran (checked against
+    # Claude Code 2.1.354, 2026-12-26): deny the call too, so nothing more runs.
+    return {'continue': False, 'stopReason': STOP_REASON,
+            'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                   'permissionDecisionReason': STOP_REASON}}
 
 
 @dataclass
@@ -48,37 +60,79 @@ class ToolGate:
         self.hold_limit = hold_limit
         self.opened: dict[str, asyncio.Event] = {}  # closed threads -> set when the gate opens
         self.waiting: dict[str, dict[str, Waiting]] = {}
+        # Closed threads only. `wakes` is set (and replaced) whenever a closed gate's stop flag
+        # changes, and when the gate opens, so waiting calls look at the state again.
+        self.stopping: set[str] = set()
+        self.stopped: dict[str, int] = {}  # subagent calls stopped since the gate closed
+        self.wakes: dict[str, asyncio.Event] = {}
 
     def closed(self, tid: str) -> bool:
         return tid in self.opened
 
     def snapshot(self, tid: str) -> dict:
         rows = sorted(self.waiting.get(tid, {}).values(), key=lambda w: w.since_ms)
-        return {'threadId': tid, 'held': self.closed(tid), 'waiting': [w.wire() for w in rows[:MAX_LISTED]],
-                'waitingCount': len(rows)}
+        snapshot = {'threadId': tid, 'held': self.closed(tid), 'waiting': [w.wire() for w in rows[:MAX_LISTED]],
+                    'waitingCount': len(rows)}
+        if tid in self.stopping:
+            # Optional fields, present only while the gate stops subagents (older readers ignore them).
+            snapshot.update(stopSubagents=True, stoppedSubagentCalls=self.stopped.get(tid, 0))
+        return snapshot
 
-    async def set(self, tid: str, held: bool) -> dict:
-        if held and tid not in self.opened:
-            self.opened[tid] = asyncio.Event()
-            await self._changed(tid, None)
-        elif not held and tid in self.opened:
+    def stops_subagents(self, tid: str) -> bool:
+        return tid in self.stopping
+
+    async def set(self, tid: str, held: bool, stop_subagents: bool = False) -> dict:
+        if held:
+            changed = tid not in self.opened
+            if changed:
+                self.opened[tid] = asyncio.Event()
+                self.wakes[tid] = asyncio.Event()
+                self.stopped[tid] = 0
+            if stop_subagents != (tid in self.stopping):
+                changed = True
+                self.stopping.add(tid) if stop_subagents else self.stopping.discard(tid)
+                wake, self.wakes[tid] = self.wakes[tid], asyncio.Event()
+                wake.set()
+            if changed:
+                await self._changed(tid, None)
+        elif tid in self.opened:
+            self.stopping.discard(tid)
+            self.stopped.pop(tid, None)
             self.opened.pop(tid).set()
+            self.wakes.pop(tid).set()
             await self._changed(tid, None)
         return self.snapshot(tid)
 
-    async def wait(self, tid: str, call_id: str, tool: str, agent_id: str | None, turn_id: str | None) -> bool:
-        """Hold one call while the gate is closed. False if the hold ran out (the call must not run)."""
+    async def wait(self, tid: str, call_id: str, tool: str, agent_id: str | None,
+                   turn_id: str | None) -> bool | str:
+        """Hold one call while the gate is closed.
+
+        True: the gate opened (the call goes on). False: the hold ran out (the call must not run).
+        STOPPED: a subagent's call while the gate stops subagents (the subagent must stop).
+        """
         opened = self.opened.get(tid)
         if opened is None:
             return True
+        if agent_id and tid in self.stopping:
+            await self._stop(tid, turn_id)
+            return STOPPED
         rows = self.waiting.setdefault(tid, {})
         rows[call_id] = Waiting(call_id, tool, agent_id, turn_id, int(time.time() * 1000))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.hold_limit
         try:
             await self._changed(tid, turn_id)
-            try:
-                await asyncio.wait_for(opened.wait(), self.hold_limit)
-            except TimeoutError:
-                return False
+            while not opened.is_set():
+                if agent_id and tid in self.stopping:
+                    self.stopped[tid] = self.stopped.get(tid, 0) + 1
+                    return STOPPED  # The `finally` below reports the released row.
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return False
+                try:
+                    await asyncio.wait_for(self.wakes[tid].wait(), remaining)
+                except TimeoutError:
+                    return False
             return True
         finally:
             # Cancellation (Stop, interrupt, child exit) also lands here.
@@ -86,6 +140,10 @@ class ToolGate:
             if not rows:
                 self.waiting.pop(tid, None)
             await asyncio.shield(self._changed(tid, turn_id))
+
+    async def _stop(self, tid: str, turn_id: str | None) -> None:
+        self.stopped[tid] = self.stopped.get(tid, 0) + 1
+        await self._changed(tid, turn_id)
 
     async def _changed(self, tid: str, turn_id: str | None) -> None:
         await self.engine.emit(tid, CHANGED, self.snapshot(tid), durable=False)

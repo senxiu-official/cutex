@@ -29,6 +29,71 @@ fn deliver(f: &Fixture, action: &str) -> Value {
 }
 
 #[test]
+fn p14_recorded_maintenance_delivery_survives_handler_exit_and_replays_once() {
+    use crate::maintenance::inbox::{Input, Item, Source};
+    let f = waiting("p14-maintenance-write");
+    other_turn(&f, "handler-before-cutover");
+    let attempt = f.store.shared().unwrap().asks[&f.ask].current_attempt().unwrap().clone();
+    f.store.with_state(|state| {
+        state.presence.remove(TARGET);
+        state.leases.remove(TARGET);
+    }).unwrap();
+    let item = Item {
+        ordinal: 1, operation_id: uuid::Uuid::new_v4(),
+        input: Input {
+            source: Source::DelegationWrite, event_id: "test-action".into(), recipient: TARGET.into(),
+            created_at: f.now, due_at: None, quota_window: None,
+            payload: json!({
+                "args": {"delegation":f.ask,"text":"Recorded before cutover"},
+                "action":"cutover-delivery","caller":TARGET,"attempt":attempt.n,
+                "attempt_turn":attempt.turn_id,
+                "source": {"turnId":"handler-before-cutover","runtimeGeneration":1,"at":""},
+                "answer_id":"ans-durable-cutover",
+            }),
+        },
+    };
+    assert_eq!(crate::asks::deliver::apply_deferred_on(&f.store, &item).unwrap(), crate::asks::deliver::DeferredOutcome::Applied);
+    assert_eq!(crate::asks::deliver::apply_deferred_on(&f.store, &item).unwrap(), crate::asks::deliver::DeferredOutcome::Applied);
+    let state = f.store.shared().unwrap();
+    assert_eq!(state.answers.len(), 1);
+    assert!(state.answers.contains_key("ans-durable-cutover"));
+    assert_eq!(state.deliveries.values().filter(|row| row.kind == DeliveryKind::Answer).count(), 1);
+}
+
+#[test]
+fn maintenance_delivery_for_expired_attempt_records_a_readable_answer_once() {
+    use crate::asks::deliver::{apply_deferred_on, DeferredOutcome};
+    use crate::maintenance::inbox::{Input, Item, Source};
+    let f = waiting("p14-expired-maintenance-write");
+    let before = f.store.shared().unwrap().asks[&f.ask].clone();
+    let attempt = before.current_attempt().unwrap();
+    let item = Item { ordinal: 1, operation_id: uuid::Uuid::new_v4(), input: Input {
+        source: Source::DelegationWrite, event_id: "expired-answer".into(), recipient: TARGET.into(),
+        created_at: f.now, due_at: None, quota_window: None,
+        payload: json!({
+            "args":{"delegation":f.ask,"text":"Previously recorded answer"},
+            "action":"expired-answer","caller":TARGET,"attempt":attempt.n,
+            "attempt_turn":"previous-attempt-turn",
+            "source":{"turnId":"previous-delivery-turn","runtimeGeneration":1,"at":""},
+            "answer_id":"ans-expired-maintenance",
+        }),
+    }};
+    for _ in 0..2 {
+        assert_eq!(apply_deferred_on(&f.store, &item).unwrap(), DeferredOutcome::ExpiredAttempt);
+    }
+    let state = f.store.shared().unwrap();
+    assert_eq!(state.asks[&f.ask].execution, before.execution);
+    assert_eq!(state.asks[&f.ask].current_attempt().unwrap().state, attempt.state);
+    assert_eq!(state.asks[&f.ask].answer_id, before.answer_id);
+    let answer = &state.answers["ans-expired-maintenance"];
+    assert_eq!(answer.status, AnswerStatus::Interrupted);
+    assert!(answer.metadata.last_error.as_ref().unwrap().contains("expired attempt"));
+    assert_eq!(state.deliveries.values().filter(|delivery| delivery.ref_id == answer.answer_id).count(), 1);
+    let (_, bytes) = f.store.read_artifact(answer.artifact_id.as_deref().unwrap(), None).unwrap().unwrap();
+    assert_eq!(bytes, b"Previously recorded answer");
+}
+
+#[test]
 fn p14_claude_task_turn_can_deliver_specific_yielded_ask_and_timer_never_restarts_it() {
     let f = waiting("p14-claude-task");
     let before = f.store.shared().unwrap().asks[&f.ask].current_attempt().unwrap().clone();

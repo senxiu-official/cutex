@@ -355,19 +355,43 @@ pub fn prune_store_at(
     retention_days: u32,
     now: DateTime<Utc>,
 ) -> anyhow::Result<ReceiptPruneReport> {
-    let pending = crate::session::store::with_cutex_session_store_at(path, |store| {
-        !plan(store, now, retention_days).is_empty()
-    })?;
-    if !pending {
-        return Ok(ReceiptPruneReport::default());
-    }
-    crate::session::store::with_locked_session_store(path, |store| {
-        let report = prune(store, now, retention_days);
-        if report.changed() {
-            crate::session::store::save_locked_session_store(path, store)?;
+    use crate::session::store::{ExplicitLaunchReceipts, ExplicitLaunchTombstones};
+    for _ in 0..3 {
+        let (revision, plan) = crate::session::store::with_cutex_session_store_at(path, |store| {
+            (store.store_revision.get(), plan(store, now, retention_days))
+        })?;
+        if plan.is_empty() {
+            return Ok(ReceiptPruneReport::default());
         }
-        Ok(report)
-    })
+        let report = crate::session::store::with_locked_session_rows(path, |rows| {
+            if rows.revision() != revision {
+                return Ok(None);
+            }
+            let mut report = ReceiptPruneReport {
+                receipts_before: plan.keep.len() + plan.prune.len(),
+                kept: plan.keep.len(),
+                tombstones_superseded: plan.superseded_tombstones.len(),
+                tombstones_expired: plan.expire_tombstones.len(),
+                pruned: plan.prune.len(),
+                tombstones_added: plan.prune.len(),
+                ..Default::default()
+            };
+            for key in plan.superseded_tombstones.into_iter().chain(plan.expire_tombstones) {
+                rows.remove_receipt::<ExplicitLaunchTombstones>(&key);
+            }
+            for (key, (tombstone, orphaned)) in plan.prune {
+                rows.remove_receipt::<ExplicitLaunchReceipts>(&key);
+                rows.insert_receipt::<ExplicitLaunchTombstones>(key, tombstone);
+                report.pruned_orphaned += usize::from(orphaned);
+            }
+            rows.commit()?;
+            Ok(Some(report))
+        })?;
+        if let Some(report) = report {
+            return Ok(report);
+        }
+    }
+    anyhow::bail!("session store changed while planning receipt pruning")
 }
 
 /// [`prune_store_at`] on the default store with the configured retention.

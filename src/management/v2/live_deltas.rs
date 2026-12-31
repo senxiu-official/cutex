@@ -246,9 +246,14 @@ impl LiveHub {
     /// No durable sequence/cursor is allocated and no disk is consulted.
     pub fn publish_background_work(&self, session: &str, host: &str, generation: u64, thread: &str,
         work: Option<crate::app_server::background_work::BackgroundWork>) {
+        let evidence = work.as_ref().and_then(|w| w.inventory).map(|i| i.resource(generation,thread));
+        let work = work.filter(|w| w.running || evidence.as_ref().is_none_or(|v| v["activeTasks"].is_u64()));
+        let mut params = serde_json::json!({"cutexSessionId":session,"runtimeGeneration":generation,"backgroundWork":work});
+        if let Some(inventory) = evidence {
+            params["backgroundInventory"] = inventory;
+        }
         self.publish_session_status(session, host, generation, thread, "backgroundWork",
-            crate::app_server::background_work::METHOD,
-            serde_json::json!({"cutexSessionId":session,"runtimeGeneration":generation,"backgroundWork":work}));
+            crate::app_server::background_work::METHOD, params);
     }
     pub(super) fn publish_session_status(&self, session: &str, host: &str, generation: u64, thread: &str,
         item: &str, method: &str, params: Value) {

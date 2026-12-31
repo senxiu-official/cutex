@@ -65,7 +65,13 @@ fn profile_failure(error: UserInputExecutionError) -> anyhow::Error {
         && !error.outcome_unknown
         && matches!(
             error.code.as_str(),
-            "claude_account_mismatch" | "provider_family_mismatch" | "profile_switch_cli_mismatch"
+            "claude_account_mismatch"
+                | "provider_family_mismatch"
+                | "profile_switch_cli_mismatch"
+                | "assistant_profile_binding_mismatch"
+                | "assistant_profile_runtime_unsupported"
+                | "assistant_provider_unqualified"
+                | "credential_missing"
         )
     {
         return self_profile::Refusal {

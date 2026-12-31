@@ -1,6 +1,19 @@
 use super::*;
 use crate::owner_notify::store::State;
 
+#[test]
+fn compact_grant_keeps_commands_that_fit_the_old_alarm_limit() {
+    let mut block = block_from_wire("claude", &wire("long", "granted")).unwrap();
+    for at in [None, Some("2026-12-14T12:00:00Z".to_string())] {
+        block.hard_expires_at = at;
+        block.command.clear();
+        block.command = "x".repeat(65536 - legacy_grant_text(&block).len());
+        let text = grant_text(&block);
+        assert!(text.len() <= 65536 && text.ends_with(&block.command));
+        assert!(text.starts_with("[safety_grant_once]"));
+    }
+}
+
 const AGENT: &str = "cutex.agent-a";
 
 #[test]
@@ -53,7 +66,7 @@ fn wire(block_id: &str, state: &str) -> Value {
         "toolName": "Bash", "toolInput": {"command": "rm -rf $S/$v", "description": "clean"},
         "command": "rm -rf $S/$v", "reason": "Dangerous rm operation on possibly-empty variable path: $S/$v",
         "source": {"kind": "agent", "id": "cutex.director", "name": "director"},
-        "state": state, "blockedAt": "2026-10-16T01:00:00.000Z", "decidedAt": null,
+        "state": state, "blockedAt": crate::asks::now_rfc3339(Utc::now()), "decidedAt": null,
         "decidedBy": null, "expiresAt": null, "usedAt": null, "grantSeconds": 1800,
     })
 }
@@ -95,6 +108,99 @@ fn never_runtime(_: &SafetyBlock, _: &str, _: Value) -> Result<Value, RuntimeCal
 
 fn never_submit(_: &SafetyBlock) -> Result<Value, UserInputExecutionError> {
     unreachable!("no owner input expected")
+}
+
+#[test]
+fn stale_duplicate_is_removed_from_pending_and_cannot_be_granted() {
+    let (store, dir) = temp();
+    let mut older = wire("older", "blocked");
+    older["blockedAt"] = json!(crate::asks::now_rfc3339(Utc::now() - chrono::Duration::minutes(5)));
+    older["hookCwd"] = json!("/workspace");
+    older["toolInput"]["timeout"] = json!(120000);
+    older["toolInput"]["dangerouslyDisableSandbox"] = json!(false);
+    older["toolInput"]["run_in_background"] = json!(true);
+    assert!(observe(&store, BLOCKED_NOTIFICATION, older.clone()));
+    let mut newer = wire("newer", "blocked");
+    newer["hookCwd"] = json!("/workspace");
+    newer["toolInput"]["description"] = json!("updated description");
+    assert!(observe(&store, BLOCKED_NOTIFICATION, newer));
+    let old = record(&store, "older");
+    assert!(!old.pending() && !old.alerting() && !old.to_phone());
+    assert_eq!(old.safety_block.as_ref().unwrap().stale_reason, Some(SafetyStaleReason::Superseded));
+    assert!(!observe(&store, UPDATED_NOTIFICATION, older));
+    assert_eq!(store.list("pending", None, 10).unwrap(), vec![record(&store, "newer")]);
+    let denied = dispatch_with(true, &store, AGENT, &json!({}), &request(GRANT_METHOD, json!({"blockId":"older"})),
+        never_runtime, never_submit).unwrap_err();
+    assert_eq!(denied.code, "safety_block_stale");
+    dismiss_notification_with(&store, &old.notification_id, Utc::now()).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn shell_safety_blocks_with_different_hook_directories_or_sandbox_are_not_duplicates() {
+    let (store, dir) = temp();
+    for (id, cwd, disable_sandbox) in [
+        ("first", "/workspace/a", false),
+        ("other-dir", "/workspace/b", false),
+        ("other-sandbox", "/workspace/a", true),
+    ] {
+        let mut block = wire(id, "blocked");
+        block["hookCwd"] = json!(cwd);
+        block["toolInput"]["dangerouslyDisableSandbox"] = json!(disable_sandbox);
+        assert!(observe(&store, BLOCKED_NOTIFICATION, block));
+    }
+    for id in ["first", "other-dir", "other-sandbox"] {
+        assert!(record(&store, id).pending());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn aging_and_a_level_change_recalculate_existing_pending_index_and_publish_updates() {
+    let (store, dir) = temp();
+    let mut block = wire("age", "blocked");
+    let blocked_at = Utc::now() - chrono::Duration::hours(2);
+    block["blockedAt"] = json!(crate::asks::now_rfc3339(blocked_at));
+    observe(&store, BLOCKED_NOTIFICATION, block);
+    assert!(record(&store, "age").pending());
+
+    let mut levels = crate::config::notification_levels::NotificationLevelSettings::default();
+    levels.event_levels.insert("system.safetyBlock".into(), "record".into());
+    let mut settings = OwnerNotifySettings::default();
+    let evaluator = Evaluator::new(crate::notification_levels::registry(), &levels, &settings);
+    assert!(store.edit_selected("safety_open=1", &[], None, |state| state.refresh_safety_blocks(&evaluator, Utc::now(), false)).unwrap());
+    assert!(store.list("pending", None, 10).unwrap().is_empty());
+    assert!(record(&store, "age").safety_block.unwrap().stale_reason.is_none());
+
+    settings.safety_block_stale_hours = 1;
+    let evaluator = Evaluator::with_owner(&settings);
+    assert!(store.edit_selected("safety_open=1", &[], None, |state| state.refresh_safety_blocks(&evaluator, Utc::now(), true)).unwrap());
+    assert_eq!(record(&store, "age").safety_block.unwrap().stale_reason, Some(SafetyStaleReason::Aged));
+    assert!(store.list("pending", None, 10).unwrap().is_empty());
+    assert!(store.snapshot().unwrap().notices.iter().any(|notice| {
+        notice.method == crate::owner_notify::UPDATED_EVENT && notice.params["notification"]["safetyBlock"]["staleReason"] == "aged"
+    }));
+    let calls = Calls::default();
+    let granted = dispatch_with(true, &store, AGENT, &json!({}), &request(GRANT_METHOD, json!({"blockId":"age"})),
+        runtime_ok(&calls, "granted"), |_| Ok(json!({}))).unwrap();
+    assert_eq!(granted["block"]["staleReason"], "aged");
+    assert_eq!(granted["block"]["state"], "granted");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn runtime_can_refuse_a_concurrent_grant_when_an_exact_call_succeeded() {
+    let (store, dir) = temp();
+    let mut block = wire("race", "blocked");
+    observe(&store, BLOCKED_NOTIFICATION, block.clone());
+    block["staleReason"] = json!("sameCommandSucceeded");
+    block["staleAt"] = json!(crate::asks::now_rfc3339(Utc::now()));
+    let refused = dispatch_with(true, &store, AGENT, &json!({}), &request(GRANT_METHOD, json!({"blockId":"race"})),
+        |_, _, _| Err(RuntimeCallError::Refused { code: "safety_block_stale".into(), message: "stale".into(), data: json!({"block":block}) }),
+        never_submit).unwrap_err();
+    assert_eq!(refused.code, "safety_block_stale");
+    assert!(!record(&store, "race").pending());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -170,7 +276,11 @@ fn grant_reaches_the_runtime_closes_the_item_and_tells_the_agent_once() {
     assert_eq!(result["notice"]["inputId"], "alarm-approval-test");
     let input = submitted.unwrap();
     assert_eq!(input.block_id, "sb-1");
-    assert_eq!(grant_text(&input), "主人已批准一次：rm -rf $S/$v（30 分钟内有效，仅此一次）");
+    let data = grant_data(&input).unwrap();
+    assert_eq!(data["blockId"], "sb-1");
+    assert_eq!(data["command"], input.command);
+    assert_eq!(data["grantSeconds"], 1800);
+    assert_eq!(data["startsOnRead"], false);
     let notice = record(&store, "sb-1");
     assert!(!notice.pending() && notice.is_final());
     assert_eq!(notice.state, State::Acknowledged);
@@ -234,7 +344,12 @@ fn grant_needs_a_running_runtime_that_supports_it() {
 #[test]
 fn grant_text_uses_the_grant_window() {
     let block = block_from_wire("claude", &wire("sb-1", "granted")).unwrap();
-    assert_eq!(grant_text(&block), "主人已批准一次：rm -rf $S/$v（30 分钟内有效，仅此一次）");
+    assert_eq!(grant_text(&block), "[safety_grant_once] The owner approved this command for one use within 30 minutes.\nrm -rf $S/$v");
+    let mut bound = block.clone();
+    bound.hook_cwd = Some(r"C:\fixture\workspace".into());
+    assert!(grant_text(&bound).contains(r#"recorded working directory: "C:\\fixture\\workspace"."#));
+    assert!(grant_text(&bound).ends_with(&format!("\n{}", bound.command)));
+    assert_eq!(grant_data(&bound).unwrap()["hookCwd"], r"C:\fixture\workspace");
     assert!(block_from_wire("claude", &json!({"blockId": "x"})).is_none());
     assert!(block_from_wire("claude", &wire("sb-1", "weird")).is_none());
 }
@@ -242,14 +357,22 @@ fn grant_text_uses_the_grant_window() {
 #[test]
 fn a_reconnecting_observer_catches_up_from_the_runtime_list() {
     let (store, dir) = temp();
-    observe(&store, BLOCKED_NOTIFICATION, wire("sb-1", "blocked"));
+    // Fixed block times, sb-3 the newest: with `Utc::now()` per wire, sb-1's
+    // listed copy built after sb-3 could be a millisecond newer and supersede it.
+    let base = Utc::now() - chrono::Duration::minutes(5);
+    let at = |block: Value, seconds: i64| {
+        let mut block = block;
+        block["blockedAt"] = json!(crate::asks::now_rfc3339(base + chrono::Duration::seconds(seconds)));
+        block
+    };
+    observe(&store, BLOCKED_NOTIFICATION, at(wire("sb-1", "blocked"), 0));
     let settings = OwnerNotifySettings::default();
     let evaluator = Evaluator::with_owner(&settings);
     // Newest first: sb-3 waits (missed while nobody observed), sb-2 was decided
     // before cutex ever saw it (not recorded), sb-1 was granted meanwhile.
-    let mut other_thread = wire("sb-4", "blocked");
+    let mut other_thread = at(wire("sb-4", "blocked"), 3);
     other_thread["threadId"] = json!("thread-9");
-    let listed = vec![wire("sb-3", "blocked"), wire("sb-2", "dismissed"), wire("sb-1", "granted"), other_thread];
+    let listed = vec![at(wire("sb-3", "blocked"), 2), at(wire("sb-2", "dismissed"), 1), at(wire("sb-1", "granted"), 0), other_thread];
     let changed = store
         .with_state(|state| apply_snapshot(state, AGENT, None, "thread-1", &listed, &settings, &evaluator, Utc::now()))
         .unwrap();
@@ -279,5 +402,20 @@ fn safety_notice_identity_binds_recipient_and_round_trips_read_window() {
     let encoded = serde_json::to_value(&block).unwrap();
     assert_eq!(encoded["noticeInputId"], value["noticeInputId"]);
     assert_eq!(encoded["noticeReadAt"], value["noticeReadAt"]);
-    assert!(grant_text(&block).contains("读到后 30 分钟"));
+    let data = grant_data(&block).unwrap();
+    assert_eq!(data["startsOnRead"], true);
+    assert_eq!(data["hardExpiresAt"], value["hardExpiresAt"]);
+    assert_eq!(data["validMinutes"], 30);
+    assert!(grant_text(&block).contains("within 30 minutes of reading this notice and no later than 2026-11-10T08:00:00Z"));
+}
+
+#[test]
+fn long_commands_keep_the_original_in_the_notice_and_fit_the_view() {
+    let mut block = block_from_wire("claude", &wire("long", "granted")).unwrap();
+    block.command = "示例\n\\\"".repeat(3000);
+    assert!(grant_text(&block).ends_with(&block.command));
+    let data = grant_data(&block).unwrap();
+    assert_eq!(data["commandTruncated"], true);
+    assert!(block.command.starts_with(data["command"].as_str().unwrap()));
+    StructuredView { schema: alarms::ALARM_VIEW_SCHEMA.into(), data }.canonical_json().unwrap();
 }

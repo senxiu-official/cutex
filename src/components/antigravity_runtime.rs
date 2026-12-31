@@ -1,12 +1,12 @@
 //! Source-only Antigravity adapter. The Google CLI is always installed by its owner.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{ensure, Context as _};
-use serde_json::{json, Value};
+use anyhow::{Context as _, ensure};
+use serde_json::{Value, json};
 
-use super::{states, Context, Entry, Handler, Metadata};
+use super::{Context, Entry, Handler, Metadata, states};
 use crate::runtime::antigravity::{self as agy, Deployment, OfficialCli};
 use crate::upgrade::layout::Layout;
 
@@ -32,11 +32,13 @@ const SHARED: &[&str] = &[
 
 pub struct AntigravityRuntime {
     metadata: Metadata,
+    prepared: std::sync::Mutex<Option<Deployment>>,
 }
 
 impl Default for AntigravityRuntime {
     fn default() -> Self {
         Self {
+            prepared: Default::default(),
             metadata: Metadata::parse(include_str!(
                 "../../components/antigravity-runtime/component.json"
             )),
@@ -66,19 +68,25 @@ pub fn verify_payload(adapter: &Path) -> anyhow::Result<()> {
     for file in SHARED {
         super::verify_file(dir, &format!("src/shared/{file}"))?;
     }
+    if super::adapter_round(&receipt.version, "antigravity-r").is_some_and(|round| round >= 5) {
+        super::verify_file(dir, "src/shared/toolPermissions.mjs")?;
+    }
     Ok(())
 }
 
 fn deployment(ctx: &Context<'_>) -> anyhow::Result<Deployment> {
-    let executable = std::env::var_os(agy::CLI_ENV)
-        .map(PathBuf::from)
-        .context("Set CUTEX_ANTIGRAVITY_CLI to the official agy executable on this host")?;
-    let node = std::env::var_os(agy::NODE_ENV)
-        .map(PathBuf::from)
+    let paths = agy::setup::Candidates::current()?;
+    let executable = paths.cli.context("Google Antigravity CLI (agy) not found. Set CUTEX_ANTIGRAVITY_CLI or choose its absolute path")?;
+    let node = paths
+        .node
         .context("Set CUTEX_ANTIGRAVITY_NODE to Node 24.9 or later in the Node 24 series")?;
-    let node_root = std::env::var_os(agy::MODULES_ENV)
-        .map(PathBuf::from)
+    let node_root = paths
+        .packages
         .context("Set CUTEX_ANTIGRAVITY_NODE_ROOT to the external npm prefix with ws 8.22.0")?;
+    ensure!(
+        node_root.is_absolute(),
+        "Antigravity npm prefix must be absolute"
+    );
     ensure!(
         node.is_absolute() && node.is_file(),
         "Antigravity Node path must be absolute"
@@ -131,6 +139,10 @@ impl Handler for AntigravityRuntime {
         for file in SHARED {
             super::dsh_runtime::copy_file(&shared.join(file), &dest.join("src/shared").join(file))?;
         }
+        super::dsh_runtime::copy_file(
+            &shared.join("toolPermissions.mjs"),
+            &dest.join("src/shared/toolPermissions.mjs"),
+        )?;
         Ok(())
     }
 
@@ -146,8 +158,15 @@ impl Handler for AntigravityRuntime {
             return Ok(json!({"dryRun":true}));
         }
         Ok(match deployment(ctx) {
-            Ok(_) => json!({"prepared":true}),
-            Err(error) => json!({"prepared":false, "needsUser":[error.to_string()]}),
+            Ok(value) => {
+                *self
+                    .prepared
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Antigravity preparation unavailable"))? =
+                    Some(value);
+                json!({"prepared":true})
+            }
+            Err(error) => json!({"prepared":false, "needsUser":[format!("{error:#}")]}),
         })
     }
 
@@ -155,8 +174,21 @@ impl Handler for AntigravityRuntime {
         if ctx.dry_run {
             return Ok(json!({"selected":false,"dryRun":true}));
         }
+        let prepared = self
+            .prepared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Antigravity preparation unavailable"))?
+            .take();
+        let selected = match prepared {
+            Some(d)
+                if d.adapter == ctx.dir.join("src/server.mjs")
+                    && d.adapter_version == ctx.version =>
+            {
+                d
+            }
+            _ => deployment(ctx)?,
+        };
         let _reference = crate::runtime::reference_guard::acquire_shared()?;
-        let selected = deployment(ctx)?;
         selected.install()?;
         Ok(json!({"selected":true,"antigravity":{"version":selected.cli.version}}))
     }
@@ -192,20 +224,8 @@ impl Handler for AntigravityRuntime {
         self.pins_checked(layout).unwrap_or_default()
     }
 
-    fn pins_checked(&self, _: &Layout) -> anyhow::Result<BTreeMap<String, usize>> {
-        let path = crate::session::store::cutex_sessions_path()?;
-        // The reference projection includes retired sessions with durable pins.
-        let references = crate::session::store::runtime_references_at(&path)
-            .context("cannot read durable Antigravity pins; refusing to prune")?;
-        let mut result = BTreeMap::new();
-        for session in references.into_values().filter_map(|row| row.dsh_session) {
-            if session.flavor == crate::runtime::dsh::AcpFlavor::Antigravity {
-                *result
-                    .entry(session.deployment_version.clone())
-                    .or_default() += 1;
-            }
-        }
-        Ok(result)
+    fn pins_checked(&self, layout: &Layout) -> anyhow::Result<BTreeMap<String, usize>> {
+        Ok(super::dsh_runtime::component_pins(layout, agy::COMPONENT)?.total)
     }
 
     fn restart_gate(&self, _: &Layout) -> Result<(), String> {

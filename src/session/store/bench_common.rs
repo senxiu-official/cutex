@@ -193,7 +193,7 @@ impl Stats {
 }
 
 pub(super) fn shape_from_env() -> (String, Shape) {
-    match std::env::var("CUTEX_SESSION_BENCH_SHAPE").as_deref() {
+    match crate::config::env::var("CUTEX_SESSION_BENCH_SHAPE").as_deref() {
         Ok("small") => (
             "small (~6.5 MB compact, large host after r216 retention)".into(),
             Shape {

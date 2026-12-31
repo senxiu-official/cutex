@@ -74,6 +74,7 @@ const PATCH_FIELDS: &[&str] = &[
     "sessionStore",
     "notificationLevels",
     "usage",
+    "externalCommandLimits",
     "agentHarness",
     "promptCacheKey",
     "agentBus",
@@ -320,6 +321,7 @@ pub fn settings_view(config: &CodezConfig) -> Value {
     }
     // The `# Cutex` launch section (capability agent-harness); preview the
     // rendered text with GET /v2/sessions/{id}/harness.
+    view["externalCommandLimits"] = json!(config.external_command_limits);
     view["agentHarness"] = serde_json::to_value(config.agent_harness).unwrap_or_default();
     view["agentHarnessDefault"] =
         serde_json::to_value(crate::config::agent_harness::AgentHarnessSettings::default()).unwrap_or_default();
@@ -387,10 +389,13 @@ fn owner_notify_view(config: &CodezConfig) -> Value {
         "deliveryDefault": {"info": defaults.info, "attention": defaults.attention, "urgent": defaults.urgent},
         "channels": CHANNELS,
         "bigAlertSound": settings.big_alert_sound,
+        "safetyBlockStaleHours": settings.safety_block_stale_hours,
         "toolAudience": settings.tool_audience,
         "toolAudienceOptions": AUDIENCES,
         "rateLimit": {"perHour": settings.rate_limit.per_hour, "urgentPerHour": settings.rate_limit.urgent_per_hour},
         "agentOverrides": settings.agent_overrides,
+        "allowedAgents": settings.allowed_agents,
+        "agentSettingsRevision": settings.agent_settings_revision,
         "phonePaired": phone_paired,
     })
 }
@@ -413,11 +418,15 @@ fn apply_owner_notify(
     use crate::config::owner_notify::LEVELS;
     let object = value.as_object().ok_or("ownerNotify: must be an object")?;
     if let Some(key) = object.keys().find(|key| {
-        !["delivery", "bigAlertSound", "toolAudience", "rateLimit", "agentOverrides"].contains(&key.as_str())
+        !["delivery", "bigAlertSound", "toolAudience", "rateLimit", "agentOverrides", "safetyBlockStaleHours"].contains(&key.as_str())
     }) {
         return Err(format!("ownerNotify: unsupported field {key}"));
     }
     let mut next = current.effective();
+    if let Some(hours) = object.get("safetyBlockStaleHours") {
+        next.safety_block_stale_hours = hours.as_u64().and_then(|value| u16::try_from(value).ok())
+            .filter(|value| *value > 0).ok_or("ownerNotify.safetyBlockStaleHours: must be a whole number from 1 to 65535")?;
+    }
     if let Some(delivery) = object.get("delivery") {
         let delivery = delivery.as_object().ok_or("ownerNotify.delivery: must be an object")?;
         for (level, channels) in delivery {
@@ -450,17 +459,15 @@ fn apply_owner_notify(
     }
     if let Some(overrides) = object.get("agentOverrides") {
         let overrides = overrides.as_object().ok_or("ownerNotify.agentOverrides: must be an object")?;
-        let mut map = BTreeMap::new();
         for (agent, value) in overrides {
             match value {
-                Value::Null => {}
+                Value::Null => { next.agent_overrides.remove(agent); }
                 Value::String(mode) => {
-                    map.insert(agent.clone(), mode.clone());
+                    next.agent_overrides.insert(agent.clone(), mode.clone());
                 }
                 _ => return Err(format!("ownerNotify.agentOverrides.{agent}: must be mute, force or null")),
             }
         }
-        next.agent_overrides = map;
     }
     next.validate().map_err(|message| format!("ownerNotify.{message}"))?;
     Ok(next)
@@ -744,6 +751,7 @@ pub(super) struct SettingsRequest {
     pub(super) notification_levels: Option<Value>,
     /// Partial `usage` update (validated again against the stored value).
     pub(super) usage: Option<Value>,
+    external_command_limits: Option<Value>,
     /// Partial `agentHarness` update (validated again against the stored value).
     pub(super) agent_harness: Option<Value>,
     /// Partial `promptCacheKey` update (validated again against the stored value).
@@ -991,6 +999,10 @@ pub(super) fn parse_patch(body: &[u8]) -> Result<SettingsRequest, String> {
             Some(value.clone())
         }
     };
+    let external_command_limits = body.get("externalCommandLimits").cloned();
+    if let Some(value) = &external_command_limits {
+        crate::config::ExternalCommandLimits::default().patched(value)?;
+    }
     let agent_harness = match body.get("agentHarness") {
         None => None,
         Some(value) => {
@@ -1031,6 +1043,7 @@ pub(super) fn parse_patch(body: &[u8]) -> Result<SettingsRequest, String> {
         browser: body.get("browser").map(|value| crate::config::browser::BrowserSettings::default().patched(value).map(|_| value.clone())).transpose()?,
         peers: body.get("peers").map(|value| crate::peers::policy::Settings::default().patched(value).map(|_|value.clone()).map_err(|e|e.to_string())).transpose()?,
         artifacts,
+        external_command_limits,
         agent_harness,
         prompt_cache_key,
         agent_bus,
@@ -1082,6 +1095,8 @@ fn apply(request: SettingsRequest) -> anyhow::Result<(CodezConfig, bool)> {
         }
     }
     let (config, (changed, cors_changed)) = update_codez_config(|config| {
+    let links_before = request.agent_security.as_ref().and_then(|security| security.links.as_ref())
+        .map(|_| config.agent_security.links.iter().map(|link| link.canonical()).collect::<std::collections::BTreeSet<_>>());
     patch.proxy = match &request.proxy {
         None => ConfigValueUpdate::Unchanged,
         Some(None) => ConfigValueUpdate::Clear,
@@ -1123,12 +1138,42 @@ fn apply(request: SettingsRequest) -> anyhow::Result<(CodezConfig, bool)> {
         patch.documents = Some(config.documents.patched(documents).map_err(|message| anyhow::anyhow!(message))?);
     }
     let mut changed = apply_global_config_patch(config, &patch)?;
+    if let Some(before) = links_before {
+        use crate::agent_bus::operation_notices::{Actor, Change, Fact, RETENTION_SECONDS};
+        use crate::config::agent_security::DomainKey;
+        let after = config.agent_security.links.iter().map(|link| link.canonical()).collect::<std::collections::BTreeSet<_>>();
+        let at = chrono::Utc::now().timestamp();
+        let mut version = config.operation_link_facts.last()
+            .and_then(|fact| fact["version"].as_u64()).unwrap_or_default();
+        if before != after {
+            config.operation_link_facts.retain(|fact|
+                fact["at"].as_i64().is_some_and(|time| time > at - RETENTION_SECONDS));
+        }
+        for ((left, right), change) in after.difference(&before).map(|pair| (pair, Change::ProjectLinkAdded))
+            .chain(before.difference(&after).map(|pair| (pair, Change::ProjectLinkRemoved))) {
+            let mut project_ids = std::collections::BTreeSet::new();
+            let mut agents = Vec::new();
+            for endpoint in [left, right] {
+                match endpoint {
+                    DomainKey::Project(project) => { project_ids.insert(project.clone()); }
+                    DomainKey::Agent(agent) => agents.push(agent.clone()),
+                }
+            }
+            version = version.saturating_add(1);
+            let fact = Fact { id: format!("project-link-{}", uuid::Uuid::new_v4()), at,
+                version: Some(version), actor: Actor::Owner, change,
+                subject: agents.pop(), other_subject: agents.pop(), projects: project_ids, settings_summary: None,
+                operator_change: None };
+            config.operation_link_facts.push(serde_json::to_value(fact)?);
+        }
+    }
     if let Some(listen) = request.listen {
         changed |= config.management_listen != listen;
         config.management_listen = listen;
     }
     if let Some(value) = &request.owner_notify {
-        let next = apply_owner_notify(&config.owner_notify, value).map_err(|message| anyhow::anyhow!(message))?;
+        let mut next = apply_owner_notify(&config.owner_notify, value).map_err(|message| anyhow::anyhow!(message))?;
+        next.advance_agent_settings_revision(&config.owner_notify)?;
         changed |= config.owner_notify != next;
         config.owner_notify = next;
     }
@@ -1136,6 +1181,12 @@ fn apply(request: SettingsRequest) -> anyhow::Result<(CodezConfig, bool)> {
         let next = config.usage.patched(value).map_err(|message| anyhow::anyhow!(message))?;
         changed |= config.usage != next;
         config.usage = next;
+    }
+    if let Some(value) = &request.external_command_limits {
+        // Merge onto the locked, latest config so disjoint partial edits survive.
+        let next = config.external_command_limits.patched(value).map_err(anyhow::Error::msg)?;
+        changed |= config.external_command_limits != next;
+        config.external_command_limits = next;
     }
     if let Some(value) = &request.agent_harness {
         let next = config.agent_harness.patched(value).map_err(|message| anyhow::anyhow!(message))?;
@@ -1200,6 +1251,9 @@ fn apply(request: SettingsRequest) -> anyhow::Result<(CodezConfig, bool)> {
     if cors_changed {
         crate::management::listeners::configure_cors_origins(config.management_cors_origins.clone());
     }
+    if changed && (request.owner_notify.is_some() || request.notification_levels.is_some()) {
+        super::safety_checks::refresh_open_current();
+    }
     if request.peers.is_some() {
         let peers=crate::peers::store::Store::open()?;
         if peers.dir.exists() { crate::peers::worker::maintain(&peers, &crate::asks::store::AskStore::open_default()?)?; }
@@ -1239,6 +1293,17 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> any
                 Ok(parsed) => parsed,
                 Err(message) => return bad_request(stream, &message),
             };
+            if parsed.external_command_limits.is_some()
+                && (!crate::management::users::caller_is_explicit_owner()
+                    || crate::management::listeners::current_client_token().is_some_and(|token|
+                        token.scope != crate::management::client_tokens::DeviceScope::Full))
+            {
+                return super::server::write_v2_error(
+                    stream, 403, "Forbidden", "forbidden",
+                    "Only the host owner with full access can change command wait limits",
+                    false, json!({"field":"externalCommandLimits"}),
+                );
+            }
             if parsed.proxy.is_some() && !proxy_editable() {
                 return proxy_owner_required(stream);
             }
@@ -1320,7 +1385,7 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> any
             }
             if let Some(choice) = parsed.patch.claude_cli {
                 if let Err(error) = crate::components::claude_runtime::validate_cli_choice(
-                    super::upgrade_api::layout().as_ref(),
+                    crate::upgrade::layout::Layout::detect_runtime().as_ref(),
                     choice,
                 ) {
                     return bad_request(stream, &format!("claudeCli: {error:#}"));
@@ -1332,7 +1397,7 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> any
                 Ok((config, changed)) => {
                     if touched.iter().any(|field| field == "claudeCli") {
                         if let Err(error) = crate::components::claude_runtime::apply_cli_choice(
-                            super::upgrade_api::layout().as_ref(),
+                            crate::upgrade::layout::Layout::detect_runtime().as_ref(),
                             config.claude_cli,
                         ) {
                             return super::server::write_v2_error(
@@ -1366,7 +1431,7 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> any
                 }
                 Err(error) if error.is::<super::feature_profiles::AgentRefusal>() =>
                     super::server::write_v2_error(stream, 409, "Conflict",
-                        super::feature_profiles::AGENT_REFUSAL_CODE, super::feature_profiles::AGENT_REFUSAL_MESSAGE,
+                        super::feature_profiles::AGENT_REFUSAL_CODE, super::feature_profiles::MANAGEMENT_REFUSAL_MESSAGE,
                         false, json!({})),
                 Err(error) if crate::config::store::is_config_busy(&error) => super::server::write_v2_error(
                     stream, 503, "Service Unavailable", "config_busy", &error.to_string(), true, json!({}),
@@ -1507,6 +1572,22 @@ mod tests {
         }
         // Default omitted from config.json.
         assert!(serde_json::to_value(&config).unwrap().get("agent_bus").is_none());
+        // operationNotices: both on by default; a partial PATCH keeps the
+        // other switch and the rest of agentBus; only an off switch is stored.
+        assert_eq!(view["agentBus"]["operationNotices"], json!({"memberLifecycle": true, "runtimeSettings": true, "serviceChanges": true}));
+        let mut tuned = CodezConfig::default();
+        tuned.agent_bus = tuned.agent_bus.patched(&json!({"wakeBusyWaitSecs": 45})).unwrap();
+        let request = parse_patch(br#"{"agentBus":{"operationNotices":{"runtimeSettings":false}}}"#).unwrap();
+        tuned.agent_bus = tuned.agent_bus.patched(request.agent_bus.as_ref().unwrap()).unwrap();
+        assert_eq!(settings_view(&tuned)["agentBus"]["operationNotices"], json!({"memberLifecycle": true, "runtimeSettings": false, "serviceChanges": true}));
+        assert_eq!(serde_json::to_value(&tuned).unwrap()["agent_bus"],
+            json!({"wake_busy_wait_secs": 45, "operation_notices": {"runtime_settings": false}}));
+        for bad in [
+            br#"{"agentBus":{"operationNotices":{"runtimeSettings":"off"}}}"#.as_slice(),
+            br#"{"agentBus":{"operationNotices":{"everything":false}}}"#,
+        ] {
+            assert!(parse_patch(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
     }
 
     #[test]
@@ -1701,6 +1782,7 @@ mod tests {
         assert_eq!(view["ownerNotify"]["delivery"]["urgent"], json!(["desktop", "phone", "bigAlert"]));
         assert_eq!(view["ownerNotify"]["toolAudience"], "ownerFacing");
         assert_eq!(view["ownerNotify"]["rateLimit"], json!({"perHour": 12, "urgentPerHour": 3}));
+        crate::management::v2::schema_export::assert_valid("owner-notify-settings", "settings", &view);
         let patched = apply_owner_notify(
             &config.owner_notify,
             &json!({"delivery": {"info": []}, "rateLimit": {"urgentPerHour": 1}, "bigAlertSound": false,
@@ -1720,6 +1802,7 @@ mod tests {
             json!({"toolAudience": "nobody"}),
             json!({"rateLimit": {"perHour": 0}}),
             json!({"agentOverrides": {"cutex.a": "loud"}}),
+            json!({"allowedAgents": ["cutex.a"]}),
             json!({"other": 1}),
         ] {
             assert!(apply_owner_notify(&config.owner_notify, &bad).is_err(), "{bad}");
@@ -2051,7 +2134,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_delete_empty_defaults_on_and_patches_as_boolean() {
+    fn archive_delete_empty_legacy_default_is_on_and_patches_as_boolean() {
         let view = settings_view(&CodezConfig::default());
         assert_eq!(view["archiveDeleteEmpty"], true);
         let legacy: CodezConfig = serde_json::from_value(json!({})).unwrap();

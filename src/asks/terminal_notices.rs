@@ -425,6 +425,7 @@ mod tests {
         for outcome in ["stop", "abandoned"] {
             let (world, wd) = world("self-stop-notice");
             let (store, dir) = temp_store("self-stop-notice");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let now = Utc::now();
             let id = store
                 .with_state(|s| {
@@ -597,6 +598,7 @@ mod tests {
         for forgotten in [false, true] {
             let (mut world, wd) = world("retired-notice");
             let (store, dir) = temp_store("retired-notice");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let now = Utc::now();
             let id = store
                 .with_state(|s| {

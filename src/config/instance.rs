@@ -1,7 +1,7 @@
-//! Independent instances (`CUTEX_HOME`): selection of the state directory and
+//! Independent instances (`TETHYS_UNE_HOME` or `CUTEX_HOME`): selection of the state directory and
 //! the guards an instance runs under. Design: `docs/INSTANCES.md`.
 //!
-//! The default instance lives in `~/.cutex`. `CUTEX_HOME=<dir>` selects an
+//! Both default spellings resolve to one physical home. A product HOME selects an
 //! independent instance whose state directory *is* `<dir>`; it must be
 //! initialized (`cutex instance init`) and is always isolated: own ports, own
 //! credentials, no Bridgeboard, no federation, no machine-wide service
@@ -23,7 +23,7 @@ pub const HOME_ENV: &str = "CUTEX_HOME";
 pub const RESERVED_DEFAULT_PORTS: [u16; 5] = [24270, 24260, 24670, 24660, 24250];
 
 /// Directories an instance home may not live in (relative to the OS home).
-const PROTECTED_USER_DIRS: [&str; 5] = [".cutex", ".codex", ".codez-cli", ".codex-codez", ".claude"];
+const PROTECTED_USER_DIRS: [&str; 5] = [super::identity::REGISTRY_NAME, ".codex", ".codez-cli", ".codex-codez", ".claude"];
 
 /// Per-agent identity a daemon started from an agent's shell would inherit.
 /// Server commands of an instance drop them at start.
@@ -66,32 +66,49 @@ pub fn select_home(custom: Option<&OsStr>, user_home: Option<&Path>) -> anyhow::
         .ok_or_else(|| anyhow!("{HOME_ENV} must be valid UTF-8"))?;
     let path = Path::new(text);
     if !path.is_absolute() {
-        bail!("{HOME_ENV} must be an absolute path: {text}");
+        bail!("{HOME_ENV} must be an absolute path");
     }
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::ParentDir => bail!("{HOME_ENV} must not contain `..`: {text}"),
+            Component::ParentDir => bail!("{HOME_ENV} must not contain `..`"),
             Component::CurDir => {}
             other => normalized.push(other.as_os_str()),
         }
     }
     if normalized.parent().is_none() {
-        bail!("{HOME_ENV} must not be a filesystem root: {text}");
+        bail!("{HOME_ENV} must not be a filesystem root");
     }
     let Some(user_home) = user_home else {
         bail!("{HOME_ENV} needs a known user home to check it against the default instance");
     };
+    super::paths::ensure_not_real_state(&normalized)?;
+    // Resolve an existing prefix strictly. NotFound for an absent leaf is
+    // expected at init; a dangling link or an inaccessible ancestor is not.
+    for prefix in normalized.ancestors() {
+        match std::fs::symlink_metadata(prefix) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => {
+                result?;
+                std::fs::canonicalize(prefix).context("cannot resolve instance path")?;
+                break;
+            }
+        }
+    }
     let candidate = comparable(&normalized);
-    let default_home = comparable(&user_home.join(".cutex"));
-    if candidate == default_home {
-        return Ok(Selection::Default);
-    }
-    if is_within(&candidate, &default_home) {
-        bail!("{HOME_ENV} must not be inside the default home {}", user_home.join(".cutex").display());
-    }
-    if is_within(&default_home, &candidate) {
-        bail!("{HOME_ENV} must not contain the default home {}", user_home.join(".cutex").display());
+    for name in [super::identity::LEGACY_DATA_NAME, super::identity::DATA_NAME] {
+        let default_home = comparable(&user_home.join(name));
+        if candidate == default_home {
+            if name == super::identity::DATA_NAME
+                && super::identity::independent_marker(&user_home.join(name))?
+            {
+                return Ok(Selection::Custom(normalized));
+            }
+            return Ok(Selection::Default);
+        }
+        if is_within(&candidate, &default_home) || is_within(&default_home, &candidate) {
+            bail!("{HOME_ENV} must not overlap a default instance");
+        }
     }
     for protected in PROTECTED_USER_DIRS {
         let protected_path = comparable(&user_home.join(protected));
@@ -137,7 +154,7 @@ pub(crate) fn comparable(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn strip_verbatim(path: PathBuf) -> PathBuf {
+pub(super) fn strip_verbatim(path: PathBuf) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{rest}"));
@@ -152,35 +169,22 @@ pub(crate) fn is_within(path: &[String], ancestor: &[String]) -> bool {
     path.len() > ancestor.len() && path.starts_with(ancestor)
 }
 
-#[cfg(not(test))]
-fn selected_uncached() -> anyhow::Result<Selection> {
-    let custom = std::env::var_os(HOME_ENV).filter(|value| !value.is_empty());
-    if custom.is_some() && std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_some() {
-        bail!("{HOME_ENV} cannot be combined with CUTEX_TEST_PRIVATE_HOME");
-    }
-    let user_home = crate::config::paths::home_dir().or_else(dirs::home_dir);
-    select_home(custom.as_deref(), user_home.as_deref())
-}
-
-/// The instance this process belongs to (from `CUTEX_HOME`). Successful
-/// results are cached per raw value.
+/// An explicitly empty new selector clears any inherited legacy value.
+/// Do not cache by the selector alone: OS home, private boundary and
+/// filesystem aliases can all change independently.
 #[cfg(not(test))]
 pub fn selected() -> anyhow::Result<Selection> {
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<(Option<std::ffi::OsString>, Selection)>> = Mutex::new(None);
-    let raw = std::env::var_os(HOME_ENV).filter(|value| !value.is_empty());
-    if let Ok(cache) = CACHE.lock() {
-        if let Some((key, selection)) = cache.as_ref() {
-            if *key == raw {
-                return Ok(selection.clone());
-            }
-        }
+    let raw = std::env::var_os(super::identity::HOME_ENV)
+        .or_else(|| std::env::var_os(HOME_ENV))
+        .filter(|value| !value.is_empty());
+    if raw.is_none() {
+        return Ok(Selection::Default);
     }
-    let selection = selected_uncached()?;
-    if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((raw, selection.clone()));
+    if super::paths::private_home_boundary().is_some() {
+        bail!("{HOME_ENV} cannot be combined with CUTEX_TEST_PRIVATE_HOME");
     }
-    Ok(selection)
+    let user_home = super::paths::home_dir();
+    select_home(raw.as_deref(), user_home.as_deref())
 }
 
 #[cfg(test)]
@@ -266,7 +270,7 @@ pub fn default_ports_forbidden() -> bool {
     }
     #[cfg(debug_assertions)]
     {
-        if std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_some_and(|value| !value.is_empty()) {
+        if super::paths::private_home_boundary().is_some() {
             return true;
         }
     }
@@ -451,9 +455,15 @@ pub fn verify_private_home(home: &Path) -> anyhow::Result<()> {
 /// Instance guard run before every command (except `cutex instance init|show`).
 pub fn preflight() -> anyhow::Result<()> {
     let custom = custom_home()?;
+    let data = crate::config::paths::config_dir()?;
+    if data.try_exists()? {
+        // Do not let an unreadable/corrupt marker fall through to an
+        // ephemeral management ID or a newly initialized instance.
+        super::identity::read_instance_id(&data)?;
+    }
     match custom {
         None => {
-            let config = crate::config::store::load_codez_config();
+            let config = crate::config::store::load_codez_config_checked()?;
             validate_config(false, &config)
         }
         Some(home) => {
@@ -499,8 +509,9 @@ pub fn refuse_in_instance(what: &str) -> anyhow::Result<()> {
 /// `CUTEX_MANAGEMENT_URL` as the CLI may use it. In an instance it must be a
 /// loopback URL on the instance's management port.
 pub fn management_url_override(config: &CodezConfig) -> anyhow::Result<Option<String>> {
-    let Some(raw) = std::env::var("CUTEX_MANAGEMENT_URL")
-        .ok()
+    let Some(raw) = std::env::var_os("TETHYS_UNE_MANAGEMENT_URL")
+        .or_else(|| std::env::var_os("CUTEX_MANAGEMENT_URL"))
+        .and_then(|value| value.into_string().ok())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
     else {
@@ -514,7 +525,7 @@ pub fn management_url_override(config: &CodezConfig) -> anyhow::Result<Option<St
 }
 
 pub fn check_instance_management_url(raw: &str, port: u16) -> anyhow::Result<()> {
-    let url = url::Url::parse(raw).with_context(|| format!("CUTEX_MANAGEMENT_URL {raw} is not a URL"))?;
+    let url = url::Url::parse(raw).context("TETHYS_UNE_MANAGEMENT_URL or CUTEX_MANAGEMENT_URL is not a URL")?;
     let loopback = match url.host() {
         Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -523,13 +534,15 @@ pub fn check_instance_management_url(raw: &str, port: u16) -> anyhow::Result<()>
     };
     if url.scheme() != "http" || !loopback || url.port_or_known_default() != Some(port) {
         bail!(
-            "CUTEX_MANAGEMENT_URL {raw} does not point at this instance (http://127.0.0.1:{port}); unset it or fix it"
+            "TETHYS_UNE_MANAGEMENT_URL or CUTEX_MANAGEMENT_URL must point to this instance on its loopback port"
         );
     }
     Ok(())
 }
 
 fn inherited_agent_env(key: &str) -> bool {
+    let legacy = key.strip_prefix("TETHYS_UNE_").map(|name| format!("CUTEX_{name}"));
+    let key = legacy.as_deref().unwrap_or(key);
     if INHERITED_AGENT_ENV_KEEP.contains(&key) {
         return false;
     }
@@ -694,7 +707,7 @@ mod tests {
     #[test]
     fn protected_directories_are_refused() {
         let user = temp_root();
-        for dir in [".cutex", ".codex", ".codez-cli", ".codex-codez", ".claude"] {
+        for dir in [".cutex", ".tethys-une", ".tethys-une-registry", ".codex", ".codez-cli", ".codex-codez", ".claude"] {
             let inside = user.join(dir).join("instance");
             assert!(select_home(Some(os(&inside)), Some(&user)).is_err(), "{dir}");
         }
@@ -844,10 +857,19 @@ mod tests {
         assert!(check_instance_management_url("http://100.64.0.1:25270", 25270).is_err());
         assert!(check_instance_management_url("https://127.0.0.1:25270", 25270).is_err());
         assert!(check_instance_management_url("not a url", 25270).is_err());
+        for raw in ["not a url", "https://example.invalid/private-path"] {
+            let diagnostic = check_instance_management_url(raw, 25270).unwrap_err();
+            assert!(!format!("{diagnostic:#}").contains(raw));
+        }
     }
 
     #[test]
     fn inherited_agent_identity_is_recognized_but_the_serve_token_is_kept() {
+        assert!(inherited_agent_env("TETHYS_UNE_AGENT_ID"));
+        assert!(inherited_agent_env("TETHYS_UNE_RUNTIME_LAUNCH_ID"));
+        assert!(inherited_agent_env("TETHYS_UNE_MCP_THREAD_ID"));
+        assert!(inherited_agent_env("TETHYS_UNE_MANAGEMENT_URL"));
+        assert!(!inherited_agent_env("TETHYS_UNE_AGENT_BUS_SERVE_TOKEN"));
         assert!(inherited_agent_env("CUTEX_AGENT_ID"));
         assert!(inherited_agent_env("CUTEX_AGENT_BUS_URL"));
         assert!(inherited_agent_env("CUTEX_RUNTIME_LAUNCH_ID"));

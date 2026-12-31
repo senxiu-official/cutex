@@ -61,6 +61,7 @@ export function streamRedactor(secrets = []) {
 
 /** Snapshot latest item versions, preserving native order rather than duplicating updates. */
 export function projectTimeline(events) {
+  const daemonInterrupted = new Set();
   const turns = new Map();
   const put = (turn, stored) => {
     // Tool items committed before r265 tool cards read in today's shape.
@@ -75,7 +76,8 @@ export function projectTimeline(events) {
     if (!id || method.startsWith('dsh/')) continue;
     let turn = turns.get(id);
     if (!turn) { turn = { id, status: 'inProgress', items: [], error: null }; turns.set(id, turn); }
-    if (method === 'turn/started' || method === 'turn/completed') {
+    if (method === 'acp/daemonInterrupted') daemonInterrupted.add(id);
+    else if (method === 'turn/started' || method === 'turn/completed') {
       const { items, ...rest } = params.turn;
       Object.assign(turn, rest);
       for (const item of items ?? []) put(turn, item);
@@ -86,6 +88,13 @@ export function projectTimeline(events) {
     } else if (method === 'item/reasoning/textDelta') {
       const item = turn.items.find(item => item.id === params.itemId);
       if (item) { item.content ??= []; const index = params.contentIndex ?? 0; item.content[index] = (item.content[index] ?? '') + params.delta; }
+    }
+  }
+  for (const id of daemonInterrupted) {
+    const turn = turns.get(id);
+    if (turn.status !== 'completed') {
+      turn.status = 'interrupted';
+      turn.error = { code: 'acp_runtime_interrupted', message: 'The runtime stopped before this turn completed (acp_runtime_interrupted).' };
     }
   }
   return [...turns.values()];
@@ -175,7 +184,10 @@ export class HistoryReader {
   #turn(index, turnId) {
     const [turn] = projectTimeline(index.events(turnId));
     const live = typeof this.liveTurnId === 'function' ? this.liveTurnId() : this.liveTurnId;
-    if (turn && turn.status === 'inProgress' && turn.id !== live) turn.status = 'interrupted';
+    if (turn && turn.status === 'inProgress' && turn.id !== live) {
+      turn.status = 'interrupted';
+      turn.error = { code: 'acp_runtime_interrupted', message: 'The runtime stopped before this turn completed (acp_runtime_interrupted).' };
+    }
     return turn;
   }
   #nativeStatus() {

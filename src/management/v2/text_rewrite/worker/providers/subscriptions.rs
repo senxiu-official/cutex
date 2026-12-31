@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -139,15 +140,15 @@ pub(super) fn native(
     }
     let mut command = isolated_command(&program, work, proxy);
     command
+        .env(crate::launch::native_features::PROFILE_INSTALLATION_ID_ENV, "1")
         .arg("--auth-file")
         .arg(&files.auth_path)
+        .args(crate::launch::native_features::privacy_args())
         .args([
             "-c",
             "cli_auth_credentials_store=\"file\"",
             "-c",
             "forced_login_method=\"chatgpt\"",
-            "-c",
-            "analytics.enabled=false",
             "-c",
             "model_max_output_tokens=6144",
             "-c",
@@ -239,9 +240,9 @@ fn native_turn(
     // The expected state layout confirms the pinned SQLite path before the
     // draft crosses stdin. Reject a changed layout instead of risking logs.
     verify_native_log_block(work, &logs)?;
-    runtime
+    checked_operation!(ThreadWait, runtime
         .log_disabled
-        .recv_timeout(Duration::from_millis(500))
+        .recv_timeout(Duration::from_millis(500)))
         .map_err(|_| Failure::ProfileUnavailable)?;
     let thread = started["thread"]["id"].as_str().ok_or(Failure::Upstream)?;
     let startup_ms = Some(start.elapsed().as_millis());
@@ -288,8 +289,8 @@ fn native_turn(
 
 fn verify_native_log_block(work: &Path, logs: &Path) -> Result<(), Failure> {
     use std::fs;
-    let entries = fs::read_dir(work).map_err(|_| Failure::ProfileUnavailable)?;
-    let blocker_empty = fs::read_dir(logs)
+    let entries = checked_operation!(DirectoryScan, fs::read_dir(work)).map_err(|_| Failure::ProfileUnavailable)?;
+    let blocker_empty = checked_operation!(DirectoryScan, fs::read_dir(logs))
         .map_err(|_| Failure::ProfileUnavailable)?
         .next()
         .is_none();
@@ -343,9 +344,7 @@ pub(super) fn claude(
         .env("CLAUDE_CONFIG_DIR", work)
         .env("CLAUDE_CODE_OAUTH_TOKEN", token.expose())
         .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1")
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("DISABLE_TELEMETRY", "1")
-        .env("DISABLE_ERROR_REPORTING", "1")
+        .envs(crate::runtime::privacy::CLAUDE.iter().copied())
         .env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "6144")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -368,8 +367,8 @@ pub(super) fn claude(
         }
         serde_json::from_slice::<Result<Answer, Failure>>(&bytes).map_err(|_| Failure::Upstream)?
     })();
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = checked_operation!(ProcessStop, child.kill());
+    let _ = checked_operation!(ProcessWait, child.wait());
     result
 }
 
@@ -403,7 +402,7 @@ mod tests {
     #[ignore = "requires CUTEX_TEST_NATIVE_REWRITE_BIN pointing to the pinned Native app-server"]
     fn pinned_native_does_not_persist_input_or_output() {
         let image = PathBuf::from(
-            std::env::var_os("CUTEX_TEST_NATIVE_REWRITE_BIN").expect("pinned Native binary path"),
+            crate::config::env::var_os("CUTEX_TEST_NATIVE_REWRITE_BIN").expect("pinned Native binary path"),
         );
         assert!(image.is_absolute() && image.is_file());
         let home = super::super::super::scratch::TestDir::new();

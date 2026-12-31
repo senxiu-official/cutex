@@ -3,7 +3,22 @@
 use super::*;
 use crate::config::global_settings::ConfigValueUpdate;
 use crate::profiles::catalog_api::{self, ModelPatch};
-use crate::profiles::model_variants::store_tests::fixture;
+use crate::profiles::model_variants::store_tests::fixture as native_fixture;
+
+fn fixture() -> (crate::profiles::lifecycle::tests::TestHome, StoredAccount, crate::launch::stock::StockBundle, PathBuf) {
+    let (home, account, bundle, native) = native_fixture();
+    let registry = json!({
+        "schema": crate::launch::version_registry::REGISTRY_SCHEMA,
+        "latest_cli": {"version": "0.177.3-r77", "recorded_at": "2026-12-12T00:00:00Z"},
+        "latest_runtime": {"version": "0.177.3-r77", "recorded_at": "2026-12-12T00:00:00Z"},
+        "runtime_artifacts": {
+            (bundle.executable.sha256.as_str()): {"version": "0.177.3-r77", "recorded_at": "2026-12-12T00:00:00Z"},
+        },
+    });
+    std::fs::write(crate::launch::version_registry::registry_path().unwrap(), serde_json::to_vec(&registry).unwrap()).unwrap();
+    write_upstream(&native, vec![astra()]);
+    (home, account, bundle, native)
+}
 
 fn row(id: &str, window: u64) -> Value {
     let mut row = catalog_api::template_row(id);
@@ -101,7 +116,12 @@ fn patch(base: &str, window: u64) -> ModelPatch {
 }
 
 fn write_upstream(native: &std::path::Path, rows: Vec<Value>) {
-    std::fs::write(native.join("models_cache.json"), serde_json::to_vec(&json!({ "models": rows })).unwrap()).unwrap();
+    write_runtime_cache(native, "0.177.3", rows);
+}
+
+fn write_runtime_cache(native: &Path, client: &str, rows: Vec<Value>) {
+    let cache = json!({ "client_version": client, "models": rows });
+    std::fs::write(native.join("models_cache.json"), serde_json::to_vec(&cache).unwrap()).unwrap();
 }
 
 fn astra() -> Value {
@@ -114,6 +134,154 @@ fn astra() -> Value {
 
 fn pointer(account: &StoredAccount) -> Option<PathBuf> {
     catalog_api::load(account).unwrap().path
+}
+
+#[test]
+fn a_foreign_cache_version_is_reported_once_per_profile() {
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    assert!(first_cache_version_warning(&first, "0.172.0"));
+    assert!(!first_cache_version_warning(&first, "0.172.0"));
+    assert!(first_cache_version_warning(&first, "0.176.0"));
+    assert!(first_cache_version_warning(&second, "0.172.0"));
+}
+
+#[test]
+fn restoring_hidden_model_in_older_catalog_explains_missing_upstream() {
+    let (_home, account, _bundle, native) = fixture();
+    let hidden = row("hidden-by-owner", 245_000);
+    write_upstream(&native, vec![astra(), hidden.clone()]);
+    catalog_api::remove_model(&account, "hidden-by-owner").unwrap();
+    let mut old = catalog_api::load(&account).unwrap().catalog.unwrap();
+    old.as_object_mut().unwrap().remove(UPSTREAM_MODELS);
+    let old = write_effective_file(&catalog_api::profile_dir(&account).unwrap(), &old).unwrap();
+    set_pointer(&account, ConfigValueUpdate::Set(old.to_string_lossy().into_owned())).unwrap();
+
+    write_runtime_cache(&native, "0.172.0", vec![astra()]);
+    let edit = ModelPatch {context_window: ConfigValueUpdate::Set(240_000), ..Default::default()};
+    let error = catalog_api::update_model(&account, "hidden-by-owner", &edit).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("older catalog did not retain hidden models' upstream rows"), "{message}");
+    assert!(message.contains("retry after the selected Native refreshes its model list"), "{message}");
+    assert_eq!(pointer(&account), Some(old));
+
+    write_upstream(&native, vec![astra(), hidden]);
+    catalog_api::update_model(&account, "hidden-by-owner", &edit).unwrap();
+    assert!(ids(catalog_api::load(&account).unwrap().catalog.unwrap()["models"].as_array().unwrap())
+        .contains(&"hidden-by-owner"));
+}
+
+#[test]
+fn overlay_ignores_alternating_cache_writes_from_older_native() {
+    let (_home, account, _bundle, native) = fixture();
+    catalog_api::update_model(&account, "Astra [400K]", &patch("gpt-6-astra", 400_000)).unwrap();
+    let first = pointer(&account).unwrap();
+    let mut older = astra();
+    older["context_window"] = json!(800_000);
+    let mut newer = astra();
+    newer["context_window"] = json!(900_000);
+    write_runtime_cache(&native, "0.172.0", vec![older.clone()]);
+    refresh_for_launch(&account.id);
+    assert_eq!(pointer(&account), Some(first.clone()));
+
+    write_upstream(&native, vec![newer.clone()]);
+    refresh_for_launch(&account.id);
+    let selected = pointer(&account).unwrap();
+    assert_ne!(selected, first);
+    for (version, rows) in [
+        ("0.172.0", vec![older]),
+        ("0.177.3", vec![newer]),
+    ] {
+        write_runtime_cache(&native, version, rows);
+        refresh_for_launch(&account.id);
+        assert_eq!(pointer(&account), Some(selected.clone()));
+    }
+    let registry_path = crate::launch::version_registry::registry_path().unwrap();
+    let mut registry: Value = serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+    registry["runtime_artifacts"]["a".repeat(64)] = json!({
+        "version": "0.177.3-r78", "recorded_at": "2026-12-12T00:00:00Z",
+    });
+    std::fs::write(&registry_path, serde_json::to_vec(&registry).unwrap()).unwrap();
+    write_upstream(&native, vec![astra()]);
+    refresh_for_launch(&account.id);
+    let updated = pointer(&account).unwrap();
+    assert_ne!(updated, selected, "a rebuild on the same public version shares the upstream");
+
+    std::fs::remove_file(registry_path).unwrap();
+    refresh_for_launch(&account.id);
+    assert_eq!(pointer(&account), Some(updated), "an executable that cannot report a version retains the last revision");
+}
+
+#[test]
+fn owner_edit_after_old_native_cache_write_keeps_the_current_upstream() {
+    let (_home, account, _bundle, native) = fixture();
+    let mut current = astra();
+    current["compress_skill_paths"] = json!(true);
+    let hidden = row("hidden-by-owner", 245_000);
+    let new_model = row("r77-only", 400_000);
+    write_upstream(&native, vec![current.clone(), hidden.clone(), new_model.clone()]);
+    catalog_api::update_model(&account, "Astra [400K]", &patch("gpt-6-astra", 400_000)).unwrap();
+    catalog_api::remove_model(&account, "hidden-by-owner").unwrap();
+    let selected = pointer(&account).unwrap();
+
+    let mut older = astra();
+    older["base_instructions"] = json!("older native instructions");
+    write_runtime_cache(&native, "0.172.0", vec![older]);
+    refresh_for_launch(&account.id);
+    assert_eq!(pointer(&account), Some(selected));
+    catalog_api::update_model(&account, "Astra [300K]", &patch("gpt-6-astra", 300_000)).unwrap();
+    catalog_api::update_model(&account, "R77 [200K]", &patch("r77-only", 200_000)).unwrap();
+    catalog_api::reset_model(&account, "R77 [200K]").unwrap();
+
+    let effective = catalog_api::load(&account).unwrap().catalog.unwrap();
+    let rows = effective["models"].as_array().unwrap();
+    for id in ["gpt-6-astra", "Astra [300K]", "Astra [400K]"] {
+        let found = rows.iter().find(|model| slug(model) == Some(id)).unwrap();
+        assert_eq!(found["compress_skill_paths"], true, "{id}");
+        assert_eq!(found["base_instructions"], current["base_instructions"], "{id}");
+    }
+    let reset = rows.iter().find(|model| slug(model) == Some("R77 [200K]")).unwrap();
+    assert_eq!(reset["context_window"], 400_000);
+    assert_eq!(retained_upstream(&effective).unwrap(), Some(vec![current, hidden, new_model]));
+    let view = catalog_api::models_resource(&account).unwrap();
+    assert_eq!(view["modelsSource"]["upstream"]["kind"], "retainedCatalog");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn unregistered_selected_binary_can_attribute_its_cache_after_preparation() {
+    use super::super::native_models::{PreparedStockCatalog, StockCatalogRead, StockCatalogRequired};
+    let (_home, _account, mut bundle, native) = fixture();
+    std::fs::remove_file(crate::launch::version_registry::registry_path().unwrap()).unwrap();
+    #[cfg(windows)]
+    let executable = {
+        let file = native.join("version-fixture.cmd");
+        std::fs::write(&file, "@echo off\r\necho codex-app-server 0.177.3-r900\r\n").unwrap();
+        file
+    };
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        let file = native.join("version-fixture");
+        std::fs::write(&file, "#!/bin/sh\nprintf 'codex-app-server 0.177.3-r900\\n'\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        file
+    };
+    bundle.executable = crate::launch::stock::VerifiedFile {
+        sha256: crate::agent_management::file_sha256(&executable).unwrap(),
+        path: executable.canonicalize().unwrap(),
+    };
+    let deployment = crate::launch::local_deployment::LocalDeployment::require_selected().unwrap();
+    std::fs::write(deployment.bundle_manifest, serde_json::to_vec(&bundle).unwrap()).unwrap();
+    let Err(error) = StockCatalogRead::Locked(None).selected_overlay_cache() else {
+        panic!("cold version lookup ran inside the locked read");
+    };
+    let mut prepared = PreparedStockCatalog::default();
+    error.downcast_ref::<StockCatalogRequired>().unwrap().prepare(&mut prepared).unwrap();
+    let selected = StockCatalogRead::Locked(Some(&prepared)).selected_overlay_cache().unwrap();
+    assert_eq!(selected.source["clientVersion"], "0.177.3");
+    assert_eq!(ids(&selected.rows), ["gpt-6-astra"]);
+    assert!(StockCatalogRead::Locked(None).selected_overlay_cache().is_ok(), "verified SHA is memoized");
 }
 
 #[test]

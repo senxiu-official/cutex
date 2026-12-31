@@ -368,6 +368,7 @@ pub enum RouteAuthorization<'a> {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteBasis {
+    PersonalAssistant,
     Owner,
     Director,
     Operator,

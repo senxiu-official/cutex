@@ -91,7 +91,7 @@ fn record_quota_notice(session: Option<&str>, name: &str, used: u64, quota: u64,
     };
     let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let text = format!(
-        "The artifact store is full ({:.2} of {:.2} GiB): \"{}\" was not published. Delete or archive old artifacts, or raise artifacts.quotaBytes in Settings.",
+        "The artifact store is full ({:.2} of {:.2} GiB): \"{}\" was not published. Delete old artifacts, or raise artifacts.quotaBytes in Settings. Archiving does not free capacity.",
         gib(used),
         gib(quota),
         crate::asks::truncate_chars(name, 120),

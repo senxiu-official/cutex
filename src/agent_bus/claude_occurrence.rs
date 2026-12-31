@@ -1,5 +1,6 @@
 //! Agent Bus owns Claude presence independently of observer transports.
 //! Durable, process and file reads happen outside the Bus state mutex.
+use crate::platform::lock_accounting::checked_operation;
 use super::{
     groups::agent_from_register_request, model::AgentBusRegisterRequest, store::AgentBusState,
 };
@@ -97,7 +98,7 @@ fn schedule_verification(
         if let Err(error) = std::thread::Builder::new()
             .name("cutex-claude-verify".into())
             .spawn(move || {
-                while let Ok(work) = rx.recv() {
+                while let Ok(work) = checked_operation!(ThreadWait, rx.recv()) {
                     let _permit = EndCheckPermit(work.record.cutex_session_id.clone());
                     if let Err(error) = verify(work) {
                         eprintln!("Claude occurrence verification unavailable: {error:#}");
@@ -550,9 +551,8 @@ fn checked(
     }
 }
 fn persist_snapshot(state: &Arc<Mutex<AgentBusState>>) -> anyhow::Result<()> {
-    // Preserve the existing serialized registry-write contract. Cloning here
-    // and later writing outside that lock could overwrite a newer ordinary
-    // register/unregister. Authority/process/native reads never hold this lock.
+    // The registry writer serializes snapshot and disk publication with
+    // ordinary registration. Never wait for it with the Bus mutex held.
     super::store::persist_agent_bus_registry(state)
 }
 pub fn update(

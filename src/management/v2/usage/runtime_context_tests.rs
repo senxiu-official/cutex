@@ -7,7 +7,7 @@ use std::path::PathBuf;
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let home = PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private test home"));
+        let home = PathBuf::from(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private test home"));
         assert!(home.join(".cutex-test-private-home").is_file());
         let dir = home.join(format!("usage-model-bindings-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();

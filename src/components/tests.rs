@@ -233,6 +233,13 @@ fn activate(layout: &Layout, from: &str, release: &str) {
         layout.release_executable(release),
     )
     .unwrap();
+    // Activation validates the complete program pair, including on rollback.
+    let facade = crate::upgrade::layout::FACADE_EXE;
+    std::fs::copy(
+        layout.release_dir(from).join(facade),
+        layout.release_dir(release).join(facade),
+    )
+    .unwrap();
     #[cfg(unix)]
     crate::upgrade::layout::point_current(layout, release).unwrap();
     #[cfg(windows)]
@@ -412,6 +419,34 @@ fn install_downloads_verifies_unpacks_selects_and_removes() {
 }
 
 #[test]
+fn signed_release_missing_component_falls_back_only_for_default_source() {
+    register();
+    let key = TestKey::new(93);
+    let keys = [key.public()];
+    let layout = installed_layout("0.1.1", 50);
+    let source = temp("component-source");
+    ship(&layout, &source, &key, "0.1.1", None, b"");
+    let doc = json!({"schema":"cutex/components-index/v1","channel":"private-r269","sequence":5,
+        "publishedAt":"2026-12-18T00:00:00Z","components":[{"name":FAKE,"recommended":"v1",
+        "releases":[{"version":"v1","payload":"bundled-v1","compatible":{"allCapabilities":[]},
+        "assetTag":"component-fake-tool-v1","platforms":{platform_key():{"name":"fake-v1.tar.gz",
+        "sha256":"a".repeat(64),"size":10,"signatureName":"fake-v1.tar.gz.minisig"}},
+        "yanked":false,"yankReason":null,"externalRuntime":null,"externalRuntimeSha256":null}]}]});
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    index::accept(&layout, &keys, "private-r269", &bytes, &key.sign(&bytes, true, "file:index.json")).unwrap();
+    let result = index::legacy_resolve(&layout, &keys, FAKE).unwrap();
+    assert_eq!(result.offer.version, "v1");
+    assert_eq!(result.provenance["kind"], "componentIndex");
+    assert_eq!(status(&layout, &keys)["available"], "v1");
+    assert_eq!(status(&layout, &keys)["state"], states::MISSING);
+    assert_eq!(index::resolve(&layout, &keys, FAKE, Some("v1")).unwrap().offer, result.offer);
+    assert!(index::resolve(&layout, &keys, FAKE, Some("other")).is_err());
+    use_source(&layout, &source);
+    assert_eq!(code(&index::legacy_resolve(&layout, &keys, FAKE).unwrap_err()), "component_not_in_release");
+    cleanup([layout.base, source]);
+}
+
+#[test]
 fn refusals_have_codes() {
     register();
     let key = TestKey::new(7);
@@ -572,8 +607,18 @@ fn upgrades_select_new_versions_defer_restarts_and_roll_back() {
     let artifact = ship(&layout, &source, &key, "0.1.2", Some("0.1.1"), b"tool-v2").unwrap();
     let staged = crate::upgrade::stage::staged_manifest(&layout, &keys, "0.1.2").unwrap();
     assert_eq!(stage_bytes(&layout, &staged), artifact.size);
+    assert_eq!(
+        stage_requirements(&layout, &staged),
+        [(components_dir(&layout).join(FAKE), artifact.size)]
+    );
     assert!(stage_installed(&layout, &staged, None).is_empty());
-    assert!(version_dir(&layout, FAKE, "0.1.1").join("tool").is_file());
+    let cached = version_dir(&layout, FAKE, "0.1.1").join("tool");
+    assert!(cached.is_file());
+    assert!(stage_requirements(&layout, &staged).is_empty());
+    assert_eq!(stage_bytes(&layout, &staged), 0);
+    std::fs::rename(&cached, cached.with_extension("missing")).unwrap();
+    assert_eq!(stage_bytes(&layout, &staged), artifact.size);
+    std::fs::rename(cached.with_extension("missing"), &cached).unwrap();
 
     // Swap while a job runs and an agent pins 0.1.0: selected, restart deferred.
     activate(&layout, "0.1.1", "0.1.2");
@@ -805,6 +850,11 @@ fn an_incomplete_version_dir_is_moved_aside_and_installed_again() {
 /// source install, not "update cutex".
 #[test]
 fn a_release_without_this_platforms_package_says_so() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::tests::a_release_without_this_platforms_package_says_so",
+    ) {
+        return;
+    }
     register();
     let key = TestKey::new(7);
     let keys = [key.public()];
@@ -882,7 +932,7 @@ fn the_registry_lists_job_service_from_its_component_json() {
     );
 }
 
-fn index_tool(layout: &Layout, source: &Path, key: &TestKey, version: &str) -> Value {
+fn index_tool_document(source: &Path, key: &TestKey, version: &str) -> Value {
     let archive = tar_gz(&[Item::File {
         path: "tool",
         data: b"independent-tool",
@@ -897,10 +947,14 @@ fn index_tool(layout: &Layout, source: &Path, key: &TestKey, version: &str) -> V
         key.sign(&archive, true, "component fixture"),
     )
     .unwrap();
-    let doc = json!({"schema":"cutex/components-index/v1","channel":"public-stable","sequence":1,"publishedAt":"2026-10-29T00:00:00Z",
+    json!({"schema":"cutex/components-index/v1","channel":"public-stable","sequence":1,"publishedAt":"2026-10-29T00:00:00Z",
         "components":[{"name":FAKE,"recommended":version,"releases":[{"version":version,"payload":"bundled-v1","compatible":{"allCapabilities":[]},
         "assetTag":tag,"platforms":{platform_key():{"name":name,"sha256":manifest::sha256_hex(&archive),"size":archive.len(),"signatureName":format!("{name}.minisig")}},
-        "yanked":false,"yankReason":null,"externalRuntime":null,"externalRuntimeSha256":null}]}]});
+        "yanked":false,"yankReason":null,"externalRuntime":null,"externalRuntimeSha256":null}]}]})
+}
+
+fn index_tool(layout: &Layout, source: &Path, key: &TestKey, version: &str) -> Value {
+    let doc = index_tool_document(source, key, version);
     index::Policy {
         policy: "componentIndex".into(),
         source: Some(source.display().to_string()),
@@ -921,6 +975,113 @@ fn accept_index(layout: &Layout, key: &TestKey, doc: &Value) {
         &key.sign(&bytes, true, "index fixture"),
     )
     .unwrap();
+}
+
+#[test]
+fn public_runtime_setup_installs_only_verified_offers_and_keeps_old_pins() {
+    register();
+    let layout = installed_layout("r326", 0);
+    let source = temp("public-runtime-setup");
+    let key = TestKey::new(102);
+    let keys = [key.public()];
+    let exec = FakeExec::default();
+    let index_dir = source.join("channel-components");
+    std::fs::create_dir(&index_dir).unwrap();
+    let publish = |document: &Value, signing_key: &TestKey| {
+        let bytes = serde_json::to_vec(document).unwrap();
+        std::fs::write(index_dir.join("index.json"), &bytes).unwrap();
+        std::fs::write(index_dir.join("index.json.minisig"), signing_key.sign(&bytes, true, "public setup fixture")).unwrap();
+    };
+    let refresh = || index::public_runtime::refresh_from(&layout, &keys, crate::upgrade::source::Source::Dir { root: source.clone() });
+    let fixture_v1 = index_tool_document(&source, &key, "v1");
+    publish(&fixture_v1, &key);
+    let v1 = refresh().unwrap();
+    assert_eq!(index::Policy::load(&layout).unwrap(), index::Policy::default());
+    assert!(v1.resolve(&layout, &keys, FAKE, "unlisted").is_err());
+    let request = |version: &str| InstallRequest { version: Some(version.into()), ..Default::default() };
+    let install = |snapshot: &index::public_runtime::Snapshot, version: &str| {
+        install_public(Some(&layout), &keys, FAKE, &request(version), &exec, snapshot)
+    };
+    let lock = crate::upgrade::state::OperationLock::try_acquire(&layout)
+        .unwrap().unwrap();
+    assert_eq!(install(&v1, "v1").unwrap()["result"]["outcome"], "selected");
+    assert_eq!(install(&v1, "v1").unwrap()["result"]["select"]["restarted"], false);
+    let old_file = version_dir(&layout, FAKE, "v1").join("tool");
+    let old_bytes = std::fs::read(&old_file).unwrap();
+    world(|w| { w.pins.insert("v1".into(), 1); w.gate_closed = true; });
+
+    let mut fixture_v2 = index_tool_document(&source, &key, "v2");
+    fixture_v2["sequence"] = json!(2);
+    publish(&fixture_v2, &TestKey::new(103));
+    assert!(refresh().is_err());
+    assert_eq!(installed(&layout, FAKE).unwrap().selected, "v1");
+    publish(&fixture_v2, &key);
+    let v2 = refresh().unwrap();
+    assert!(install(&v1, "v1").is_err());
+    assert_eq!(install(&v2, "v2").unwrap()["result"]["outcome"], "selected");
+    assert_eq!(installed(&layout, FAKE).unwrap().selected, "v2");
+    assert_eq!(world(|w| w.running.clone()).as_deref(), Some("v1"));
+    assert_eq!(world(|w| w.pins.get("v1").copied()), Some(1));
+    assert_eq!(std::fs::read(old_file).unwrap(), old_bytes);
+    publish(&fixture_v1, &key);
+    assert!(refresh().is_err());
+    assert_eq!(index::Policy::load(&layout).unwrap(), index::Policy::default());
+    drop(lock);
+    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(layout.base).unwrap();
+}
+
+#[test]
+fn private_kit_default_install_uses_only_a_verified_component_offer() {
+    use crate::upgrade::{integrity, layout::FACADE_EXE, stage::MANIFEST_FILE};
+
+    register();
+    let key = TestKey::new(97);
+    let keys = [key.public()];
+    let release = "r321";
+    let layout = installed_layout(release, 50);
+    let source = temp("private-kit-component");
+    let dir = layout.release_dir(release);
+    let manifest_path = dir.join(MANIFEST_FILE);
+    std::fs::write(dir.join(FACADE_EXE), b"matching facade").unwrap();
+    let files = integrity::file_hashes(&layout, release).unwrap();
+    let bytes = serde_json::to_vec(&json!({
+        "schema": "cutex/private-kit-release-manifest/v1",
+        "release": release,
+        "files": files
+    })).unwrap();
+    std::fs::write(&manifest_path, &bytes).unwrap();
+    integrity::record(&layout, release, integrity::SOURCE_SERVICE_INSTALL,
+        files.clone(), Some(&bytes), None).unwrap();
+
+    assert!(release_manifest(&layout, &keys).unwrap().is_none());
+    assert!(fetch_release_manifest(&layout, &keys).unwrap().is_none());
+    let install_default = || install(
+        Some(&layout), &keys, FAKE, &InstallRequest::default(), &FakeExec::default(), Lock::Acquire,
+    );
+    assert_eq!(code(&install_default().unwrap_err()), "component_offer_changed");
+    index_tool(&layout, &source, &key, "r3");
+    let result = install_default().unwrap();
+    assert_eq!(result["component"]["selected"], "r3");
+    assert_eq!(result["component"]["selectionSource"]["kind"], "componentIndex");
+
+    // A kit-carried older receipt may not have selectionSource.
+    let installed_dir = version_dir(&layout, FAKE, "r3");
+    let mut receipt = read_receipt(&installed_dir).unwrap();
+    receipt.selection_source = None;
+    std::fs::write(installed_dir.join(RECEIPT_FILE), serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let mut newer = index_tool_document(&source, &key, "r4");
+    newer["sequence"] = json!(2);
+    accept_index(&layout, &key, &newer);
+    assert_eq!(code(&install_default().unwrap_err()), "component_version_required");
+    assert_eq!(installed(&layout, FAKE).unwrap().selected, "r3");
+
+    std::fs::write(dir.join(FACADE_EXE), b"changed").unwrap();
+    assert_eq!(code(&install_default().unwrap_err()), "release_unverified");
+    std::fs::write(dir.join(FACADE_EXE), b"matching facade").unwrap();
+    integrity::record(&layout, release, integrity::SOURCE_STAGE, files, Some(&bytes), None).unwrap();
+    assert_eq!(code(&release_manifest(&layout, &keys).unwrap_err()), "release_unverified");
+    cleanup([layout.base.clone(), source]);
 }
 
 #[test]
@@ -983,6 +1144,11 @@ fn independent_index_install_keeps_manifest_pin_and_default_across_backend_updat
         Some("r4"),
         b"new-manifest-tool",
     );
+    let staged = crate::upgrade::stage::staged_manifest(&layout, &keys, "0.1.2").unwrap();
+    assert!(stage_requirements(&layout, &staged).is_empty());
+    // The independent selection receipt also protects it after a policy reset.
+    index::Policy::default().save(&layout).unwrap();
+    assert!(stage_requirements(&layout, &staged).is_empty());
     activate(&layout, "0.1.1", "0.1.2");
     let notes = select_for_release(
         &layout,
@@ -1312,4 +1478,178 @@ fn source_only_refusal_suggests_verified_explicit_version_without_selecting_it()
     assert_eq!(refusal.code, "component_source_only");
     assert!(refusal.details.get("offeredVersion").is_none(), "never suggest a withdrawn identity");
     assert_eq!(std::fs::read(state_path(&layout)).unwrap(), before);
+}
+
+#[test]
+fn bridge_automatic_supplement_keeps_the_approved_repository() {
+    use crate::upgrade::source::{DEFAULT_SOURCE, LEGACY_DEFAULT_SOURCE};
+    register();
+    let layout = installed_layout("0.1.1", 50);
+    let source = temp("bridge-supplement");
+    let key = TestKey::new(110);
+    let keys = [key.public()];
+    ship(&layout, &source, &key, "0.1.1", None, b"");
+    let doc = index_tool_document(&source, &key, "v1");
+    accept_index(&layout, &key, &doc);
+    let bound = index::BoundPolicy::load(&layout).unwrap();
+    assert_eq!(bound.source.display(), DEFAULT_SOURCE);
+    let pinned = index::Policy {
+        source: Some(LEGACY_DEFAULT_SOURCE.into()),
+        ..Default::default()
+    };
+    pinned.save(&layout).unwrap();
+    assert_eq!(index::legacy_resolve_from(&layout, &keys, FAKE, &bound).unwrap().source.display(),
+               DEFAULT_SOURCE);
+    assert_eq!(index::legacy_resolve(&layout, &keys, FAKE).unwrap().source.display(),
+               LEGACY_DEFAULT_SOURCE);
+    use_source(&layout, &source);
+    assert_eq!(index::resolve(&layout, &keys, FAKE, Some("v1")).unwrap().source.display(),
+               LEGACY_DEFAULT_SOURCE);
+    for lookalike in [
+        LEGACY_DEFAULT_SOURCE.replace("github.com", "github.com.invalid"),
+        format!("{DEFAULT_SOURCE}/mirror"),
+    ] {
+        index::Policy { source: Some(lookalike), ..Default::default() }.save(&layout).unwrap();
+        assert_eq!(code(&index::legacy_resolve(&layout, &keys, FAKE).unwrap_err()),
+                   "component_not_in_release");
+    }
+    cleanup([layout.base, source]);
+}
+
+#[test]
+fn bridge_manifest_download_only_contacts_the_explicit_component_source() {
+    use crate::upgrade::source::test_server::serve;
+    register();
+    let layout = installed_layout("0.1.1", 50);
+    let source = temp("bridge-archive");
+    let key = TestKey::new(111);
+    let keys = [key.public()];
+    let artifact = ship(&layout, &source, &key, "0.1.1", Some("v1"), b"tool-v1").unwrap();
+    let release = serve(source.clone());
+    let mirror = serve(source.clone());
+    crate::upgrade::state::Settings {
+        source: Some(release.base.clone()), ..Default::default()
+    }.save(&layout).unwrap();
+    index::Policy { source: Some(mirror.base.clone()), ..Default::default() }.save(&layout).unwrap();
+    let resolve = || index::legacy_resolve(&layout, &keys, FAKE).unwrap();
+    let handler = handler(FAKE).unwrap();
+    let origin = resolve();
+    let path = source.join(&origin.offer.tag).join(&artifact.name);
+    let archive = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"wrong").unwrap();
+    assert!(index::fetch_resolved(&layout, &keys, handler.as_ref(), &origin).is_err());
+    std::fs::write(&path, archive).unwrap();
+    let dir = index::fetch_resolved(&layout, &keys, handler.as_ref(), &origin).unwrap();
+    assert_eq!(std::fs::read(dir.join("tool")).unwrap(), b"tool-v1");
+    assert!(release.requests.lock().unwrap().is_empty());
+    let url = format!("/dl/{}/{}", origin.offer.tag, artifact.name);
+    assert_eq!(*mirror.requests.lock().unwrap(), [url.clone(), url]);
+    cleanup([layout.base, source]);
+}
+
+#[test]
+fn bridge_incomplete_cached_manifest_is_a_verification_error() {
+    let layout = installed_layout("r350", 0);
+    let cache = cached_manifest_path(&layout, "r350");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    for file in [&cache, &cache.with_extension("json.minisig")] {
+        std::fs::write(file, b"incomplete").unwrap();
+        assert_eq!(code(&fetch_release_manifest(&layout, &[]).unwrap_err()), "release_unverified");
+        std::fs::remove_file(file).unwrap();
+    }
+    cleanup([layout.base]);
+}
+
+#[test]
+fn component_space_unknown_final_parent_stops_before_build_or_download() {
+    register();
+    let layout = installed_layout("0.1.1", 50);
+    let source = temp("space-final");
+    let key = TestKey::new(118);
+    let keys = [key.public()];
+    ship(&layout, &source, &key, "0.1.1", Some("v1"), b"payload");
+    use_source(&layout, &source);
+    std::fs::create_dir_all(components_dir(&layout)).unwrap();
+    let parent = components_dir(&layout).join(FAKE);
+    std::fs::write(&parent, b"not a directory").unwrap();
+    for request in [
+        InstallRequest::default(),
+        InstallRequest { from_source: Some(source.clone()), ..Default::default() },
+        InstallRequest { dry_run: true, ..Default::default() },
+    ] {
+        let error = install(Some(&layout), &keys, FAKE, &request, &FakeExec::default(), Lock::Acquire)
+            .unwrap_err();
+        assert_eq!(code(&error), "disk_space_unverified", "{error:#}");
+    }
+    assert_eq!(std::fs::read(&parent).unwrap(), b"not a directory");
+    assert!(!layout.staging_dir().exists());
+    assert!(!state_path(&layout).exists());
+    assert!(!components_dir(&layout).join("index-state.json").exists());
+    assert!(world(|w| w.calls.is_empty()));
+    cleanup([layout.base, source]);
+}
+
+#[test]
+fn component_space_index_cache_failure_does_not_displace_incomplete_version() {
+    register();
+    let layout = installed_layout("0.1.1", 50);
+    let source = temp("space-index");
+    let key = TestKey::new(119);
+    let keys = [key.public()];
+    index_tool(&layout, &source, &key, "v2");
+    let target = version_dir(&layout, FAKE, "v2");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("partial"), b"keep").unwrap();
+    std::fs::write(components_dir(&layout).join("archives"), b"not a directory").unwrap();
+    let req = InstallRequest { version: Some("v2".into()), ..Default::default() };
+    let error = install(Some(&layout), &keys, FAKE, &req, &FakeExec::default(), Lock::Acquire)
+        .unwrap_err();
+    assert_eq!(code(&error), "disk_space_unverified", "{error:#}");
+    assert_eq!(std::fs::read(target.join("partial")).unwrap(), b"keep");
+    assert!(!layout.staging_dir().exists());
+    assert!(!state_path(&layout).exists());
+    assert!(world(|w| w.calls.is_empty()));
+    cleanup([layout.base, source]);
+}
+
+#[test]
+fn component_space_stage_rejects_overflow_and_shortfall_without_changing_selection() {
+    register();
+    let layout = installed_layout("0.1.1", 50);
+    let source = temp("space-stage");
+    let key = TestKey::new(120);
+    ship(&layout, &source, &key, "0.1.2", Some("v2"), b"tool-v2");
+    let mut next = crate::upgrade::stage::staged_manifest(&layout, &[key.public()], "0.1.2").unwrap();
+    let before = State::from([(FAKE.into(), Entry {
+        selected: "v1".into(), origin: ORIGIN_SIGNED.into(), ..Default::default()
+    })]);
+    save_state(&layout, &before).unwrap();
+    let target = version_dir(&layout, FAKE, "v2");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("partial"), b"keep").unwrap();
+    // Inject unrealistic sizes *after* fixture verification to exercise the
+    // admission boundary without allocating payloads or filling a volume.
+    for (size, expected) in [
+        (u64::MAX, "disk_space_unverified"),
+        (u64::MAX / 8, "disk_space_insufficient"),
+    ] {
+        next.components.get_mut(FAKE).unwrap().artifacts.get_mut(&platform_key()).unwrap().size = size;
+        let error = stage_installed_checked(&layout, &next, None).unwrap_err();
+        assert_eq!(code(&error), expected, "{error:#}");
+        assert_eq!(load_state(&layout), before);
+        assert_eq!(std::fs::read(target.join("partial")).unwrap(), b"keep");
+        assert!(!layout.staging_dir().exists());
+    }
+    cleanup([layout.base, source]);
+}
+
+#[test]
+fn component_space_late_quota_and_volume_errors_are_fatal_but_missing_packages_are_optional() {
+    use std::io::ErrorKind;
+    for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded, ErrorKind::CrossesDevices] {
+        let error = anyhow::Error::new(std::io::Error::from(kind)).context("placing component");
+        assert!(is_capacity_error(&error));
+    }
+    assert!(is_capacity_error(&upgrade_error(409, "cross_volume_stage", "different volumes")));
+    assert!(!is_capacity_error(&std::io::Error::from(ErrorKind::NotFound).into()));
 }

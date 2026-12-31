@@ -9,6 +9,7 @@ pub struct ReviewNotice {
     pub key: String,
     pub to: String,
     pub text: String,
+    pub data: serde_json::Value,
 }
 
 pub fn pending(
@@ -18,18 +19,17 @@ pub fn pending(
     controllers: &ControllerView<'_>,
 ) -> Vec<ReviewNotice> {
     state.routing.approvals.values().filter_map(|approval| {
-        if approval.state != ApprovalState::Pending { return None; }
+        if !super::settlement::pending(state, approval, host) { return None; }
         let ask = state.asks.get(approval.delegation_ref.id())?;
-        if !ask.is_open() || ask.remote.is_some() || ask.routing_approval_id.as_deref() != Some(&approval.id) { return None; }
         let (request, root) = request_and_root(state, ask, host, controllers).ok()?;
         let RootStatus::VerifiedOpen(root_ref) = &root else { return None; };
         if root_ref.host_id()!=host || !state.asks.get(root_ref.id()).is_some_and(|root_ask|
-            root_ask.remote.is_none() && root_ask.project_id.as_deref()==Some(approval.project_id.as_str())) { return None; }
+            root_ask.remote.is_none() && integration::routing_project(root_ask)==Some(approval.project_id.as_str())) { return None; }
         let requester = request.requester_ref.as_ref().filter(|r| r.host_id() == host)?;
         if request.target_ref.host_id() != host { return None; }
         let ctx = trusted_context(snapshot, &approval.project_id,
             RoutingActor::Agent { reference: requester.clone(), name: None }, host).ok()?;
-        trusted_context(snapshot, &approval.project_id,
+        trusted_context(snapshot, ask.project_id.as_deref()?,
             RoutingActor::Agent { reference: request.target_ref.clone(), name: None }, host).ok()?;
         if state.routing.check_approval(approval, &ctx, &request).is_err() { return None; }
         let to = ctx.current_director?.id().to_owned();
@@ -40,7 +40,10 @@ pub fn pending(
             "delegationId":approval.delegation_ref.id(),"requester":requester,
             "target":request.target_ref,"briefPreview":ask.body.text.chars().take(400).collect::<String>()});
         let text = format!("[Project routing approval requested]\n{facts}\nReview this local project member delegation with delegation_routing. Read the current approval before deciding; use its exact revision and digest. Approving completes only this rooted one-use review route. Capability approvals remain the owner's, and pause/stop checks still apply.");
-        Some(ReviewNotice { key, to, text })
+        let mut data = facts;
+        data["kind"] = "routingApprovalRequest".into();
+        data["code"] = "routing_approval_request".into();
+        Some(ReviewNotice { key, to, text, data })
     }).collect()
 }
 
@@ -67,17 +70,18 @@ pub fn publish(dir: &std::path::Path, notices: Vec<ReviewNotice>) {
         .take(8)
         .collect();
     for notice in candidates {
-        match crate::agent_bus::alarms::set_system_notice(
+        match crate::agent_bus::alarms::set_system_notice_with_data(
             crate::agent_bus::alarms::APPROVAL_NOTICE_OWNER,
             &notice.key,
             &notice.to,
             &notice.text,
+            Some(&notice.data),
         ) {
             Ok(_) => {
                 let mut cache = sent.lock().unwrap_or_else(|e| e.into_inner());
                 cache.insert((dir.to_path_buf(), notice.key));
             }
-            Err(error) => eprintln!("asks: Director routing notice deferred: {error:#}"),
+            Err(error) => eprintln!("delegation: Director routing notice deferred: {error:#}"),
         }
     }
 }

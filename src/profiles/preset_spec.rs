@@ -63,7 +63,9 @@ pub const CONFLICTING_KEYS: &[&str] = &[
     "service_tier",
 ];
 
-const DEEPSEEK_MODELS_JSON: &str = include_str!("deepseek_models.json");
+pub(super) const DEEPSEEK_MODELS_JSON: &str = include_str!("deepseek_models.json");
+pub(crate) const DEEPSEEK_REQUEST_BODY_MAX_BYTES: u64 = 48 * 1024 * 1024;
+pub(crate) const DEEPSEEK_INLINE_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 pub const SPECS: &[PresetSpec] = &[
     // DeepSeek's official Codex config (setup script / Codex integration
@@ -191,7 +193,11 @@ impl PresetSpec {
     pub fn catalog_json(&self) -> Option<String> {
         match self.catalog {
             PresetCatalog::None => None,
-            PresetCatalog::Vendored(json) => Some(json.to_string()),
+            PresetCatalog::Vendored(json) => {
+                let mut catalog = serde_json::from_str(json).expect("valid bundled model catalog");
+                super::model_discovery::neutralize_legacy_catalog(&mut catalog);
+                Some(serde_json::to_string_pretty(&catalog).expect("serializable bundled model catalog"))
+            }
             PresetCatalog::Known(slugs) => Some(known_models::catalog_json(slugs)),
         }
     }

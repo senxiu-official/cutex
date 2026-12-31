@@ -229,6 +229,12 @@ mod secret_path_cache;
 #[path = "credential_locations.rs"]
 mod credential_locations;
 
+pub(super) fn cutex_credential_paths() -> impl Iterator<Item = &'static str> {
+    credential_locations::CUTEX_TREES.iter()
+        .chain(credential_locations::CUTEX_FILES)
+        .copied()
+}
+
 pub(crate) fn prime_secret_path_cache() { secret_path_cache::prime(); }
 pub(crate) fn refresh_secret_path_cache() { secret_path_cache::refresh(); }
 
@@ -739,7 +745,7 @@ mod tests {
     #[test]
     fn launch_time_token_files_survive_cross_process_registration() {
         const CHILD: &str = "CUTEX_CREDENTIAL_CUSTODY_CHILD";
-        if let Some(path) = std::env::var_os(CHILD) {
+        if let Some(path) = crate::config::env::var_os(CHILD) {
             let resolved = crate::agent_bus::service::resolve_serve_token(None, Some(std::path::Path::new(&path)), None, None).unwrap();
             assert_eq!(resolved.source, crate::agent_bus::service::ServeTokenSource::File);
             return;
@@ -761,6 +767,7 @@ mod tests {
         assert_eq!(read_host_file(&params(alias.to_str().unwrap(), None)).unwrap()["content"], value, "fixture must start outside the existing inventory");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "management::v2::host_files::tests::launch_time_token_files_survive_cross_process_registration", "--nocapture"])
+            .env_remove(crate::config::env::current_name(CHILD).as_ref())
             .env(CHILD, &launch_path).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         // The Management process already has a ready old index. It must see a
@@ -864,6 +871,12 @@ mod tests {
             root.join("AppData/Roaming/Microsoft/Protect/test.key"),
             config.join("profiles/test/auth.json"),config.join("claude-accounts/test/.credentials.json"),
             config.join("profile-keys/test.json"),config.join("accounts.v2.backup.json"),
+            #[cfg(feature = "external-subagents")]
+            root.join(".cutex-external/accounts/example/codex-home/auth.json"),
+            #[cfg(feature = "external-subagents")]
+            root.join(".cutex-external/accounts/example/secrets.env"),
+            #[cfg(feature = "external-subagents")]
+            config.join(crate::store::domain::EXTERNAL_SUBAGENTS.path),
             config.join(crate::management::v2::feature_profiles::DIR)
                 .join("fp-00000000-0000-4000-8000-000000000000.json"),
             config.join("claude-home/.credentials.json"),

@@ -3,7 +3,7 @@
 //! message reaches the owner (channels per level), who is offered the tool,
 //! rate limits and per-agent overrides. The agent never sees any of this.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,7 @@ pub const DEFAULT_URGENT_PER_HOUR: u32 = 3;
 pub const MAX_PER_HOUR: u32 = 1000;
 pub const MAX_URGENT_PER_HOUR: u32 = 100;
 pub const MAX_AGENT_OVERRIDES: usize = 500;
+pub const DEFAULT_SAFETY_BLOCK_STALE_HOURS: u16 = 24;
 
 /// Channels per level (`info` / `attention` / `urgent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +77,8 @@ impl Default for OwnerNotifyRateLimit {
 pub struct OwnerNotifySettings {
     pub delivery: OwnerNotifyDelivery,
     pub big_alert_sound: bool,
+    #[serde(skip_serializing_if = "default_safety_block_stale_hours")]
+    pub safety_block_stale_hours: u16,
     /// `ownerFacing` (Directors + agents not created by another agent),
     /// `everyone`, `directors`, `none`.
     pub tool_audience: String,
@@ -83,6 +86,12 @@ pub struct OwnerNotifySettings {
     /// cutexSessionId → `mute` (record only, no channel) | `force` (never
     /// rate-limited).
     pub agent_overrides: BTreeMap<String, String>,
+    /// Additional sessions offered owner_notify, independently of delivery overrides.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub allowed_agents: BTreeSet<String>,
+    /// Compare-and-set version for audience and individual agent settings.
+    #[serde(skip_serializing_if = "revision_is_zero")]
+    pub agent_settings_revision: u64,
 }
 
 impl Default for OwnerNotifySettings {
@@ -90,9 +99,12 @@ impl Default for OwnerNotifySettings {
         Self {
             delivery: OwnerNotifyDelivery::default(),
             big_alert_sound: true,
+            safety_block_stale_hours: DEFAULT_SAFETY_BLOCK_STALE_HOURS,
             tool_audience: "ownerFacing".into(),
             rate_limit: OwnerNotifyRateLimit::default(),
             agent_overrides: BTreeMap::new(),
+            allowed_agents: BTreeSet::new(),
+            agent_settings_revision: 0,
         }
     }
 }
@@ -115,7 +127,21 @@ impl OwnerNotifySettings {
         *self == Self::default()
     }
 
+    pub fn advance_agent_settings_revision(&mut self, previous: &Self) -> anyhow::Result<()> {
+        if self.allowed_agents != previous.allowed_agents || self.agent_overrides != previous.agent_overrides
+            || self.tool_audience != previous.tool_audience
+        {
+            self.agent_settings_revision = previous.agent_settings_revision.checked_add(1)
+                .filter(|revision| *revision <= crate::role_revision::MAX_JSON_SAFE_INTEGER)
+                .ok_or_else(|| anyhow::anyhow!("ownerNotify agent settings revision exhausted"))?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if self.safety_block_stale_hours == 0 {
+            return Err("safetyBlockStaleHours: must be a positive whole number".into());
+        }
         for level in LEVELS {
             validate_channels(self.delivery.for_level(level)).map_err(|error| format!("delivery.{level}: {error}"))?;
         }
@@ -137,6 +163,12 @@ impl OwnerNotifySettings {
         if self.agent_overrides.keys().any(|agent| agent.is_empty() || agent.len() > 200) {
             return Err("agentOverrides: keys must be cutexSessionIds".into());
         }
+        if self.allowed_agents.len() > MAX_AGENT_OVERRIDES {
+            return Err(format!("allowedAgents: at most {MAX_AGENT_OVERRIDES} entries"));
+        }
+        if self.allowed_agents.iter().any(|id| !valid_allowed_agent(id)) {
+            return Err("allowedAgents: entries must be cutexSessionIds".into());
+        }
         Ok(())
     }
 
@@ -154,6 +186,11 @@ impl OwnerNotifySettings {
         Self {
             delivery,
             big_alert_sound: self.big_alert_sound,
+            safety_block_stale_hours: if self.safety_block_stale_hours == 0 {
+                DEFAULT_SAFETY_BLOCK_STALE_HOURS
+            } else {
+                self.safety_block_stale_hours
+            },
             tool_audience: if AUDIENCES.contains(&self.tool_audience.as_str()) {
                 self.tool_audience.clone()
             } else {
@@ -173,8 +210,26 @@ impl OwnerNotifySettings {
                 .filter(|(_, value)| OVERRIDES.contains(&value.as_str()))
                 .map(|(agent, value)| (agent.clone(), value.clone()))
                 .collect(),
+            allowed_agents: if self.allowed_agents.len() <= MAX_AGENT_OVERRIDES {
+                self.allowed_agents.iter().filter(|id| valid_allowed_agent(id)).cloned().collect()
+            } else {
+                BTreeSet::new()
+            },
+            agent_settings_revision: self.agent_settings_revision,
         }
     }
+}
+
+pub(crate) fn valid_allowed_agent(id: &str) -> bool {
+    id.len() <= 200 && crate::role_revision::CutexSessionId::new(id).is_ok()
+}
+
+fn revision_is_zero(revision: &u64) -> bool {
+    *revision == 0
+}
+
+fn default_safety_block_stale_hours(hours: &u16) -> bool {
+    *hours == DEFAULT_SAFETY_BLOCK_STALE_HOURS
 }
 
 /// The current effective settings (defaults when the config is unreadable).
@@ -182,6 +237,28 @@ pub fn current() -> OwnerNotifySettings {
     crate::config::store::load_codez_config_checked()
         .map(|config| config.owner_notify.effective())
         .unwrap_or_default()
+}
+
+/// Drop preferences after a session's permanent deletion or retirement has
+/// committed. Soft archives retain their preferences.
+pub fn forget_deleted_agent(id: &str) -> anyhow::Result<()> {
+    let has_entry = |settings: &OwnerNotifySettings| {
+        settings.allowed_agents.contains(id) || settings.agent_overrides.contains_key(id)
+    };
+    if !has_entry(&crate::config::store::load_codez_config_checked()?.owner_notify) {
+        return Ok(());
+    }
+    crate::config::store::update_codez_config(|config| {
+        if !has_entry(&config.owner_notify) {
+            return Ok(());
+        }
+        let mut next = config.owner_notify.clone();
+        next.allowed_agents.remove(id);
+        next.agent_overrides.remove(id);
+        next.advance_agent_settings_revision(&config.owner_notify)?;
+        config.owner_notify = next;
+        Ok(())
+    }).map(|_| ())
 }
 
 #[cfg(test)]

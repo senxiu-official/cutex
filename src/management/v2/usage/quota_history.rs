@@ -9,6 +9,7 @@
 //! open only the month files they need (the newest two, or the months of the
 //! asked range), so old months cost disk space, not time.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::fs;
 use std::fs::OpenOptions;
@@ -229,7 +230,7 @@ fn read_recent(root: &Path) -> anyhow::Result<Vec<QuotaSnapshot>> {
 }
 
 fn list_month_stems(root: &Path) -> anyhow::Result<Vec<String>> {
-    match fs::read_dir(root) {
+    match checked_operation!(DirectoryScan, fs::read_dir(root)) {
         Ok(entries) => Ok(entries
             .filter_map(Result::ok)
             .map(|entry| entry.path())

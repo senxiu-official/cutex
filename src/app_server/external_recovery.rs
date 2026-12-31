@@ -75,9 +75,17 @@ fn action_id(id: &str) -> anyhow::Result<()> {
 /// Invoked only after the existing root Management token check. Taking a typed
 /// Human principal keeps this separate from Agent/MCP semantic operations.
 pub fn handle(
-    _human: &crate::management::control_plane::HumanManagementPrincipal,
+    human: &crate::management::control_plane::HumanManagementPrincipal,
     request: &RecoveryRequest,
 ) -> anyhow::Result<serde_json::Value> {
+    handle_with(human, request, ExternalInputClient::connect)
+}
+
+fn handle_with(
+    _human: &crate::management::control_plane::HumanManagementPrincipal,
+    request: &RecoveryRequest,
+    connect: impl FnOnce(&std::path::Path, &str, u64) -> anyhow::Result<ExternalInputClient>,
+) -> anyhow::Result<Value> {
     let repository = crate::management::v2::agent_bus_state::agent_bus_message_repository()?;
     let (owner, message) = match request {
         RecoveryRequest::Status { action_id: id } => {
@@ -115,13 +123,22 @@ pub fn handle(
             )
         }
     };
+    use crate::platform::lock_accounting::{FileGuard, Lock};
+    use crate::session::store;
+
     let management = crate::agent_management::AgentManagementStore::open_default()?;
-    let _mutation = management
-        .try_lock_delivery_mutations()?
-        .context("lifecycle transition in progress; review current owner later")?;
-    let roster = management.snapshot()?;
+    let authority = || {
+        management
+            .try_lock_delivery_mutations()?
+            .context("lifecycle transition in progress; review current owner later")
+    };
+    // Reject an already running transition without waiting for its roster.
+    drop(authority()?);
     let id = crate::role_revision::CutexSessionId::new(owner.to_string())
         .map_err(|_| anyhow::anyhow!("invalid durable owner"))?;
+    management.prepare_authority_directory()?;
+    let roster_current = management.presence_directory_probe()?;
+    let roster = management.snapshot_shared()?;
     ensure!(
         roster
             .agents
@@ -129,67 +146,181 @@ pub fn handle(
             .is_none_or(|a| a.retired_at.is_none()),
         "permanently retired recipient"
     );
-    let path = crate::session::store::cutex_sessions_path()?;
-    crate::session::store::with_locked_session_rows(&path, |rows| {
-        let record = rows.session(owner).context("durable owner absent")?;
-        let generation = record.runtime_generation;
-        let client = ExternalInputClient::connect(&path, owner, generation)?;
-        let (frozen, observed) = match repository.snapshot_by_message_id(message)? {
+    let path = store::cutex_sessions_path()?;
+    let record = store::shared_session_row_at(&path, owner)?.context("durable owner absent")?;
+    ensure!(
+        record.cutex_session_id == owner,
+        "durable owner identity changed"
+    );
+    let durable_sha256 = durable_digest(&record)?;
+    let authority_sha256 = digest(roster.as_ref())?;
+    let client = connect(&path, owner, record.runtime_generation)?;
+    let binding = client.binding();
+    ensure!(
+        binding.owner_id == owner && binding.runtime_generation == record.runtime_generation,
+        "recovery connection changed"
+    );
+
+    // Reconstruct from the authoritative source, never the caller's review.
+    // Keep Bus provenance distinct from an Ask event even if the keys collide.
+    let source = || -> anyhow::Result<_> {
+        let (canonical, candidates) = match repository.snapshot_by_message_id(message)? {
             Some(snapshot) => {
                 let canonical = repository.canonical_message(message)?;
                 super::bus_bridge::validate_external_recovery_target(&canonical, owner, &roster)?;
-                let frozen = snapshot.external_input.context("native envelope absent; no implicit projection during recovery")?;
-                frozen.validate()?;
-                ensure!(frozen.owner_id == owner && frozen.thread_id == client.binding().thread_id, "frozen recovery target conflict");
-                let observed = client.status(&[frozen.key()])?.statuses.remove(0);
-                (frozen, observed)
+                let frozen = snapshot
+                    .external_input
+                    .context("native envelope absent; no implicit projection during recovery")?;
+                (Some(serde_json::to_vec(&canonical)?), vec![frozen])
             }
-            // A delegation-results event (asks) delivered to this owner: its
-            // envelope is rebuilt from the asks event record exactly as the
-            // scheduler submitted it.
             None => {
                 let delivery = ask_event_deliveries(owner, Some(message))?
                     .into_iter()
                     .next()
                     .context("message absent")?;
-                let mut resolved = resolve_ask_events(&client, std::slice::from_ref(&delivery))?;
-                let (frozen, observed) = resolved.pop().context("message absent")?;
-                frozen.validate()?;
-                ensure!(frozen.owner_id == owner && frozen.thread_id == client.binding().thread_id, "frozen recovery target conflict");
-                (frozen, observed)
+                let envelopes = ask_event_envelopes(
+                    &delivery.submission,
+                    binding,
+                    client.supports_structured_view(),
+                )?;
+                (None, envelopes)
             }
         };
-        // r219: the authority digest covers the Agent Management roster
-        // only (r218 also hashed the removed seat snapshot), so a review
-        // prepared by r218 no longer matches: it is stale and must be
-        // prepared again before a retry is confirmed.
-        let fresh = RecoveryReview {
-            envelope: frozen, binding: client.binding().clone(), status: observed,
-            durable_sha256: durable_digest(record)?, authority_sha256: digest(&roster)?, warning: REPEAT_WARNING.into(),
-        };
-        match request {
-            RecoveryRequest::Status {..} => unreachable!("read-only receipt lookup returned above"),
-            RecoveryRequest::Review {..} => Ok(serde_json::to_value(fresh)?),
-            RecoveryRequest::Confirm {action_id, retry_id, review, ..} => {
-                let previous = repository.recovery_action(action_id)?;
-                if previous.is_none() {
-                    ensure!(fresh == *review, "stale recovery review; no retry issued");
-                    ensure!(fresh.status.processing.state == ProcessingState::Held, "only an explicitly held message may be retried");
-                } else {
-                    // Reconcile an uncertain exact permission, never grant a
-                    // second permission based on changed observations.
-                    ensure!(fresh.envelope == review.envelope && fresh.binding == review.binding && fresh.durable_sha256 == review.durable_sha256 && fresh.authority_sha256 == review.authority_sha256, "uncertain retry occurrence/authority changed; explicit recovery review required");
-                }
-                let mut receipt = RecoveryReceipt {action_id: action_id.clone(), retry_id: retry_id.clone(), review: review.clone(), result: None};
-                repository.save_recovery_action(&receipt)?;
-                let retry = Retry {message_id: review.envelope.message.id.clone(), semantic_sha256: review.envelope.semantic_sha256.clone(), expected_attempt_id: review.status.processing.attempt_id.clone(), retry_id: retry_id.clone()};
-                receipt.result = Some(client.retry(&retry)?);
-                client.fence()?;
-                repository.save_recovery_action(&receipt)?;
-                Ok(serde_json::to_value(receipt)?)
-            }
+        for envelope in &candidates {
+            envelope.validate()?;
+            ensure!(
+                envelope.owner_id == owner
+                    && envelope.thread_id == binding.thread_id
+                    && envelope.message.id == message,
+                "frozen recovery target conflict"
+            );
         }
-    })
+        Ok((canonical, candidates))
+    };
+    let original = source()?;
+    let keys: Vec<_> = original.1.iter().map(Envelope::key).collect();
+    let statuses = client
+        .status(&keys)?
+        .statuses
+        .into_iter()
+        .map(|s| ((s.message_id.clone(), s.semantic_sha256.clone()), s))
+        .collect();
+    let (envelope, status) = pick_known_envelopes(vec![original.1.clone()], &statuses)
+        .pop()
+        .context("message absent")?;
+    let fresh = RecoveryReview {
+        envelope,
+        binding: binding.clone(),
+        status,
+        durable_sha256,
+        authority_sha256,
+        warning: REPEAT_WARNING.into(),
+    };
+
+    // Pin both views and perform every expensive read, including artifact and
+    // process verification, before taking either writer fence. Under authority
+    // only validate prepared revisions and commit the exact receipt.
+    let commit = |receipt: Option<&RecoveryReceipt>| -> anyhow::Result<()> {
+        ensure!(source()? == original, "recovery message changed");
+        let file = store::cleanup_lock_file(&path)?;
+        let read_revision = store::prepare_session_revision_read(&path)?;
+        let revision =
+            store::with_cutex_session_store_at(&path, |sessions| -> anyhow::Result<_> {
+                let current = sessions
+                    .sessions
+                    .get(owner)
+                    .context("durable owner absent")?;
+                ensure!(
+                    durable_digest(current)? == fresh.durable_sha256,
+                    "recovery owner changed"
+                );
+                Ok(sessions.store_revision.get())
+            })??;
+        let check_runtime = client.prepare_commit_fence()?;
+        let guard = || -> anyhow::Result<_> {
+            #[cfg(test)]
+            rpc_tests::before_guard(receipt);
+            let mutation = authority()?;
+            let session = FileGuard::try_acquire(file, Lock::SessionStore)?
+                .context("recovery owner changing; review current owner later")?;
+            ensure!(read_revision()? == revision, "recovery owner changed");
+            ensure!(roster_current()?, "recovery authority changed");
+            check_runtime(&roster)?;
+            #[cfg(test)]
+            rpc_tests::assert_pinned();
+            // Release in reverse order, only after SQLite publishes the WAL.
+            Ok((session, mutation))
+        };
+        if let Some(receipt) = receipt {
+            repository.save_recovery_action(receipt, original.0.as_deref(), guard)?;
+        } else {
+            drop(guard()?);
+        }
+        Ok(())
+    };
+    match request {
+        RecoveryRequest::Status { .. } => unreachable!("read-only receipt lookup returned above"),
+        RecoveryRequest::Review { .. } => {
+            commit(None)?;
+            Ok(serde_json::to_value(&fresh)?)
+        }
+        RecoveryRequest::Confirm {
+            action_id,
+            retry_id,
+            review,
+            ..
+        } => {
+            if let Some(previous) = repository.recovery_action(action_id)? {
+                ensure!(
+                    previous.review == *review && previous.retry_id == *retry_id,
+                    "recovery action semantic conflict"
+                );
+                if previous.result.is_some() {
+                    return Ok(serde_json::to_value(previous)?);
+                }
+                // Reconcile only the exact uncertain decision. Native status
+                // may have changed because the first attempt already landed.
+                ensure!(
+                    fresh.envelope == review.envelope && fresh.binding == review.binding
+                        && fresh.durable_sha256 == review.durable_sha256
+                        && fresh.authority_sha256 == review.authority_sha256,
+                    "uncertain retry occurrence/authority changed; explicit recovery review required"
+                );
+            } else {
+                ensure!(fresh == *review, "stale recovery review; no retry issued");
+                ensure!(
+                    fresh.status.processing.state == ProcessingState::Held,
+                    "only an explicitly held message may be retried"
+                );
+            }
+            let mut receipt = RecoveryReceipt {
+                action_id: action_id.clone(),
+                retry_id: retry_id.clone(),
+                review: review.clone(),
+                result: None,
+            };
+            let retry = Retry {
+                message_id: review.envelope.message.id.clone(),
+                semantic_sha256: review.envelope.semantic_sha256.clone(),
+                expected_attempt_id: review.status.processing.attempt_id.clone(),
+                retry_id: retry_id.clone(),
+            };
+            // Permission precedes transport. If retry or its final fence fails,
+            // keep the prepared receipt and never infer that nothing happened.
+            commit(Some(&receipt))?;
+            // The repository may have refreshed projections after releasing
+            // its commit guard. Recheck before handing the permission to native.
+            commit(None)?;
+            // Release both locks before RPC. Native checks generation and
+            // expected attempt, but cannot CAS the management roster. A
+            // concurrent revocation may therefore race an in-flight effect.
+            receipt.result = Some(client.retry(&retry)?);
+            // Even an exact native response cannot authorize publishing after
+            // a change of authority or owner. Keep the prepared action on error.
+            commit(Some(&receipt))?;
+            Ok(serde_json::to_value(receipt)?)
+        }
+    }
 }
 
 /// Keep undelivered work and explicitly held messages in the default view.
@@ -224,9 +355,7 @@ struct AskEventDelivery {
 /// message id. Read-only (asks store).
 fn ask_event_deliveries(owner: &str, message_id: Option<&str>) -> anyhow::Result<Vec<AskEventDelivery>> {
     let store = crate::asks::store::AskStore::open_default()?;
-    let Some(state) = store.peek()? else {
-        return Ok(Vec::new());
-    };
+    let state = store.overview_events(owner)?;
     let mut found = Vec::new();
     for event in state.events.values().filter(|event| {
         event.cutex_session_id == owner
@@ -235,8 +364,8 @@ fn ask_event_deliveries(owner: &str, message_id: Option<&str>) -> anyhow::Result
         let Some(text) = event
             .event_artifact
             .as_deref()
-            .and_then(|artifact| store.read_artifact(artifact, None).ok().flatten())
-            .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())
+            .and_then(|artifact| store.event_text(&state,artifact))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         else {
             continue;
         };
@@ -258,25 +387,13 @@ fn ask_event_delivery(
             asks.push(delivery.ask_id.clone());
         }
     }
-    let event_type = if text.contains("## Answer") {
-        crate::asks::render::ANSWER_EVENT
-    } else {
-        crate::asks::render::QUESTION_EVENT
-    };
+    let submission = crate::asks::returns::event_submission(state, event, text);
     AskEventDelivery {
         event_id: event.event_id.clone(),
         asks: asks.clone(),
         turn_id: event.turn_id.clone(),
         created_at: event.created_at.clone(),
-        submission: crate::asks::scheduler::Submission {
-            message_id: event.native_message_id.clone(),
-            source_agent: None,
-            event_type,
-            text,
-            asks,
-            attempt: None,
-            view: event.view.clone(),
-        },
+        submission,
     }
 }
 
@@ -471,9 +588,9 @@ fn fork_blocking_item(snapshot: &Value) -> Value {
 /// is held (it needs an owner retry), else `busy` (wait for the agent).
 pub fn fork_blocked_details(cutex_session_id: &str) -> Value {
     let blocking_asks = match crate::asks::store::AskStore::open_default()
-        .and_then(|store| store.peek())
+        .and_then(|store| store.overview(crate::asks::overview::Scope::Admission))
     {
-        Ok(Some(state)) => crate::asks::lifecycle::blocking_asks(&state, cutex_session_id),
+        Ok(state) => crate::asks::lifecycle::blocking_asks(&state, cutex_session_id),
         _ => Vec::new(),
     };
     let candidates = list(cutex_session_id, false)
@@ -575,7 +692,7 @@ mod tests {
         assert_eq!(delivery.asks, vec!["ask-ac46".to_string(), "ask-2d79".to_string()]);
         assert_eq!(delivery.submission.event_type, crate::asks::render::ANSWER_EVENT);
         let scheduler = crate::asks::scheduler::Submission {
-            message_id: "cutex-ask-event-1".into(), source_agent: None, event_type: "ANSWER",
+            delegation_source_v1: false, message_id: "cutex-ask-event-1".into(), source_agent: None, event_type: "ANSWER",
             text: "[delegation results]\n## Answer x".into(), asks: vec![], attempt: None,
             view: event_record(true).view,
         };
@@ -585,7 +702,17 @@ mod tests {
         // With a view the v1 form is a second candidate (runtime v2 support changed).
         assert_eq!(envelopes.len(), 2);
         assert_eq!(envelopes[1].version, 1);
-        let plain = ask_event_delivery(&state, &event_record(false), "[delegation results]\nquestion".into());
+        let mut event = event_record(true);
+        event.delegation_source_v1 = true;
+        let saved = serde_json::to_vec(&event).unwrap();
+        let restored = serde_json::from_slice(&saved).unwrap();
+        let renamed = ask_event_delivery(&state, &restored, "[delegation results]\n## Answer x".into());
+        for envelope in ask_event_envelopes(&renamed.submission, &binding(), true).unwrap() {
+            assert_eq!(envelope.message.source.id, crate::asks::scheduler::CUTEX_DELEGATIONS_SOURCE);
+            assert_eq!(envelope.semantic_sha256, envelope.digest());
+        }
+        let plain = ask_event_delivery(&state, &event_record(false),
+            "[delegation results]\nquestion quotes a heading: ## Result".into());
         assert_eq!(plain.submission.event_type, crate::asks::render::QUESTION_EVENT);
         assert_eq!(ask_event_envelopes(&plain.submission, &binding(), true).unwrap().len(), 1);
     }
@@ -685,3 +812,7 @@ mod tests {
         .is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "external_recovery_rpc_tests.rs"]
+mod rpc_tests;

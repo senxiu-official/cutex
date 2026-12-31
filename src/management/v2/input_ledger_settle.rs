@@ -28,6 +28,7 @@
 //! tick. Locks: the thread holds nothing while it does native IO; the ledger
 //! lock stays a leaf (every ledger call is one short statement).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -43,6 +44,8 @@ use super::user_input::UserInputExecutionError;
 
 #[path = "input_ledger_deadlines.rs"]
 mod deadlines;
+#[path = "input_ledger_recovery.rs"]
+mod recovery;
 
 /// Records per restart-reconcile / drift / rebuild batch (§2.12).
 pub const BATCH: usize = 200;
@@ -474,6 +477,14 @@ fn normal_next_turn(record:&InputRecord, idle:bool) -> bool {
         && record.details.get("projectionFailure").is_none()
 }
 
+// The ingress admission budget exceeds the 30 s stranded-resend timer.
+// Omit active receipts from both the stall transition and its next wake.
+fn ingress_waiting(record: &InputRecord) -> bool {
+    record.kind == InputKind::Owner && record.state == InputState::Waiting
+        && record.reason.as_deref() == Some("ownerRetry")
+        && super::owner_ingress::pending_identity(&record.cutex_session_id, &record.input_id).unwrap_or(true)
+}
+
 pub fn stall_next(record: &InputRecord, idle: bool, now: DateTime<Utc>, stall_after: Duration) -> Option<Next> {
     if normal_next_turn(record,idle) {
         return record.stalled.as_ref().filter(|s|s.reason=="noProgress").map(|_| {
@@ -628,8 +639,8 @@ pub fn next_orphan_check(records: &[InputRecord], now: DateTime<Utc>, settle_aft
 // Ledger helpers
 
 fn unsettled(ledger: &InputLedger, session: &str) -> Vec<InputRecord> {
-    match ledger.list(session, il::ListQuery { since_revision: None, include_settled_secs: 0 }) {
-        Ok(list) => list.records.into_iter().filter(|record| !record.state.is_settled()).collect(),
+    match ledger.unsettled_for_session(session) {
+        Ok(records) => records,
         Err(error) => {
             eprintln!("cutex input ledger (settle): list {session}: {error}");
             Vec::new()
@@ -639,18 +650,33 @@ fn unsettled(ledger: &InputLedger, session: &str) -> Vec<InputRecord> {
 
 /// CAS on the observed rev; a record that moved meanwhile is left alone.
 fn apply(ledger: &InputLedger, record: &InputRecord, next: Next) -> Option<Transition> {
-    match ledger.transition(&record.cutex_session_id, &record.input_id, Expect::rev(record.rev), next) {
+    match transition_observed(ledger, record, next) {
         Ok(transition) => {
-            if let Err(error) = il::publish(&transition) {
-                eprintln!("cutex input ledger (settle): publish {}/{}: {error:#}", record.cutex_session_id, record.input_id);
+            if let Some(transition) = &transition {
+                if let Err(error) = il::publish(transition) {
+                    eprintln!("cutex input ledger (settle): publish {}/{}: {error:#}", record.cutex_session_id, record.input_id);
+                }
             }
-            Some(transition)
+            transition
         }
-        Err(LedgerError::Conflict { .. }) => None,
         Err(error) => {
-            eprintln!("cutex input ledger (settle): {}/{}: {error}", record.cutex_session_id, record.input_id);
+            eprintln!("cutex input ledger (settle): {}/{}: {error:#}", record.cutex_session_id, record.input_id);
             None
         }
+    }
+}
+
+fn apply_transition(ledger: &InputLedger, record: &InputRecord, next: Next) -> anyhow::Result<Option<Transition>> {
+    let transition = transition_observed(ledger, record, next)?;
+    if let Some(transition) = &transition { il::publish(transition)?; }
+    Ok(transition)
+}
+
+fn transition_observed(ledger: &InputLedger, record: &InputRecord, next: Next) -> Result<Option<Transition>, LedgerError> {
+    match ledger.transition(&record.cutex_session_id, &record.input_id, Expect::rev(record.rev), next) {
+        Ok(transition) => Ok(Some(transition)),
+        Err(LedgerError::Conflict { .. }) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -818,28 +844,47 @@ pub fn deadline_decision(
 ) -> Option<Next> {
     let owner = record.kind == InputKind::Owner;
     let age = parse_time(&record.since).map_or(i64::MAX, |since| (now - since).num_seconds());
+    let session = &record.cutex_session_id;
+    let id = &record.input_id;
+    let retry_read = || {
+        super::input_ledger_timing::note_deadline_read_retry();
+        let mut next = Next::to(record.state).deadline(Some(after(now, DRIFT_EVERY)));
+        next.reason = record.reason.clone();
+        Some(next)
+    };
     match record.state {
         InputState::Received if owner => {
             if age < ROUTE_LOST_AFTER_SECS {
                 Some(Next::received().deadline(Some(now + chrono::Duration::seconds(15))))
-            } else if stores.known(&record.cutex_session_id, &record.input_id) {
-                Some(Next::received().deadline(None))
             } else {
-                Some(Next::failed("routeLost"))
+                match stores.known(session, id) {
+                    Ok(true) => Some(Next::received().deadline(None)),
+                    Ok(false) => Some(Next::failed("routeLost")),
+                    Err(_) => retry_read(),
+                }
             }
         }
         // The held worker owns its timeout (failed{admission_timeout}); only a
         // held record nothing holds any more expires here.
-        InputState::Held if owner && stores.held(&record.cutex_session_id, &record.input_id) => {
-            Some(Next::held("hostBusy").deadline(Some(now + chrono::Duration::seconds(5))))
-        }
-        InputState::Sending if owner => match stores.native_delivery(&record.cutex_session_id, &record.input_id) {
-            OwnerDelivery::Sending => Some(Next::sending().deadline(Some(after(now, Duration::from_secs(30))))),
-            OwnerDelivery::Accepted(turn) => Some(match turn {
+        InputState::Held if owner && !il::is_maintenance_hold(record) => match stores.held(session, id) {
+            Ok(true) => Some(Next::held(record.reason.as_deref().unwrap_or("hostBusy"))
+                .deadline(Some(now + chrono::Duration::seconds(5)))),
+            Ok(false) => match stores.queued(session, id).and_then(|queued| {
+                if queued { Ok(true) } else { stores.native_delivery(session, id).map(|d| d != OwnerDelivery::None) }
+            }) {
+                Ok(false) => il::deadline_next(record),
+                Ok(true) | Err(_) => retry_read(),
+            },
+            Err(_) => retry_read(),
+        },
+        InputState::Sending if owner => match stores.native_delivery(session, id) {
+            Ok(OwnerDelivery::Sending) => Some(Next::sending().deadline(Some(after(now, Duration::from_secs(30))))),
+            Ok(OwnerDelivery::Accepted(turn)) => Some(match turn {
                 Some(turn) => Next::accepted().turn(turn),
                 None => Next::accepted(),
             }),
-            OwnerDelivery::Unknown | OwnerDelivery::None => Some(Next::uncertain("outcomeUnknown")),
+            Ok(OwnerDelivery::Unknown | OwnerDelivery::None) => Some(Next::uncertain("outcomeUnknown")),
+            Err(_) => retry_read(),
         },
         InputState::Accepted => {
             let (result, item, carrying_turn) = check_full(runtime, record, None);
@@ -872,45 +917,49 @@ pub enum OwnerDelivery {
 }
 
 pub trait OwnerStores {
-    fn queued(&self, session: &str, id: &str) -> bool;
-    fn held(&self, session: &str, id: &str) -> bool;
-    fn native_delivery(&self, session: &str, id: &str) -> OwnerDelivery;
-    fn known(&self, session: &str, id: &str) -> bool {
-        self.queued(session, id) || self.held(session, id) || self.native_delivery(session, id) != OwnerDelivery::None
+    fn queued(&self, session: &str, id: &str) -> anyhow::Result<bool>;
+    fn held(&self, session: &str, id: &str) -> anyhow::Result<bool>;
+    fn native_delivery(&self, session: &str, id: &str) -> anyhow::Result<OwnerDelivery>;
+    fn known(&self, session: &str, id: &str) -> anyhow::Result<bool> {
+        Ok(self.queued(session, id)? || self.held(session, id)?
+            || self.native_delivery(session, id)? != OwnerDelivery::None)
     }
 }
 
 struct LiveOwnerStores;
 
 impl OwnerStores for LiveOwnerStores {
-    fn queued(&self, session: &str, id: &str) -> bool {
+    fn queued(&self, session: &str, id: &str) -> anyhow::Result<bool> {
         super::user_input::user_input_repository()
             .and_then(|repository| repository.list(session))
-            .is_ok_and(|(_, items)| items.iter().any(|item| item.client_user_message_id == id))
+            .map(|(_, items)| items.iter().any(|item| item.client_user_message_id == id))
     }
-    fn held(&self, session: &str, id: &str) -> bool {
-        super::owner_held::find(session, id).ok().flatten().is_some()
+    fn held(&self, session: &str, id: &str) -> anyhow::Result<bool> {
+        // Legacy clients see a held projection of a durable ingress receipt.
+        // Check the upstream store first so a concurrent handoff is visible.
+        Ok(super::owner_ingress::pending_identity(session, id)?
+            || super::owner_held::find(session, id)?.is_some())
     }
-    fn native_delivery(&self, session: &str, id: &str) -> OwnerDelivery {
+    fn native_delivery(&self, session: &str, id: &str) -> anyhow::Result<OwnerDelivery> {
         use super::user_input::InputDelivery;
-        match super::user_input::user_input_repository().and_then(|repository| repository.delivery(session, id)) {
-            Ok(Some(InputDelivery::Sending { .. })) => OwnerDelivery::Sending,
-            Ok(Some(InputDelivery::Accepted { turn_id, .. })) => OwnerDelivery::Accepted(turn_id),
-            Ok(Some(InputDelivery::Unknown { .. })) => OwnerDelivery::Unknown,
-            Ok(None) | Err(_) => OwnerDelivery::None,
-        }
+        Ok(match super::user_input::user_input_repository()?.delivery(session, id)? {
+            Some(InputDelivery::Sending { .. }) => OwnerDelivery::Sending,
+            Some(InputDelivery::Accepted { turn_id, .. }) => OwnerDelivery::Accepted(turn_id),
+            Some(InputDelivery::Unknown { .. }) => OwnerDelivery::Unknown,
+            None => OwnerDelivery::None,
+        })
     }
 }
 
 /// Drift (§2.12): what the owner stores say an owner record should be when
 /// the ledger missed it. Only records older than [`DRIFT_MIN_AGE_SECS`].
-pub fn owner_drift(record: &InputRecord, stores: &dyn OwnerStores, now: DateTime<Utc>) -> Vec<Next> {
+pub fn owner_drift(record: &InputRecord, stores: &dyn OwnerStores, now: DateTime<Utc>) -> anyhow::Result<Vec<Next>> {
     let age = parse_time(&record.updated_at).map_or(0, |at| (now - at).num_seconds());
     if age < DRIFT_MIN_AGE_SECS {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let (session, id) = (&record.cutex_session_id, &record.input_id);
-    match (record.state, stores.native_delivery(session, id)) {
+    Ok(match (record.state, stores.native_delivery(session, id)?) {
         (InputState::Received | InputState::Held | InputState::Waiting, OwnerDelivery::Accepted(turn)) => {
             let accepted = match &turn {
                 Some(turn) => Next::accepted().turn(turn.clone()),
@@ -919,16 +968,19 @@ pub fn owner_drift(record: &InputRecord, stores: &dyn OwnerStores, now: DateTime
             vec![Next::sending(), accepted]
         }
         (InputState::Waiting, OwnerDelivery::None)
-            if age >= ROUTE_LOST_AFTER_SECS && !stores.queued(session, id) && !stores.held(session, id)
-                && record.reason.as_deref() == Some("explicitQueue") =>
+            if age >= ROUTE_LOST_AFTER_SECS && record.reason.as_deref() == Some("explicitQueue")
+                && !stores.queued(session, id)? && !stores.held(session, id)? =>
         {
             vec![Next::discarded("ownerRemoved")]
         }
-        (InputState::Held, OwnerDelivery::None) if !stores.held(session, id) && !stores.queued(session, id) => {
+        (InputState::Held, OwnerDelivery::None)
+            if !il::is_maintenance_hold(record)
+                && !stores.held(session, id)? && !stores.queued(session, id)? =>
+        {
             vec![Next::failed("admission_timeout")]
         }
         _ => Vec::new(),
-    }
+    })
 }
 
 /// What the §2.12 restart reconcile does with one unsettled record.
@@ -940,6 +992,7 @@ pub enum Restart {
     ReconnectCheck,
     Apply(Next),
     Drift,
+    Retry,
 }
 
 /// §2.12 "管理服务重启": the records left unsettled by an earlier process.
@@ -952,14 +1005,19 @@ pub fn restart_next(record: &InputRecord, stores: &dyn OwnerStores, process_star
     if parse_time(&record.updated_at).is_some_and(|at| at >= process_started) {
         return Restart::Skip;
     }
+    restart_decision(record, stores)
+}
+
+fn restart_decision(record: &InputRecord, stores: &dyn OwnerStores) -> Restart {
     match record.state {
         InputState::Accepted => Restart::ReconnectCheck,
         InputState::Sending if record.kind == InputKind::Owner => {
             Restart::Apply(match stores.native_delivery(&record.cutex_session_id, &record.input_id) {
-                OwnerDelivery::Accepted(Some(turn)) => Next::accepted().turn(turn),
-                OwnerDelivery::Accepted(None) => Next::accepted(),
+                Ok(OwnerDelivery::Accepted(Some(turn))) => Next::accepted().turn(turn),
+                Ok(OwnerDelivery::Accepted(None)) => Next::accepted(),
                 // In flight in a process that died, or unknown: C-010.
-                OwnerDelivery::Sending | OwnerDelivery::Unknown | OwnerDelivery::None => Next::uncertain("outcomeUnknown"),
+                Ok(OwnerDelivery::Sending | OwnerDelivery::Unknown | OwnerDelivery::None) => Next::uncertain("outcomeUnknown"),
+                Err(_) => return Restart::Retry,
             })
         }
         _ => Restart::Drift,
@@ -1068,25 +1126,65 @@ fn settlement_response(method: &str, response: Value) -> Result<Value, String> {
     }
 }
 
-fn session_record(session: &str) -> Option<(u64, String)> {
-    let store = crate::session::store::load_cutex_session_store_shared().ok()?;
-    let record = store.sessions.get(session)?;
-    Some((record.runtime_generation, record.app_server_thread_id().unwrap_or_default().to_string()))
+thread_local! {
+    static SETTLEMENT_ITEMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-impl Runtime for LiveRuntime {
-    fn view(&self, session: &str) -> RuntimeView {
-        let record = session_record(session);
+/// The synchronous forwarder can distinguish the live ledger's internal item
+/// read from an HTTP history read without trusting a field in the RPC message.
+pub fn is_internal_settlement_items_read() -> bool {
+    SETTLEMENT_ITEMS.get()
+}
+
+pub fn forward_live_settlement_request(
+    method: &str,
+    params: Value,
+    forward: impl FnOnce(Value) -> Result<Value, crate::management::server::ManagementNativeForwardError>,
+) -> Result<Value, String> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SETTLEMENT_ITEMS.set(self.0);
+        }
+    }
+    let _restore = Restore(SETTLEMENT_ITEMS.replace(method == "thread/items/list"));
+    let response = forward(settlement_request(method, params))
+        .map_err(|error| format!("{method}: {error:?}"))?;
+    settlement_response(method, response)
+}
+
+/// Only successful path and handle resolution are shared. Never pin a
+/// session row, lease, pause projection or read transaction across sessions.
+#[derive(Default)]
+struct RefreshSources {
+    sessions: once_cell::unsync::OnceCell<std::path::PathBuf>,
+    asks: once_cell::unsync::OnceCell<crate::asks::store::AskStore>,
+}
+
+fn visit_known(known: Vec<String>, mut visit: impl FnMut(&str, &RefreshSources)) {
+    let sources = RefreshSources::default();
+    for session in known {
+        visit(&session, &sources);
+    }
+}
+
+impl LiveRuntime {
+    fn view_with_generation(&self, session: &str, sources: Option<&RefreshSources>) -> (RuntimeView, Option<u64>) {
+        let record = match sources {
+            Some(sources) => sources.session_row(session),
+            None => crate::session::store::shared_session_row(session).ok().flatten(),
+        };
+        let generation = record.as_ref().map(|record| record.runtime_generation);
         let status = (self.0.status)(session).ok().flatten()
-            .filter(|status| record.as_ref().is_none_or(|(generation, _)| status.runtime_generation == *generation));
-        let stopped = record.as_ref().is_some_and(|(generation, _)| {
+            .filter(|status| generation.is_none_or(|generation| status.runtime_generation == generation));
+        let stopped = generation.is_some_and(|generation| {
             status.as_ref().is_none_or(|status| !status.connected)
                 && matches!(
-                    crate::session::runtime_stop::state(session, *generation),
+                    crate::session::runtime_stop::state(session, generation),
                     Some(crate::session::runtime_stop::StopState::Closing | crate::session::runtime_stop::StopState::Offline)
                 )
         });
-        match status {
+        let view = match status {
             Some(status) => RuntimeView {
                 present: true,
                 connected: status.connected,
@@ -1099,17 +1197,38 @@ impl Runtime for LiveRuntime {
             None => RuntimeView {
                 present: false,
                 stopped,
-                generation: record.as_ref().map(|(generation, _)| *generation),
-                thread_id: record.map(|(_, thread)| thread).filter(|thread| !thread.is_empty()),
+                generation,
+                thread_id: record.as_ref().and_then(|record| record.app_server_thread_id())
+                    .filter(|thread| !thread.is_empty()).map(str::to_owned),
                 ..RuntimeView::default()
             },
-        }
+        };
+        (view, generation)
+    }
+}
+
+impl RefreshSources {
+    fn session_row(&self, session: &str) -> Option<std::sync::Arc<crate::session::model::CutexSessionRecord>> {
+        use crate::session::store::{cutex_sessions_path, shared_session_row_at};
+        let path = self.sessions.get_or_try_init(cutex_sessions_path).ok()?;
+        shared_session_row_at(path, session).ok().flatten()
+    }
+
+    fn ask_facts(&self, session: &str) -> (bool, Option<Value>) {
+        let Ok(store) = self.asks.get_or_try_init(crate::asks::store::AskStore::open_default) else {
+            return (false, None);
+        };
+        super::input_ledger_asks::delivery_facts_in(store, session)
+    }
+}
+
+impl Runtime for LiveRuntime {
+    fn view(&self, session: &str) -> RuntimeView {
+        self.view_with_generation(session, None).0
     }
 
     fn request(&self, session: &str, method: &str, params: Value) -> Result<Value, String> {
-        let response = (self.0.forward)(session, settlement_request(method, params))
-            .map_err(|error| format!("{method}: {error:?}"))?;
-        settlement_response(method, response)
+        forward_live_settlement_request(method, params, |message| (self.0.forward)(session, message))
     }
 
     fn bus_external_key(&self, message_id: &str) -> Option<(String, String, Value)> {
@@ -1174,17 +1293,15 @@ struct Engine {
     known: BTreeSet<String>,
     /// Sessions whose accepted records wait for the runtime after a restart.
     reconnect_checks: BTreeSet<String>,
-    restart_cursor: Option<Option<(String, String)>>,
-    /// The last session whose actions the restart reconcile recomputed: pages
-    /// are in session order, one that spans two pages is done once.
-    restart_refreshed: Option<String>,
+    restart: recovery::RestartRecovery,
+    losses: recovery::LossRecovery,
     /// When this management process started: the restart reconcile only
     /// judges records last written before it ([`restart_next`]).
     process_started: DateTime<Utc>,
     drift_cursor: Option<(String, String)>,
     last_drift: Instant,
     last_watch: Instant,
-    last_compact: Option<Instant>,
+    next_compact: Option<Instant>,
     /// Sessions whose start was requested (§2.6 `starting`), since when.
     starting: BTreeMap<String, Instant>,
     /// Sessions with a record that may become `stalled{noProgress}`, when.
@@ -1200,33 +1317,56 @@ struct Engine {
     history_reverts: super::input_ledger_revert::Recovery,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct RecoveryBackoff {
+    retry_at: Option<Instant>,
+    failures: u32,
+}
+
+impl RecoveryBackoff {
+    pub(super) fn ready(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|retry_at| now >= retry_at)
+    }
+
+    pub(super) fn failed(&mut self, now: Instant) -> Instant {
+        let seconds = (1_u64 << self.failures.min(5)).min(30);
+        let retry_at = now + Duration::from_secs(seconds);
+        self.retry_at = Some(retry_at);
+        self.failures = self.failures.saturating_add(1);
+        retry_at
+    }
+}
+
 fn run() {
     let Some(hooks) = HOOKS.get().copied() else { return };
     let mut engine: Option<Engine> = None;
     loop {
         if !il::enabled() {
             engine = None;
-            std::thread::sleep(Duration::from_secs(2));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(2)));
             continue;
         }
         let engine = engine.get_or_insert_with(|| Engine::start(hooks));
         if let Err(error) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.pass())) {
             eprintln!("cutex input ledger (settle): pass panicked: {error:?}");
-            std::thread::sleep(Duration::from_secs(1));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
         }
     }
 }
 
 impl Engine {
     fn start(hooks: Hooks) -> Self {
+        if let Err(error) = super::incoming_review::reconcile_startup() {
+            eprintln!("cutex incoming review startup reconciliation: {error:#}");
+        }
         let mut engine = Engine {
             runtime: LiveRuntime(hooks),
             subscription: None,
             watched: BTreeMap::new(),
             known: BTreeSet::new(),
             reconnect_checks: BTreeSet::new(),
-            restart_cursor: Some(None),
-            restart_refreshed: None,
+            restart: recovery::RestartRecovery::default(),
+            losses: recovery::LossRecovery::default(),
             // The engine starts lazily (first v2 request) and slowly under
             // load; records this process wrote before that are not leftovers
             // either, so the OS process creation time, not the engine's.
@@ -1235,7 +1375,7 @@ impl Engine {
             drift_cursor: None,
             last_drift: Instant::now(),
             last_watch: Instant::now(),
-            last_compact: None,
+            next_compact: None,
             starting: BTreeMap::new(),
             stall_checks: BTreeMap::new(),
             timeline_backfill: super::input_ledger_bind::Backfill::start(),
@@ -1245,17 +1385,14 @@ impl Engine {
         if let Ok(ledger) = il::default_ledger() {
             // Opening the ledger detects a lost / corrupt file (§2.12).
             let _ = ledger.epoch();
-            handle_losses(ledger);
+            engine.losses.step(ledger);
         }
         engine.subscribe();
         // A first delivery for every local session.
-        for session in local_sessions() {
+        for session in local_sessions().unwrap_or_default() {
             engine.known.insert(session);
         }
-        let known: Vec<String> = engine.known.iter().cloned().collect();
-        for session in known {
-            engine.refresh(&session);
-        }
+        engine.refresh_known();
         engine
     }
 
@@ -1277,7 +1414,7 @@ impl Engine {
 
     fn pass(&mut self) {
         let Ok(ledger) = il::default_ledger() else {
-            std::thread::sleep(Duration::from_secs(1));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
             return;
         };
         // Receipt deadlines run independently of this event/maintenance loop.
@@ -1285,7 +1422,7 @@ impl Engine {
         let mut events = Vec::new();
         match &self.subscription {
             Some(subscription) => {
-                if let Ok(event) = subscription.receiver.recv_timeout(wait) {
+                if let Ok(event) = checked_operation!(ThreadWait, subscription.receiver.recv_timeout(wait)) {
                     events.push(event);
                     events.extend(subscription.receiver.try_iter().take(4096));
                 }
@@ -1321,12 +1458,13 @@ impl Engine {
             }
         }
         for session in dirty {
-            self.refresh(&session);
+            self.refresh(&session, None);
         }
+        self.losses.step(ledger);
         if !self.history_reverts.done() {
             self.history_reverts.step(ledger);
         }
-        self.restart_step(ledger);
+        self.restart.step(ledger, &LiveOwnerStores, &mut self.reconnect_checks, self.process_started, now, Instant::now());
         if !self.timeline_backfill.done() {
             self.timeline_backfill.step(ledger, &super::input_ledger_bind::Stores);
         }
@@ -1336,16 +1474,24 @@ impl Engine {
         if self.last_drift.elapsed() >= DRIFT_EVERY {
             self.last_drift = Instant::now();
             self.drift(ledger);
-            let known: Vec<String> = self.known.iter().cloned().collect();
-            for session in known {
-                self.refresh(&session);
-            }
+            self.refresh_known();
         }
-        if self.last_compact.is_none_or(|at| at.elapsed() >= Duration::from_secs(24 * 60 * 60)) {
-            self.last_compact = Some(Instant::now());
+        if self.next_compact.is_none_or(|at| Instant::now() >= at) {
+            // One short batch per pass. Release both file fences between
+            // batches and process incoming events before continuing a backlog.
+            const BATCH: usize = 128;
             let now = Utc::now();
-            let _ = ledger.compact(now, Duration::from_secs(il::SETTLED_RETENTION_SECS), 1000);
-            let _ = ledger.compact_payloads(now, PAYLOAD_RETENTION, 1000);
+            let settled = ledger.compact(now, Duration::from_secs(il::SETTLED_RETENTION_SECS), BATCH);
+            let payloads = ledger.compact_payloads(now, PAYLOAD_RETENTION, BATCH);
+            let delay = match (settled, payloads) {
+                (Ok(rows), Ok(payloads)) if rows == BATCH || payloads == BATCH => Duration::from_millis(250),
+                (Ok(_), Ok(_)) => Duration::from_secs(24 * 60 * 60),
+                _ => {
+                    eprintln!("cutex input ledger: compaction failed, retrying in one minute");
+                    Duration::from_secs(60)
+                }
+            };
+            self.next_compact = Some(Instant::now() + delay);
         }
     }
 
@@ -1412,12 +1558,17 @@ impl Engine {
         }
     }
 
+    fn refresh_known(&mut self) {
+        let known = self.known.iter().cloned().collect();
+        visit_known(known, |session, sources| self.refresh(session, Some(sources)));
+    }
+
     /// Recompute and publish one session's delivery; notice a disconnect /
     /// reconnect on the way.
-    fn refresh(&mut self, session: &str) {
+    fn refresh(&mut self, session: &str, sources: Option<&RefreshSources>) {
         let Ok(ledger) = il::default_ledger() else { return };
         let now = Utc::now();
-        let view = self.runtime.view(session);
+        let (view, record_generation) = self.runtime.view_with_generation(session, sources);
         observe_connection(ledger, &self.runtime, session, &view, &mut self.watched, now);
         if view.connected && self.reconnect_checks.remove(session) {
             reconnected(ledger, &self.runtime, session, false, now);
@@ -1434,12 +1585,15 @@ impl Engine {
             Some(_) => true,
             None => false,
         };
-        let mut facts = delivery_facts(ledger, session, view.clone());
+        let mut facts = delivery_facts(ledger, session, view.clone(), record_generation, sources);
         facts.starting = starting;
         let delivery = session_delivery(&facts, now);
-        super::input_ledger_wake::refresh(ledger, session, &delivery);
-        self.stall(ledger, session, &view, delivery["state"] == "idle", now);
-        self.stuck_owner(ledger, session, &view, facts.lease.as_ref(), now);
+        if super::input_ledger_wake::refresh_and_check_open(ledger, session, &delivery) {
+            self.stall(ledger, session, &view, delivery["state"] == "idle", now);
+            self.stuck_owner(ledger, session, &view, facts.lease.as_ref(), now);
+        } else {
+            self.stall_checks.remove(session);
+        }
         match ledger.delivery_changed(session, &delivery) {
             Ok(change) => {
                 if let Err(error) = il::publish_delivery(session, &change) {
@@ -1455,7 +1609,8 @@ impl Engine {
     /// when to look again (no polling: one timer per session).
     fn stall(&mut self, ledger: &InputLedger, session: &str, view: &RuntimeView, idle: bool, now: DateTime<Utc>) {
         let stall_after = ledger.deadlines().stall_after;
-        let records = unsettled(ledger, session);
+        let mut records = unsettled(ledger, session);
+        records.retain(|r| !ingress_waiting(r));
         for record in &records {
             let refreshed = note_waiting_next(record, view).and_then(|next|apply(ledger,record,next)).map(|t| t.record);
             let record = refreshed.as_ref().unwrap_or(record);
@@ -1483,7 +1638,13 @@ impl Engine {
             .filter(|record| record.kind == InputKind::Owner && record.state == InputState::Accepted)
             .collect();
         for record in &records {
-            let queued = LiveOwnerStores.queued(session, &record.input_id);
+            let queued = match LiveOwnerStores.queued(session, &record.input_id) {
+                Ok(queued) => queued,
+                Err(_) => {
+                    self.stall_checks.insert(session.to_string(), after(now, DRIFT_EVERY));
+                    continue;
+                }
+            };
             let case = owner_stuck_case(record, view, lease, queued, now, settle_after);
             if let Some(next) = owner_stuck_next(record, case, now) {
                 if apply(ledger, record, next).is_some_and(|t| t.changed) {
@@ -1495,51 +1656,6 @@ impl Engine {
             let entry = self.stall_checks.entry(session.to_string()).or_insert(at);
             *entry = (*entry).min(at);
         }
-    }
-
-    /// §2.12 restart reconcile: one batch of unsettled records per pass.
-    fn restart_step(&mut self, ledger: &InputLedger) {
-        let Some(cursor) = self.restart_cursor.clone() else { return };
-        let page = match ledger.unsettled_page(cursor.as_ref(), BATCH) {
-            Ok(page) => page,
-            Err(error) => {
-                eprintln!("cutex input ledger (settle): restart reconcile: {error}");
-                self.restart_cursor = None;
-                return;
-            }
-        };
-        let now = Utc::now();
-        // Rows an older build wrote: their actions, once per session.
-        let sessions = restart_refresh_sessions(&page, self.restart_refreshed.as_deref());
-        if let Some(last) = sessions.last() {
-            self.restart_refreshed = Some((*last).to_string());
-        }
-        for session in sessions {
-            match ledger.refresh_open_actions(session) {
-                Ok(change) => {
-                    if let Err(error) = il::publish_delivery(session, &change) {
-                        eprintln!("cutex input ledger (settle): publish {session}: {error:#}");
-                    }
-                }
-                Err(error) => eprintln!("cutex input ledger (settle): restart actions {session}: {error}"),
-            }
-        }
-        for record in &page {
-            match restart_next(record, &LiveOwnerStores, self.process_started) {
-                Restart::Skip => {}
-                Restart::ReconnectCheck => {
-                    self.reconnect_checks.insert(record.cutex_session_id.clone());
-                }
-                Restart::Apply(next) => {
-                    apply(ledger, record, next);
-                }
-                Restart::Drift => drift_one(ledger, record, now),
-            }
-        }
-        self.restart_cursor = match page.last() {
-            Some(last) if page.len() == BATCH => Some(Some((last.cutex_session_id.clone(), last.input_id.clone()))),
-            _ => None,
-        };
     }
 
     /// §2.12 drift: at most [`BATCH`] unsettled records per pass, ledger vs
@@ -1554,7 +1670,9 @@ impl Engine {
         };
         let now = Utc::now();
         for record in &page {
-            drift_one(ledger, record, now);
+            if let Err(error) = drift_one(ledger, record, &LiveOwnerStores, now) {
+                eprintln!("{DRIFT_LOG}: {}/{}: owner stores unavailable: {error:#}", record.cutex_session_id, record.input_id);
+            }
         }
         self.drift_cursor = match page.last() {
             Some(last) if page.len() == BATCH => Some((last.cutex_session_id.clone(), last.input_id.clone())),
@@ -1563,16 +1681,16 @@ impl Engine {
     }
 }
 
-fn drift_one(ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>) {
+fn drift_one(ledger: &InputLedger, record: &InputRecord, stores: &dyn OwnerStores, now: DateTime<Utc>) -> anyhow::Result<()> {
     if carried_input_left_behind(ledger, record, now) {
         let next = Next::uncertain("outcomeUnknown").details(record.details.clone());
         if apply(ledger, record, next).is_some() {
             eprintln!("{DRIFT_LOG}: {}/{}: {} -> uncertain (its carrier is over)", record.cutex_session_id, record.input_id, record.state);
         }
-        return;
+        return Ok(());
     }
     let steps = match record.kind {
-        InputKind::Owner => owner_drift(record, &LiveOwnerStores, now),
+        InputKind::Owner => owner_drift(record, stores, now)?,
         kind if is_delegation(kind) => {
             let age = parse_time(&record.updated_at).map_or(0, |at| (now - at).num_seconds());
             if age >= DRIFT_MIN_AGE_SECS {
@@ -1600,7 +1718,7 @@ fn drift_one(ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>) {
     let mut current = record.clone();
     for next in steps {
         let to = next.state;
-        match apply(ledger, &current, next) {
+        match apply_transition(ledger, &current, next)? {
             Some(transition) => {
                 eprintln!("{DRIFT_LOG}: {}/{}: {} -> {} (owner stores)", record.cutex_session_id, record.input_id, current.state, to);
                 current = transition.record;
@@ -1608,18 +1726,18 @@ fn drift_one(ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>) {
             None => break,
         }
     }
+    Ok(())
 }
 
 /// The sessions of a restart `page` whose open owner rows still need their
-/// actions recomputed: pages are in session order, so only the first can be
-/// the one `done` on the page before.
+/// actions recomputed. Pages are in session order and may be retried.
 fn restart_refresh_sessions<'a>(page: &'a [InputRecord], done: Option<&str>) -> Vec<&'a str> {
     let mut sessions: Vec<&str> = page.iter()
         .filter(|record| record.kind == InputKind::Owner && matches!(record.state, InputState::Accepted | InputState::Held | InputState::Waiting))
         .map(|record| record.cutex_session_id.as_str())
         .collect();
     sessions.dedup();
-    sessions.retain(|session| done != Some(*session));
+    sessions.retain(|session| done.is_none_or(|done| *session > done));
     sessions
 }
 
@@ -1706,6 +1824,9 @@ pub fn bus_drift(
         return None;
     }
     let target = target_of(facts);
+    if facts.notice.is_some() && record.details.get("notice") != facts.notice.as_ref() {
+        return Some(target);
+    }
     if let Some(source) = &facts.delivery_diagnostics {
         if !super::input_ledger_bus::same_delivery_diagnostics(record.details.get("deliveryDiagnostics"), Some(source)) { return Some(target); }
     }
@@ -1720,7 +1841,7 @@ pub fn bus_drift(
     (state != record.state && !plan(Some(record.state), &target, facts.timing).is_empty()).then_some(target)
 }
 
-fn bus_drift_one(_ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>) {
+fn bus_drift_one(ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>) {
     if parse_time(&record.updated_at).is_some_and(|at| (now - at).num_seconds() < DRIFT_MIN_AGE_SECS) {
         return;
     }
@@ -1733,9 +1854,20 @@ fn bus_drift_one(_ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>
             return;
         }
     };
-    if retry_not_taken(_ledger, record) {
+    if view.is_none() && record.sender.kind == il::SenderKind::ClaudeTask
+        && record.input_id.starts_with(crate::agent_bus::claude_task::MESSAGE_ID_PREFIX) {
+        match recover_archived_handoff(ledger, record) {
+            Ok(true) => {
+                eprintln!("{DRIFT_LOG}: {}/{}: {} -> inContext (archived continuation handoff)", record.cutex_session_id, record.input_id, record.state);
+                return;
+            }
+            Ok(false) => {},
+            Err(error) => eprintln!("cutex input ledger (settle): archived handoff {}/{}: {error:#}", record.cutex_session_id, record.input_id),
+        }
+    }
+    if retry_not_taken(ledger, record) {
         let next = Next::uncertain("outcomeUnknown").details(record.details.clone());
-        if apply(_ledger, record, next).is_some() {
+        if apply(ledger, record, next).is_some() {
             eprintln!("{DRIFT_LOG}: {}/{}: accepted -> uncertain (the runtime holds the retried input)", record.cutex_session_id, record.input_id);
         }
         return;
@@ -1743,15 +1875,39 @@ fn bus_drift_one(_ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>
     let Some(target) = bus_drift(record, view.as_ref(), now) else { return };
     let Some((_, facts, input)) = view else { return };
     let before = record.state;
-    if let Some(after) = super::input_ledger_bus::drive_with_diagnostics(&record.cutex_session_id, &record.input_id, &input, &target, facts.delivery_diagnostics.as_ref()) {
+    if let Some(after) = super::input_ledger_bus::drive_with_notice(&record.cutex_session_id, &record.input_id, &input, &target,
+        facts.delivery_diagnostics.as_ref(), facts.notice.as_ref()) {
         if after.state != before {
             eprintln!("{DRIFT_LOG}: {}/{}: {} -> {} (agent-bus store)", record.cutex_session_id, record.input_id, before, after.state);
         }
     }
 }
 
-fn delivery_facts(ledger: &InputLedger, session: &str, runtime: RuntimeView) -> DeliveryFacts {
-    let record_generation = session_record(session).map(|(generation, _)| generation);
+fn recover_archived_handoff(ledger: &InputLedger, record: &InputRecord) -> anyhow::Result<bool> {
+    let index = crate::config::paths::config_dir()?.join(crate::store::domain::ARCHIVE.path);
+    if !index.try_exists()? {
+        return Ok(false);
+    }
+    let archive = crate::documents::archive::RecordArchive::at(index.parent().expect("archive directory"));
+    settle_archived_handoff(ledger, record, &archive)
+}
+
+pub(super) fn settle_archived_handoff(
+    ledger: &InputLedger, record: &InputRecord, archive: &crate::documents::archive::RecordArchive,
+) -> anyhow::Result<bool> {
+    if record.state.is_terminal() || !super::agent_bus_state::AgentBusMessageRepository::archived_continuation_handoff(
+        archive, &record.cutex_session_id, &record.input_id,
+    )? {
+        return Ok(false);
+    }
+    Ok(apply(ledger, record, super::input_ledger_bus::continuation_handoff())
+        .is_some_and(|transition| transition.changed))
+}
+
+fn delivery_facts(
+    ledger: &InputLedger, session: &str, runtime: RuntimeView, record_generation: Option<u64>,
+    sources: Option<&RefreshSources>,
+) -> DeliveryFacts {
     let held_deadlines = super::owner_held::held_for(session)
         .map(|held| held.into_iter().map(|held| held.deadline).collect())
         .unwrap_or_default();
@@ -1760,13 +1916,10 @@ fn delivery_facts(ledger: &InputLedger, session: &str, runtime: RuntimeView) -> 
         .ok()
         .flatten()
         .is_some();
-    let asks = crate::asks::store::AskStore::open_default().ok();
-    let paused = asks
-        .as_ref()
-        .and_then(|store| store.peek_shared().ok().flatten())
-        .is_some_and(|state| crate::asks::agent_pause::is_paused(&state, session)
-            || state.pauses.get(session).is_some_and(|pause| pause.stop_hold));
-    let lease = super::input_ledger_asks::lease_view(session);
+    let (paused, lease) = match sources {
+        Some(sources) => sources.ask_facts(session),
+        None => super::input_ledger_asks::delivery_facts(session),
+    };
     let (turn_kind, turn_inputs) = match &runtime.active_turn {
         Some(turn) => turn_inputs(ledger, session, turn),
         None => (None, Vec::new()),
@@ -1793,17 +1946,16 @@ fn delivery_facts(ledger: &InputLedger, session: &str, runtime: RuntimeView) -> 
 pub fn current_delivery(session: &str) -> Option<Value> {
     let hooks = HOOKS.get().copied()?;
     let ledger = il::default_ledger().ok()?;
-    let view = LiveRuntime(hooks).view(session);
-    Some(session_delivery(&delivery_facts(ledger, session, view), Utc::now()))
+    let (view, record_generation) = LiveRuntime(hooks).view_with_generation(session, None);
+    Some(session_delivery(&delivery_facts(ledger, session, view, record_generation, None), Utc::now()))
 }
 
 /// The running turn's kind and inputs from the ledger (records carried by it).
 fn turn_inputs(ledger: &InputLedger, session: &str, turn: &str) -> (Option<String>, Vec<String>) {
-    let records = match ledger.list(session, il::ListQuery { since_revision: None, include_settled_secs: 600 }) {
-        Ok(list) => list.records,
+    let carried = match ledger.current_turn_inputs(session, turn) {
+        Ok(records) => records,
         Err(_) => return (None, Vec::new()),
     };
-    let carried: Vec<&InputRecord> = records.iter().filter(|record| record.turn_id.as_deref() == Some(turn)).collect();
     let kind = if carried.iter().any(|record| record.kind == InputKind::Owner && record.evidence == Some(Evidence::TurnStartInput)) {
         Some("owner")
     } else if carried.iter().any(|record| record.kind == InputKind::DelegationRequest) {
@@ -1829,82 +1981,43 @@ fn turn_start_read_signal(record: &InputRecord) -> bool {
         && matches!(record.details.get(il::READ_SIGNAL).and_then(Value::as_str), Some("nativeItem" | "turnStart"))
 }
 
-fn local_sessions() -> Vec<String> {
-    let Ok(store) = crate::session::store::load_cutex_session_store_shared() else { return Vec::new() };
+fn local_sessions() -> anyhow::Result<Vec<String>> {
+    let store = crate::session::store::load_cutex_session_store_shared()?;
     let host = crate::platform::host::current_host_name();
-    store
+    Ok(store
         .sessions
         .values()
         .filter(|record| record.is_active())
         .filter(|record| crate::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, &host))
         .map(|record| record.cutex_session_id.clone())
-        .collect()
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
 // Ledger loss (§2.12): rebuild from the stores, then announce
 
-fn handle_losses(ledger: &InputLedger) {
-    let losses = match ledger.pending_losses() {
-        Ok(losses) => losses,
-        Err(error) => {
-            eprintln!("cutex input ledger (settle): losses: {error}");
-            return;
+/// Unsettled owner records from a single session's queue and held store.
+fn rebuild_owner(ledger: &InputLedger, session: &str) -> anyhow::Result<()> {
+    use super::user_input::UserInputStrategy;
+    let repository = super::user_input::user_input_repository()?;
+    for input in super::owner_held::held_for(session)? {
+        let items = input.params.get("input").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut facts = input.admission;
+        if facts.is_none() && input.params["strategy"] == "queue" {
+            facts = Some(super::input_ledger_owner::SourceAdmission {
+                strategy: UserInputStrategy::Queue, surface: Surface::NextUp, reason: Some("hostBusy".into()),
+            });
         }
-    };
-    for loss in losses {
-        eprintln!(
-            "cutex input ledger: ledger lost or replaced (epoch {} -> {}); rebuilding unsettled records from the stores",
-            loss.previous_epoch, loss.epoch
-        );
-        let sessions = local_sessions();
-        let rebuilt = rebuild(ledger, &sessions);
-        announce_reset(&sessions);
-        eprintln!("cutex input ledger: rebuilt {rebuilt} record(s); cutex/stream/reset sent to {} session(s)", sessions.len());
-        if let Err(error) = ledger.loss_handled(loss.id) {
-            eprintln!("cutex input ledger (settle): loss {}: {error}", loss.id);
-        }
+        let delivery = repository.delivery(session, &input.client_user_message_id)?;
+        rebuild_owner_source(ledger, session, &input.client_user_message_id, &items, facts.as_ref(), delivery.as_ref(), true);
     }
-}
-
-/// Unsettled records from the underlying stores: owner queue items and held
-/// inputs, open bus messages (C3 backfill), open delegations (C4).
-pub fn rebuild(ledger: &InputLedger, sessions: &[String]) -> usize {
-    let mut rebuilt = 0;
-    if let Ok(repository) = super::user_input::user_input_repository() {
-        for session in sessions {
-            let held = super::owner_held::held_for(session).unwrap_or_default();
-            for input in held {
-                let strategy = match input.params.get("strategy").and_then(Value::as_str) {
-                    Some("queue") => super::user_input::UserInputStrategy::Queue,
-                    Some("interrupt") => super::user_input::UserInputStrategy::Interrupt,
-                    _ => super::user_input::UserInputStrategy::Auto,
-                };
-                let items = input.params.get("input").and_then(Value::as_array).cloned().unwrap_or_default();
-                let mut facts=input.admission.clone();
-                if facts.is_none() && strategy==super::user_input::UserInputStrategy::Queue {
-                    facts=Some(super::input_ledger_owner::SourceAdmission{strategy,surface:Surface::NextUp,reason:Some("hostBusy".into())});
-                }
-                let delivery=repository.delivery(session,&input.client_user_message_id).ok().flatten();
-                rebuilt+=usize::from(rebuild_owner_source(ledger,session,&input.client_user_message_id,&items,facts.as_ref(),delivery.as_ref(),true));
-            }
-            let Ok((_, items)) = repository.list(session) else { continue };
-            for item in items {
-                let facts=repository.source_admission(session,&item.client_user_message_id).ok().flatten();
-                let delivery=repository.delivery(session,&item.client_user_message_id).ok().flatten();
-                rebuilt+=usize::from(rebuild_owner_source(ledger,session,&item.client_user_message_id,&item.input,facts.as_ref(),delivery.as_ref(),false));
-            }
-        }
+    let (_, items) = repository.list(session)?;
+    for item in items {
+        let facts = repository.source_admission(session, &item.client_user_message_id)?;
+        let delivery = repository.delivery(session, &item.client_user_message_id)?;
+        rebuild_owner_source(ledger, session, &item.client_user_message_id, &item.input, facts.as_ref(), delivery.as_ref(), false);
     }
-    match super::agent_bus_state::agent_bus_message_repository().and_then(|repository| repository.input_ledger_backfill()) {
-        Ok(created) => rebuilt += created,
-        Err(error) => eprintln!("cutex input ledger (settle): bus rebuild: {error:#}"),
-    }
-    match crate::asks::store::AskStore::open_default().and_then(|store| crate::asks::ledger::rebuild_open(&store)) {
-        Ok(created) => rebuilt += created,
-        Err(error) => eprintln!("cutex input ledger (settle): asks rebuild: {error:#}"),
-    }
-    rebuilt
+    Ok(())
 }
 
 /// Restore recorded placement; missing legacy facts become explicitly
@@ -1961,12 +2074,11 @@ fn create_missing(ledger: &InputLedger, session: &str, id: &str, next: Next) -> 
 /// The `cutex/stream/reset`-class notice: clients see `state_lost`, drop
 /// their per-session input state and read `cutex/input/list` in full (the
 /// new `ledgerEpoch` tells them too, §2.8).
-fn announce_reset(sessions: &[String]) {
-    let Ok(repository) = super::repository::management_v2_repository() else { return };
+fn announce_reset(session: &str) -> anyhow::Result<()> {
+    let repository = super::repository::management_v2_repository()?;
     let detected = rfc3339(Utc::now());
-    for session in sessions {
-        let event = super::model::PendingEvent {
-            cutex_session_id: session.clone(),
+    let event = super::model::PendingEvent {
+            cutex_session_id: session.to_string(),
             host_id: crate::platform::host::current_host_name(),
             source: super::model::EventSource::Cutex,
             schema: None,
@@ -1977,11 +2089,9 @@ fn announce_reset(sessions: &[String]) {
                 params: json!({"previousStreamId": null, "previousLastSequence": 0, "reason": "state_lost",
                     "lostEventCount": null, "resyncRequired": true, "detectedAt": detected}),
             }),
-        };
-        if let Err(error) = repository.append(event) {
-            eprintln!("cutex input ledger (settle): reset notice for {session}: {error:#}");
-        }
-    }
+    };
+    repository.append(event)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2092,7 +2202,7 @@ pub fn parse_retry(session: &str, params: &Value) -> Result<(String, u64), UserI
 /// r274.2 §9.4: also an owner record a lost runtime left stuck
 /// (`il::owner_stuck`), never resent by cutex itself.
 pub fn retryable(record: &InputRecord) -> bool {
-    if il::owner_batch_retry_blocked(record) || il::bus_timeline_retry_blocked(record) { return false; }
+    if il::stop_retry_blocked(record) || il::owner_batch_retry_blocked(record) || il::bus_timeline_retry_blocked(record) { return false; }
     matches!(record.state, InputState::Failed | InputState::Uncertain) || il::owner_stuck(record) || il::owner_batch_blocked(record)
         || (record.kind==InputKind::DelegationResult && record.state==InputState::Waiting && record.reason.as_deref()==Some("nativeHeld"))
 }
@@ -2107,6 +2217,7 @@ fn redelivery_precheck(session: &str, record: &InputRecord) -> Result<(), UserIn
     let unavailable = |error: anyhow::Error| UserInputExecutionError { retryable: true,
         ..retry_error("store_unavailable", format!("{error:#}"), json!({"inputId": record.input_id})) };
     match record.kind {
+        InputKind::Owner => super::owner_ingress::check_stop_retry(session, &record.input_id),
         InputKind::DelegationRequest=> {
             let valid=crate::asks::store::AskStore::open_default().and_then(|store|store.project_snapshot(|state|
                 state.asks.get(record.ask_id.as_deref().unwrap_or(&record.input_id)).is_some_and(|ask|
@@ -2272,7 +2383,14 @@ fn retry_on_with_events(
 ) -> Result<Value, UserInputExecutionError> {
     let id = id.to_string();
     let before = ledger.get(session, std::slice::from_ref(&id)).map_err(il::ledger_error)?.records.pop();
+    let fence = super::owner_ingress::identity_fence(session, &id);
+    let mut _retry = None;
     if before.as_ref().is_some_and(|record|record.kind == InputKind::Owner) {
+        let pending = || retry_error("input_not_retryable", "this owner input is already being handled".into(),
+            json!({"inputId": id, "storeCode": "owner_input_pending"}));
+        super::owner_ingress::check_stop_retry(session, &id)?;
+        _retry = Some(fence.begin_retry(session, &id)
+            .map_err(super::server::persistence_user_input_error)?.ok_or_else(pending)?);
         if let Some(payload) = ledger.payload(session, &id).map_err(il::ledger_error)? {
             verify_owner_resend_payload(events, session, &id, &payload)?;
         }

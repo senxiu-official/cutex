@@ -469,6 +469,9 @@ impl StockBundle {
         Ok(())
     }
     pub fn load(contract: &ExplicitLaunchContract) -> anyhow::Result<Self> {
+        crate::platform::lock_accounting::check_slow_operation(
+            crate::platform::lock_accounting::SlowOperation::RuntimeVerify,
+        );
         Self::load_contract(contract)
     }
 
@@ -553,8 +556,8 @@ impl StockBundle {
         );
         let mut bundle: Self = serde_json::from_slice(&std::fs::read(manifest)?)
             .context("invalid stock bundle manifest")?;
-        let raw = std::fs::read_to_string(&bundle.shared_config.path)
-            .with_context(|| format!("read stock shared config {}", bundle.shared_config.path.display()))?;
+        let config_source = || super::LaunchPath::new(&bundle.shared_config.path, "native_manifest_shared_config");
+        let raw = std::fs::read_to_string(&bundle.shared_config.path).with_context(config_source)?;
         bundle.validate_shared_configuration(&raw)?;
         // Config is user-editable state, not an immutable build artifact.
         // Old manifest hashes remain historical evidence, never launch gates.
@@ -568,7 +571,7 @@ impl StockBundle {
             "wrong shared config/home"
         );
         bundle
-            .validate_shared_configuration(&std::fs::read_to_string(&bundle.shared_config.path)?)?;
+            .validate_shared_configuration(&std::fs::read_to_string(&bundle.shared_config.path).with_context(config_source)?)?;
         Ok(bundle)
     }
 
@@ -944,7 +947,7 @@ impl StockConfiguration {
     /// fake subset even though the unselected configuration was accepted.
     pub fn validate_runtime_selection(&self) -> anyhow::Result<()> {
         configuration_for_selection(
-            Some(&self.profile_name),
+            StockSelection::ExactId(&self.profile_id),
             Some(self.sandbox.as_str()),
             Some(self.sandbox.clone()),
             Some(self.approval.clone()),
@@ -1163,9 +1166,9 @@ fn configuration_for_record(
     // A stale preset alias next to an explicit sandbox (written by older
     // daemons on a running-thread permission change) follows the explicit
     // sandbox instead of bricking the session; online persists the repair.
-    let permission = crate::runtime::args::effective_permission_alias(record);
+    let permission = selected_permission_alias(record, sandbox.as_deref());
     let mut configuration = configuration_for_selection(
-        record.profile.as_ref(),
+        StockSelection::for_record(record),
         permission.as_deref(),
         sandbox,
         approval,
@@ -1180,7 +1183,7 @@ fn configuration_for_record(
     let profiles = crate::profiles::settings_api::load_store()?;
     let family = conversation_family_for_record(record, &profiles);
     if let Some(family) = family.as_deref() {
-        let profile = crate::profiles::settings_api::find(&profiles, &configuration.profile_id)
+        let profile = profiles.accounts.iter().find(|a| a.id == configuration.profile_id)
             .context("the selected profile no longer exists")?;
         ensure_conversation_family(family, profile)?;
     }
@@ -1235,7 +1238,7 @@ pub(crate) fn bootstrap_configuration_with_catalog(
         "stock bootstrap requires host backend"
     );
     configuration_for_selection(
-        spec.profile.as_ref(),
+        StockSelection::Reference(spec.profile.as_ref()),
         Some(&spec.permissions),
         Some(spec.sandbox_mode.clone()),
         Some(spec.approval_policy.clone()),
@@ -1272,7 +1275,7 @@ fn local_bootstrap_configuration_direct(
     spec: &crate::agent_management::ManagedAgentSpec,
 ) -> anyhow::Result<StockConfiguration> {
     configuration_for_selection(
-        spec.profile.as_ref(),
+        StockSelection::Reference(spec.profile.as_ref()),
         Some(&spec.permissions),
         Some(spec.sandbox_mode.clone()),
         Some(spec.approval_policy.clone()),
@@ -1314,8 +1317,30 @@ pub fn local_configuration_with_selection(
     let name = &crate::config::new_session::resolve_profile_name(name)?;
     let inherited = crate::config::new_session::inherited(name)?;
     let defaults = config.new_session_defaults.get(name);
+    local_selection(StockSelection::Reference(Some(name)), defaults, &inherited, model, reasoning)
+}
+
+/// The workflow has already selected a concrete account. Only the defaults
+/// table uses its display name. Every account lookup uses the immutable id.
+pub fn local_configuration_for_account(
+    account: &crate::profiles::model::StoredAccount,
+    model: Option<&String>,
+    reasoning: Option<&String>,
+) -> anyhow::Result<StockConfiguration> {
+    let config = crate::config::store::load_codez_config_checked()?;
+    let inherited = crate::config::new_session::inherited_for_account(account)?;
+    local_selection(StockSelection::ExactId(&account.id), config.new_session_defaults.get(&account.name), &inherited, model, reasoning)
+}
+
+fn local_selection(
+    profile: StockSelection<'_>,
+    defaults: Option<&crate::profiles::model::NewSessionDefaults>,
+    inherited: &crate::profiles::model::NewSessionDefaults,
+    model: Option<&String>,
+    reasoning: Option<&String>,
+) -> anyhow::Result<StockConfiguration> {
     configuration_for_selection(
-        Some(name),
+        profile,
         Some("danger-full-access"),
         Some("danger-full-access".into()),
         Some("never".into()),
@@ -1342,8 +1367,64 @@ pub(crate) fn selected_and_default_effort<'a>(
     (chosen, new_session_default.or(profile_default))
 }
 
+#[derive(Debug)]
+pub struct UnsupportedStockProfile {
+    pub profile: String,
+    pub fields: Vec<serde_json::Value>,
+}
+
+impl std::fmt::Display for UnsupportedStockProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fields = self.fields.iter().filter_map(|field| field["field"].as_str()).collect::<Vec<_>>();
+        write!(formatter, "Profile {} cannot launch a managed Codex agent. Check these fields: {}", self.profile, fields.join(", "))
+    }
+}
+
+impl std::error::Error for UnsupportedStockProfile {}
+
+fn validate_stock_account(account: &crate::profiles::model::StoredAccount) -> anyhow::Result<()> {
+    use crate::profiles::model::{runtime_label, CliKind, RuntimeConfig};
+    use serde_json::json;
+
+    let mut fields = Vec::new();
+    if !matches!(account.runtime, RuntimeConfig::Host) {
+        fields.push(json!({"field":"runtime", "current":runtime_label(&account.runtime), "choices":["host"]}));
+    }
+    if account.cli_kind != CliKind::Codex {
+        fields.push(json!({"field":"cliKind", "current":account.cli_kind.to_string(), "choices":["codex"]}));
+    }
+    if let Some(session) = &account.session {
+        fields.push(json!({"field":"session", "current":session, "choices":[null]}));
+    }
+    if !account.default_cli_args.is_empty() {
+        // Custom argument values can contain credentials or other private inputs.
+        fields.push(json!({"field":"defaultCliArgs", "current":{"count":account.default_cli_args.len()}, "choices":[[]]}));
+    }
+    if fields.is_empty() {
+        return Ok(());
+    }
+    Err(UnsupportedStockProfile { profile: account.name.clone(), fields }.into())
+}
+
+#[derive(Clone, Copy)]
+enum StockSelection<'a> {
+    Reference(Option<&'a String>),
+    ExactId(&'a String),
+}
+
+impl<'a> StockSelection<'a> {
+    fn for_record(record: &'a CutexSessionRecord) -> Self {
+        // Hidden workflow sessions store the immutable id as the selection.
+        // A display name equal to a removed id must never be a fallback.
+        if let Some(id) = record.workflow_profile_id() {
+            return Self::ExactId(id);
+        }
+        Self::Reference(record.profile.as_ref())
+    }
+}
+
 fn configuration_for_selection(
-    selected_profile: Option<&String>,
+    selection: StockSelection<'_>,
     permission: Option<&str>,
     sandbox: Option<String>,
     approval: Option<String>,
@@ -1357,7 +1438,7 @@ fn configuration_for_selection(
     resolve_effort: bool,
     catalog: StockCatalogRead<'_>,
 ) -> anyhow::Result<StockConfiguration> {
-    use crate::profiles::model::{AccountsStore, CliKind, RuntimeConfig};
+    use crate::profiles::model::AccountsStore;
     // A new-session / inherited default effort is a DEFAULT, not a choice:
     // when the model does not offer it, the review falls back (design 028 (b)).
     let default_reasoning = default_reasoning.filter(|r| !crate::profiles::reasoning::is_default(r));
@@ -1365,6 +1446,10 @@ fn configuration_for_selection(
     let selected_reasoning =
         selected_reasoning.filter(|r| !crate::profiles::reasoning::is_default(r));
     let config = crate::config::store::load_codez_config_checked()?;
+    let (selected_profile, exact_id) = match selection {
+        StockSelection::Reference(profile) => (profile, false),
+        StockSelection::ExactId(id) => (Some(id), true),
+    };
     let inherited = selected_profile.is_none();
     let name = selected_profile
         .or(config.default_profile.as_ref())
@@ -1374,10 +1459,11 @@ fn configuration_for_selection(
     // An official profile with model edits selects the effective catalog of
     // the live upstream list plus its overlay (content-addressed file, so the
     // review below digests exactly what the runtime reads). Best effort.
-    crate::profiles::catalog_overlay::refresh_for_stock_launch(name, catalog)?;
+    crate::profiles::catalog_overlay::refresh_for_stock_launch(name, exact_id, catalog)?;
     // Read current store without canonicalizing, selecting another account or writing it.
-    let accounts: AccountsStore =
-        serde_json::from_slice(&std::fs::read(crate::config::paths::accounts_path()?)?)?;
+    let accounts_path = crate::config::paths::accounts_path()?;
+    let accounts: AccountsStore = serde_json::from_slice(&std::fs::read(&accounts_path)
+        .with_context(|| super::LaunchPath::new(&accounts_path, "profile_registry"))?)?;
     ensure!(
         accounts.version == crate::profiles::model::STORE_VERSION,
         "unsupported stock account store version"
@@ -1385,10 +1471,10 @@ fn configuration_for_selection(
     let matches: Vec<_> = accounts
         .accounts
         .iter()
-        .filter(|a| &a.name == name)
+        .filter(|a| if exact_id { &a.id == name } else { &a.name == name })
         .collect();
     // A profile selected by its stable id resolves to the same account.
-    let matches = if matches.is_empty() {
+    let matches = if !exact_id && matches.is_empty() {
         accounts.accounts.iter().filter(|a| &a.id == name).collect()
     } else {
         matches
@@ -1408,16 +1494,11 @@ fn configuration_for_selection(
         uuid::Uuid::parse_str(&account.id)?.to_string() == account.id,
         "stock profile id must be an exact UUID"
     );
-    ensure!(
-        matches!(account.runtime, RuntimeConfig::Host)
-            && account.cli_kind == CliKind::Codex
-            && account.session.is_none()
-            && account.default_cli_args.is_empty(),
-        "unsupported stock account/runtime/options"
-    );
+    validate_stock_account(account)?;
     let files = crate::profiles::materialize::materialized_account_files(account)?;
-    canonical(&files.config_path)?;
-    let raw = std::fs::read_to_string(&files.config_path)?;
+    let config_source = || super::LaunchPath::new(&files.config_path, "materialized_profile_config");
+    canonical(&files.config_path).with_context(config_source)?;
+    let raw = std::fs::read_to_string(&files.config_path).with_context(config_source)?;
     let mode: toml::Value =
         toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid profile configuration"))?;
     let selected_v2 = mode.get("cutex_provider_mode").and_then(toml::Value::as_str)
@@ -1464,13 +1545,14 @@ fn configuration_for_selection(
             selected.inherit_model_defaults(&shared);
         }
         let profile_default = selected.model_reasoning_effort.clone();
-        let (mut projection, model, reviewed_effort) = selected.review(
+        let (mut projection, model, reviewed_effort) = selected.review_with_catalog(
             &account.id,
             files.auth_path.clone(),
             selected_model,
             selected_reasoning,
+            catalog,
         )?;
-        if check_listed {
+        if check_listed && projection.catalog.is_none() {
             super::selected_profile::validate_listed_model(
                 projection.catalog.as_ref(),
                 &account.name,
@@ -1738,6 +1820,19 @@ fn resolve_native_effort(
     Ok(SessionEffort { requested_model: model.to_owned(), resolved_model: None, resolution })
 }
 
+/// The permission alias a stock launch uses: the stored one (following the
+/// explicit sandbox when the two disagree), or, with none stored, the canonical
+/// alias of a known sandbox. A personal assistant's runtime save cleared the
+/// alias before 12-30; those records start again without a migration. An
+/// unknown alias or sandbox stays unresolved, and validation rejects it.
+fn selected_permission_alias(record: &CutexSessionRecord, sandbox: Option<&str>) -> Option<String> {
+    crate::runtime::args::effective_permission_alias(record).or_else(|| {
+        sandbox
+            .and_then(crate::runtime::args::permission_alias_for_sandbox)
+            .map(str::to_string)
+    })
+}
+
 fn validate_selected_permissions(
     permission: Option<&str>,
     sandbox: &str,
@@ -1816,7 +1911,7 @@ pub(crate) fn validate_native_with_catalog(
         );
     }
     current_configuration_with_catalog(record, catalog)?.validate_auth_home(&contract.native_home)?;
-    super::native_history::current(&contract.native_home, &contract.native_id)
+    super::native_history::current_for_start(&contract.native_home, &contract.native_id)
 }
 
 #[cfg(test)]
@@ -1900,6 +1995,61 @@ mod tests {
         record.permission_defaults = Some("custom-profile".to_string());
         let alias = crate::runtime::args::effective_permission_alias(&record);
         assert!(validate_selected_permissions(alias.as_deref(), &sandbox, &approval).is_err());
+    }
+
+    #[test]
+    fn assistant_runtime_saves_keep_a_launchable_alias_and_cleared_records_start() {
+        use crate::personal_assistants::runtime_policy::{apply_native_launch, AgentRuntime, PermissionMode};
+        let record = || {
+            let mut record = CutexSessionRecord::new_at(
+                "cutex.pa-alias".to_string(),
+                Some("thread-pa-alias".to_string()),
+                "host".to_string(),
+                "/tmp/pa-alias".to_string(),
+                None,
+                "2026-12-30T00:00:00Z".to_string(),
+            )
+            .expect("record");
+            record.permission_defaults = Some("workspace-write".to_string());
+            record
+        };
+        let launchable = |record: &CutexSessionRecord| {
+            let (sandbox, approval) = crate::runtime::args::effective_runtime_permission_defaults(record);
+            let (sandbox, approval) = (sandbox.unwrap(), approval.unwrap());
+            let alias = selected_permission_alias(record, Some(&sandbox));
+            validate_selected_permissions(alias.as_deref(), &sandbox, &approval).map(|()| (alias, sandbox))
+        };
+        // Saving 自动 / 完全访问 writes the sandbox's own alias.
+        for (mode, sandbox) in [(PermissionMode::Auto, "workspace-write"), (PermissionMode::FullAccess, "danger-full-access")] {
+            let mut saved = record();
+            apply_native_launch(&mut saved, AgentRuntime::new(mode).launch(false));
+            assert_eq!(saved.permission_defaults.as_deref(), Some(sandbox));
+            assert_eq!(launchable(&saved).unwrap(), (Some(sandbox.to_string()), sandbox.to_string()));
+        }
+        // A record an older save left without an alias starts from its sandbox.
+        for (sandbox, approval) in [("workspace-write", "on-request"), ("danger-full-access", "never")] {
+            let mut cleared = record();
+            cleared.permission_defaults = None;
+            cleared.sandbox_mode = Some(sandbox.to_string());
+            cleared.approval_policy = Some(approval.to_string());
+            assert_eq!(launchable(&cleared).unwrap(), (Some(sandbox.to_string()), sandbox.to_string()));
+        }
+        // Still refused: an unknown sandbox with no alias, a custom alias, and
+        // an alias selecting a different sandbox than the one launched.
+        let mut unknown = record();
+        unknown.permission_defaults = None;
+        unknown.sandbox_mode = Some("external-sandbox".to_string());
+        unknown.approval_policy = Some("never".to_string());
+        assert!(launchable(&unknown).unwrap_err().to_string().contains("unknown selected permission alias"));
+        let mut custom = record();
+        custom.permission_defaults = Some("custom-profile".to_string());
+        custom.sandbox_mode = Some("workspace-write".to_string());
+        custom.approval_policy = Some("on-request".to_string());
+        assert!(launchable(&custom).unwrap_err().to_string().contains("unknown selected permission alias"));
+        assert!(validate_selected_permissions(Some("workspace-write"), "danger-full-access", "never")
+            .unwrap_err()
+            .to_string()
+            .contains("inconsistent selected sandbox and permission alias"));
     }
 
     #[test]
@@ -2293,6 +2443,17 @@ mod tests {
     }
     #[test]
     fn stock_requirement_survives_runtime_clear_and_serialization() {
+        use crate::config::instance::{scoped_test_selection, Selection};
+        // Profile changes check the archive authority on disk, even for an
+        // in-memory session. Do not follow another test's temporary HOME.
+        let home = {
+            let _guard = crate::config::paths::test_home_env_lock();
+            let dir = std::env::temp_dir().join(format!("stock-profile-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            dir.canonicalize().unwrap()
+        };
+        let selection = scoped_test_selection(Selection::Custom(home.clone()));
+        assert_eq!(crate::config::paths::config_dir().unwrap().canonicalize().unwrap(), home);
         let mut record = CutexSessionRecord::new(
             "cutex.stock".into(),
             Some(uuid::Uuid::new_v4().to_string()),
@@ -2347,12 +2508,32 @@ mod tests {
             .unwrap();
         assert_eq!(record.explicit_launch, contract);
         assert_eq!(record.profile.as_deref(), Some("changed-profile"));
+        drop(selection);
+        std::fs::remove_dir_all(home).unwrap();
     }
 }
 
 #[cfg(test)]
 mod native_plugin_config_tests {
     use super::*;
+    #[test]
+    fn workflow_bound_adoption_and_online_both_require_exact_id() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut record = CutexSessionRecord::new(
+            format!("cutex.{}", uuid::Uuid::new_v4()), None, "eva".into(), "work".into(), Some(id.clone()),
+        ).unwrap();
+        record.created_by = Some(crate::session::model::SessionCreatedBy::System);
+        record.agent_enabled = false;
+        assert!(matches!(StockSelection::for_record(&record), StockSelection::ExactId(value) if value == &id));
+        let mut account = crate::profiles::lifecycle::new_claude_account("Blue");
+        account.id = id.clone();
+        account.cli_kind = crate::profiles::model::CliKind::Codex;
+        let plan = crate::profiles::runtime_variants::plan(&account, None).unwrap();
+        record.profile_binding = Some(plan.binding(None, None, None));
+        record.profile = Some("reassigned".into());
+        assert!(matches!(StockSelection::for_record(&record), StockSelection::ExactId(value) if value == &id));
+    }
+
     const CONFIG: &str = r#"
 [plugins."visualize@openai-bundled"]
 enabled=true
@@ -2582,4 +2763,27 @@ mod human_effort_tests {
         assert!(record.app_server_runtime.is_none());
         assert_eq!(conversation_family_for_record(&record, &profiles).as_deref(), Some("deepseek"));
         assert!(ensure_conversation_family("deepseek", &profiles.accounts[0]).is_err());
+    }
+
+    #[test]
+    fn stock_create_names_each_rejected_account_field_without_leaking_cli_values() {
+        use crate::profiles::model::{CliKind, RuntimeConfig, SessionConfig};
+        let mut account = crate::profiles::lifecycle::new_claude_account("gpt");
+        account.runtime = RuntimeConfig::Docker { image: "custom".into(), user_name: None };
+        account.session = Some(SessionConfig { enabled: true });
+        account.default_cli_args = vec!["do-not-expose-arg".into()];
+        let error = validate_stock_account(&account).unwrap_err();
+        let error = error.downcast_ref::<UnsupportedStockProfile>().unwrap();
+        assert_eq!(error.profile, "gpt");
+        assert_eq!(error.fields, vec![
+            serde_json::json!({"field":"runtime", "current":"docker", "choices":["host"]}),
+            serde_json::json!({"field":"cliKind", "current":"claude", "choices":["codex"]}),
+            serde_json::json!({"field":"session", "current":{"enabled":true}, "choices":[null]}),
+            serde_json::json!({"field":"defaultCliArgs", "current":{"count":1}, "choices":[[]]}),
+        ]);
+        account.runtime = RuntimeConfig::Host;
+        account.cli_kind = CliKind::Codex;
+        account.session = None;
+        account.default_cli_args.clear();
+        validate_stock_account(&account).unwrap();
     }

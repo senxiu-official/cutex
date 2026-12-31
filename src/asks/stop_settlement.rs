@@ -63,13 +63,26 @@ pub fn close_cancelled_continuation(state: &mut AskState, id: &str, now: DateTim
 /// Runs at startup's first scheduler pass and each tick. Inventory all durable
 /// open attempts, including no-lease survivors of a failed retirement hook.
 pub fn reconcile(world: &dyn SchedulerWorld, store: &AskStore, now: DateTime<Utc>) -> anyhow::Result<Vec<String>> {
+    reconcile_pass(world, store, now, &mut None)
+}
+
+// A successful scan with no Directory means all candidates AND leases
+// were present and unretired. A failed lookup never creates a scan.
+pub(super) type RetirementScan = (std::sync::Weak<AskState>, Option<super::directory::Directory>);
+
+pub(super) fn reconcile_pass(
+    world: &dyn SchedulerWorld, store: &AskStore, now: DateTime<Utc>, scanned: &mut Option<RetirementScan>,
+) -> anyhow::Result<Vec<String>> {
     let snapshot = store.shared()?;
     let candidates: Vec<_> = snapshot.asks.values().filter(|ask| ask.remote.is_none() && ask.is_open()
         && (ask.current_attempt().is_some_and(|r| r.stop_requested)
             || matches!(ask.execution, ExecutionState::Admitted | ExecutionState::Running)))
         .map(|ask| (ask.ask_id.clone(), ask.target_cutex_session_id.clone())).collect();
     if candidates.is_empty() { return Ok(Vec::new()); }
-    let directory = world.directory().ok();
+    let targets: Vec<&str> = candidates.iter().map(|(_, target)| target.as_str())
+        .chain(snapshot.leases.values().map(|lease| lease.cutex_session_id.as_str())).collect();
+    let unretired = world.all_unretired(&targets);
+    let directory = if unretired { None } else { world.directory().ok() };
     let retired: std::collections::HashSet<_> = candidates.iter().filter(|(_, target)|
         directory.as_ref().is_some_and(|d| d.get(target).is_none_or(|info| info.archived)))
         .map(|(id, _)| id.clone()).collect();
@@ -82,7 +95,12 @@ pub fn reconcile(world: &dyn SchedulerWorld, store: &AskStore, now: DateTime<Utc
             || ask.current_attempt().is_some_and(|r| r.stop_requested && (r.stop_deadline.is_none()
                 || (!r.stop_unconfirmed && r.stop_deadline.as_deref().and_then(super::parse_time).is_some_and(|d| now >= d))))
     }).collect();
-    if dirty.is_empty() { return Ok(Vec::new()); }
+    if dirty.is_empty() {
+        // The immediately following lease scan checks the same retirement
+        // facts. Never retain them across a mutation, a dispatch or a tick.
+        *scanned = (unretired || directory.is_some()).then(|| (std::sync::Arc::downgrade(&snapshot), directory));
+        return Ok(Vec::new());
+    }
     let mut native_retired = Vec::new();
     let records:Vec<&str>=dirty.iter().map(|(id,_)|id.as_str()).collect();
     store.with_records(&records,|state| {
@@ -114,7 +132,7 @@ pub fn reconcile(world: &dyn SchedulerWorld, store: &AskStore, now: DateTime<Utc
 mod tests {
     use super::*;
     use serde_json::json;
-    use crate::asks::{scheduler::tests::{world, FakeRuntime}, store::tests::{temp_store,new_ask,REQUESTER,TARGET}};
+    use crate::asks::{scheduler::tests::{world, FakeRuntime}, store::tests::{private_authority,temp_store,new_ask,REQUESTER,TARGET}};
 
     fn stage(store: &AskStore, now: DateTime<Utc>, lease: bool) -> String {
         store.with_state(|s| {
@@ -134,7 +152,9 @@ mod tests {
 
     #[test]
     fn yielded_stop_without_lease_closes_immediately_and_late_final_is_ignored() {
-        let (store,dir)=temp_store("yielded-stop");let now=Utc::now();let id=stage(&store,now,false);
+        let (store,dir)=temp_store("yielded-stop");
+        let _instance = private_authority(&dir);
+        let now=Utc::now();let id=stage(&store,now,false);
         let out=crate::asks::tools::close_ask(&store,None,&id,"stop",now).unwrap();
         assert_eq!(out["stopping"],false);
         let state=store.snapshot().unwrap();let a=&state.asks[&id];
@@ -147,7 +167,9 @@ mod tests {
 
     #[test]
     fn yielded_with_lease_waits_and_becomes_unconfirmed_without_interrupting() {
-        let (store,dir)=temp_store("yielded-leased");let now=Utc::now();let id=stage(&store,now,true);
+        let (store,dir)=temp_store("yielded-leased");
+        let _instance = private_authority(&dir);
+        let now=Utc::now();let id=stage(&store,now,true);
         let out=crate::asks::tools::close_ask(&store,None,&id,"stop",now).unwrap();assert_eq!(out["stopping"],true);
         let (world,wd)=world("yielded-leased");
         reconcile(&world,&store,now+Duration::seconds(600)).unwrap();
@@ -160,7 +182,9 @@ mod tests {
 
     #[test]
     fn orphan_yielded_stop_reconciles_after_reload_without_lease_and_is_idempotent() {
-        let (store,dir)=temp_store("orphan-yield");let now=Utc::now();let id=stage(&store,now,false);
+        let (store,dir)=temp_store("orphan-yield");
+        let _instance = private_authority(&dir);
+        let now=Utc::now();let id=stage(&store,now,false);
         store.with_state(|s|s.update_ask(&id,now,|a|a.current_attempt_mut().unwrap().stop_requested=true)).unwrap();
         let reopened=AskStore::at(&dir);let (world,wd)=world("orphan-yield");
         reconcile(&world,&reopened,now).unwrap();let first=reopened.snapshot().unwrap();
@@ -172,8 +196,14 @@ mod tests {
 
     #[test]
     fn archived_yielded_target_with_failed_hook_settles_without_wake() {
-        let (store,dir)=temp_store("retired-yield");let now=Utc::now();let id=stage(&store,now,false);
-        let (mut world,wd)=world("retired-yield");world.directory.agents.get_mut(TARGET).unwrap().archived=true;
+        let (store,dir)=temp_store("retired-yield");
+        let _instance = private_authority(&dir);
+        let now=Utc::now();let id=stage(&store,now,false);
+        let (mut world,wd)=world("retired-yield");
+        let mut scan = None;
+        reconcile_pass(&world, &store, now, &mut scan).unwrap();
+        assert!(matches!(scan, Some((_, None))));
+        world.directory.agents.get_mut(TARGET).unwrap().archived=true;
         reconcile(&world,&store,now).unwrap();let a=store.snapshot().unwrap().asks[&id].clone();
         assert_eq!(a.execution,ExecutionState::Failed);assert!(!a.is_open());assert_eq!(a.attempts[0].last_error.as_deref(),Some("recipient_archived"));
         let _=std::fs::remove_dir_all(dir);let _=std::fs::remove_dir_all(wd);
@@ -181,7 +211,9 @@ mod tests {
 
     #[test]
     fn owner_follow_up_ended_is_idempotent_keeps_stop_evidence_and_never_interrupts_replacement() {
-        let (store,dir)=temp_store("followup-end");let now=Utc::now();let id=stage(&store,now,true);
+        let (store,dir)=temp_store("followup-end");
+        let _instance = private_authority(&dir);
+        let now=Utc::now();let id=stage(&store,now,true);
         store.with_state(|s|s.update_ask(&id,now,|a|a.attempts[0].state=AttemptState::Running)).unwrap();
         crate::asks::tools::close_ask(&store,None,&id,"stop",now).unwrap();
         let intent=store.snapshot().unwrap().asks[&id].attempts[0].stop_intent.clone();
@@ -201,7 +233,9 @@ mod tests {
 
     #[test]
     fn stop_deadline_does_not_renew_on_repeated_stop_or_dispatch_replay() {
-        let (store,dir)=temp_store("deadline-repeat");let now=Utc::now();let id=stage(&store,now,true);
+        let (store,dir)=temp_store("deadline-repeat");
+        let _instance = private_authority(&dir);
+        let now=Utc::now();let id=stage(&store,now,true);
         store.with_state(|s|s.update_ask(&id,now,|a|a.attempts[0].state=AttemptState::Running)).unwrap();
         crate::asks::tools::close_ask(&store,None,&id,"stop",now).unwrap();
         let deadline=store.snapshot().unwrap().asks[&id].attempts[0].stop_deadline.clone();
@@ -219,7 +253,9 @@ mod tests {
     #[test]
     fn every_unproven_stop_has_an_exit_without_lease_turn_or_live_transport() {
         for mode in ["missing-lease","replacement-lease","no-turn","offline","unknown","no-intent"] {
-            let (store,dir)=temp_store("stop-exit-matrix");let now=Utc::now();let id=stage(&store,now,true);
+            let (store,dir)=temp_store("stop-exit-matrix");
+            let _instance = private_authority(&dir);
+            let now=Utc::now();let id=stage(&store,now,true);
             store.with_state(|s|s.update_ask(&id,now,|a|a.attempts[0].state=AttemptState::Running)).unwrap();
             crate::asks::tools::close_ask(&store,None,&id,"stop",now).unwrap();
             store.with_state(|s|match mode {
@@ -255,7 +291,9 @@ mod tests {
     #[test]
     fn repeating_legacy_stop_before_first_tick_uses_original_request_not_reconnect_time() {
         for original_intent in [true,false] {
-            let (store,dir)=temp_store("legacy-stop-deadline");let original=Utc::now();let later=original+Duration::hours(1);
+            let (store,dir)=temp_store("legacy-stop-deadline");
+            let _instance = private_authority(&dir);
+            let original=Utc::now();let later=original+Duration::hours(1);
             let id=stage(&store,original,true);
             store.with_state(|s|s.update_ask(&id,original,|a|a.attempts[0].state=AttemptState::Running)).unwrap();
             crate::asks::tools::close_ask(&store,None,&id,"stop",original).unwrap();

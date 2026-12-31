@@ -15,7 +15,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 
 use anyhow::Context;
 use fs2::FileExt;
@@ -24,6 +24,7 @@ use serde_json::Value;
 use crate::agent_bus::delivery::legacy_delivery_mode_label;
 use crate::config::agent_bus_audit::AgentBusAuditSettings;
 use crate::config::paths::runtime_dir;
+use crate::platform::lock_accounting::runtime::{Timed, Wait};
 
 const RESET: &str = "\x1b[0m";
 const DIM: &str = "\x1b[2m";
@@ -43,31 +44,83 @@ pub fn agent_bus_audit_log_path() -> anyhow::Result<PathBuf> {
     Ok(runtime_dir()?.join(AUDIT_FILE_NAME))
 }
 
-static AUDIT_LOG: OnceLock<Mutex<AuditLog>> = OnceLock::new();
+// The dispatcher linearizes settings changes and submissions. Only the
+// writer owns poll state and open files. Each synchronous caller has at
+// most one outstanding request and waits for its result outside the mutex.
+type Request = Box<dyn FnOnce(&mut AuditLog) + Send>;
+struct Dispatcher {
+    settings: AgentBusAuditSettings,
+    send: mpsc::Sender<(AgentBusAuditSettings, Request)>,
+}
+static AUDIT_LOG: OnceLock<Mutex<Dispatcher>> = OnceLock::new();
 
-fn global_audit_log() -> anyhow::Result<&'static Mutex<AuditLog>> {
+impl Dispatcher {
+    fn start(mut log: AuditLog) -> anyhow::Result<Mutex<Self>> {
+        let settings = log.settings;
+        let (send, requests) = mpsc::channel::<(AgentBusAuditSettings, Request)>();
+        std::thread::Builder::new()
+            .name("agent-audit-write".into())
+            .spawn(move || {
+                for (settings, apply) in requests {
+                    if log.settings != settings {
+                        log.spare_lock = None;
+                        log.settings = settings;
+                    }
+                    apply(&mut log);
+                }
+            })?;
+        Ok(Mutex::new(Self { settings, send }))
+    }
+}
+
+fn global_audit_log() -> anyhow::Result<&'static Mutex<Dispatcher>> {
     if let Some(log) = AUDIT_LOG.get() {
         return Ok(log);
     }
     let settings = crate::config::store::load_codez_config()
         .agent_bus_audit
         .effective();
-    let _ = AUDIT_LOG.set(Mutex::new(AuditLog::new(runtime_dir()?, settings)));
-    AUDIT_LOG.get().context("agent audit log initialization raced")
+    // A racing initializer drops its unused sender and that writer exits.
+    let _ = AUDIT_LOG.set(Dispatcher::start(AuditLog::new(runtime_dir()?, settings))?);
+    AUDIT_LOG
+        .get()
+        .context("agent audit log initialization raced")
 }
 
-fn locked<T>(apply: impl FnOnce(&mut AuditLog) -> anyhow::Result<T>) -> anyhow::Result<T> {
-    let log = global_audit_log()?;
-    let mut log = log
+fn locked<T>(
+    dispatcher: &Mutex<Dispatcher>,
+    apply: impl FnOnce(&mut Dispatcher) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _timer;
+    let wait = Wait::start();
+    let mut queue = dispatcher
         .lock()
         .map_err(|_| anyhow::anyhow!("agent audit log lock poisoned"))?;
-    apply(&mut log)
+    _timer = wait.acquired("audit_process", "exclusive");
+    apply(&mut queue)
+}
+
+fn submit<T: Send + 'static>(
+    dispatcher: &Mutex<Dispatcher>,
+    apply: impl FnOnce(&mut AuditLog) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let (reply, result) = mpsc::channel();
+    let request: Request = Box::new(move |log| {
+        let _ = reply.send(apply(log));
+    });
+    locked(dispatcher, |queue| {
+        queue
+            .send
+            .send((queue.settings, request))
+            .map_err(|_| anyhow::anyhow!("agent audit writer unavailable"))
+    })?;
+    result.recv().context("agent audit writer stopped")?
 }
 
 /// Use these settings for this process (the bus calls it at start with
 /// its config). Later calls replace them.
 pub fn configure_agent_bus_audit(settings: AgentBusAuditSettings) -> anyhow::Result<()> {
-    locked(|log| {
+    locked(global_audit_log()?, |log| {
         log.settings = settings.effective();
         Ok(())
     })
@@ -77,11 +130,11 @@ pub fn configure_agent_bus_audit(settings: AgentBusAuditSettings) -> anyhow::Res
 /// read here), then compress / prune rotated files in the background.
 /// Handles a pre-rotation multi-GB file from older releases safely.
 pub fn agent_bus_audit_startup_maintenance() -> anyhow::Result<()> {
-    locked(|log| log.startup_maintenance())
+    submit(global_audit_log()?, AuditLog::startup_maintenance)
 }
 
 pub fn append_agent_bus_audit_record(value: Value) -> anyhow::Result<()> {
-    locked(|log| log.append(&value))
+    submit(global_audit_log()?, move |log| log.append(&value))
 }
 
 /// Write a `polled` record unless it repeats the agent's last recorded poll
@@ -94,13 +147,30 @@ pub fn record_agent_bus_poll(
     message_ids: &[String],
     now_epoch_secs: u64,
 ) -> anyhow::Result<bool> {
-    locked(|log| log.record_poll(agent_id, agent_name, ack_mode, message_ids, now_epoch_secs))
+    let (agent_id, agent_name, message_ids) = (
+        agent_id.to_owned(),
+        agent_name.to_owned(),
+        message_ids.to_vec(),
+    );
+    submit(global_audit_log()?, move |log| {
+        log.record_poll(
+            &agent_id,
+            &agent_name,
+            ack_mode,
+            &message_ids,
+            now_epoch_secs,
+        )
+    })
 }
 
 /// An ACK ends the agent's repeated-poll run: its next poll is written.
 pub fn reset_agent_bus_poll_coalescing(agent_id: &str) {
-    let _ = locked(|log| {
-        log.polls.remove(agent_id);
+    let Ok(dispatcher) = global_audit_log() else {
+        return;
+    };
+    let agent_id = agent_id.to_owned();
+    let _ = submit(dispatcher, move |log| {
+        log.polls.remove(&agent_id);
         Ok(())
     });
 }
@@ -116,9 +186,37 @@ pub struct AuditLog {
     dir: PathBuf,
     settings: AgentBusAuditSettings,
     polls: HashMap<String, PollState>,
+    spare_lock: Option<File>,
 }
 
 static MAINTAINING: AtomicBool = AtomicBool::new(false);
+
+fn private_regular(meta: &fs::Metadata) -> anyhow::Result<()> {
+    anyhow::ensure!(meta.is_file(), "expected regular audit file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        anyhow::ensure!(
+            meta.uid() == uid && meta.mode() & 0o7777 == 0o600 && meta.nlink() == 1,
+            "expected private single-link audit file"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn bound_size(open: &fs::Metadata, path: &Path) -> anyhow::Result<Option<u64>> {
+    use std::os::unix::fs::MetadataExt;
+    let current = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    private_regular(&current)?;
+    Ok((open.dev() == current.dev() && open.ino() == current.ino()).then_some(current.len()))
+}
 
 impl AuditLog {
     pub fn new(dir: PathBuf, settings: AgentBusAuditSettings) -> Self {
@@ -126,6 +224,7 @@ impl AuditLog {
             dir,
             settings: settings.effective(),
             polls: HashMap::new(),
+            spare_lock: None,
         }
     }
 
@@ -134,8 +233,6 @@ impl AuditLog {
     }
 
     fn open_live(&self) -> anyhow::Result<File> {
-        fs::create_dir_all(&self.dir)
-            .with_context(|| format!("Failed to create runtime dir: {}", self.dir.display()))?;
         let path = self.live_path();
         let mut options = OpenOptions::new();
         options.create(true).append(true);
@@ -143,7 +240,9 @@ impl AuditLog {
         {
             use std::os::unix::fs::OpenOptionsExt;
             // Content previews are private: new files are owner-only.
-            options.mode(0o600);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         options
             .open(&path)
@@ -158,17 +257,68 @@ impl AuditLog {
     pub fn append(&mut self, value: &Value) -> anyhow::Result<()> {
         let mut line = serde_json::to_vec(value)?;
         line.push(b'\n');
-        let mut file = self.open_live()?;
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if size > 0 && size + line.len() as u64 > self.rotation_threshold() {
-            drop(file);
-            if let Err(error) = self.rotate() {
-                eprintln!("warning: agent audit log rotation failed: {error:#}");
+        let threshold = self.rotation_threshold();
+        let mut checked_rotation = false;
+        loop {
+            let lock = match self.spare_lock.take() {
+                #[cfg(unix)]
+                Some(lock)
+                    if bound_size(&lock.metadata()?, &self.dir.join(AUDIT_LOCK_NAME))?
+                        .is_some() =>
+                {
+                    lock
+                }
+                _ => self.open_rotation_lock()?,
+            };
+            // Pre-open on Unix where st_dev + st_ino bind this descriptor
+            // to the path under the shared rotation fence. Else open under
+            // the fence, as before. Never append to an old rotation.
+            #[cfg(unix)]
+            let (file, meta) = {
+                let file = self.open_live()?;
+                let meta = file.metadata()?;
+                (file, meta)
+            };
+            let writer = self.append_guard(lock)?;
+            // Drop the live descriptor before the fence even on write error.
+            #[cfg(unix)]
+            let mut file = file;
+            #[cfg(unix)]
+            let Some(size) = bound_size(&meta, &self.live_path())?
+            else {
+                drop(file);
+                drop(writer);
+                continue;
+            };
+            #[cfg(not(unix))]
+            let (mut file, size) = {
+                let file = self.open_live()?;
+                let meta = file.metadata()?;
+                private_regular(&meta)?;
+                (file, meta.len())
+            };
+            if !checked_rotation && size > 0 && size.saturating_add(line.len() as u64) > threshold {
+                drop(file);
+                drop(writer); // Never upgrade a shared file lock in place.
+                if let Err(error) = self.rotate() {
+                    eprintln!("warning: agent audit log rotation failed: {error:#}");
+                }
+                checked_rotation = true;
+                continue;
             }
-            file = self.open_live()?;
+            file.write_all(&line)?;
+            drop(file);
+            // Cache only a successfully unlocked handle. Errors and unwind
+            // close the only descriptor before ending the hold measurement.
+            #[cfg(unix)]
+            if FileExt::unlock(&writer.0).is_ok() {
+                self.spare_lock = Some(writer.0);
+                drop(writer.1);
+                return Ok(());
+            }
+            drop(writer);
+            return Ok(());
         }
-        file.write_all(&line)?;
-        Ok(())
     }
 
     pub fn record_poll(
@@ -233,9 +383,7 @@ impl AuditLog {
         Ok(())
     }
 
-    /// Rename the live file to a rotated name under the cross-process lock
-    /// (rechecking the size: another writer may have rotated already).
-    fn rotate(&mut self) -> anyhow::Result<()> {
+    fn open_rotation_lock(&self) -> anyhow::Result<File> {
         fs::create_dir_all(&self.dir)?;
         let lock_path = self.dir.join(AUDIT_LOCK_NAME);
         let mut options = OpenOptions::new();
@@ -243,25 +391,82 @@ impl AuditLog {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let lock = options
+        options
             .open(&lock_path)
-            .with_context(|| format!("Failed to open {}", lock_path.display()))?;
-        FileExt::lock_exclusive(&lock)
-            .with_context(|| format!("Failed to lock {}", lock_path.display()))?;
+            .with_context(|| format!("Failed to open {}", lock_path.display()))
+    }
+
+    fn append_guard(&self, lock: File) -> anyhow::Result<Timed<File>> {
+        let wait = Wait::start();
+        FileExt::lock_shared(&lock).with_context(|| {
+            format!(
+                "Failed to lock {}",
+                self.dir.join(AUDIT_LOCK_NAME).display()
+            )
+        })?;
+        let guard = Timed(lock, wait.acquired("audit_append", "shared"));
+        self.check_rotation_lock(&guard.0)?;
+        Ok(guard)
+    }
+
+    fn check_rotation_lock(&self, lock: &File) -> anyhow::Result<()> {
+        let meta = lock.metadata()?;
+        private_regular(&meta)?;
+        #[cfg(unix)]
+        anyhow::ensure!(
+            bound_size(&meta, &self.dir.join(AUDIT_LOCK_NAME))?.is_some(),
+            "audit lock replaced"
+        );
+        Ok(())
+    }
+
+    /// Rename the live file to a rotated name under the cross-process lock
+    /// (rechecking the size: another writer may have rotated already).
+    fn rotate(&mut self) -> anyhow::Result<()> {
+        let timer; // Drop the lock before recording, including on unwind.
+        let lock = self.open_rotation_lock()?;
+        let wait = Wait::start();
+        FileExt::lock_exclusive(&lock).with_context(|| {
+            format!(
+                "Failed to lock {}",
+                self.dir.join(AUDIT_LOCK_NAME).display()
+            )
+        })?;
+        timer = wait.acquired("audit_rotation", "exclusive");
+        self.check_rotation_lock(&lock)?;
         let live = self.live_path();
-        let size = fs::metadata(&live).map(|m| m.len()).unwrap_or(0);
+        let size = match fs::metadata(&live) {
+            Ok(meta) => {
+                private_regular(&meta)?;
+                #[cfg(unix)]
+                anyhow::ensure!(
+                    bound_size(&meta, &live)?.is_some(),
+                    "audit live file replaced"
+                );
+                meta.len()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
         let result = if size > 0 && size >= self.rotation_threshold() {
             let target = self.unique_rotated_path();
             fs::rename(&live, &target).with_context(|| {
-                format!("Failed to rotate {} to {}", live.display(), target.display())
+                format!(
+                    "Failed to rotate {} to {}",
+                    live.display(),
+                    target.display()
+                )
             })
         } else {
             Ok(())
         };
         let _ = FileExt::unlock(&lock);
         drop(lock);
+        drop(timer);
         self.spawn_compress_and_prune();
         result
     }
@@ -588,7 +793,7 @@ mod tests {
         assert!(!agent_audit_record_matches(&value, "agent-b"));
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
+    pub(super) fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "cutex-audit-{name}-{}-{}",
             std::process::id(),
@@ -598,7 +803,7 @@ mod tests {
         dir
     }
 
-    fn small(keep: u32, gzip: bool) -> AgentBusAuditSettings {
+    pub(super) fn small(keep: u32, gzip: bool) -> AgentBusAuditSettings {
         AgentBusAuditSettings {
             max_file_mb: 1,
             keep_files: keep,
@@ -628,6 +833,38 @@ mod tests {
         names
     }
 
+    #[test]
+    fn pending_append_opens_live_file_only_after_rotation() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = temp_dir("append-fence");
+        let live = dir.join(AUDIT_FILE_NAME);
+        let old = dir.join("agent-bus-audit-before.jsonl");
+        let seed = AuditLog::new(dir.clone(), small(2, false));
+        seed.open_live().unwrap().write_all(b"{\"n\":1}\n").unwrap();
+        let lock = seed.open_rotation_lock().unwrap();
+        FileExt::lock_exclusive(&lock).unwrap();
+        let (started, ready) = mpsc::channel();
+        let (sent, done) = mpsc::channel();
+        let mut writer = AuditLog::new(dir.clone(), small(2, false));
+        let thread = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            sent.send(writer.append(&serde_json::json!({"n":2})))
+                .unwrap();
+        });
+        ready.recv().unwrap();
+        let early = done.recv_timeout(Duration::from_millis(100));
+        fs::rename(&live, &old).unwrap();
+        FileExt::unlock(&lock).unwrap();
+        drop(lock);
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        thread.join().unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"{\"n\":1}\n");
+        assert_eq!(fs::read(&live).unwrap(), b"{\"n\":2}\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     // Rotation, startup handling and pruning share the process-wide
     // maintenance flag: one test covers them in sequence.
     #[test]
@@ -636,7 +873,7 @@ mod tests {
         // A pre-rotation oversized live file (stands in for the 745 MB one).
         let live = dir.join(AUDIT_FILE_NAME);
         {
-            let mut file = File::create(&live).unwrap();
+            let mut file = AuditLog::new(dir.clone(), small(2, true)).open_live().unwrap();
             let line = format!("{}\n", serde_json::json!({"event": "sent", "message_id": "legacy", "pad": "x".repeat(200)}));
             for _ in 0..(1_200_000 / line.len()) {
                 file.write_all(line.as_bytes()).unwrap();
@@ -736,3 +973,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 }
+
+
+#[cfg(all(test, unix))]
+#[path = "audit_writer_tests.rs"]
+mod writer_tests;

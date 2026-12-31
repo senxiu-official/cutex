@@ -50,7 +50,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-PLATFORMS = ("linux-x64", "windows-x64", "darwin-arm64")
+PLATFORMS = ("linux-x64", "windows-x64")
 LABEL = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 COMPONENT_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 CLAUDE_RUNTIME_VERSION = re.compile(r"^claude-r[0-9]+$")
@@ -386,7 +386,9 @@ def cmd_channel(args) -> int:
     }
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "channel.json").write_text(json.dumps(pointer, indent=2) + "\n", encoding="utf-8")
+    # LF on every OS: the signed bytes must not depend on where the offline signing runs (Windows text
+    # mode would write CRLF).
+    (out / "channel.json").write_text(json.dumps(pointer, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"{out / 'channel.json'}: channel {pointer['channel']} -> {pointer['release']} (sequence {pointer['sequence']}); "
           f"publish under tag channel-{pointer['channel']}")
     return 0

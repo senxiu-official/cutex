@@ -31,9 +31,11 @@
 //! `attachment_too_large` (`details.maxBytes`), 415
 //! `unsupported_media_type` (`details.supported`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::net::TcpStream;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::time::SystemTime;
 
 use serde_json::{json, Value};
@@ -247,14 +249,9 @@ pub fn store_upload(
     crate::management::client_tokens::ensure_private_dir(&dir).map_err(internal)?;
     let path = dir.join(format!("{digest}.{ext}"));
     let created = match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() == body.len() as u64 => {
-            // Refresh the age (releases before r252 prune by mtime).
-            let _ = std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(SystemTime::now()));
-            false
-        }
+        // Session lifetime owns this content-addressed object since r252.
+        // A duplicate must not invalidate an in-flight reader's file stamp.
+        Ok(meta) if meta.is_file() && meta.len() == body.len() as u64 => false,
         _ => {
             crate::config::atomic::write_private_bytes_atomic(&path, body).map_err(internal)?;
             true
@@ -349,7 +346,25 @@ fn uploaded_by_in(root: &Path, cutex_session_id: &str, token_id: &str, path: &st
     if file.parent() != Some(dir.as_path()) || !is_attachment_file_name(&name) || !file.is_file() {
         return false;
     }
-    dir.join(format!("{name}{}", uploader_marker_suffix(token_id))).is_file()
+    upload_marker_exists(&file, token_id)
+}
+
+/// Marker only. The caller must separately validate the exact session
+/// attachment and its identity. A marker alone never authorizes a path.
+pub(super) fn upload_marker_exists(file: &Path, token_id: &str) -> bool {
+    let mut marker = file.as_os_str().to_owned();
+    marker.push(uploader_marker_suffix(token_id));
+    std::fs::symlink_metadata(Path::new(&marker)).is_ok_and(|meta| {
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { return false; }
+        }
+        #[cfg(unix)] {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 { return false; }
+        }
+        meta.is_file() && meta.len() == 0
+    })
 }
 
 /// Size only within this session's or a recorded fork ancestor's attachment directory.
@@ -383,7 +398,7 @@ pub fn remove_session_attachments(cutex_session_id: &str) {
 
 fn remove_session_attachments_in(root: &Path, cutex_session_id: &str) {
     let dir = root.join(session_dir_name(cutex_session_id));
-    match std::fs::remove_dir_all(&dir) {
+    match checked_operation!(BulkDelete, std::fs::remove_dir_all(&dir)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => eprintln!("attachments: could not remove {}: {error}", dir.display()),
@@ -624,11 +639,16 @@ mod tests {
         assert_eq!(resource["size"], PNG.len());
         assert_eq!(resource["attachmentId"].as_str().unwrap().len(), 64);
         assert!(path.to_string_lossy().ends_with(".png"));
-        // Same bytes again: not created, same path.
+        // Make an accidental mtime refresh observable even on coarse filesystems.
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(86_400)).unwrap();
+        let stamp = crate::platform::file_stamp::FileStamp::of(&path).unwrap();
+        // Same bytes again: not created, same path and version.
         let (created, again) =
             store_upload(&root, "cutex.s1", Some("image/png"), PNG, settings(1 << 20)).unwrap();
         assert!(!created);
         assert_eq!(again["path"], resource["path"]);
+        assert_eq!(crate::platform::file_stamp::FileStamp::of(&path), Some(stamp));
         // Deleting the session removes its directory only.
         store_upload(&root, "cutex.s2", Some("image/png"), PNG, settings(1 << 20)).unwrap();
         remove_session_attachments_in(&root, "cutex.s1");
@@ -712,6 +732,16 @@ mod tests {
         assert!(!uploaded_by_in(&root, "cutex.s1", "mct-a", &marker));
         assert!(!uploaded_by_in(&root, "cutex.s1", "mct-a", "/etc/passwd"));
         assert!(!uploaded_by_in(&root, "cutex.s1", "mct-a", "relative.png"));
+        // Neither an arbitrary regular file nor a link is an uploader proof.
+        std::fs::write(&marker, b"not an uploader marker").unwrap();
+        assert!(!uploaded_by_in(&root, "cutex.s1", "mct-a", &path));
+        #[cfg(unix)] {
+            std::fs::remove_file(&marker).unwrap();
+            let empty = root.join("empty");
+            std::fs::write(&empty, b"").unwrap();
+            std::os::unix::fs::symlink(&empty, &marker).unwrap();
+            assert!(!uploaded_by_in(&root, "cutex.s1", "mct-a", &path));
+        }
         // Session deletion takes the marker with the file.
         remove_session_attachments_in(&root, "cutex.s1");
         assert!(!Path::new(&marker).exists());

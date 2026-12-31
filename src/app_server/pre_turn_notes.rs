@@ -7,6 +7,31 @@ use crate::launch::stock::ExternalInputBinding;
 use super::external_input::{Delivery, DeliveryState, Envelope, ExternalInputClient, ProcessingState, Status};
 use crate::management::v2::agent_bus_state::{agent_bus_message_repository, AgentBusMessageRepository};
 
+/// Methods that can admit a turn. Passive admissions using these methods
+/// still need to pass the request-level check before running a pre-turn hook.
+pub(crate) fn is_turn_input_method(method: &str) -> bool {
+    matches!(method, "turn/start" | "dsh/input/submit" | "kimi/input/submit"
+        | "claude/input/submit" | "thread/inter_agent_message" | "thread/externalInput/submit"
+        | super::external_input::automatic_batch::SUBMIT_METHOD)
+}
+
+pub fn triggers_turn(message: &serde_json::Value, thread: &str) -> bool {
+    let params = &message["params"];
+    if params["threadId"] != thread {
+        return false;
+    }
+    match message["method"].as_str() {
+        Some("turn/start" | "dsh/input/submit" | "kimi/input/submit") => true,
+        Some("thread/externalInput/submit") => params["message"]["delivery"] != "passive",
+        Some("thread/inter_agent_message") => params["deliveryMode"] != "passive",
+        Some("claude/input/submit") => params["metadata"]["deliveryMode"] != "passive",
+        Some(super::external_input::automatic_batch::SUBMIT_METHOD) => {
+            params["triggerId"].as_str().is_some_and(|id| !id.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
 pub const MAX_NOTES: usize = crate::management::v2::input_ledger::MAX_BATCH_ITEMS - 1;
 pub const MAX_TRANSPORT_BYTES: usize = 1024 * 1024;
 
@@ -374,6 +399,13 @@ mod tests {
 
     #[test]
     fn bad_projection_retains_fifo_diagnostics_and_admits_an_independent_note() {
+        // The bus is fixture-local, but admission also reads the default
+        // disposition store before projection and again before submission.
+        if crate::test_support::test_runs_in_private_home(
+            "app_server::pre_turn_notes::tests::bad_projection_retains_fifo_diagnostics_and_admits_an_independent_note",
+        ) {
+            return;
+        }
         let f=Fixture::new();
         assert!(Report::unavailable(&f.repository,&f.binding.owner_id,&[],"old pin".into()).is_empty(),"no notes means no capability warning");
         f.note_from("bad","cutex.bad",true,"broken");
@@ -397,6 +429,12 @@ mod tests {
 
     #[test]
     fn count_and_total_wire_budget_leave_unfrozen_notes_for_the_next_boundary() {
+        // Keep the default disposition store stable across both note boundaries.
+        if crate::test_support::test_runs_in_private_home(
+            "app_server::pre_turn_notes::tests::count_and_total_wire_budget_leave_unfrozen_notes_for_the_next_boundary",
+        ) {
+            return;
+        }
         let f=Fixture::new();for n in 0..103 {f.note(&format!("count-{n:03}"));}
         let report=synchronize(&f.repository,&f.binding,|e|Ok(Fixture::accepted(e)));
         assert_eq!(report.admitted.len(),MAX_NOTES);assert_eq!(report.skipped.len(),4);
@@ -461,28 +499,29 @@ mod tests {
                 runtime_generation:if changed_thread {f.binding.runtime_generation} else {f.binding.runtime_generation+1},
                 ..f.binding.clone()
             };
-            let (freeze,start)=mpsc::channel();let (finished,done)=mpsc::channel();
-            std::thread::scope(|scope| {
-                let fixture=&f;let binding=&winner;
-                let worker=scope.spawn(move || {
-                    start.recv_timeout(Duration::from_secs(5)).unwrap();
-                    let envelope=fixture.repository.freeze_external_input(&binding.owner_id,"racing-note",|m|
-                        super::super::bus_bridge::owner_carry_envelope(m,binding,None,None)).unwrap();
-                    finished.send(envelope).unwrap();
-                });
-                let mut original=None;
-                let report=synchronize_with_freeze(&f.repository,&f.binding,Budget::default(),
-                    |_|panic!("a frozen foreign binding must not reach native IO"),
-                    |repository,owner,id,preview| {
-                        freeze.send(()).unwrap();original=Some(done.recv_timeout(Duration::from_secs(5)).unwrap());
-                        repository.freeze_external_input(owner,id,|_|Ok(preview))
+            let mut original=None;
+            let report=synchronize_with_freeze(&f.repository,&f.binding,Budget::default(),
+                |_|panic!("a frozen foreign binding must not reach native IO"),
+                |repository,owner,id,preview| {
+                    // The race starts after projection. Only time the competing
+                    // freeze, not the cold reads before this callback.
+                    let (finished,done)=mpsc::channel();
+                    std::thread::scope(|scope| {
+                        let binding=&winner;
+                        scope.spawn(move || {
+                            let envelope=repository.freeze_external_input(&binding.owner_id,"racing-note",|m|
+                                super::super::bus_bridge::owner_carry_envelope(m,binding,None,None)).unwrap();
+                            finished.send(envelope).unwrap();
+                        });
+                        original=Some(done.recv_timeout(Duration::from_secs(5)).unwrap());
                     });
-                worker.join().unwrap();
-                assert_eq!(report.skipped[0].waiting_for,"runtimeCapabilityOrBinding");
-                let snapshot=f.repository.snapshot_by_message_id("racing-note").unwrap().unwrap();
-                assert_eq!(snapshot.external_input,original,"keep the winning frozen identity unchanged");
-                assert!(snapshot.external_input_last_observed.is_none());
-            });
+                    repository.freeze_external_input(owner,id,|_|Ok(preview))
+                });
+            assert!(original.is_some(), "the competing freeze must win before the preview");
+            assert_eq!(report.skipped[0].waiting_for,"runtimeCapabilityOrBinding");
+            let snapshot=f.repository.snapshot_by_message_id("racing-note").unwrap().unwrap();
+            assert_eq!(snapshot.external_input,original,"keep the winning frozen identity unchanged");
+            assert!(snapshot.external_input_last_observed.is_none());
         }
     }
 }

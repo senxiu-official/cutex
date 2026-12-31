@@ -175,8 +175,8 @@ impl PresentationClient {
     pub fn binding(&self) -> &crate::launch::stock::ExternalInputBinding {
         self.inner.binding()
     }
-    pub(crate) fn fence(&self) -> anyhow::Result<()> {
-        self.inner.fence()
+    pub(crate) fn prepare_commit_fence(&self) -> anyhow::Result<impl FnOnce(&crate::agent_management::AgentManagementSnapshot) -> anyhow::Result<()>> {
+        self.inner.prepare_commit_fence()
     }
     fn request(&self, expected: &Receipt, append: bool) -> anyhow::Result<Option<Receipt>> {
         expected.validate()?;

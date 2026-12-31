@@ -1,4 +1,4 @@
-// r266 B1 regression (host-a QA2 canary): a Kimi account's OAuth tokens may be
+// r266 B1 regression (Windows QA2 canary): a Kimi account's OAuth tokens may be
 // read by Kimi's own tools (the model can read its credentials, as with the
 // official CLI), but never land in what cutex records or serves: events,
 // thread/read, the timeline database, offline history. Also after a refresh

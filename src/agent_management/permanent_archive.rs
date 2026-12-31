@@ -146,6 +146,7 @@ impl AgentManagementProvider {
         request: &PermanentAgentRetirementRequest,
         runtime: &mut dyn AgentArchiveRuntime,
     ) -> Result<AgentArchiveReceipt, AgentManagementError> {
+        let _notice_actor = crate::agent_bus::operation_notices::ActorScope::enter(crate::agent_bus::operation_notices::Actor::Owner);
         let request_digest = super::super::store::request_sha256(request)?.as_str().to_owned();
         // The original review occurrence survives every unfinished retry.
         let token_key = super::super::store::request_sha256(&request.confirmation_token)?.as_str().to_owned();
@@ -210,7 +211,7 @@ impl AgentManagementProvider {
                     Ok((current, (), true))
                 })?;
                 Ok(())
-            })?;
+            }, None)?;
         if receipt.stage == AgentArchiveStage::Committed {
             settle_archive_if_current(path, &receipt);
         }

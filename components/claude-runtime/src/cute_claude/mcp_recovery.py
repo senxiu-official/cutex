@@ -7,6 +7,7 @@ The narrow private integration is covered against the real SDK, without a CLI.
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 from copy import deepcopy
 import logging
 import json
@@ -131,8 +132,19 @@ class RecoveringMcpBridge:
 
 class RecoveringSdkClient:
     """Delegate public SDK methods, installing recovery on each new connection."""
-    def __init__(self, client):
+    TOOL_IDLE_TIMEOUT = 30
+
+    def __init__(self, client, catalog_changes=None, host_tools_busy=None,
+                 catalog_revision=None, catalog_status=None, catalog_lock=None, role_catalog_revision=None):
         self.client = client
+        self.catalog_changes = catalog_changes
+        self.host_tools_busy = host_tools_busy
+        self.catalog_revision = catalog_revision
+        self.catalog_status = catalog_status
+        self.catalog_lock = catalog_lock or asyncio.Lock()
+        self.role_catalog_revision = role_catalog_revision
+        self.catalog_task = None
+        self.catalog_failed = False
 
     def __getattr__(self, name):
         return getattr(self.client, name)
@@ -149,3 +161,112 @@ class RecoveringSdkClient:
             return
         if 'cutex' in bridges and not isinstance(bridges['cutex'], RecoveringMcpBridge):
             bridges['cutex'] = RecoveringMcpBridge(bridges['cutex'])
+        if self.catalog_changes is not None and self.catalog_task is None:
+            self.catalog_task = asyncio.create_task(self._refresh_catalog())
+
+    async def _refresh_catalog(self):
+        retry = 2
+        while True:
+            try:
+                async with aclosing(self.catalog_changes()) as changes:
+                    async for revision in changes:
+                        await self._reconnect_cutex_tools(revision)
+                        await self._catalog_health(True)
+                        retry = 2
+            except Exception as error:
+                log.warning('cutex SDK MCP tool catalog refresh deferred (%s)', type(error).__name__)
+            if retry >= 4:
+                await self._catalog_health(False)
+            await asyncio.sleep(retry)
+            retry = min(60, retry * 2)
+
+    async def refresh_roles_before_turn(self):
+        if self.role_catalog_revision is None or (self.host_tools_busy and self.host_tools_busy()):
+            return
+        try:
+            revision = await self.role_catalog_revision()
+            if revision is None:
+                await self._catalog_health(False)
+                return
+            # The role may have changed since the last list_changed receipt.
+            # Reconnect only the existing MCP server at the idle turn boundary.
+            if self.catalog_revision is not None and self.catalog_revision() != revision:
+                async with asyncio.timeout(12):
+                    await self._reconnect_cutex_tools(revision)
+        except Exception as error:
+            log.warning('cutex SDK role catalog refresh deferred (%s)', type(error).__name__)
+            await self._catalog_health(False)
+
+    async def _catalog_health(self, healthy):
+        if self.catalog_failed == (not healthy):
+            return
+        if self.catalog_status is not None:
+            try:
+                await self.catalog_status(healthy)
+            except Exception as error:
+                log.warning('cutex SDK MCP catalog status delivery deferred (%s)', type(error).__name__)
+                return
+        self.catalog_failed = not healthy
+
+    async def _reconnect_cutex_tools(self, revision):
+        deadline = asyncio.get_running_loop().time() + self.TOOL_IDLE_TIMEOUT
+        while True:
+            if self.catalog_revision is not None and self.catalog_revision() == revision:
+                return
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self.catalog_lock.acquire()
+            except TimeoutError:
+                await self._catalog_health(False)
+                raise
+            try:
+                if not (self.host_tools_busy is not None and self.host_tools_busy()):
+                    # A send reserves this same lock before beginning a turn.
+                    # With no live binding, grants, or background callbacks,
+                    # the SDK can safely disable just its Cutex server.
+                    enabled = await self._toggle_cutex_tools()
+                    break
+            finally:
+                self.catalog_lock.release()
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await asyncio.sleep(0.25)
+            except TimeoutError:
+                await self._catalog_health(False)
+                raise
+        retry = 2
+        while not enabled:
+            # Only the attempted disable needs to exclude new turns. Once it
+            # has finished, enabling cannot disconnect an in-flight tool call.
+            await self._catalog_health(False)
+            await asyncio.sleep(retry)
+            retry = min(60, retry * 2)
+            enabled = await self._enable_cutex_tools()
+        if self.catalog_revision is not None and self.catalog_revision() is None:
+            raise RuntimeError('enabled Cutex MCP has no authenticated catalog')
+
+    async def _toggle_cutex_tools(self):
+        # The pinned CLI refuses reconnect_mcp_server for SDK transports.
+        # Even an ambiguous disable must be followed by a verified enable.
+        try:
+            async with asyncio.timeout(10):
+                await self.client.toggle_mcp_server('cutex', False)
+        except Exception as error:
+            log.warning('cutex SDK MCP disable outcome is unknown (%s)', type(error).__name__)
+        return await self._enable_cutex_tools()
+
+    async def _enable_cutex_tools(self):
+        try:
+            async with asyncio.timeout(10):
+                await self.client.toggle_mcp_server('cutex', True)
+            return True
+        except Exception as error:
+            log.warning('cutex SDK MCP enable deferred (%s)', type(error).__name__)
+            return False
+
+    async def disconnect(self):
+        if self.catalog_task is not None:
+            self.catalog_task.cancel()
+            await asyncio.gather(self.catalog_task, return_exceptions=True)
+            self.catalog_task = None
+        await self.client.disconnect()

@@ -25,10 +25,10 @@ use crate::launch::stock::ExternalInputBinding;
 
 /// The env switch plus the private test home marker.
 pub fn enabled() -> bool {
-    if std::env::var("CUTEX_TEST_FAKE_EXTERNAL_INPUT").as_deref() != Ok("1") {
+    if crate::config::env::var("CUTEX_TEST_FAKE_EXTERNAL_INPUT").as_deref() != Ok("1") {
         return false;
     }
-    let (Ok(private), Ok(home)) = (std::env::var("CUTEX_TEST_PRIVATE_HOME"), std::env::var("HOME")) else {
+    let (Ok(private), Ok(home)) = (crate::config::env::var("CUTEX_TEST_PRIVATE_HOME"), std::env::var("HOME")) else {
         return false;
     };
     private == home && std::path::Path::new(&private).join(".cutex-test-private-home").is_file()

@@ -10,6 +10,7 @@ import { secretRedactor, streamRedactor } from './history-reader.mjs';
 import { DeliveryQueue } from './delivery.mjs';
 import { nativeTurnId } from './nativeProjection.mjs';
 import { acpResultBlocks, parseArguments, todoPlan, toolResultItem, toolStartItem } from './toolItems.mjs';
+import { ToolPermissions, policyDeniedItem } from './toolPermissions.mjs';
 
 const assistantKind = event => event.method === 'item/completed' && typeof event.params?.item?.id === 'string'
   ? event.params.item.id.startsWith('agent_message_chunk:') ? 'text' : event.params.item.id.startsWith('agent_thought_chunk:') ? 'reasoning' : null
@@ -76,7 +77,11 @@ function chooseOption(options, category, wanted) {
 
 /** ACP controller; the experimental daemon backend selects authoritative native-log mode. */
 export class DshRuntime {
-  constructor({ command, args, cwd, env, database, sessionsRoot, installRoot, model, reasoningEffort, imageSwitching = false, secrets = [], approve = async () => null, emit = () => {}, liveness = {} }) {
+  constructor({ command, args, cwd, env, database, sessionsRoot, installRoot, model, reasoningEffort, approvalPolicy, sandboxMode, cutexTools = [], requiredPermissionPreset, imageSwitching = false, secrets = [], approve = async () => null, emit = () => {}, liveness = {} }) {
+    this.cutexTools = new Set(cutexTools);
+    this.requiredPermissionPreset = requiredPermissionPreset;
+    this.permissions = new ToolPermissions(cwd, approvalPolicy, sandboxMode);
+    this.policyDenials = new Map();
     if (!isAbsolute(cwd) || !isAbsolute(database)) throw new Error('absolute cwd and database required');
     this.cwd = resolve(cwd);
     this.emit = emit;
@@ -149,7 +154,7 @@ export class DshRuntime {
     this.liveness = { interval: 30000, probeTimeout: 30000, misses: 2, restartDelays: [500, 2000, 5000, 15000, 30000], ...liveness };
     this.spawn = () => {
       const rpc = new AcpRpc(command, args, { cwd, env, update: p => this.update(p), permission: p => this.permission(p),
-        ...(sessionsRoot ? { onStream: frame => this.stream(frame) } : {}),
+        ...(sessionsRoot ? { onStream: frame => { if (rpc === this.rpc) this.stream(frame); } } : {}),
         onExit: dead => { if (dead === this.rpc && !this.closed && !this.turnId) void this.recover(); } });
       return rpc;
     };
@@ -214,6 +219,10 @@ export class DshRuntime {
 
   /** One frame of the cutex plugin's live assistant stream. */
   stream(frame) {
+    if (frame?.type === 'permissionPreset') {
+      this.presetReceipt?.resolve(frame);
+      return;
+    }
     if (frame?.sessionId !== this.sessionId || typeof frame.attemptId !== 'string') return;
     if (frame.type === 'start') {
       const turnId = Number.isSafeInteger(frame.turn) && frame.turn > 0 ? nativeTurnId(this.sessionId, frame.turn) : this.turnId ?? null;
@@ -285,6 +294,39 @@ export class DshRuntime {
     else this.emit(event);
   }
 
+  async openSession(method, servers) {
+    this.sessionOpened = false;
+    this.cutexInjected = servers.length === 1 && servers[0].name === 'cutex'
+      && typeof servers[0].command === 'string' && isAbsolute(servers[0].command);
+    this.presetReceipt = this.requiredPermissionPreset ? Promise.withResolvers() : null;
+    let timer;
+    try {
+      let session;
+      try {
+        session = await this.rpc.request(method, { ...(this.sessionId ? { sessionId: this.sessionId } : {}), cwd: this.cwd, mcpServers: servers });
+      } catch (error) {
+        if (this.presetReceipt) {
+          const failure = await Promise.race([this.presetReceipt.promise,
+            new Promise(resolve => { timer = setTimeout(resolve, 200); })]);
+          if (failure?.preset === null) throw new Error('DSH permission preset not applied');
+        }
+        throw error;
+      }
+      this.sessionOpened = true;
+      if (this.presetReceipt) {
+        const receipt = await Promise.race([this.presetReceipt.promise,
+          new Promise(resolve => { timer = setTimeout(resolve, 2000); })]);
+        if (!receipt || receipt.sessionId !== (session.sessionId ?? this.sessionId) || receipt.preset !== this.requiredPermissionPreset) {
+          throw new Error('DSH did not confirm the required permission preset');
+        }
+      }
+      return session;
+    } finally {
+      clearTimeout(timer);
+      this.presetReceipt = null;
+    }
+  }
+
   async initialize(mcpServers = []) {
     this.mcpServers = mcpServers;
     this.turnController?.abort();
@@ -303,13 +345,13 @@ export class DshRuntime {
     if (this.sessionId && !init.agentCapabilities?.sessionCapabilities?.resume) throw new Error('DSH cannot resume');
     const method = this.sessionId ? 'session/resume' : 'session/new';
     const identityMcp = typeof mcpServers === 'function';
-    let session = await this.rpc.request(method, { ...(this.sessionId ? { sessionId: this.sessionId } : {}), cwd: this.cwd, mcpServers: identityMcp ? [] : mcpServers });
+    let session = await this.openSession(method, identityMcp ? [] : mcpServers);
     this.sessionId = session.sessionId ?? this.sessionId;
     if (!this.sessionId) throw new Error('DSH did not return session identity');
     this.store.bind(this.sessionId, this.cwd);
     if (identityMcp) {
       await this.rpc.request('session/close', { sessionId: this.sessionId });
-      session = await this.rpc.request('session/resume', { sessionId: this.sessionId, cwd: this.cwd, mcpServers: mcpServers(this.sessionId) });
+      session = await this.openSession('session/resume', mcpServers(this.sessionId));
     }
     await this.configureSelection(session.configOptions ?? [], { resumed, savedSelection });
     if (this.sessionsRoot) {
@@ -462,7 +504,7 @@ export class DshRuntime {
    * sha256}`), recorded for this turn (`dsh/turnInputs`) so the committed user
    * message shows the owner's upload as cute-codex does.
    */
-  async prompt(text, images = [], inputs = []) {
+  async prompt(text, images = [], inputs = [], clientId) {
     if (!this.sessionId) throw new Error('initialize first');
     if (this.uncertain) throw new Error('Previous prompt outcome unknown; restart before another prompt');
     if (this.turnId) throw new Error('DSH has no same-turn steer; queue this message');
@@ -476,13 +518,16 @@ export class DshRuntime {
     this.turnController = new AbortController();
     this.items.clear();
     this.calls.clear();
+    this.policyDenials.clear();
     this.acpFilters.clear();
     const turnId = this.turnId;
     // Before session/prompt: DSH commits the user message during the prompt.
-    if (this.sessionsRoot && inputs.length) this.store.append({ method: TURN_INPUTS, params: { threadId: this.sessionId, turnId, images: inputs } });
+    if (this.sessionsRoot && (inputs.length || clientId || this.store.turnInputs(turnId))) {
+      this.store.append({ method: TURN_INPUTS, params: { threadId: this.sessionId, turnId, images: inputs, ...(clientId ? { clientId } : {}) } });
+    }
     if (!this.sessionsRoot) {
       this.record('turn/started', { threadId: this.sessionId, turn: { id: turnId, status: 'inProgress', items: [] } });
-      this.record('item/completed', { threadId: this.sessionId, turnId, item: { id: randomUUID(), type: 'userMessage', content: [{ type: 'text', text }] } });
+      this.record('item/completed', { threadId: this.sessionId, turnId, item: { id: randomUUID(), type: 'userMessage', ...(clientId ? { clientId } : {}), content: [{ type: 'text', text }] } });
     }
     const rpc = this.rpc;
     const watchdog = this.watch(rpc, turnId);
@@ -510,6 +555,10 @@ export class DshRuntime {
       return result;
     } catch (error) {
       const message = this.livenessError?.message ?? error.message;
+      if (rpc.child.signalCode && !this.livenessError) {
+        try { this.store.append({ method: 'acp/daemonInterrupted', params: { threadId: this.sessionId, turnId } }); }
+        catch { console.error('acp_daemon_interruption_write_failed'); }
+      }
       // Index what native committed before deciding which messages it took.
       if (this.sessionsRoot) {
         await this.syncNative().catch(() => {});
@@ -632,7 +681,7 @@ export class DshRuntime {
       if (kind === 'tool_call' || !this.calls.has(id)) this.calls.set(id, { name: update.title ?? id, arguments: update.rawInput ?? {} });
       const call = this.calls.get(id);
       if (update.status === 'completed' || update.status === 'failed') {
-        const item = toolResultItem(call.name, call.arguments, id, { isError: update.status === 'failed', blocks: acpResultBlocks(update.content) });
+        const item = policyDeniedItem(toolResultItem(call.name, call.arguments, id, { isError: update.status === 'failed', blocks: acpResultBlocks(update.content) }), this.policyDenials.get(id));
         if (call.name === 'todo_write' && update.status === 'completed') {
           const plan = todoPlan(call.arguments?.todos);
           if (plan) this.record('turn/plan/updated', { ...base, explanation: null, plan });
@@ -685,11 +734,39 @@ export class DshRuntime {
         }
       }
       if (!active()) return permissionOutcome(params, null);
-      const tool = this.toolCall(callId) ?? { id: callId, tool: params.toolCall?.title ?? 'tool', arguments: params.toolCall?.rawInput ?? {} };
-      if (typeof tool.tool === 'string' && tool.tool.startsWith('mcp__cutex__')) return permissionOutcome(params, 'accept');
-      const request = { threadId: sessionId, turnId, itemId: tool.id ?? callId, approvalId: randomUUID(), ...approvalText(tool, this.cwd), availableDecisions: ['accept', 'decline', 'cancel'] };
+      const observed = this.toolCall(callId);
+      const tool = observed ?? { id: callId, tool: params.toolCall?.title ?? 'tool', arguments: params.toolCall?.rawInput ?? {} };
+      if (observed && this.cutexInjected && this.cutexTools.has(tool.tool)
+        && /^mcp__cutex__[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(tool.tool)
+        && ['server', 'serverName', 'mcpServer', 'mcpServerName'].every(key => !Object.hasOwn(params.toolCall, key) || params.toolCall[key] === 'cutex')
+        && ['name', 'toolName', 'tool'].every(key => !Object.hasOwn(params.toolCall, key) || [tool.tool, tool.tool.slice('mcp__cutex__'.length)].includes(params.toolCall[key]))
+        && (!Object.hasOwn(params.toolCall, 'source') || ['mcp', 'cutex'].includes(params.toolCall.source))
+        && (!params.toolCall.title?.startsWith?.('mcp__') || params.toolCall.title === tool.tool)) return permissionOutcome(params, 'accept');
+      const descriptor = { name: tool.tool, args: tool.arguments };
+      const decision = this.permissions.policy(descriptor);
+      if (decision === 'accept') return permissionOutcome(params, 'accept');
+      if (decision) {
+        if (typeof callId === 'string' && callId) {
+          this.policyDenials.set(callId, decision);
+          if (this.sessionsRoot) {
+            const input = this.store.turnInputs(turnId);
+            const denials = { ...input?.denials, [callId]: decision };
+            this.store.append({ method: TURN_INPUTS, params: { ...input, threadId: sessionId, turnId, denials } });
+          }
+        }
+        return permissionOutcome(params, 'decline');
+      }
+      const key = this.permissions.key(descriptor);
+      if (key && this.permissions.allowed.has(key)) return permissionOutcome(params, 'accept');
+      const availableDecisions = key ? ['accept', 'acceptForSession', 'decline', 'cancel'] : ['accept', 'decline', 'cancel'];
+      const request = { threadId: sessionId, turnId, itemId: tool.id ?? callId, approvalId: randomUUID(), ...approvalText(tool, this.cwd), availableDecisions };
       answer = await Promise.race([this.approve({ method: 'item/commandExecution/requestApproval', params: request, signal: controller.signal }), unavailable]);
       if (!active()) answer = null;
+      if (answer?.decision === 'acceptForSession') {
+        const selected = permissionOutcome(params, 'accept');
+        if (selected.outcome.outcome === 'selected') this.permissions.remember(key);
+        return selected;
+      }
     }
     catch { answer = null; }
     finally { controller.abort(); turnSignal?.removeEventListener('abort', abort); }
@@ -733,7 +810,7 @@ export class DshRuntime {
     this.closed = true;
     clearInterval(this.poller);
     this.turnController?.abort();
-    try { if (this.sessionId && !this.rpc.dead) await this.rpc.request('session/close', { sessionId: this.sessionId }); }
+    try { if (this.sessionOpened && this.sessionId && !this.rpc.dead) await this.rpc.request('session/close', { sessionId: this.sessionId }); }
     finally {
       try { await this.rpc.close(); await this.scans; if (this.sessionsRoot) await this.syncNative(); }
       finally { this.store.close(); }

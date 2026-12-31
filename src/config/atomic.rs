@@ -43,7 +43,7 @@ pub fn write_private_bytes_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()
 }
 
 pub(crate) fn copy_private_file_atomic(path: &Path, source: &mut fs::File) -> anyhow::Result<()> {
-    write_atomic(path, true, |file| io::copy(source, file).map(|_| ()))
+    write_atomic(path, true, |file| io::copy(source, file).map(|_| ()), || Ok(true), false).map(drop)
 }
 
 pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
@@ -55,14 +55,44 @@ fn write_bytes_atomic_with_privacy(
     data: &[u8],
     owner_only: bool,
 ) -> anyhow::Result<()> {
-    write_atomic(path, owner_only, |file| file.write_all(data))
+    write_atomic(path, owner_only, |file| file.write_all(data), || Ok(true), false).map(drop)
+}
+
+pub(crate) fn write_private_bytes_if_current(
+    path: &Path,
+    data: &[u8],
+    still_current: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    write_atomic(path, true, |file| file.write_all(data), still_current, false)
+}
+
+/// The destination already names the new file. Report the durability or
+/// permission error to the caller, but do not restore a stale cache entry.
+#[derive(Debug)]
+pub(crate) struct Replaced;
+
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("atomic replacement completed before finalization failed")
+    }
+}
+
+/// A successful preparation may need to commit other durable stores. The
+/// caller serializes this destination and keeps its claim through replacement.
+/// Never invoke that callback under the process-wide Windows write mutex.
+pub(crate) fn write_serialized_private_bytes_if_current(
+    path: &Path, data: &[u8], prepare: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    write_atomic(path, true, |file| file.write_all(data), prepare, true)
 }
 
 fn write_atomic(
     path: &Path,
     owner_only: bool,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
-) -> anyhow::Result<()> {
+    still_current: impl FnOnce() -> anyhow::Result<bool>,
+    _caller_serializes_destination: bool,
+) -> anyhow::Result<bool> {
     #[cfg(not(any(unix, windows)))]
     let _ = owner_only;
     let parent = path
@@ -76,12 +106,15 @@ fn write_atomic(
     // file. Keep in-process state writers ordered; the bounded retry in
     // `replace_file_atomic` also covers a short-lived cross-process share lock.
     #[cfg(windows)]
-    let _windows_atomic_write_guard = WINDOWS_ATOMIC_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _windows_atomic_write_guard = if _caller_serializes_destination {
+        None
+    } else {
+        Some(WINDOWS_ATOMIC_WRITE_LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    };
 
     let tmp_path = atomic_write_temp_path(path);
-    let result = (|| -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<bool> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -117,6 +150,9 @@ fn write_atomic(
         drop(file);
         #[cfg(test)]
         test_hook::stage(test_hook::Stage::Written, &tmp_path);
+        if !still_current()? {
+            return Ok(false);
+        }
         replace_file_atomic(&tmp_path, path)
             .with_context(|| format!("Failed to replace {}", path.display()))?;
         #[cfg(unix)]
@@ -124,13 +160,15 @@ fn write_atomic(
             use std::os::unix::fs::PermissionsExt;
 
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("Failed to secure private file {}", path.display()))?;
+                .with_context(|| format!("Failed to secure private file {}", path.display()))
+                .context(Replaced)?;
         }
         sync_parent_dir_after_atomic_replace(path)
-            .with_context(|| format!("Failed to sync parent dir for {}", path.display()))?;
-        Ok(())
+            .with_context(|| format!("Failed to sync parent dir for {}", path.display()))
+            .context(Replaced)?;
+        Ok(true)
     })();
-    if result.is_err() {
+    if !matches!(&result, Ok(true)) {
         let _ = fs::remove_file(&tmp_path);
     }
     result
@@ -235,7 +273,11 @@ pub(crate) fn replace_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_parent_dir_after_atomic_replace(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir_after_atomic_replace(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if test_hook::fail_sync(path) {
+        return Err(io::Error::other("injected parent sync failure"));
+    }
     if let Some(parent) = path.parent() {
         fs::File::open(parent)?.sync_all()?;
     }
@@ -243,7 +285,7 @@ fn sync_parent_dir_after_atomic_replace(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir_after_atomic_replace(_path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir_after_atomic_replace(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -266,6 +308,23 @@ pub(crate) mod test_hook {
 
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+        #[cfg(unix)]
+        static FAIL_SYNC: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn fail_next_sync(path: &Path) {
+        FAIL_SYNC.with(|slot| *slot.borrow_mut() = Some(path.to_owned()));
+    }
+
+    #[cfg(unix)]
+    pub(super) fn fail_sync(path: &Path) -> bool {
+        FAIL_SYNC.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_deref() != Some(path) { return false; }
+            slot.take();
+            true
+        })
     }
 
     /// Observe this thread's atomic writes until the guard drops.

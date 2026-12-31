@@ -72,6 +72,8 @@ pub const BROWSER_FENCE_PATH: &str = "/api/mcp/v1/browser-fence";
 /// The Agent Bus routes the cutex MCP adapter calls
 /// (`client::submit_mcp_control`). The agent list is a GET, the rest POST.
 pub const MCP_ROUTE_PATHS: &[&str] = &[
+    #[cfg(feature = "external-subagents")]
+    crate::external_subagents::tools::PATH,
     crate::personal_assistants::tools::PATH,
     crate::agent_bus::native_subagent::PATH,
     MCP_AGENT_LIST_PATH,
@@ -80,6 +82,7 @@ pub const MCP_ROUTE_PATHS: &[&str] = &[
     crate::agent_bus::mcp::archive_mcp::PATH,
     "/api/services/v1",
     BROWSER_FENCE_PATH,
+    crate::maintenance::mcp::PATH,
     // Asks (委托): agent_list / agent_ask / agent_wait / … (asks §6).
     "/api/asks/v1",
     "/api/asks/v1/resolve-ids",
@@ -155,7 +158,7 @@ impl AuthRejection {
     }
 }
 
-fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
+pub(super) fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
     let mut block = [0_u8; 64];
     if key.len() > block.len() {
         block[..32].copy_from_slice(&Sha256::digest(key));
@@ -174,11 +177,11 @@ fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len()
         && left
             .iter()

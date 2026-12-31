@@ -10,7 +10,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         // Require the marked private home; never prepare or import real state.
-        let home = std::env::var_os("CUTEX_TEST_PRIVATE_HOME")
+        let home = crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME")
             .map(PathBuf::from)
             .expect("notes tests require CUTEX_TEST_PRIVATE_HOME");
         assert!(home.join(".cutex-test-private-home").is_file());
@@ -567,7 +567,7 @@ fn http(method: &str, path: &str, body: &str) -> (u16, Value) {
 
 #[test]
 fn notes_http_crud_errors_and_revision_contract() {
-    let home = std::env::var_os("CUTEX_TEST_PRIVATE_HOME")
+    let home = crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME")
         .map(PathBuf::from)
         .unwrap();
     assert!(home.join(".cutex-test-private-home").is_file());
@@ -891,15 +891,16 @@ fn notes_default_lifecycle_hooks_publish_metadata_to_host_channel_only() {
     use crate::management::v2::services::HOST_EVENT_SESSION_ID;
     // The default event repository is process-global. Isolate this integration
     // check from unrelated tests that temporarily change HOME or initialize it.
-    if std::env::var_os("CUTEX_NOTES_HOOK_TEST_CHILD").is_none() {
+    if crate::config::env::var_os("CUTEX_NOTES_HOOK_TEST_CHILD").is_none() {
         let fixture = Fixture::new();
         let home = fixture.root.join("hook-home");
         crate::management::client_tokens::ensure_private_dir(&home).unwrap();
         std::fs::write(home.join(".cutex-test-private-home"), "notes hook test").unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "notes::store::tests::notes_default_lifecycle_hooks_publish_metadata_to_host_channel_only", "--nocapture", "--test-threads=1"])
+            .env_remove("TETHYS_UNE_NOTES_HOOK_TEST_CHILD")
             .env("CUTEX_NOTES_HOOK_TEST_CHILD", "1")
-            .env("CUTEX_TEST_PRIVATE_HOME", &home)
+            .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME").env("CUTEX_TEST_PRIVATE_HOME", &home)
             .env("HOME", &home)
             .output().unwrap();
         assert!(
@@ -997,4 +998,27 @@ fn notes_default_lifecycle_hooks_publish_metadata_to_host_channel_only() {
         .unwrap()
         .events
         .is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn reopen_preserves_sqlite_write_lock() {
+    let fixture = Fixture::new();
+    crate::platform::sqlite_lock_tests::assert_write_lock(&fixture.root.join(DB_FILE), || {
+        fixture.store.connection().unwrap()
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn notes_accept_linked_ancestor_and_reopen() {
+    let fixture = Fixture::new();
+    let link = fixture.root.join("alias");
+    std::os::unix::fs::symlink(&fixture.root, &link).unwrap();
+    let path = link.join("nested");
+    let mut store = NotesStore::open(&path).unwrap();
+    store.publish = Arc::new(|_| {});
+    let note = store.create(create("linked", NoteScope::Host {})).unwrap();
+    drop(store);
+    assert_eq!(NotesStore::open(path).unwrap().get(&note.id).unwrap(), note);
 }

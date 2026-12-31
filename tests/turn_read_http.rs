@@ -109,7 +109,11 @@ fn context() -> ManagementRequestContext {
                     runtime_workspace_roots: None,
                     instruction_sources: None,
                     resume_snapshot_observed_at: None,
+                    work: cutex::app_server::work_state::WorkEvidence::bootstrap(
+                        &json!({"thread":{"status":"idle"}}),
+                    ),
                     event_method_counts: Default::default(),
+                    same_service_context_v1: false,
                     initialized_user_agent: None,
                     last_event_at: None,
                     last_error: None,
@@ -130,7 +134,7 @@ fn context() -> ManagementRequestContext {
         handle_user_input: |_| unreachable!(),
         flush_user_input_queue: |_, _, _| unreachable!(),
         steer_user_input_queue: |_, _, _| unreachable!(),
-        interrupt_active_turn: |_, _, _| unreachable!(),
+        interrupt_active_turn: |_, _, _, _| unreachable!(),
         load_bootstrap_state: |_, _, _| {
             Ok(json!({"userInputQueue":[], "pendingServerRequests":[], "agentBusMessages":[]}))
         },
@@ -349,7 +353,28 @@ fn synthetic_codex_claude_http_smoke() {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["historyPage"]["firstOrdinal"], 5, "{body}");
         assert_eq!(body["historyPage"]["turnCount"], 6);
-        fixtures().get_mut(id).unwrap().online = false;
+        // The upgrade kit lists hidden agents and rechecks one session at
+        // mutation time. Both views must agree, including after disconnect.
+        for expected in ["idle", "unknown"] {
+            if expected == "unknown" {
+                fixtures().get_mut(id).unwrap().online = false;
+            }
+            let (code, list) = request(
+                "GET",
+                "/v2/sessions?includeHidden=true&lifecycle=active",
+                true,
+                Value::Null,
+            );
+            assert_eq!(code, 200);
+            let row = list["sessions"].as_array().unwrap().iter()
+                .find(|row| row["cutexSessionId"] == id).unwrap();
+            let (code, detail) = request("GET", &base, true, Value::Null);
+            assert_eq!(code, 200);
+            for value in [row, &detail] {
+                assert_eq!(value["workState"], expected);
+                assert_eq!(value["runtime"]["workState"], expected);
+            }
+        }
         let (_, body) = request(
             "GET",
             &format!("{base}/history/turns/turn-2"),

@@ -15,11 +15,22 @@ sent again (concurrently or later):
 | `completed` | the stored response is replayed |
 | other body | `409 idempotency_conflict` |
 
-Capacity (default 20,000 rows): only `completed` rows are evicted to make room. When the store is
-full of unresolved rows, outcome-unknown rows (and rows of dead processes) older than 1 h are evicted
-with a warning; otherwise the new request is refused with a retryable
-`503 idempotency_capacity_exceeded` (`details.retryAfterMs`, counts of unresolved / in-flight rows).
-So a burst of unresolved requests refuses new ones for at most 1 h, never for the 7-day TTL.
+Browser writes, owner input and other management writes have independent budgets.
+The upgrade keeps existing request keys. Browser keys stay in the browser budget.
+Older non-browser rows lack reliable method metadata, so they remain available
+for lookup as `legacy` until expiry without consuming new admission slots.
+
+Under pressure the store can evict completed responses before their normal 24-hour
+expiry. A missing response does not prove that an operation never ran. Capacity
+pressure alone cannot evict an unresolved request. Unknown outcomes and abandoned
+claims retain seven-day protection. If no slot is available, the caller receives
+`503 idempotency_capacity_exceeded` with a retry estimate and unresolved and
+in-flight counts. An earlier settlement can free a slot sooner.
+
+The owner can check `GET /v2/diagnostics/control` under `idempotency` for
+`records`, `ownerRecords`, `otherRecords`, `legacyRecords` and the `browser` breakdown.
+When `available` is false, occupancy could not be read. This does not imply zero load.
+
 Test: `concurrent_same_request_id_is_forwarded_once`.
 
 ## 2. `clientUserMessageId` (the input itself)
@@ -28,9 +39,9 @@ A client retry normally uses a **new** `requestId` with the same `clientUserMess
 does not help. Cutex used to dedupe only by scanning the native history for a `userMessage` with that
 `clientId`. Right after native accepts `turn/start` / `turn/steer`, `thread/read` can already list the
 turn but not yet the `userMessage`. A retry in that window was sent again. Concurrent retries
-returned `started, steered, steered` and left three copies of the input in native (finding C-010).
+returned `started, steered, steered` and left three copies of the input in native.
 
-Each `clientUserMessageId` identity (`runtime/management-v2/user-input-state.json`, per session) now
+Each `clientUserMessageId` identity (per session, in `runtime/management-v2/owner-input.sqlite3`) now
 records its native **delivery**. Every native user-input request (submit and queue flush) goes
 through `send_recorded`:
 
@@ -72,14 +83,22 @@ recorded for `requestId` replay (the request reservation is released), so a retr
 - A flush that finds the front item already `accepted` (for example, native took it but the event
   append failed) removes the item without sending it again.
 - An unresolved front item stops the flush; the next turn end or idle event decides.
+- A definite, transient refusal is retried after 2, 8, and 30 seconds. Later inputs
+  can be sent while that item waits. A definite permanent refusal or exhausted
+  retry budget leaves the item held for owner action.
+- A manual action on a held input returns `409 queue_input_held`. A timed hold
+  includes `details.retryAt`; the host schedules the retry. A bulk flush can send
+  eligible items past a held item and reports the hold when none are eligible.
 - Editing a queue item whose delivery is recorded fails with `409 queue_input_already_submitted`
   (not retryable, `resyncRequired`). Remove it and resubmit with a new `clientUserMessageId`.
 
 **Unchanged.**
 - The same id with different input or origin is still `409 idempotency_conflict`.
 - A fork is another session with its own identities.
-- Identities have no capacity limit or eviction, so the delivery record cannot be "full". Unresolved
-  records block only their own id, and each resolves on the next retry or flush.
+- Identities have no capacity limit, so the delivery record cannot be "full". Settled identities
+  expire after 30 days (accepted ones 30 days after acceptance, never-sent ones 30 days after they
+  were first seen); queued and unresolved ones are kept. Unresolved records block only their own
+  id, and each resolves on the next retry or flush.
 
 **Limits.**
 - If cutex crashes after native accepted the input but before `accepted` is written, the record
@@ -108,7 +127,7 @@ its one-based positions number exclusive turns. Review-pending asks are excluded
 Approval inserts an ask using its original creation time. Held and paused rows retain
 keys and display positions, but admission skips them. `targetBusy` is recomputed from
 runtime and order facts; it must not become a permanent barrier. Woken continuations
-keep the §2.6 priority over ordinary queued work; their live keys and displayed positions
+keep their priority over ordinary queued work; their live keys and displayed positions
 are placed ahead of ordinary rows, rather than allocated a new tail position.
 
 | `nextStep.deliveryKind` | Waiting source |
@@ -125,8 +144,8 @@ unchanged (the ask's title, else an English fallback such as `Answer`), so older
 These ridealongs have no numbered position and cannot be moved. Idle delivery precedes
 numbered admission, except while an owner stop holds them (below). After a ridealong-started turn finishes, waiting owner work gets an
 opportunity before further ridealongs (while preserving numbered asks before that owner).
-The owner may waive that once ("let the delegation results go first this time", owner decision
-2026-10-12): `cutex/userInput/queue/yield` (params `{}`, idempotent, capability
+The owner may waive that once ("let the delegation results go first this time"):
+`cutex/userInput/queue/yield` (params `{}`, idempotent, capability
 `admission-owner-yield`) drops a pending owner opportunity, restarts the 30-second liveness wait
 below, and arms a one-shot yield shown as `admission.ownerYielded: true` (omitted otherwise). The
 next completion of a tracked turn of any kind consumes it; if that turn was ridealong-started it
@@ -139,7 +158,7 @@ retries owner flush and lets remaining ridealongs join according to their delive
 The timeout does not override a native turn or an admission lease. Held bus records are skipped. Busy wakes wait `agentBus.wakeBusyWaitSecs`: `afterTurn`
 with `nextStepAt` while waiting, `nextStep` after the deadline. Zero is immediate;
 negative/null keeps ordinary wakes after the turn indefinitely. Alarms use this same
-deadline and `nextStep` policy, except approval decision notices (023: alarm message id `alarm-approval-…`, owner
+deadline and `nextStep` policy, except approval decision notices (alarm message id `alarm-approval-…`, owner
 `cutex.approvals`): they wait zero (`nextStep`; older Claude adapters without `soon`: after the
 turn). A frozen native envelope reports its actual frozen timing.
 
@@ -147,10 +166,9 @@ Delegation results (answer / question / delegation status) of a busy requester f
 busy wait, counted from its **oldest** pending result: all pending results go together, so every
 row shows that one `nextStepAt`. A delegation the owner refused in review (state item
 `rejected@<revision>`) skips the wait: it and everything pending with it are read at the next step
-at once (023 Q3). This holds also while the requester's running turn holds its
+at once. This holds also while the requester's running turn holds its
 admission lease, i.e. the turn was started by an earlier results event or is a delegation it
-handles (owner observation 2026-10-12, an owner requester agent: results that arrived 4 s into a results turn
-waited for the whole turn). The next-step event does not take that lease: it is recorded beside it
+handles. The next-step event does not take that lease: it is recorded beside it
 in the ask store (`nextStepLeases`, one per session, same record shape as a lease, holder `event`,
 no turn) and reconciled like a next-step lease (read → acknowledged and the record dropped; absent
 or a volatile runtime restart → pending again; unknown past the grace → passive plus
@@ -164,7 +182,7 @@ as do pauses, stop holds and `delegation_wait`. Rows of results already sent at 
 at all (Codex `soon`, Claude durable next-step context) is not in the snapshot; a runtime without
 it reads the results after the turn.
 
-**Owner stop holds everything** (owner decision 2026-10-12, "停止 = everything waits").
+**Owner stop holds everything.**
 `cutex/turn/stop` pauses the owner queue (`pause.reason: "interrupted"`, only when items are
 queued) and, before the interrupt and even with an empty queue, records a durable stop hold in
 the ask store: an `asksPaused` pause with `origin: "ownerStop"` and `stopHold: true` (a stop on an
@@ -191,8 +209,9 @@ restart (ask store `pauses`). `cutex/userInput/queue/pause` (manual) does not cr
 Snapshot: `admission.ridealongsHeld: "ownerStop"` (omitted when not held) and on each held
 `nextStep` item `held: "ownerStop"`. An explicit delegation pause marks ask results (answer,
 question, delegation status) `held: "ownerPause"`; bus ridealongs are not held by it. Every change
-publishes `cutex/asks/pauseChanged` (`reason`: `ownerStop` | `resumed` | `ownerMessage` | `paused`)
-and `cutex/userInput/queueReordered`.
+publishes `cutex/asks/pauseChanged` and `cutex/userInput/queueReordered`.
+When an exact interrupt was not forwarded and its provisional hold still matches,
+`interruptNotForwarded` reports the restored pause, including a prior owner pause.
 
 Future alarm timers, passive notes, waited/cancelled-job passive completions, removed
 Task Service messages and protocol-only Control envelopes are not ridealong turn starts.
@@ -211,8 +230,8 @@ the ones that arrive later after its next tool call. Codex consumes passive Exte
 turn's first input boundary (after the turn's own input). Claude reads them when the adapter claims
 the turn (`Store.claim`); before claude-r21 an owner-started turn skipped them, so they waited for
 its first tool call (PostToolUse) or the next turn, and a turn without tool calls never saw them
-(observed 2026-10-19). The owner's wake (`cutex/agentBus/wake`, the desktop's 唤醒 on pending notes)
-is an owner input, `strategy: auto` (also while busy since 023: read at the next step like typed
+(observed 2026-10-19). The owner's wake (`cutex/agentBus/wake`, the desktop's **Wake** on pending
+notes) is an owner input, `strategy: auto` (also while busy: read at the next step like typed
 input; owner-notify replies likewise), so the turn it starts reads every pending
 note that has reached the inbox at its start; `pendingNotes` in its result is cutex's count. Each
 note is read into context once: Claude's turn-start items are its delivery receipt
@@ -263,23 +282,6 @@ only affects future admission. Idle result coalescing is independent of numbered
 `fit_returns` retains prefix deferral: once one result is deferred for size, all subsequent
 results are deferred as well, avoiding overtaking within the result batch.
 
-**Earlier input-format readers:** the readers described here ignore additive owner
-`admission`, bus `queuedAt`/`admissionStartedIdle` and config `queue` fields; an old-version save drops them. The
-owner-only queue vector survives, but old timestamp comparison and independent bus admission
-resume, losing the shared ordering and passing policy. Re-upgrading lazily reconstructs
-missing keys. Keep a pre-rollback state backup to restore the exact interleaving. A stop hold reads in older
-binaries as a plain delegation pause (`stopHold` is ignored and dropped on save): asks and their
-results stay held until `cutex/asks/resume` or the owner's next message, bus ridealongs are no
-longer held, and the old binary's own stops never create one. Before `admission-owner-yield`, `cutex/userInput/queue/yield` is
-an unknown method and `ownerYielded` is ignored by readers and dropped from a stored snapshot on save
-(it is recomputed from memory anyway, so nothing is lost).
+Supported rollback follows the signed release migration metadata (see
+[backend-upgrade.md](../backend-upgrade.md)).
 
-**Readers without `nextStepLeases`:** the field is additive and absent when
-empty; an older binary ignores it and drops it on its first ask-store save. A results event still
-in flight beside a running turn's lease at that moment stays in `events` unacknowledged with its
-deliveries `queuedAsEvent`: the older binary neither re-sends nor acknowledges it, and
-`delegation_wait` cannot claim it (the agent may well have read it already). Before stopping for a
-rollback, check that `nextStepLeases` in `~/.cutex/runtime/asks/asks-v1.json` is absent (it normally
-clears at the agent's next tool step); otherwise set those deliveries back to `pending` (drop
-`eventId`) and remove the event record in the backup copy you restore. Results then wait for the
-running lease's turn to end again (the old behaviour).

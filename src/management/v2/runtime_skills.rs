@@ -1,4 +1,5 @@
 //! Owner-managed runtime skill inventory and explicit same-host copies.
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,32 @@ pub const EXPORTED_SCHEMA: super::schema_export::ExportedSchema =
     };
 
 static PREVIEWS: LazyLock<Mutex<HashMap<String, Ticket>>> = LazyLock::new(Default::default);
-static APPLY: Mutex<()> = Mutex::new(());
+static APPLY: (Mutex<bool>, std::sync::Condvar) =
+    (Mutex::new(false), std::sync::Condvar::new());
+
+/// Claim the runtime-skill transaction across receipt recovery, destination
+/// renames and backup rotation. The mutex only publishes the claim. Waiting
+/// for another claim releases it, and the transaction runs without a guard.
+struct ApplyClaim;
+
+impl ApplyClaim {
+    fn acquire() -> Self {
+        let (state, available) = &APPLY;
+        let claimed = state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut claimed = available.wait_while(claimed, |claimed| *claimed)
+            .unwrap_or_else(|error| error.into_inner());
+        *claimed = true;
+        Self
+    }
+}
+
+impl Drop for ApplyClaim {
+    fn drop(&mut self) {
+        let (state, available) = &APPLY;
+        *state.lock().unwrap_or_else(|error| error.into_inner()) = false;
+        available.notify_one();
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -224,7 +250,7 @@ pub(crate) fn sweep_startup() -> anyhow::Result<()> {
         return Ok(());
     }
     let roots = catalog::HostRoots::live();
-    let _guard = APPLY.lock().unwrap_or_else(|e| e.into_inner());
+    let _claim = ApplyClaim::acquire();
     maintenance::sweep(&roots, &receipts).map_err(|error| anyhow::anyhow!("{}", error.2))
 }
 
@@ -370,7 +396,7 @@ fn apply(request: Apply, roots: &catalog::HostRoots, receipts: &Path) -> Result<
     );
     let key = digest(request.action_id.as_bytes());
     let receipt_path = receipts.join(format!("{key}.json"));
-    let _guard = APPLY.lock().unwrap_or_else(|e| e.into_inner());
+    let _claim = ApplyClaim::acquire();
 
     match std::fs::read(&receipt_path) {
         Ok(bytes) => {
@@ -389,12 +415,10 @@ fn apply(request: Apply, roots: &catalog::HostRoots, receipts: &Path) -> Result<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io(error)),
     }
-    let ticket = PREVIEWS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&request.preview_token)
-        .cloned()
-        .ok_or_else(stale)?;
+    let ticket = {
+        let previews = PREVIEWS.lock().unwrap_or_else(|error| error.into_inner());
+        previews.get(&request.preview_token).cloned()
+    }.ok_or_else(stale)?;
     if ticket.selection != selection || ticket.created.elapsed() >= PREVIEW_TTL {
         return Err(stale());
     }
@@ -448,7 +472,7 @@ fn apply(request: Apply, roots: &catalog::HostRoots, receipts: &Path) -> Result<
             .write_to(&staging.join("new"))
             .and_then(|_| save(&receipt_path, &receipt))
         {
-            let _ = std::fs::remove_dir_all(staging);
+            let _ = checked_operation!(BulkDelete, std::fs::remove_dir_all(staging));
             return Err(error);
         }
     } else {
@@ -534,7 +558,7 @@ fn finish(path: &Path, key: &str, receipt: &mut Receipt) -> Result<()> {
     receipt.complete = true;
     save(path, receipt)?;
     if package::plain_dir(&stage).is_ok() {
-        let _ = std::fs::remove_dir_all(stage);
+        let _ = checked_operation!(BulkDelete, std::fs::remove_dir_all(stage));
     }
     Ok(())
 }
@@ -625,6 +649,14 @@ mod tests {
             preview_token: preview["previewToken"].as_str().unwrap().into(),
             confirmation: confirmation.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn transaction_claim_does_not_hold_the_admission_mutex() {
+        let claim = ApplyClaim::acquire();
+        assert!(*APPLY.0.try_lock().unwrap());
+        drop(claim);
+        assert!(!*APPLY.0.try_lock().unwrap());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use super::{reserve_results_with_budget, AutomaticInputQueue, PreparedResult, BATCH_ID_PREFIX};
 use crate::app_server::external_input::{
     automatic_batch::{Batch, STATUS_METHOD, SUBMIT_METHOD},
-    busy_refusal_reason, DeliveryState, Envelope, ProcessingState, Status,
+    busy_refusal_reason, Delivery, DeliveryState, Envelope, ProcessingState, ProcessingStatus, Response, Status,
 };
 use crate::asks::{
     delivery,
@@ -184,6 +184,45 @@ impl Publication {
     }
 }
 
+/// Statuses of a replaced batch from the receipts its own generation left
+/// in the Claude adapter's durable store (`durable_receipts`), validated as
+/// a status reply of the original binding would be. `None` without any
+/// receipt, outside Claude, for another thread, or when anything mismatches.
+/// The caller holds the session's input lane: the whole batch is one read
+/// (one connection, one transaction, one bounded lock wait).
+fn durable_statuses(plan: &Publication) -> Option<Vec<Status>> {
+    let first = &plan.members.first()?.envelope;
+    let adapter = super::durable_receipts::ClaudeAdapter::current(&plan.session).ok()??;
+    if adapter.thread != first.thread_id || adapter.generation <= first.runtime_generation {
+        return None;
+    }
+    let batch = plan.batch().ok()?;
+    let messages: Vec<&str> = plan.members.iter().map(|member| member.envelope.message.id.as_str()).collect();
+    let stored = adapter.old_receipts(first.runtime_generation, &messages).ok()?;
+    let statuses: Vec<Status> = plan.members.iter().zip(stored).map(|(member, stored)| {
+        let envelope = &member.envelope;
+        let receipt = stored
+            .filter(|(stored, _)| super::durable_receipts::same_envelope(stored, envelope))
+            .map(|(_, receipt)| receipt);
+        Status {
+            message_id: envelope.message.id.clone(),
+            semantic_sha256: envelope.semantic_sha256.clone(),
+            delivery_state: if receipt.is_some() { DeliveryState::ContextPersisted } else { DeliveryState::Unknown },
+            receipt,
+            processing: ProcessingStatus { state: ProcessingState::None, attempt_id: None, reason: None },
+        }
+    }).collect();
+    if statuses.iter().all(|status| status.receipt.is_none()) {
+        return None;
+    }
+    let reply = Response {
+        version: 1, owner_id: first.owner_id.clone(), thread_id: first.thread_id.clone(),
+        runtime_generation: first.runtime_generation, statuses,
+    };
+    let statuses = batch.validate_status(serde_json::to_value(reply).ok()?).ok()?;
+    adapter.unchanged(&plan.session).ok()?.then_some(statuses)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     NoPublication,
@@ -268,9 +307,13 @@ impl AutomaticInputQueue {
             super::hot_store::automatic_input_order::clear_window(&self.database, session)?;
             return Ok(None);
         }
-        let window = self.window(session, candidates, wait)?;
+        let selected_wakes = active && !pausing_tells && candidates.iter().any(|item| item.skip_wait);
+        // An explicit selection bypasses the collecting window. It must not
+        // consume the existing deadline for unrelated inputs.
+        let window = (!selected_wakes).then(|| self.window(session, candidates, wait)).transpose()?;
         if active
-            && (!takes_soon || (!pausing_tells && window.readiness(true, now, false) == super::Readiness::Wait))
+            && (!takes_soon || (!pausing_tells && window.as_ref()
+                .is_some_and(|window| window.readiness(true, now, false) == super::Readiness::Wait)))
         {
             return Ok(None);
         }
@@ -283,6 +326,12 @@ impl AutomaticInputQueue {
         }
         let mut blocked = None;
         for (index, candidate) in candidates.iter().enumerate() {
+            if selected_wakes && !candidate.skip_wait { continue; }
+            if candidate.source == super::Source::Bus
+                && crate::member_requests::is_director_wake_id(&candidate.id)
+                && (startup.is_some() || (active && !candidate.skip_wait)) {
+                continue;
+            }
             if passive.notes == 0 && !candidate.may_wake {
                 blocked = Some(index);
                 break;
@@ -358,7 +407,7 @@ impl AutomaticInputQueue {
         Ok(Some(Publication {
             id: format!("{BATCH_ID_PREFIX}{}", uuid::Uuid::new_v4()),
             session: session.into(),
-            window_id: window.id,
+            window_id: window.map_or(0, |window| window.id),
             notes_at_start: trigger.is_none() && !active,
             rides_start: startup.is_some(),
             members,
@@ -397,20 +446,15 @@ impl AutomaticInputQueue {
     }
 
     fn staged(&self, session: &str) -> anyhow::Result<Option<(Publication, i64)>> {
-        if !self.database.try_exists()? {
-            return Ok(None);
-        }
-        let db = hot_store::read_connection(&self.database)?;
-        if !hot_store::table_exists(&db, "automatic_input_publications")? {
-            return Ok(None);
-        }
-        let row: Option<(Vec<u8>, i64)> = db
-            .query_row(
+        let row: Option<(Vec<u8>, i64)> = hot_store::with_cached_reader(&self.database, |db| {
+            if !hot_store::table_exists(db, "automatic_input_publications")? {
+                return Ok(None);
+            }
+            let mut query = db.prepare_cached(
                 "SELECT plan,phase FROM automatic_input_publications WHERE session=?1 AND phase<>?2",
-                params![session, RECONCILING],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
+            )?;
+            Ok(query.query_row(params![session, RECONCILING], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+        })?;
         row.map(|(bytes, phase)| Ok((serde_json::from_slice(&bytes)?, phase)))
             .transpose()
     }
@@ -432,6 +476,7 @@ impl AutomaticInputQueue {
             params![plan.session, plan.id, phase],
         )? == 1
             && phase == SENDING
+            && plan.window_id != 0
         {
             tx.execute(
                 "DELETE FROM automatic_input_windows WHERE session=?1 AND id=?2",
@@ -449,7 +494,7 @@ impl AutomaticInputQueue {
             "UPDATE automatic_input_publications SET phase=?1 WHERE batch=?2 AND phase=?3",
             params![RECONCILING, plan.id, SENDING],
         )? == 1;
-        if changed {
+        if changed && plan.window_id != 0 {
             tx.execute(
                 "DELETE FROM automatic_input_windows WHERE session=?1 AND id=?2",
                 params![plan.session, plan.window_id],
@@ -466,28 +511,20 @@ impl AutomaticInputQueue {
         generation: u64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Option<Publication>> {
-        if !self.database.try_exists()? {
-            return Ok(None);
-        }
-        let db = hot_store::read_connection(&self.database)?;
-        if !hot_store::table_exists(&db, "automatic_input_publications")? {
-            return Ok(None);
-        }
-        let bytes: Option<Vec<u8>> = db
-            .query_row(
+        let bytes: Option<Vec<u8>> = hot_store::with_cached_reader(&self.database, |db| {
+            if !hot_store::table_exists(db, "automatic_input_publications")? {
+                return Ok(None);
+            }
+            let mut query = db.prepare_cached(
                 "SELECT plan FROM automatic_input_publications WHERE session=?1 AND thread=?2
              AND generation=?3 AND phase=?4 AND next_check_ms<=?5
              ORDER BY next_check_ms,rowid LIMIT 1",
-                params![
-                    session,
-                    thread,
-                    generation.to_string(),
-                    RECONCILING,
-                    now.timestamp_millis()
-                ],
+            )?;
+            Ok(query.query_row(
+                params![session, thread, generation.to_string(), RECONCILING, now.timestamp_millis()],
                 |row| row.get(0),
-            )
-            .optional()?;
+            ).optional()?)
+        })?;
         bytes
             .map(|bytes| Ok(serde_json::from_slice(&bytes)?))
             .transpose()
@@ -502,6 +539,14 @@ impl AutomaticInputQueue {
         now: DateTime<Utc>,
     ) -> anyhow::Result<()> {
         let generation = plan.members[0].envelope.runtime_generation;
+        // Before retiring, confirm what the replaced generation durably
+        // persisted (read-only; the session lane is held, no Ask or Bus write
+        // lock is). Settled members are then skipped by the holds below.
+        if let Some(statuses) = durable_statuses(plan) {
+            if let Err(error) = self.settle(store, bus, plan, &statuses, now) {
+                eprintln!("automatic input: durable receipts of replaced batch {} not settled: {error:#}", plan.id);
+            }
+        }
         let asks: Vec<_> = plan
             .results()
             .map(|result| result.source.ask_id.as_str())
@@ -513,6 +558,7 @@ impl AutomaticInputQueue {
                     .filter_map(|result| plan.result_event(state, result))
                     .map(|event| event.event_id.clone())
                     .collect();
+                crate::asks::returns::release_settled_replaced_leases(state, &plan.session, &events);
                 crate::asks::returns::hold_replaced_automatic_results(
                     state,
                     &plan.session,
@@ -539,22 +585,19 @@ impl AutomaticInputQueue {
         generation: u64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<()> {
-        if !self.database.try_exists()? {
-            return Ok(());
-        }
-        let db = hot_store::read_connection(&self.database)?;
-        if !hot_store::table_exists(&db, "automatic_input_publications")? {
-            return Ok(());
-        }
-        let bytes: Option<Vec<u8>> = db
-            .query_row(
+        let bytes: Option<Vec<u8>> = hot_store::with_cached_reader(&self.database, |db| {
+            if !hot_store::table_exists(db, "automatic_input_publications")? {
+                return Ok(None);
+            }
+            let mut query = db.prepare_cached(
                 "SELECT plan FROM automatic_input_publications WHERE session=?1 AND phase=?2
             AND (thread<>?3 OR generation<>?4) LIMIT 1",
+            )?;
+            Ok(query.query_row(
                 params![session, RECONCILING, thread, generation.to_string()],
                 |row| row.get(0),
-            )
-            .optional()?;
-        drop(db);
+            ).optional()?)
+        })?;
         if let Some(bytes) = bytes {
             let plan = serde_json::from_slice(&bytes)?;
             self.retire_replaced_publication(store, bus, &plan, RECONCILING, now)?;
@@ -648,7 +691,7 @@ impl AutomaticInputQueue {
         generation: u64,
         now: DateTime<Utc>,
         start_only: bool,
-        active_turn_in_binding: impl FnOnce() -> anyhow::Result<bool>,
+        active_turn_in_binding: impl Fn() -> anyhow::Result<bool>,
         select: impl FnOnce() -> anyhow::Result<Option<Publication>>,
         mut request: impl FnMut(&str, Value) -> anyhow::Result<Value>,
     ) -> anyhow::Result<Outcome> {
@@ -743,6 +786,19 @@ impl AutomaticInputQueue {
                     return Ok(Outcome::Held);
                 }
             }
+            let director_wakes = plan.members.iter()
+                .filter(|member| crate::member_requests::is_director_wake_id(member.input_id()))
+                .collect::<Vec<_>>();
+            if director_wakes.iter().any(|member| member.envelope.message.delivery != Delivery::Soon)
+                && (active_turn_in_binding()? || super::super::admission::waiting_owner(
+                    &store.queue_repository()?.numbered_admission(session)?,
+                ))
+            {
+                if self.change_phase(&plan, PLANNED, ABORTING)? {
+                    self.release_unsent(store, bus, &plan, now)?;
+                }
+                return Ok(Outcome::Held);
+            }
             let results = plan
                 .members
                 .iter()
@@ -775,6 +831,41 @@ impl AutomaticInputQueue {
                 || (!bus_members.is_empty()
                     && !bus.reserve_automatic(session, &plan.id, &bus_members)?)
                 || self.disposed(&plan)?
+                || super::super::incoming_review::hold_unsent_batch(
+                    session, plan.members.iter().map(|member| match &member.origin {
+                        Origin::Result(result) => result.source.delivery_id.as_str(),
+                        Origin::Bus { .. } => member.envelope.message.id.as_str(),
+                    }),
+                )?
+            {
+                if self.change_phase(&plan, PLANNED, ABORTING)? {
+                    self.release_unsent(store, bus, &plan, now)?;
+                }
+                return Ok(Outcome::Unsent);
+            }
+            // A staged automatic batch can survive a Director handoff. A
+            // stale notice must not cross the native boundary with the batch.
+            for member in director_wakes {
+                let id = member.input_id();
+                let message = bus.canonical_message(id)?;
+                if let Err(error) = crate::app_server::bus_bridge::validate_project_request_wake(&message, session) {
+                    if !crate::app_server::bus_bridge::quarantine_terminal_external_input(session, &message, &error)? {
+                        return Err(error);
+                    }
+                    if self.change_phase(&plan, PLANNED, ABORTING)? {
+                        self.release_unsent(store, bus, &plan, now)?;
+                    }
+                    return Ok(Outcome::Unsent);
+                }
+            }
+            // Recovered PLANNED batches may already own their results.
+            // Check revocable prompts again before the first native send.
+            use crate::asks::continuation::stall;
+            if results.iter().any(|r| stall::is_stall(&r.source))
+                && !store.project_snapshot(|state| results.iter().all(|r| {
+                    !stall::is_stall(&r.source) || (r.source.requester_cutex_session_id == session
+                        && stall::authorized(state, &r.source))
+                }))?
             {
                 if self.change_phase(&plan, PLANNED, ABORTING)? {
                     self.release_unsent(store, bus, &plan, now)?;
@@ -850,6 +941,29 @@ impl AutomaticInputQueue {
             }
             Ok(Outcome::Pending)
         }
+    }
+
+    /// Negative preflight before opening AskStore. The same database
+    /// contains staged publications and reconciliation for every binding.
+    /// Positive results still go through the normal session lane and reread.
+    pub fn for_binding_recovery(
+        bus: &AgentBusMessageRepository,
+        session: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        let database = bus.database_path();
+        if !database.try_exists()? {
+            return Ok(None);
+        }
+        let pending = crate::store::observer::read(&database, hot_store::read_connection, |db| {
+            if !hot_store::table_exists(db, "automatic_input_publications")? {
+                return Ok(false);
+            }
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM automatic_input_publications WHERE session=?1)",
+                [session], |row| row.get::<_, bool>(0),
+            )?)
+        })?;
+        Ok(pending.then_some(Self { database }))
     }
 
     /// The replacement observer may expose no batch RPCs. Release claims
@@ -963,7 +1077,8 @@ impl AutomaticInputQueue {
                         &plan.session,
                         &member.envelope.message.id,
                         &member.envelope,
-                        &receipt.turn_id,
+                        receipt,
+                        member.envelope.runtime_generation,
                     )? {
                         let snapshot = bus
                             .snapshot_by_message_id(&member.envelope.message.id)?
@@ -1042,6 +1157,10 @@ impl Member {
 }
 
 #[cfg(test)]
+#[path = "restart_receipt_tests.rs"]
+mod restart_receipt_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::app_server::external_input::{Delivery, Message, Receipt, Source, SourceKind};
@@ -1050,9 +1169,13 @@ mod tests {
     use serde_json::json;
 
     fn envelope(id: &str, delivery: Delivery) -> Envelope {
+        envelope_for(REQUESTER, id, delivery)
+    }
+
+    fn envelope_for(session: &str, id: &str, delivery: Delivery) -> Envelope {
         let mut envelope = Envelope {
             version: 1,
-            owner_id: REQUESTER.into(),
+            owner_id: session.into(),
             thread_id: "thread".into(),
             runtime_generation: 7,
             message: Message { images:vec![],
@@ -1073,13 +1196,13 @@ mod tests {
     }
 
     fn response(plan: &Publication, proved: usize) -> Value {
-        json!({"version":1, "ownerId":REQUESTER, "threadId":"thread", "runtimeGeneration":7,
+        json!({"version":1, "ownerId":plan.session, "threadId":"thread", "runtimeGeneration":7,
             "statuses":plan.members.iter().enumerate().map(|(index, member)| {
                 let envelope = &member.envelope;
                 let receipt = (index < proved).then(|| {
                     let mut receipt = Receipt {
                         schema: "codex.external-input-receipt.v1".into(), receipt_id: String::new(),
-                        owner_id: REQUESTER.into(), thread_id: "thread".into(), message_id: envelope.message.id.clone(),
+                        owner_id: envelope.owner_id.clone(), thread_id: "thread".into(), message_id: envelope.message.id.clone(),
                         semantic_sha256: envelope.semantic_sha256.clone(), response_item_id: envelope.message.id.clone(),
                         turn_id: "real-turn".into(), ordinal: index as u64 + 1,
                     };
@@ -1094,14 +1217,18 @@ mod tests {
     }
 
     fn queue_note(bus: &AgentBusMessageRepository, id: &str, now: DateTime<Utc>) -> String {
+        queue_note_for(bus, REQUESTER, id, now)
+    }
+
+    fn queue_note_for(bus: &AgentBusMessageRepository, session: &str, id: &str, now: DateTime<Utc>) -> String {
         let digest = "a".repeat(64);
         bus.record_queued_isolated(AgentBusQueuedMessage {
-            owner_cutex_session_id: REQUESTER.into(), message_id: id.into(),
-            from_cutex_session_id: Some(TARGET.into()), to_cutex_session_id: REQUESTER.into(),
+            owner_cutex_session_id: session.into(), message_id: id.into(),
+            from_cutex_session_id: Some(TARGET.into()), to_cutex_session_id: session.into(),
             from_runtime_agent_id: None, to_runtime_agent_id: None, delivery_mode: "passive".into(),
             content: format!("text of {id}"), queued_at: now, semantic_sha256: digest.clone(),
             canonical_envelope: serde_json::from_value(json!({
-                "id":id,"from":TARGET,"to":REQUESTER,"fromCutexSessionId":TARGET,"toCutexSessionId":REQUESTER,
+                "id":id,"from":TARGET,"to":session,"fromCutexSessionId":TARGET,"toCutexSessionId":session,
                 "triggerTurn":false,"createdAtEpochSecs":1,"senderKind":"agent","deliveryMode":"passive",
                 "content":format!("text of {id}")
             })).unwrap(),
@@ -1116,7 +1243,7 @@ mod tests {
         let queue=AutomaticInputQueue::at_management_root(&root);
         let now=Utc::now();
         let candidates:Vec<_>=["image","text"].into_iter().map(|id|super::super::Candidate {
-            id:id.into(),source:super::super::Source::Bus,may_wake:true,received_at:now,
+            id:id.into(),source:super::super::Source::Bus,may_wake:true,received_at:now,skip_wait:false,
         }).collect();
         let build=|c:&super::super::Candidate| {
             let mut e=envelope(&c.id,Delivery::AfterTurn);
@@ -1139,6 +1266,60 @@ mod tests {
     }
 
     #[test]
+    fn director_request_waits_for_idle_unless_owner_explicitly_inserts() {
+        let root = std::env::temp_dir().join(format!("cutex-director-request-batch-{}", uuid::Uuid::new_v4()));
+        let queue = AutomaticInputQueue::at_management_root(&root);
+        let now = Utc::now();
+        let mut candidate = super::super::Candidate {
+            id: format!("{}fixture", crate::member_requests::DIRECTOR_WAKE_PREFIX),
+            source: super::super::Source::Bus,
+            may_wake: true,
+            received_at: now - chrono::Duration::minutes(10),
+            skip_wait: false,
+        };
+        let plan = |candidate: &super::super::Candidate, busy| {
+            queue.plan(REQUESTER, std::slice::from_ref(candidate), Some(std::time::Duration::ZERO),
+                busy, true, now, |item| Ok(Some(Member {
+                    envelope: envelope(&item.id, Delivery::AfterTurn),
+                    origin: Origin::Bus { canonical_digest: "a".repeat(64) },
+                }))).unwrap()
+        };
+        assert!(plan(&candidate, true).is_none());
+        let idle = plan(&candidate, false).unwrap();
+        assert_eq!(idle.trigger.as_deref(), Some(candidate.id.as_str()));
+        assert_eq!(idle.members[0].envelope.message.delivery, Delivery::AfterTurn);
+        candidate.skip_wait = true;
+        let immediate = plan(&candidate, true).unwrap();
+        assert_eq!(immediate.members[0].envelope.message.delivery, Delivery::Soon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn owner_skip_wait_publishes_only_the_selected_wake_as_soon() {
+        let root = std::env::temp_dir().join(format!("cutex-batch-skip-wait-{}", uuid::Uuid::new_v4()));
+        let queue = AutomaticInputQueue::at_management_root(&root);
+        let now = Utc::now();
+        let mut candidates: Vec<_> = ["ordinary", "selected"].into_iter().map(|id| super::super::Candidate {
+            id: id.into(), source: super::super::Source::Bus, may_wake: true, received_at: now, skip_wait: false,
+        }).collect();
+        let build = |candidate: &super::super::Candidate| Ok(Some(Member {
+            envelope: envelope(&candidate.id, Delivery::AfterTurn),
+            origin: Origin::Bus { canonical_digest: "a".repeat(64) },
+        }));
+        assert!(queue.plan(REQUESTER, &candidates, None, true, true, now, build).unwrap().is_none());
+        let window = queue.current_window(REQUESTER).unwrap().unwrap();
+        candidates[1].skip_wait = true;
+        assert!(queue.plan(REQUESTER, &candidates, None, true, false, now, build).unwrap().is_none());
+        let plan = queue.plan(REQUESTER, &candidates, None, true, true, now, build).unwrap().unwrap();
+        assert_eq!(plan.members.len(), 1);
+        assert_eq!(plan.members[0].envelope.message.id, "selected");
+        assert_eq!(plan.members[0].envelope.message.delivery, Delivery::Soon);
+        assert_eq!(plan.window_id, 0);
+        assert_eq!(queue.current_window(REQUESTER).unwrap(), Some(window));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_later_note_cannot_move_the_deadline_or_overtake_two_results() {
         let root =
             std::env::temp_dir().join(format!("cutex-auto-deadline-{}", uuid::Uuid::new_v4()));
@@ -1155,6 +1336,7 @@ mod tests {
                     super::super::Source::Bus
                 },
                 may_wake: index < 2,
+                skip_wait: false,
                 received_at: now + chrono::Duration::seconds(index as i64),
             })
             .collect();
@@ -1328,11 +1510,21 @@ mod tests {
 
     #[test]
     fn lost_submit_uses_only_status_and_each_source_waits_for_its_receipt() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::automatic_input::manifest::tests::lost_submit_uses_only_status_and_each_source_waits_for_its_receipt",
+        ) {
+            return;
+        }
         exercise_mixed_publication(false);
     }
 
     #[test]
     fn ordered_replaced_binding_releases_claims_for_owner_disposition() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::automatic_input::manifest::tests::ordered_replaced_binding_releases_claims_for_owner_disposition",
+        ) {
+            return;
+        }
         exercise_mixed_publication(true);
     }
 
@@ -1343,6 +1535,8 @@ mod tests {
         let store = AskStore::at_runtime(&root);
         let bus = AgentBusMessageRepository::open(&management).unwrap();
         let queue = AutomaticInputQueue::at_management_root(&management);
+        let _pass = crate::store::observer::begin();
+        assert!(AutomaticInputQueue::for_binding_recovery(&bus, REQUESTER).unwrap().is_none());
         let now = Utc::now();
         let result_id = store
             .with_state(|state| {
@@ -1367,7 +1561,7 @@ mod tests {
                 Member {
                     envelope: envelope("result", Delivery::Soon),
                     origin: Origin::Result(PreparedResult {
-                        source: store.shared().unwrap().deliveries[&result_id].clone(),
+                        delegation_source_v1: false, source: store.shared().unwrap().deliveries[&result_id].clone(),
                         native_message_id: "result".into(),
                         artifact_id: store
                             .put_artifact(b"text of result", "text/plain", &[], None, now)
@@ -1423,7 +1617,8 @@ mod tests {
                     (state.deliveries[&id].clone(), state.events[&event].clone())
                 })
                 .unwrap();
-            queue
+            assert!(AutomaticInputQueue::for_binding_recovery(&bus, "unrelated").unwrap().is_none());
+            AutomaticInputQueue::for_binding_recovery(&bus, REQUESTER).unwrap().unwrap()
                 .retire_replaced_bindings(&store, &bus, REQUESTER, "thread", 8, now)
                 .unwrap();
             assert!(queue.staged(REQUESTER).unwrap().is_none());
@@ -1452,6 +1647,8 @@ mod tests {
             );
             drop(bus);
             drop(store);
+            drop(_pass);
+            hot_store::evict_cached_readers_for_test(&management.join(hot_store::DATABASE_FILE));
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
@@ -1515,11 +1712,18 @@ mod tests {
             .is_none());
         drop(bus);
         drop(store);
+        drop(_pass);
+        hot_store::evict_cached_readers_for_test(&management.join(hot_store::DATABASE_FILE));
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn busy_results_use_receive_order_and_leave_next_up_on_their_own_receipts() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::automatic_input::manifest::tests::busy_results_use_receive_order_and_leave_next_up_on_their_own_receipts",
+        ) {
+            return;
+        }
         use crate::asks::ledger::{apply_job, store_jobs};
         use crate::asks::store::ask_state_changes;
         use crate::management::v2::input_ledger::{InputLedger, Surface};
@@ -1557,7 +1761,7 @@ mod tests {
             Ok(Some(Member {
                 envelope: envelope(&id, Delivery::Passive),
                 origin: Origin::Result(PreparedResult {
-                    source: pending.deliveries[&id].clone(),
+                    delegation_source_v1: false, source: pending.deliveries[&id].clone(),
                     native_message_id: id.clone(),
                     artifact_id,
                     view: json!({"id": id}),
@@ -1599,6 +1803,11 @@ mod tests {
 
     #[test]
     fn slow_receipts_back_off_across_batches_without_blocking_the_next_binding() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::automatic_input::manifest::tests::slow_receipts_back_off_across_batches_without_blocking_the_next_binding",
+        ) {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("cutex-probe-backoff-{}", uuid::Uuid::new_v4()));
         let management = root.join("management-v2");
         let store = AskStore::at_runtime(&root);
@@ -1651,6 +1860,11 @@ mod tests {
     #[test]
     fn read_now_waits_for_validated_pending_note_status_after_lost_submit() {
         let root = std::env::temp_dir().join(format!("cutex-auto-recovery-{}", uuid::Uuid::new_v4()));
+        // Admission opens the default roster separately from the queue, and
+        // the process-wide input lane is keyed only by recipient.
+        let _authority = crate::asks::store::tests::private_authority(&root);
+        let recipient = format!("cutex.{}", uuid::Uuid::new_v4());
+        let session = recipient.as_str();
         let management = root.join("management-v2");
         let store = AskStore::at_runtime(&root);
         let bus = AgentBusMessageRepository::open(&management).unwrap();
@@ -1658,23 +1872,28 @@ mod tests {
         let now = Utc::now();
         let plan = Publication {
             id: "ordered-auto-recovery".into(),
-            session: REQUESTER.into(),
+            session: session.into(),
             window_id: 1,
             members: ["note", "other-note"].into_iter().map(|id| Member {
-                envelope: envelope(id, Delivery::Passive),
-                origin: Origin::Bus { canonical_digest: queue_note(&bus, id, now) },
+                envelope: envelope_for(session, id, Delivery::Passive),
+                origin: Origin::Bus { canonical_digest: queue_note_for(&bus, session, id, now) },
             }).collect(),
             trigger: None,
             notes_at_start: false, // Submitted in a busy gap, later read by a new turn.
             rides_start: false,
             result_budget: None,
         };
+        let batch = plan.batch().unwrap();
         queue.stage(&plan).unwrap();
-        assert!(queue.publish(&store, &bus, REQUESTER, "thread", 7, now, |method, _| {
+        let mut submits = 0;
+        assert!(queue.publish(&store, &bus, session, "thread", 7, now, |method, params| {
             assert_eq!(method, SUBMIT_METHOD);
+            assert_eq!(params, batch.submit_params());
+            submits += 1;
             anyhow::bail!("submit reply lost")
         }).is_err());
-        let selection = || bus.read_now_notes(REQUESTER, Some(("thread", 7))).unwrap();
+        assert_eq!(submits, 1);
+        let selection = || bus.read_now_notes(session, Some(("thread", 7))).unwrap();
         let diagnostic = || bus.input_ledger_backfill_items(None, 1).unwrap().0[0]
             .facts.delivery_diagnostics.as_ref().unwrap()["readNowDisabledReason"].clone();
         let (ready, blocked) = selection();
@@ -1682,14 +1901,17 @@ mod tests {
         assert_eq!(blocked.len(), 2);
         assert_eq!(diagnostic(), "orderedBatchPending");
 
+        let mut probes = 0;
         for (i, (companion_pending, processing, reason, accepted)) in [
             (false, "pending", Value::Null, false),
             (true, "pending", Value::Null, true),
             (true, "held", json!("request_uncertain"), false),
         ].into_iter().enumerate() {
-            queue.publish(&store, &bus, REQUESTER, "thread", 7,
-                now + chrono::Duration::seconds(2 * i as i64), |method, _| {
+            queue.publish(&store, &bus, session, "thread", 7,
+                now + chrono::Duration::seconds(2 * i as i64), |method, params| {
                     assert_eq!(method, STATUS_METHOD);
+                    assert_eq!(params, batch.status_params());
+                    probes += 1;
                     let mut reply = response(&plan, 0);
                     reply["statuses"][0]["deliveryState"] = json!("pending");
                     reply["statuses"][0]["processing"] = json!({
@@ -1703,12 +1925,16 @@ mod tests {
                     }
                     Ok(reply)
                 }).unwrap();
+            assert_eq!(probes, i + 1);
             let (ready, blocked) = selection();
+            let mut ids = ready.iter().chain(&blocked).map(String::as_str).collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, ["note", "other-note"]);
             assert_eq!(ready.len(), 2 * usize::from(accepted));
             assert_eq!(blocked.len(), 2 * usize::from(!accepted));
             assert_eq!(diagnostic(), if accepted { Value::Null } else { json!("orderedBatchPending") });
         }
-        queue.retire_replaced_bindings(&store, &bus, REQUESTER, "thread", 8, now).unwrap();
+        queue.retire_replaced_bindings(&store, &bus, session, "thread", 8, now).unwrap();
         assert_eq!(diagnostic(), "orderedBindingReplaced");
         drop(bus);
         drop(store);
@@ -1717,6 +1943,11 @@ mod tests {
 
     #[test]
     fn project_after_turn_allows_only_active_passive_tell_publication() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::automatic_input::manifest::tests::project_after_turn_allows_only_active_passive_tell_publication",
+        ) {
+            return;
+        }
         use crate::asks::{
             project_control::{self, Membership, Mode, PauseRequest, Scope},
             routing_policy::{RoutingActor, RoutingContext},
@@ -1774,6 +2005,11 @@ mod tests {
 
     #[test]
     fn accepted_idle_note_does_not_hold_the_next_publication() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::automatic_input::manifest::tests::accepted_idle_note_does_not_hold_the_next_publication",
+        ) {
+            return;
+        }
         use crate::management::v2::{agent_bus_wake, input_ledger, server::ValidatedCutexRequest};
         let root = std::env::temp_dir().join(format!("cutex-auto-idle-{}", uuid::Uuid::new_v4()));
         let management = root.join("management-v2");
@@ -1836,6 +2072,9 @@ mod tests {
             let mut view = diagnostics.clone();
             crate::management::v2::agent_bus_state::project_read_now_binding(&mut view, binding);
             assert_eq!(view["readNowDisabledReason"], reason);
+            crate::management::v2::agent_bus_state::project_read_now_binding(&mut view, Some(("thread", 7)));
+            assert!(view.get("readNowDisabledReason").is_none());
+            assert_eq!(view["readNowRequiresBinding"], true);
         }
         for (thread, generation) in [("new-thread", 7), ("thread", 8)] {
             let (available, blocked) = bus.read_now_notes(REQUESTER, Some((thread, generation))).unwrap();

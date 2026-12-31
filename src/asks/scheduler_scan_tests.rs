@@ -31,7 +31,7 @@ fn scan_fixture(world: &mut FakeWorld, runtime: &FakeRuntime, store: &AskStore,
                 if paused { state.asks.get_mut(&id).unwrap().hold = Some(Hold::Paused { by: PausedBy::Owner }); }
             }
             if paused {
-                state.pauses.insert(target.clone(), AdmissionPause { stop_answer_authorized: false,
+                state.pauses.insert(target.clone(), AdmissionPause { pause_id: None, stop_answer_authorized: false,
                     cutex_session_id: target.clone(), by: PausedBy::Owner, since: now_rfc3339(now),
                     origin: Some(crate::asks::control::ORIGIN_OWNER_PAUSE.into()), stop_hold: false, runtime_generation: None,
                 });
@@ -44,7 +44,8 @@ fn scan_fixture(world: &mut FakeWorld, runtime: &FakeRuntime, store: &AskStore,
 #[test]
 fn unchanged_paused_300_targets_skip_all_projections_and_resume_changes() {
     let (mut world, _dir) = world("scan-paused");
-    let (store, _store_dir) = temp_store("scan-paused");
+    let (store, store_dir) = temp_store("scan-paused");
+    let _instance = crate::asks::store::tests::private_authority(&store_dir);
     let runtime = FakeRuntime::idle(&[TARGET]);
     let now = Utc::now();
     let targets = scan_fixture(&mut world, &runtime, &store, 300, 10, true, now);
@@ -102,8 +103,12 @@ fn unchanged_paused_300_targets_skip_all_projections_and_resume_changes() {
 
 #[test]
 fn bounded_scan_rotates_fairly_and_ready_results_precede_probes() {
+    if crate::asks::store::tests::run_with_private_hot_cache() {
+        return;
+    }
     let (mut world, _dir) = world("scan-fair");
-    let (store, _store_dir) = temp_store("scan-fair");
+    let (store, store_dir) = temp_store("scan-fair");
+    let _instance = crate::asks::store::tests::private_authority(&store_dir);
     let runtime = FakeRuntime::idle(&[TARGET]);
     let now = Utc::now();
     let targets = scan_fixture(&mut world, &runtime, &store, 70, 1, false, now);
@@ -127,9 +132,35 @@ fn bounded_scan_rotates_fairly_and_ready_results_precede_probes() {
 }
 
 #[test]
+fn busy_scan_reuses_each_target_snapshot_for_preemption_and_admission() {
+    let (mut world, world_dir) = world("scan-snapshot-budget");
+    let (store, store_dir) = temp_store("scan-snapshot-budget");
+    let _instance = crate::asks::store::tests::private_authority(&store_dir);
+    let runtime = FakeRuntime::idle(&[TARGET]);
+    let now = Utc::now();
+    scan_fixture(&mut world, &runtime, &store, 32, 1, false, now);
+    assert_eq!(tick(&world, &runtime, &store, now).unwrap().targets_scanned, 32);
+    let reads = &crate::asks::store::TEST_SHARED_READS;
+    let before = reads.get();
+    let report = tick(&world, &runtime, &store, now).unwrap();
+    let count = reads.get() - before;
+    assert_eq!(report.targets_scanned, 32);
+    assert_eq!(report.queue_projections, 32);
+    assert!(report.admitted.is_empty());
+    assert!(count <= 32 + 24, "busy scan reopened AskStore {count} times");
+    drop(store);
+    let _ = std::fs::remove_dir_all(store_dir);
+    let _ = std::fs::remove_dir_all(world_dir);
+}
+
+#[test]
 fn result_arriving_during_scan_waits_only_one_bounded_batch() {
+    if crate::asks::store::tests::run_with_private_hot_cache() {
+        return;
+    }
     let (mut world, _dir) = world("scan-arrival");
-    let (store, _store_dir) = temp_store("scan-arrival");
+    let (store, store_dir) = temp_store("scan-arrival");
+    let _instance = crate::asks::store::tests::private_authority(&store_dir);
     let runtime = FakeRuntime::idle(&[TARGET]);
     let now = Utc::now();
     scan_fixture(&mut world, &runtime, &store, 70, 1, false, now);
@@ -143,9 +174,13 @@ fn result_arriving_during_scan_waits_only_one_bounded_batch() {
 
 #[test]
 fn policy_diagnostics_distinguish_coalescing_wake_budget_and_capacity() {
+    if crate::asks::store::tests::run_with_private_hot_cache() {
+        return;
+    }
     use crate::asks::children::AgentFacts;
     let (mut world, _dir) = world("scan-policy");
-    let (store, _store_dir) = temp_store("scan-policy");
+    let (store, store_dir) = temp_store("scan-policy");
+    let _instance = crate::asks::store::tests::private_authority(&store_dir);
     let runtime = FakeRuntime::idle(&[TARGET]);
     let now = Utc::now();
     runtime.result_context.borrow_mut().insert(TARGET.into(), crate::asks::result_coalescing::Context {
@@ -187,7 +222,8 @@ fn policy_diagnostics_distinguish_coalescing_wake_budget_and_capacity() {
 #[test]
 fn paused_fast_path_keeps_fail_if_busy_and_archive_precedence() {
     let (mut world, _dir) = world("scan-pause-semantics");
-    let (store, _store_dir) = temp_store("scan-pause-semantics");
+    let (store, store_dir) = temp_store("scan-pause-semantics");
+    let _instance = crate::asks::store::tests::private_authority(&store_dir);
     let runtime = FakeRuntime::idle(&[TARGET]);
     let now = Utc::now();
     let targets = scan_fixture(&mut world, &runtime, &store, 1, 1, true, now);
@@ -220,7 +256,8 @@ fn paused_fast_path_keeps_fail_if_busy_and_archive_precedence() {
 #[test]
 fn concurrent_resume_only_delays_one_pass_and_runtime_restart_clears_gate() {
     let (mut world, _dir) = world("scan-resume-race");
-    let (store, _store_dir) = temp_store("scan-resume-race");
+    let (store, store_dir) = temp_store("scan-resume-race");
+    let _instance = crate::asks::store::tests::private_authority(&store_dir);
     let runtime = FakeRuntime::idle(&[TARGET]);
     let now = Utc::now();
     let targets = scan_fixture(&mut world, &runtime, &store, 1, 1, true, now);
@@ -242,7 +279,7 @@ fn concurrent_resume_only_delays_one_pass_and_runtime_restart_clears_gate() {
         ask.execution = ExecutionState::Queued;
         ask.attempts.clear();
         ask.hold = Some(Hold::HeldByRuntime { native: Some(crate::asks::control::NATIVE_GATE_CLOSED.into()) });
-        state.pauses.insert(target.clone(), AdmissionPause { stop_answer_authorized: false,
+        state.pauses.insert(target.clone(), AdmissionPause { pause_id: None, stop_answer_authorized: false,
             cutex_session_id: target.clone(), by: PausedBy::Owner, since: now_rfc3339(now),
             origin: Some(crate::asks::control::ORIGIN_RUNTIME_GATE.into()), stop_hold: true, runtime_generation: Some(1),
         });
@@ -254,8 +291,12 @@ fn concurrent_resume_only_delays_one_pass_and_runtime_restart_clears_gate() {
 
 #[test]
 fn uncertain_event_and_fresh_result_reconcile_once_then_deliver_next_tick() {
+    if crate::asks::store::tests::run_with_private_hot_cache() {
+        return;
+    }
     let (mut world, world_dir) = world("scan-uncertain-fresh");
     let (store, store_dir) = temp_store("scan-uncertain-fresh");
+    let _instance = crate::asks::store::tests::private_authority(&store_dir);
     let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
     let now = Utc::now();
     let old_delivery = queued_answer(&store, "old-uncertain", now);

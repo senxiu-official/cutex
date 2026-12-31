@@ -37,8 +37,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       send({ id: m.id, result: { stopReason: 'end_turn' } }); prompt = undefined;
       continue;
     }
-    update({ sessionUpdate: 'tool_call', toolCallId: 'tool-1', title: text === 'mcp-approval' ? 'mcp__cutex__agent_list' : 'example', rawInput: { a: 1 }, status: 'in_progress' });
-    if (text === 'approval' || text === 'mcp-approval') {
+    const approvals = { 'mcp-approval': 'mcp__cutex__agent_list', 'external-approval': 'mcp__cutex__x__run', 'unlisted-approval': 'mcp__cutex__unknown' };
+    update({ sessionUpdate: 'tool_call', toolCallId: 'tool-1', title: approvals[text] ?? 'example', rawInput: { a: 1 }, status: 'in_progress' });
+    if (text === 'approval' || Object.hasOwn(approvals, text)) {
       send({ id: 'permission-1', method: 'session/request_permission', params: { sessionId, toolCall: { toolCallId: 'tool-1' }, options: [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'reject_once', optionId: 'reject' }] } });
       continue;
     }

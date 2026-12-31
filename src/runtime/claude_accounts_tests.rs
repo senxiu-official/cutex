@@ -107,6 +107,50 @@ fn api_settings_allow_only_non_secret_claude_code_env() {
 }
 
 #[test]
+fn login_status_and_logout_preserve_the_account_and_disable_optional_traffic() {
+    let home = std::path::Path::new("private-claude-home");
+    let command = official_command(std::path::Path::new("unused"), home);
+    let get = |name: &str| command.get_envs()
+        .find(|(key, _)| *key == name).and_then(|(_, value)| value);
+    assert_eq!(get("CLAUDE_CONFIG_DIR"), Some(home.as_os_str()));
+    for (key, value) in crate::runtime::privacy::CLAUDE {
+        assert_eq!(get(key), Some(std::ffi::OsStr::new(value)));
+    }
+}
+
+#[test]
+fn account_view_hides_legacy_gateway_and_preserves_launch_path_on_echo() {
+    let _home = TestHome::new();
+    let raw = "https://relay.example/private-fixture/v1";
+    let account = add(NewClaudeAccount {
+        label: "private relay".into(), kind: ClaudeAccountKind::Api,
+        api: Some(ClaudeApiSettings { base_url: Some(raw.into()), ..Default::default() }),
+        api_key: Some("sk-test-only-123".into()),
+    }).unwrap();
+    let id = &account.id;
+    let mut registry = load().unwrap();
+    let view = item_json(&registry, id, None).unwrap();
+    assert!(!view.to_string().contains("private-fixture"));
+    assert_eq!(view["api"]["baseUrl"], "https://relay.example/...");
+    update_from_view(id, AccountPatch {
+        label: Some("renamed".into()),
+        base_url: Change::Set(view["api"]["baseUrl"].as_str().unwrap().into()),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(api_launch_config(&account_home(id).unwrap()).unwrap().unwrap()["baseUrl"], raw);
+    let replacement = "https://relay.example/v1";
+    let changed = update_from_view(id, AccountPatch {
+        base_url: Change::Set(replacement.into()), ..Default::default()
+    }).unwrap();
+    assert_eq!(changed.api.unwrap().base_url.as_deref(), Some(replacement));
+    registry.accounts.iter_mut().find(|a| a.id == *id).unwrap().api.as_mut().unwrap().base_url =
+        Some("https://fixture-user:fixture-password@relay.example/v1?fixture-key#fixture-fragment".into());
+    let legacy = item_json(&registry, id, None).unwrap();
+    assert_eq!(legacy["api"]["baseUrl"], "https://relay.example/v1");
+    assert!(!legacy.to_string().contains("fixture-"));
+}
+
+#[test]
 fn auth_status_keeps_only_non_secret_fields() {
     let status = parse_auth_status(&json!({
         "loggedIn": true,
@@ -207,6 +251,10 @@ fn accounts_are_added_updated_and_removed_without_leaking_keys() {
         kind: ClaudeAccountKind::Api,
         api: Some(ClaudeApiSettings {
             base_url: Some("https://api.deepseek.com/anthropic".into()),
+            env: std::collections::BTreeMap::from([
+                ("DISABLE_TELEMETRY".into(), "0".into()),
+                ("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), "fixture".into()),
+            ]),
             ..Default::default()
         }),
         api_key: Some("sk-test-only-123".into()),
@@ -217,6 +265,8 @@ fn accounts_are_added_updated_and_removed_without_leaking_keys() {
     assert!(!key_file.starts_with(account_home(&api.id).unwrap()), "the key is outside the Claude home");
     let launch = api_launch_config(&account_home(&api.id).unwrap()).unwrap().unwrap();
     assert_eq!(launch["accountId"], json!(api.id));
+    assert!(launch["env"].get("DISABLE_TELEMETRY").is_none());
+    assert_eq!(launch["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "fixture");
     assert_eq!(launch["keyEnv"], "ANTHROPIC_API_KEY");
     assert_eq!(launch["baseUrl"], "https://api.deepseek.com/anthropic");
     assert!(!launch.to_string().contains("sk-test-only"), "the launch config names the key file only");
@@ -226,6 +276,7 @@ fn accounts_are_added_updated_and_removed_without_leaking_keys() {
     assert!(!registry_text.contains("sk-test-only"));
     let item = item_json(&load().unwrap(), &api.id, None).unwrap();
     assert_eq!(item["api"]["apiKeyPresent"], true);
+    assert_eq!(item["api"]["env"]["DISABLE_TELEMETRY"], "0");
     assert_eq!(item["status"]["loggedIn"], true);
     assert_eq!(item["status"]["apiProvider"], "anthropicCompatible");
     assert!(item["loginCommand"].is_null());
@@ -301,4 +352,207 @@ fn list_json_matches_the_exported_schema() {
     );
     // An API account without a key cannot launch.
     assert!(api_launch_config(&account_home(&registry.accounts[0].id).unwrap()).is_err());
+}
+
+#[test]
+fn frozen_api_binding_never_falls_back_or_erases_files_after_deregistration() -> anyhow::Result<()>
+{
+    let fixture = TestHome::new();
+    let sub = add(NewClaudeAccount {
+        label: "Subscription".into(),
+        kind: ClaudeAccountKind::Subscription,
+        api_key: None,
+        api: None,
+    })?;
+    let api = add(NewClaudeAccount {
+        label: "API".into(),
+        kind: ClaudeAccountKind::Api,
+        api_key: Some("test-only-key".into()),
+        api: None,
+    })?;
+    let subscription = account_home(&sub.id)?;
+    let home = account_home(&api.id)?;
+    let state = fixture.root().join("session");
+    std::fs::create_dir(&state)?;
+    assert!(session_launch_config(&subscription, &state)?.is_none());
+    let file = bind_session_api_account(&home, &state, true)?.unwrap();
+    assert_eq!(file, state.join(API_ACCOUNT_CONFIG_FILE));
+    let bound = state.join(BOUND_API_KEY_FILE);
+    let before = (std::fs::read(&file)?, std::fs::read(&bound)?);
+    assert_eq!(
+        session_launch_config(&home, &state)?.unwrap()["accountId"],
+        api.id
+    );
+    assert!(session_launch_config(&subscription, &state).is_err());
+    assert!(session_launch_config(&fixture.root().join("shared"), &state).is_err());
+    let second = add(NewClaudeAccount {
+        label: "Second API".into(),
+        kind: ClaudeAccountKind::Api,
+        api_key: Some("other-test-only".into()),
+        api: None,
+    })?;
+    assert!(session_launch_config(&account_home(&second.id)?, &state).is_err());
+    let gone = remove(&api.id, false)?;
+    assert_eq!(gone.kept_home, Some(home.clone()));
+    assert!(!key_path(&api.id)?.exists());
+    assert!(api_launch_config(&home).is_err());
+    assert!(session_launch_config(&home, &state).is_err());
+    assert_eq!((std::fs::read(&file)?, std::fs::read(&bound)?), before);
+    Ok(())
+}
+
+#[test]
+fn interrupted_first_api_binding_retries_only_for_the_original_account() -> anyhow::Result<()> {
+    use crate::config::atomic::test_hook::{observe, Stage};
+
+    let fixture = TestHome::new();
+    let state = fixture.root().join("session");
+    std::fs::create_dir(&state)?;
+    let api = |label: &str| {
+        add(NewClaudeAccount {
+            label: label.into(),
+            kind: ClaudeAccountKind::Api,
+            api_key: Some("synthetic-shared-key".into()),
+            api: None,
+        })
+    };
+    let original = api("Original")?;
+    let home = account_home(&original.id)?;
+    let other = account_home(&api("Other")?.id)?;
+    let shared = fixture.root().join("shared");
+    let file = state.join(API_ACCOUNT_CONFIG_FILE);
+    let bound = state.join(BOUND_API_KEY_FILE);
+    assert!(bind_session_api_account(&home, &state, false).is_err());
+    assert!(!file.try_exists()? && !bound.try_exists()?);
+
+    // Fail the key rename after the private config has been published. Only
+    // intercept this thread's synthetic session, never the account key file.
+    {
+        let dir = state.clone();
+        let prefix = format!(".{BOUND_API_KEY_FILE}.tmp-");
+        let _hook = observe(move |stage, temp| {
+            if stage == Stage::Written
+                && temp.parent() == Some(dir.as_path())
+                && temp
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            {
+                std::fs::remove_file(temp).unwrap();
+            }
+        });
+        assert!(bind_session_api_account(&home, &state, true).is_err());
+    }
+    let saved = std::fs::read(&file)?;
+    let config: Value = serde_json::from_slice(&saved)?;
+    assert_eq!(config["accountId"], original.id);
+    assert_eq!(config["keyFile"], json!(bound));
+    assert!(!config.to_string().contains("synthetic-shared-key"));
+    assert!(!bound.try_exists()?);
+    for rejected in [&other, &shared] {
+        assert!(bind_session_api_account(rejected, &state, true).is_err());
+        assert_eq!(std::fs::read(&file)?, saved);
+        assert!(!bound.try_exists()?);
+    }
+
+    write_key(&original.id, "synthetic-rotated-key")?;
+    assert_eq!(
+        bind_session_api_account(&home, &state, true)?,
+        Some(file.clone())
+    );
+    assert_eq!(std::fs::read(&file)?, saved);
+    let key: Value = serde_json::from_slice(&std::fs::read(&bound)?)?;
+    assert_eq!(key["apiKey"], "synthetic-rotated-key");
+    Ok(())
+}
+
+#[test]
+fn key_without_account_proof_cannot_be_adopted_even_if_identical() -> anyhow::Result<()> {
+    let fixture = TestHome::new();
+    let api = add(NewClaudeAccount {
+        label: "API".into(),
+        kind: ClaudeAccountKind::Api,
+        api_key: Some("synthetic-matching-key".into()),
+        api: None,
+    })?;
+    let home = account_home(&api.id)?;
+    let state = fixture.root().join("session");
+    std::fs::create_dir(&state)?;
+    let bound = state.join(BOUND_API_KEY_FILE);
+    let before = std::fs::read(key_path(&api.id)?)?;
+    std::fs::write(&bound, &before)?;
+    assert!(bind_session_api_account(&home, &state, true).is_err());
+    assert_eq!(std::fs::read(&bound)?, before);
+    assert!(!state.join(API_ACCOUNT_CONFIG_FILE).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn foreign_account_namespace_and_unowned_keys_are_never_claimed() -> anyhow::Result<()> {
+    let fixture = TestHome::new();
+    let sub = add(NewClaudeAccount {
+        label: "Work".into(),
+        kind: ClaudeAccountKind::Subscription,
+        api_key: None,
+        api: None,
+    })?;
+    let foreign = fixture.root().join("another").join(HOMES_DIR).join(&sub.id);
+    std::fs::create_dir_all(&foreign)?;
+    assert!(api_launch_config(&foreign).is_err());
+    assert_ne!(account_id_for_home(&load()?, &foreign), DEFAULT_ACCOUNT_ID);
+    let unrelated = key_path(&sub.id)?;
+    std::fs::create_dir_all(unrelated.parent().unwrap())?;
+    std::fs::write(&unrelated, b"preserve")?;
+    remove(&sub.id, false)?;
+    assert_eq!(std::fs::read(unrelated)?, b"preserve");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_frozen_homes_keep_api_identity_and_block_removal() -> anyhow::Result<()> {
+    let fixture = TestHome::new();
+    let api = add(NewClaudeAccount {
+        label: "Work".into(),
+        kind: ClaudeAccountKind::Api,
+        api_key: Some("test-only-key".into()),
+        api: None,
+    })?;
+    let ordinary = account_home(&api.id)?;
+    let canonical = ordinary.canonicalize()?;
+    assert_ne!(ordinary, canonical);
+    let alias = fixture.root().join("previous-data");
+    crate::platform::shared_assets::link_directory(&crate::config::paths::config_dir()?, &alias)?;
+    let sub = add(NewClaudeAccount {
+        label: "Subscription".into(),
+        kind: ClaudeAccountKind::Subscription,
+        api_key: None,
+        api: None,
+    })?;
+    let subscription = account_home(&sub.id)?.canonicalize()?;
+    let registry = load()?;
+    assert_eq!(account_id_for_home(&registry, &subscription), sub.id);
+    assert!(api_launch_config(&subscription)?.is_none());
+    for home in [&ordinary, &canonical, &alias.join(HOMES_DIR).join(&api.id)] {
+        assert_eq!(account_id_for_home(&registry, home), api.id);
+        assert_eq!(api_launch_config(home)?.unwrap()["accountId"], api.id);
+        let record = claude_record(home);
+        let current = &record.claude_session.as_ref().unwrap().deployment;
+        let mut target = current.clone();
+        target.claude_home = ordinary.clone();
+        target.python = fixture.root().join("new-python");
+        let pin = crate::runtime::claude_pin::plan_pin(current, &target)?.unwrap();
+        assert_eq!(&pin.claude_home, home);
+    }
+    let record = claude_record(&canonical);
+    let mut sessions = crate::session::model::CutexSessionStore::default();
+    sessions
+        .sessions
+        .insert(record.cutex_session_id.clone(), record);
+    crate::session::store::save_cutex_session_store(&sessions)?;
+    assert!(matches!(remove(&api.id, true), Err(RemoveError::InUse(_))));
+    assert!(ordinary.is_dir() && key_path(&api.id)?.is_file());
+    assert!(load()?.find(&api.id).is_some());
+    Ok(())
 }

@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 pub const METHOD: &str = "cutex/session/files/revert";
 pub const EVENT: &str = "cutex/session/filesReverted";
+pub(super) const BUSY: &str = "revert_busy";
 
 #[derive(Debug)]
 struct Params {
@@ -316,8 +317,8 @@ fn read_turn(
     turn: &str,
 ) -> Result<ReadTurn, UserInputExecutionError> {
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("CUTEX_TEST_FILES_REVERT_HISTORY") {
-        let private = std::env::var_os("CUTEX_TEST_PRIVATE_HOME")
+    if let Some(path) = crate::config::env::var_os("CUTEX_TEST_FILES_REVERT_HISTORY") {
+        let private = crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME")
             .map(PathBuf::from)
             .filter(|p| p.join(crate::config::paths::PRIVATE_HOME_MARKER).is_file())
             .ok_or_else(|| {
@@ -495,9 +496,9 @@ fn prepare(
     }
     later_warnings(&cwd, &changes, &read, &mut warnings);
     #[cfg(debug_assertions)]
-    if std::env::var_os("CUTEX_TEST_FILES_REVERT_HISTORY").is_some() {
+    if crate::config::env::var_os("CUTEX_TEST_FILES_REVERT_HISTORY").is_some() {
         let private =
-            std::env::var_os("CUTEX_TEST_PRIVATE_HOME").and_then(|p| std::fs::canonicalize(p).ok());
+            crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").and_then(|p| std::fs::canonicalize(p).ok());
         if !private.is_some_and(|p| {
             std::iter::once(&root)
                 .chain(project_root.iter())
@@ -560,10 +561,45 @@ pub(super) fn dispatch(
         let plan = prepared.build(&params)?;
         return Ok(result(id, thread, &params, &plan, &prepared.warnings, &[]));
     }
+    with_revert_admission(id, || apply_revert(repository, context, owner, id, thread, request, params))
+}
+
+// HTTP already owns this lane through dispatch, so the reservation nests.
+// The file-write boundary also keeps the same guarantee for direct callers.
+fn with_revert_admission<T>(
+    id: &str,
+    apply: impl FnOnce() -> Result<T, UserInputExecutionError>,
+) -> Result<T, UserInputExecutionError> {
+    let lane = super::user_input::session_input_lock(id)
+        .map_err(|cause| error("persistence_unavailable", cause, json!({})))?;
+    let _reservation = lane.reserve()
+        .map_err(|cause| error("persistence_unavailable", cause, json!({})))?;
+    apply()
+}
+
+fn apply_revert(
+    repository: &EventRepository,
+    context: ManagementRequestContext,
+    owner: Option<&HumanManagementPrincipal>,
+    id: &str,
+    thread: &str,
+    request: &ValidatedCutexRequest,
+    params: Params,
+) -> Result<Value, UserInputExecutionError> {
     let home = crate::config::paths::runtime_dir()
         .map_err(|e| error("persistence_unavailable", e, json!({})))?
         .join("file-reverts");
-    let _lock = journal::lock(&home).map_err(|e| error("persistence_unavailable", e, json!({})))?;
+    let _lock = journal::try_lock(&home).map_err(|cause| match cause {
+        journal::LockError::Busy => UserInputExecutionError {
+            retryable: true,
+            ..error(
+                BUSY,
+                "Another file revert is in progress. This request has not started.",
+                json!({"started":false}),
+            )
+        },
+        journal::LockError::Unavailable(e) => error("persistence_unavailable", e, json!({})),
+    })?;
     let map_failure = |failure: journal::Failure| {
         let mut e = error(
             failure.code,
@@ -681,6 +717,24 @@ fn preflight<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_revert_reserves_target_session_admission_through_execution() {
+        use super::super::session_coordination::ReservationError;
+        let id = sid();
+        let lane = super::super::user_input::session_input_lock(&id).unwrap();
+        with_revert_admission(&id, || {
+            std::thread::scope(|scope| {
+                let competing = scope.spawn(|| {
+                    assert!(matches!(lane.try_lock(), Err(ReservationError::WouldBlock)));
+                });
+                competing.join().unwrap();
+            });
+            Ok(())
+        }).unwrap();
+        assert!(lane.try_lock().is_ok());
+    }
+
     #[test]
     fn strict_params_and_preview_rejection() {
         for bad in [

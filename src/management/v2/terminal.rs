@@ -5,6 +5,7 @@
 //! Output is kept in a bounded scrollback ring and streamed over SSE with
 //! byte-offset event IDs so a client can reattach without gaps.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io::Read;
@@ -26,6 +27,10 @@ use serde_json::Value;
 use super::workspace::ResolvedRoot;
 use super::workspace::WorkspaceError;
 use super::workspace::WorkspaceResult;
+
+mod slot;
+use slot::{Slot, Unavailable};
+type Killer = Box<dyn portable_pty::ChildKiller + Send + Sync>;
 
 pub const MAX_LIVE_TERMINALS: usize = 16;
 const MAX_RETAINED_TERMINALS: usize = 32;
@@ -75,13 +80,11 @@ struct Terminal {
     shell: String,
     pid: Option<u32>,
     created_at: String,
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer: Slot<Box<dyn Write + Send>>,
     master: Mutex<Option<Box<dyn portable_pty::MasterPty + Send>>>,
-    killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
-    /// Held by the waiter while it records the shell's exit and reaps it, and
-    /// by the kill escalation while it signals: the escalation never signals a
-    /// reaped (possibly reused) pid.
-    child_exited: Mutex<bool>,
+    // The original hangup, escalation and Unix reaper share the same
+    // permission to reference this child. Retire it before releasing the PID.
+    killer: Slot<Killer>,
     state: Mutex<TerminalState>,
 }
 
@@ -308,6 +311,22 @@ pub fn create(root: &ResolvedRoot, body: &[u8]) -> WorkspaceResult<Value> {
     let pair = portable_pty::native_pty_system()
         .openpty(size)
         .map_err(|error| WorkspaceError::new(503, "pty_unavailable", format!("{error:#}")))?;
+    // The Unix reader and writer duplicate this file description. A blocked
+    // master write can outlive even the slave process. Make backpressure
+    // cancellable before spawning, while failure still needs no child cleanup.
+    #[cfg(unix)]
+    let poll_fd = pair.master.as_raw_fd();
+    #[cfg(unix)]
+    if let Some(fd) = poll_fd {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(WorkspaceError::new(
+                503,
+                "pty_unavailable",
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+    }
     let mut command = portable_pty::CommandBuilder::new(&program);
     command.args(&args);
     command.cwd(&root.display);
@@ -328,8 +347,6 @@ pub fn create(root: &ResolvedRoot, body: &[u8]) -> WorkspaceResult<Value> {
         .map_err(|error| WorkspaceError::new(503, "pty_unavailable", format!("{error:#}")))?;
     let killer = child.clone_killer();
     let pid = child.process_id();
-    #[cfg(unix)]
-    let poll_fd = pair.master.as_raw_fd();
     #[cfg(not(unix))]
     let poll_fd: Option<i32> = None;
     let id = format!("term-{}", uuid::Uuid::new_v4().simple());
@@ -341,10 +358,9 @@ pub fn create(root: &ResolvedRoot, body: &[u8]) -> WorkspaceResult<Value> {
         shell: program,
         pid,
         created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        writer: Mutex::new(writer),
+        writer: Slot::new(writer, "terminal_writer"),
         master: Mutex::new(Some(pair.master)),
-        killer: Mutex::new(killer),
-        child_exited: Mutex::new(false),
+        killer: Slot::new(killer, "terminal_signal"),
         state: Mutex::new(TerminalState {
             scrollback: VecDeque::new(),
             end_offset: 0,
@@ -371,22 +387,22 @@ pub fn create(root: &ResolvedRoot, body: &[u8]) -> WorkspaceResult<Value> {
     std::thread::Builder::new()
         .name(format!("cutex-pty-wait-{id}"))
         .spawn(move || {
-            // Wait without reaping, then reap under the lock (see child_exited).
             #[cfg(unix)]
-            if let Some(pid) = pid {
-                wait_exited_no_reap(pid);
-            }
-            let code = {
-                let mut exited = waiter_terminal
-                    .child_exited
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let code = child.wait().ok().map(|status| status.exit_code());
-                *exited = true;
-                code
-            };
+            let code = wait_child(
+                &waiter_terminal.killer,
+                &mut *child,
+                pid,
+                wait_exited_no_reap,
+            );
+            // On Windows the killer owns a process handle, independent of PID reuse.
+            #[cfg(not(unix))]
+            let code = checked_operation!(ProcessWait, child.wait())
+                .ok()
+                .map(|status| status.exit_code());
+            waiter_terminal.writer.close();
+            waiter_terminal.killer.close();
             // Give the reader a moment to drain what the shell wrote last.
-            std::thread::sleep(Duration::from_millis(150));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(150)));
             stop_reading.store(true, Ordering::SeqCst);
             // ConPTY keeps the output pipe open until the pseudoconsole is
             // closed: close it first there. Unix: the reader polls the master
@@ -396,7 +412,7 @@ pub fn create(root: &ResolvedRoot, body: &[u8]) -> WorkspaceResult<Value> {
                     master.take();
                 }
             }
-            let _ = reader_thread.join();
+            let _ = checked_operation!(ThreadWait, reader_thread.join());
             if let Ok(mut master) = waiter_terminal.master.lock() {
                 master.take();
             }
@@ -406,9 +422,63 @@ pub fn create(root: &ResolvedRoot, body: &[u8]) -> WorkspaceResult<Value> {
     Ok(terminal.summary())
 }
 
+/// Only the waiter reaps. WNOWAIT leaves the identity pinned while any
+/// earlier signal finishes. Retire both hangup and escalation before wait.
+#[cfg(unix)]
+fn wait_child(
+    killer: &Slot<Killer>,
+    child: &mut dyn portable_pty::Child,
+    pid: Option<u32>,
+    observe: impl FnOnce(u32) -> std::io::Result<()>,
+) -> Option<u32> {
+    if let Some(pid) = pid {
+        match observe(pid) {
+            Ok(()) => {
+                killer.with(|_| killer.close()).expect("sole child waiter");
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                killer.with(|_| killer.close()).expect("sole child waiter");
+                return None;
+            }
+            Err(_) => {
+                // On systems without WNOWAIT, only a nonblocking child
+                // probe may temporarily exclude signals. Never block a kill
+                // behind wait() while the child might still be running.
+                loop {
+                    let result = killer
+                        .with(|_| {
+                            let status = child.try_wait();
+                            if matches!(status, Ok(Some(_)))
+                                || status
+                                    .as_ref()
+                                    .is_err_and(|e| e.raw_os_error() == Some(libc::ECHILD))
+                            {
+                                killer.close();
+                            }
+                            status
+                        })
+                        .expect("sole child waiter");
+                    match result {
+                        Ok(Some(status)) => return Some(status.exit_code()),
+                        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return None,
+                        _ => checked_operation!(
+                            RetrySleep,
+                            std::thread::sleep(Duration::from_millis(50))
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    // Without a PID there is no raw Unix signal target to protect.
+    checked_operation!(ProcessWait, child.wait())
+        .ok()
+        .map(|status| status.exit_code())
+}
+
 /// Block until `pid` has exited, leaving it unreaped (`WNOWAIT`).
 #[cfg(unix)]
-fn wait_exited_no_reap(pid: u32) {
+fn wait_exited_no_reap(pid: u32) -> std::io::Result<()> {
     loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let result = unsafe {
@@ -419,9 +489,12 @@ fn wait_exited_no_reap(pid: u32) {
                 libc::WEXITED | libc::WNOWAIT,
             )
         };
-        if result == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-        {
-            return;
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
 }
@@ -483,6 +556,10 @@ fn read_loop(
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => terminal.push_output(&buffer[..count]),
+            #[cfg(unix)]
+            Err(error) if poll_fd.is_some() && error.kind() == std::io::ErrorKind::WouldBlock => {
+                continue
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
@@ -512,15 +589,70 @@ pub fn input(id: &str, body: &[u8]) -> WorkspaceResult<Value> {
             "the terminal has exited",
         ));
     }
-    let mut writer = terminal
+    terminal
         .writer
-        .lock()
-        .map_err(|_| WorkspaceError::internal("terminal writer poisoned"))?;
-    writer
-        .write_all(request.data.as_bytes())
-        .and_then(|()| writer.flush())
-        .map_err(|error| WorkspaceError::new(409, "terminal_write_failed", error.to_string()))?;
+        .with(|writer| write_input(writer, request.data.as_bytes(), || terminal.writer.closed()))
+        .map_err(|error| match error {
+            Unavailable::Closed => {
+                WorkspaceError::new(409, "terminal_exited", "the terminal has closed")
+            }
+            Unavailable::Busy => {
+                WorkspaceError::new(429, "terminal_input_busy", "terminal input queue is full")
+            }
+        })??;
     Ok(json!({ "terminalId": id, "written": request.data.len() }))
+}
+
+fn write_input(
+    writer: &mut impl Write,
+    bytes: &[u8],
+    closed: impl Fn() -> bool,
+) -> WorkspaceResult<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        if closed() {
+            return Err(WorkspaceError::new(
+                409,
+                "terminal_write_failed",
+                format!("PTY closed after {written} of {} bytes", bytes.len()),
+            ));
+        }
+        match writer.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(WorkspaceError::new(
+                    409,
+                    "terminal_write_failed",
+                    format!(
+                        "PTY stopped accepting input after {written} of {} bytes",
+                        bytes.len()
+                    ),
+                ))
+            }
+            Ok(count) => written += count,
+            #[cfg(unix)]
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(10)));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(WorkspaceError::new(
+                    409,
+                    "terminal_write_failed",
+                    format!(
+                        "PTY write failed after {written} of {} bytes: {error}",
+                        bytes.len()
+                    ),
+                ))
+            }
+        }
+    }
+    writer.flush().map_err(|error| {
+        WorkspaceError::new(
+            409,
+            "terminal_write_failed",
+            format!("PTY accepted {written} bytes but flush failed: {error}"),
+        )
+    })
 }
 
 /// `POST /v2/terminals/{id}/resize` body `{cols, rows}`.
@@ -560,26 +692,33 @@ pub fn resize(id: &str, body: &[u8]) -> WorkspaceResult<Value> {
 
 /// `DELETE /v2/terminals/{id}`: kill (if running) and forget the terminal.
 pub fn kill(id: &str) -> WorkspaceResult<Value> {
-    let terminal = get(id)?;
-    let was_running = !terminal
-        .state
-        .lock()
-        .map(|state| state.exited)
-        .unwrap_or(true);
+    // Exactly one DELETE owns this terminal. No registry access spans a
+    // signal, and callers already holding an Arc cannot submit another write.
+    let terminal = {
+        let mut entries = registry()
+            .lock()
+            .map_err(|_| WorkspaceError::internal("terminal registry poisoned"))?;
+        entries.remove(id)
+    }
+    .ok_or_else(|| WorkspaceError::new(404, "terminal_not_found", "no such terminal"))?;
+    terminal.writer.close();
+    let was_running = {
+        let state = terminal.state.lock();
+        !state.map(|state| state.exited).unwrap_or(true)
+    };
     if was_running {
-        if let Ok(mut killer) = terminal.killer.lock() {
-            let _ = killer.kill();
-        }
+        let _ = terminal.killer.with(|killer| killer.kill());
         #[cfg(unix)]
         if let Some(pid) = terminal.pid {
-            let terminal = terminal.clone();
-            let _ = std::thread::Builder::new()
+            let target = terminal.clone();
+            if std::thread::Builder::new()
                 .name(format!("cutex-pty-kill-{id}"))
-                .spawn(move || escalate_kill(&terminal, pid));
+                .spawn(move || escalate_kill(&target.killer, pid))
+                .is_err()
+            {
+                escalate_kill(&terminal.killer, pid);
+            }
         }
-    }
-    if let Ok(mut registry) = registry().lock() {
-        registry.remove(id);
     }
     Ok(json!({ "terminalId": id, "killed": was_running }))
 }
@@ -587,28 +726,21 @@ pub fn kill(id: &str) -> WorkspaceResult<Value> {
 /// The shell is still running [`KILL_GRACE`] after the hangup: SIGKILL its
 /// process group (the shell leads its own session and group) and the shell.
 #[cfg(unix)]
-fn escalate_kill(terminal: &Terminal, pid: u32) {
-    let deadline = std::time::Instant::now() + KILL_GRACE;
-    loop {
-        {
-            let exited = terminal
-                .child_exited
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *exited {
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                // Not reaped while this lock is held, so the pid is still ours.
-                unsafe {
-                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                }
-                return;
-            }
+fn escalate_kill(killer: &Slot<Killer>, pid: u32) {
+    after_grace(killer, KILL_GRACE, || {
+        // Both targets belong to the same unreaped child. An earlier exit
+        // retires the slot, including during the grace period.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    });
+}
+
+#[cfg(unix)]
+fn after_grace(killer: &Slot<Killer>, grace: Duration, signal: impl FnOnce()) {
+    checked_operation!(RetrySleep, std::thread::sleep(grace));
+    let _ = killer.with(|_| signal());
 }
 
 /// Snapshot for (re)attachment: bytes after `since` when that offset is still
@@ -665,6 +797,7 @@ pub fn stream(
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let engine = base64::engine::general_purpose::STANDARD;
     let _ = (|| -> anyhow::Result<()> {
+        super::control_timing::http::phase(super::control_timing::http::Phase::Write);
         stream.write_all(
             crate::http::server::sse_response_head().as_bytes(),
         )?;
@@ -680,15 +813,12 @@ pub fn stream(
             super::workspace_fs::write_sse(stream, "exit", &json!({"exitCode": exit_code}))?;
             return Ok(());
         }
+        super::control_timing::http::sse_ready();
         let mut watch = crate::management::listeners::RevocationWatch::for_stream(stream)?;
         let mut last_write = std::time::Instant::now();
         loop {
-            if watch.disconnected()? { return Ok(()); }
-            if let Some(token_id) = watch.revoked() {
-                crate::management::listeners::write_revoked_frame(stream, &token_id)?;
-                return Ok(());
-            }
-            match receiver.recv_timeout(crate::management::listeners::STREAM_TICK) {
+            if !watch.continue_stream(stream)? { return Ok(()); }
+            match checked_operation!(ThreadWait, receiver.recv_timeout(crate::management::listeners::STREAM_TICK)) {
                 Ok(TerminalEvent::Output(end, bytes)) => {
                     write_output(stream, end, &engine.encode(bytes.as_slice()), false, false)?;
                     last_write = std::time::Instant::now();
@@ -947,4 +1077,51 @@ mod tests {
         drop(holder);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_a_full_pty_releases_both_input_requests() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, root) = session_root("full");
+        let script = dir.join("no-read.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nstty raw -echo || exit 1\ntrap '' HUP\necho ready-stalled\nexec sleep 20\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let body = json!({ "cols": 80, "rows": 24, "shell": script.to_string_lossy() }).to_string();
+        let created = create(&root, body.as_bytes()).unwrap();
+        let id = created["terminalId"].as_str().unwrap();
+        let terminal = get(id).unwrap();
+        let timeout = Duration::from_secs(10);
+        assert!(collect_output(&terminal, "ready-stalled", timeout));
+
+        // Neither request fits in the kernel buffer. Whichever starts first
+        // must stop when closed, even with the slave still open.
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..2 {
+            let id = id.to_string();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let body = json!({"data": "x".repeat(512 * 1024)}).to_string();
+                tx.send(input(&id, body.as_bytes())).unwrap();
+            });
+        }
+        let deadline = Instant::now() + timeout;
+        while terminal.writer.waiting() != 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let queued = terminal.writer.waiting();
+        assert_eq!(kill(id).unwrap()["killed"], true);
+        assert_eq!(queued, 1);
+        let mut errors = [(); 2].map(|_| rx.recv_timeout(timeout).unwrap().unwrap_err().code);
+        errors.sort();
+        assert_eq!(errors, ["terminal_exited", "terminal_write_failed"]);
+        assert!(wait_exited(&terminal, timeout));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
+
+#[cfg(test)]
+mod concurrency_tests;

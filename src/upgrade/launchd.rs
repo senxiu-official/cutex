@@ -25,6 +25,7 @@ use anyhow::Context;
 
 use super::service::{Exec, ServiceControl, ServiceNames};
 
+pub const NEW_LABEL_PREFIX: &str = "dev.tethysune.";
 pub const LABEL_PREFIX: &str = "dev.cutex.";
 /// First line after the XML prolog of every plist `cutex service install`
 /// writes; a plist without it is never overwritten or removed.
@@ -33,6 +34,9 @@ pub const PLIST_MARKER: &str = "<!-- Managed by `cutex service install`; edits a
 /// `cutex-agent-bus.service` → `dev.cutex.agent-bus`.
 pub fn label_for_unit(unit: &str) -> String {
     let stem = unit.strip_suffix(".service").unwrap_or(unit);
+    if let Some(stem) = stem.strip_prefix("tethys-une-") {
+        return format!("{NEW_LABEL_PREFIX}{stem}");
+    }
     let stem = stem.strip_prefix("cutex-").unwrap_or(stem);
     format!("{LABEL_PREFIX}{stem}")
 }
@@ -68,7 +72,7 @@ pub fn log_path(base: &Path, label: &str) -> PathBuf {
     posix_join(base, &["logs", &format!("{label}.log")])
 }
 
-fn xml_escape(value: &str) -> String {
+pub(super) fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -148,7 +152,7 @@ impl AgentSpec {
 }
 
 /// Environment every agent carries: the service manager, the install base
-/// and, for an independent instance, its `CUTEX_HOME` (the systemd units'
+/// and `CUTEX_HOME` (an independent instance's, else empty; the systemd units'
 /// `Environment=` lines). launchd starts jobs with a minimal PATH; native
 /// tools need the usual system directories.
 fn agent_environment(base: &Path, cutex_home: Option<&Path>) -> Vec<(String, String)> {
@@ -160,6 +164,9 @@ fn agent_environment(base: &Path, cutex_home: Option<&Path>) -> Vec<(String, Str
     if let Some(home) = cutex_home {
         env.push((crate::config::instance::HOME_ENV.to_string(), home.display().to_string()));
     }
+    let primary: Vec<_> = env.iter().filter(|(name, _)| name.starts_with("CUTEX_"))
+        .map(|(name, value)| (name.replacen("CUTEX_", "TETHYS_UNE_", 1), value.clone())).collect();
+    env.extend(primary);
     env
 }
 
@@ -247,7 +254,7 @@ pub struct LaunchdControl<'a> {
 }
 
 impl LaunchdControl<'_> {
-    fn bootout(&self, unit: &str) -> anyhow::Result<()> {
+    pub(super) fn bootout(&self, unit: &str) -> anyhow::Result<()> {
         let label = label_for_unit(unit);
         match self.exec.run("launchctl", &bootout_args(self.uid, &label)) {
             Ok(_) => Ok(()),
@@ -256,7 +263,7 @@ impl LaunchdControl<'_> {
             Err(error) => Err(error),
         }
     }
-    fn bootstrap(&self, unit: &str) -> anyhow::Result<()> {
+    pub(super) fn bootstrap(&self, unit: &str) -> anyhow::Result<()> {
         let plist = self.agents_dir.join(plist_file_name(&label_for_unit(unit)));
         anyhow::ensure!(plist.is_file(), "{} missing", plist.display());
         self.exec.run("launchctl", &bootstrap_args(self.uid, &plist)).map(|_| ())
@@ -274,30 +281,36 @@ impl ServiceControl for LaunchdControl<'_> {
     }
 }
 
-/// Write both plists (refusing one this command did not write unless
-/// `force`). Returns their paths (bus, management).
+/// Write a staged pair, refusing foreign or edited definitions even if an
+/// older caller passes the historical force flag.
 pub fn write_agents(
     agents_dir: &Path,
     base: &Path,
     names: &ServiceNames,
     cutex_home: Option<&Path>,
-    force: bool,
+    _force: bool,
 ) -> anyhow::Result<(PathBuf, PathBuf)> {
     let bus = bus_agent(base, names, cutex_home);
     let management = management_agent(base, names, cutex_home);
     let bus_path = agents_dir.join(plist_file_name(&bus.label));
     let management_path = agents_dir.join(plist_file_name(&management.label));
-    for path in [&bus_path, &management_path] {
-        anyhow::ensure!(
-            force || !existing_foreign(path),
-            "{} exists and was not written by `cutex service install`; refusing (use --force to replace it)",
-            path.display()
-        );
+    let definitions = [(&bus_path,bus.plist()), (&management_path,management.plist())];
+    for (path, text) in &definitions {
+        anyhow::ensure!(path.parent()==Some(agents_dir), "invalid agent label");
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => anyhow::ensure!(
+                meta.is_file() && std::fs::read_to_string(path)? == *text,
+                "refusing to replace a foreign launch agent: {}",path.display()
+            ),
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
     }
-    std::fs::create_dir_all(agents_dir).with_context(|| format!("create {}", agents_dir.display()))?;
-    std::fs::create_dir_all(base.join("logs"))?;
-    crate::config::atomic::write_bytes_atomic(&bus_path, bus.plist().as_bytes())?;
-    crate::config::atomic::write_bytes_atomic(&management_path, management.plist().as_bytes())?;
+    super::service_identity::create_service_dir(agents_dir).with_context(|| format!("create {}", agents_dir.display()))?;
+    super::service_identity::create_service_dir(&base.join("logs"))?;
+    for (path,text) in definitions {
+        if !path.try_exists()? { super::service_identity::publish_new(path,&text)?; }
+    }
     Ok((bus_path, management_path))
 }
 
@@ -308,6 +321,13 @@ mod tests {
 
     #[test]
     fn labels_follow_the_recorded_unit_names() {
+        let fresh = ServiceNames::fresh();
+        assert_eq!(label_for_unit(&fresh.bus_unit), "dev.tethysune.agent-bus");
+        assert_eq!(label_for_unit(&fresh.management_unit), "dev.tethysune.management-api");
+        let agent = bus_agent(Path::new("/opt/core"), &fresh, Some(Path::new("")));
+        for key in ["CUTEX_HOME", "TETHYS_UNE_HOME"] {
+            assert!(agent.environment.contains(&(key.to_string(), String::new())));
+        }
         let names = ServiceNames::default();
         assert_eq!(label_for_unit(&names.bus_unit), "dev.cutex.agent-bus");
         assert_eq!(label_for_unit(&names.management_unit), "dev.cutex.management-api");
@@ -369,9 +389,11 @@ mod tests {
         let path = agents.join("dev.cutex.agent-bus.plist");
         std::fs::write(&path, "<?xml version=\"1.0\"?>\n<plist/>").unwrap();
         assert!(write_agents(&agents, &dir, &names, None, false).unwrap_err().to_string().contains("refusing"));
-        write_agents(&agents, &dir, &names, None, true).unwrap();
+        assert!(write_agents(&agents, &dir, &names, None, true).is_err());
+        assert!(existing_foreign(&path));
+        std::fs::remove_file(&path).unwrap();
+        write_agents(&agents, &dir, &names, None, false).unwrap();
         assert!(!existing_foreign(&path));
-        // Ours can be rewritten without force.
         write_agents(&agents, &dir, &names, None, false).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }

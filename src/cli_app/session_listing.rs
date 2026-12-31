@@ -29,7 +29,7 @@ pub(crate) fn cmd_session_list(list: &SessionListArgs) -> anyhow::Result<()> {
         )?;
         let store = load_cutex_session_store()?;
         if !store.sessions.values().any(|record| record.is_active()) {
-            println!("{DIM}No durable cutex sessions are known.{RESET}");
+            println!("{DIM}No durable TethysUNE Core sessions are known.{RESET}");
         } else {
             let empty_alden_sessions: [CuteAldenSession; 0] = [];
             let alden_slice = alden_sessions.as_deref().unwrap_or(&empty_alden_sessions);

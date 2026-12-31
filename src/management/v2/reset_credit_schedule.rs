@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -41,32 +42,19 @@ impl Policy {
     }
 }
 
-// All participating hosts reuse the key for this exact account and coupon.
-// A timeout or a second profile must not start another logical redemption.
+// Participating hosts and the PA redemption flow share the initial key.
 pub(crate) fn redemption_key(account: &str, credit_id: &str) -> String {
     let tuple = serde_json::to_vec(&("cutex.reset-credit.v1", account, credit_id))
         .expect("serialize string tuple");
     crate::asks::sha256_hex(&tuple)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exact_selection_and_expiry() {
-        let at = Policy::At {
-            credit_id: "a".into(),
-            at: 100,
-        };
-        assert_eq!(at.due("b", None), None);
-        assert_eq!(at.due("a", Some(100)), None);
-        assert_eq!(at.due("a", None), Some(100));
-        let before = Policy::BeforeExpiry { minutes: 60 };
-        assert_eq!(before.due("a", Some(7200)), Some(3600));
-        assert_eq!(before.due("a", None), None);
-        assert_ne!(redemption_key("ab", "c"), redemption_key("a", "bc"));
-    }
+// Advance only after a definitive result that left the coupon unused.
+// Hosts starting from the same previous key derive the same next key.
+fn next_redemption_key(previous: &str) -> String {
+    let tuple = serde_json::to_vec(&("cutex.reset-credit.next.v1", previous))
+        .expect("serialize string tuple");
+    crate::asks::sha256_hex(&tuple)
 }
 
 use anyhow::{ensure, Context, Result};
@@ -76,17 +64,106 @@ use std::path::Path;
 
 struct ScheduleDb(Connection);
 
+struct Attempt {
+    profile: String,
+    revision: Option<i64>,
+    token: String,
+    state: String,
+    at: i64,
+}
+
+impl Attempt {
+    fn unknown(&self) -> bool {
+        self.state == "unknownOutcome"
+    }
+
+    fn terminal_for(&self, profile: &str, revision: i64, policy: &Policy) -> bool {
+        let current = self.profile == profile && self.revision == Some(revision);
+        match self.state.as_str() {
+            "unknownOutcome" => false,
+            "nothingToReset" => current && matches!(policy, Policy::At { .. }),
+            "noCredit" => current,
+            _ => true,
+        }
+    }
+}
+
+fn read_attempt(db: &Connection, account: &str, credit: &str) -> Result<Option<Attempt>> {
+    Ok(db.query_row(
+        "SELECT profile,policy_revision,token,state,at FROM attempts WHERE account=?1 AND credit=?2",
+        params![account, credit],
+        |row| Ok(Attempt {
+            profile: row.get(0)?,
+            revision: row.get(1)?,
+            token: row.get(2)?,
+            state: row.get(3)?,
+            at: row.get(4)?,
+        }),
+    ).optional()?)
+}
+
+const RETRY_SECONDS: i64 = 60;
+const WORKER_POLL_SECONDS: i64 = 10;
+const MAX_IDLE_POLL_SECONDS: i64 = 15 * 60;
+const NORMAL_WINDOW_RETRY_SECONDS: i64 = 10 * 60;
+const FINAL_WINDOW_SECONDS: i64 = 10 * 60;
+const LAST_POLL_LEAD_SECONDS: i64 = 30;
+
+fn next_window_retry(policy: &Policy, at: i64, expiry: Option<i64>) -> i64 {
+    let Some(end) = expiry else {
+        return at + RETRY_SECONDS;
+    };
+    let last_poll = end - LAST_POLL_LEAD_SECONDS;
+    if at >= last_poll {
+        return end;
+    }
+    let final_window = end - FINAL_WINDOW_SECONDS;
+    let next = if matches!(policy, Policy::BeforeExpiry { .. }) && at < final_window {
+        (at + NORMAL_WINDOW_RETRY_SECONDS).min(final_window)
+    } else {
+        at + RETRY_SECONDS
+    };
+    next.min(last_poll)
+}
+
+fn next_read_retry(policy: &Policy, at: i64, cached: &[Value]) -> i64 {
+    cached.iter().filter_map(|row| {
+        let id = row["id"].as_str()?;
+        let expiry = row["expiresAt"].as_i64();
+        if expiry.is_some_and(|end| end <= at) {
+            return None;
+        }
+        let due = policy.due(id, expiry)?;
+        Some(if due > at { due } else { next_window_retry(policy, at, expiry) })
+    }).min().map_or(at + RETRY_SECONDS, |next| next.min(at + MAX_IDLE_POLL_SECONDS))
+}
+
 impl ScheduleDb {
     fn open(dir: &Path) -> Result<Self> {
         crate::management::client_tokens::ensure_private_dir(dir)?;
-        let db = Connection::open(dir.join("schedule.sqlite3"))?;
+        let mut db = Connection::open(dir.join("schedule.sqlite3"))?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS policy(profile TEXT PRIMARY KEY, revision INTEGER NOT NULL,
             account TEXT NOT NULL, body TEXT NOT NULL, credits TEXT NOT NULL DEFAULT '[]', refresh INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS attempts(account TEXT NOT NULL, credit TEXT NOT NULL, profile TEXT NOT NULL,
             token TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, notified INTEGER NOT NULL DEFAULT 0,
+            policy_revision INTEGER,
             PRIMARY KEY(account,credit));
             CREATE INDEX IF NOT EXISTS attempts_profile ON attempts(profile,at);")?;
+        let has_revision = |db: &Connection| db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attempts') WHERE name='policy_revision')",
+            [],
+            |row| row.get::<_, bool>(0),
+        );
+        if !has_revision(&db)? {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !has_revision(&tx)? {
+                // Legacy receipts do not identify a policy revision. Retain
+                // their outcome and token for account-wide reconciliation.
+                tx.execute_batch("ALTER TABLE attempts ADD COLUMN policy_revision INTEGER;")?;
+            }
+            tx.commit()?;
+        }
         Ok(Self(db))
     }
 
@@ -187,7 +264,33 @@ use std::net::TcpStream;
 static DISPATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn default_db() -> Result<ScheduleDb> {
-    ScheduleDb::open(&crate::config::paths::config_dir()?.join("runtime/reset-credit-schedule"))
+    let path = crate::config::paths::config_dir()?.join(crate::store::domain::RESET_CREDIT_SCHEDULE.path);
+    ScheduleDb::open(path.parent().context("reset credit schedule directory")?)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CleanupReference {
+    revision: i64,
+    policy: Policy,
+}
+
+pub(super) fn cleanup_reference(profile: &str) -> Result<Option<CleanupReference>> {
+    let path = crate::config::paths::config_dir()?.join(crate::store::domain::RESET_CREDIT_SCHEDULE.path);
+    if !path.try_exists()? { return Ok(None); }
+    let db = default_db()?;
+    let policy: Option<(i64, String)> = db.0.query_row("SELECT revision,body FROM policy WHERE profile=?1", [profile],
+        |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+    let Some((revision, body)) = policy else { return Ok(None); };
+    let policy = serde_json::from_str(&body)?;
+    Ok((policy != Policy::Off).then_some(CleanupReference { revision, policy }))
+}
+
+pub(super) fn revoke_for_cleanup(profile: &str, reviewed: &CleanupReference) -> Result<()> {
+    let _dispatch = DISPATCH.lock().map_err(|_| anyhow::anyhow!("reset credit schedule update unavailable"))?;
+    let mut db = default_db()?;
+    ensure!(db.configure(profile, "", reviewed.revision, &Policy::Off, &json!([]))?, "reset credit schedule changed since review");
+    Ok(())
 }
 
 pub(crate) fn account_fingerprint(read: &Value) -> Result<String> {
@@ -274,6 +377,17 @@ pub(super) fn handle(
                     "invalid schedule",
                 );
             }
+            let _admission = if input.policy != Policy::Off {
+                match crate::profiles::cleanup_admission::admit([profile.id.clone()]) {
+                    Ok(admission) => Some(admission),
+                    Err(error) => {
+                        let error = crate::profiles::cleanup_admission::admission_error(error);
+                        let status = super::server::human_agent_error_status(&error.code);
+                        return super::server::write_v2_error(stream, status, super::server::http_reason_for(status),
+                            &error.code, &error.message, error.retryable, error.details);
+                    }
+                }
+            } else { None };
             let (account, credits) = if input.policy == Policy::Off {
                 (String::new(), vec![])
             } else {
@@ -386,7 +500,7 @@ fn tick_profile(
     // Reserve the next poll before a fallible read so an offline host backs off.
     if db.0.execute(
         "UPDATE policy SET refresh=?1 WHERE profile=?2 AND revision=?3",
-        params![now + 60, profile.id, revision],
+        params![next_read_retry(&policy, now, &pending), profile.id, revision],
     )? == 0
     {
         return Ok(());
@@ -403,7 +517,7 @@ fn tick_profile(
         .is_some_and(|(all, count)| {
             all.iter().filter(|c| c["status"] == "available").count() as u64 >= count
         });
-    let mut next = now + 900;
+    let mut next = now + MAX_IDLE_POLL_SECONDS;
     let mut seen = std::collections::HashSet::new();
     for row in rows.iter().chain(pending.iter()) {
         let Some(id) = row["id"].as_str() else {
@@ -421,9 +535,9 @@ fn tick_profile(
         }
         let _dispatch = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
         let now = clock();
-        let expired = row["expiresAt"].as_i64().is_some_and(|end| end <= now);
+        let expiry = row["expiresAt"].as_i64();
+        let expired = expiry.is_some_and(|end| end <= now);
         let current = rows.iter().any(|r| r["id"] == id);
-        let key = redemption_key(&account, id);
         let tx =
             db.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active: bool = tx.query_row(
@@ -434,62 +548,82 @@ fn tick_profile(
         if !active {
             return Ok(());
         }
-        let prior: Option<(String, String)> = tx
-            .query_row(
-                "SELECT state,token FROM attempts WHERE account=?1 AND credit=?2",
-                params![account, id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if prior.as_ref().is_some_and(|(s, _)| s != "unknownOutcome") {
+        let prior = read_attempt(&tx, &account, id)?;
+        if prior.as_ref().is_some_and(|a| a.terminal_for(&profile.id, revision, &policy)) {
             continue;
         }
+        if !expired && matches!(policy, Policy::BeforeExpiry { .. }) {
+            if let (Some(attempt), Some(end)) = (&prior, expiry) {
+                if attempt.state == "nothingToReset" {
+                    let retry = next_window_retry(&policy, attempt.at, Some(end));
+                    if now < retry {
+                        next = next.min(retry);
+                        continue;
+                    }
+                }
+            }
+        }
+        let unknown = prior.as_ref().is_some_and(Attempt::unknown);
         let redeemed = read["rateLimitResetCredits"]["credits"]
             .as_array()
             .is_some_and(|list| {
                 list.iter()
                     .any(|c| c["id"] == id && c["status"] == "redeemed")
             });
-        let state = if expired && prior.is_some() {
-            "expiredUnknown"
-        } else if expired {
-            "expired"
-        } else if !current && complete && !redeemed && prior.is_none() {
-            "noCredit"
-        } else if redeemed && prior.is_none() {
+        let state = if expired {
+            if unknown { "expiredUnknown" } else { "expired" }
+        } else if redeemed && !unknown {
             "skippedRedeemed"
-        } else {
-            if !current && prior.is_none() {
-                continue;
-            }
+        } else if unknown || current {
             "unknownOutcome"
+        } else if complete {
+            "noCredit"
+        } else {
+            // The summary can arrive without the details for this cached coupon.
+            next = next.min(next_window_retry(&policy, now, expiry));
+            continue;
+        };
+        let previous_token = prior.as_ref().map_or("", |a| a.token.as_str());
+        let token = if state != "unknownOutcome" || unknown {
+            previous_token.to_owned()
+        } else if previous_token.is_empty() {
+            redemption_key(&account, id)
+        } else {
+            next_redemption_key(previous_token)
         };
         tx.execute(
-            "INSERT INTO attempts(account,credit,profile,token,state,at) VALUES(?1,?2,?3,?4,?5,?6)
-            ON CONFLICT(account,credit) DO UPDATE SET notified=CASE WHEN attempts.state<>excluded.state THEN 0 ELSE attempts.notified END,state=excluded.state,at=excluded.at",
-            params![account, id, profile.id, key, state, now],
+            "INSERT INTO attempts(account,credit,profile,token,state,at,policy_revision) VALUES(?1,?2,?3,?4,?5,?6,?7)
+            ON CONFLICT(account,credit) DO UPDATE SET
+            notified=CASE WHEN attempts.state<>excluded.state OR attempts.token<>excluded.token
+                          OR attempts.profile<>excluded.profile OR attempts.policy_revision IS NOT excluded.policy_revision
+                     THEN 0 ELSE attempts.notified END,
+            profile=excluded.profile,token=excluded.token,state=excluded.state,at=excluded.at,policy_revision=excluded.policy_revision",
+            params![account, id, profile.id, token, state, now, revision],
         )?;
         tx.commit()?;
         if state != "unknownOutcome" {
             continue;
         }
-        let token = prior.map_or(key, |(_, s)| s);
         let response =
             backend.codex_consume(profile, json!({"creditId":id,"idempotencyKey":token}));
         let outcome = response.as_ref().ok().and_then(|v| v["outcome"].as_str());
         if let Some(state @ ("reset" | "alreadyRedeemed" | "nothingToReset" | "noCredit")) = outcome
         {
+            let settled_at = clock();
             db.0.execute(
-                "UPDATE attempts SET state=?1,at=?2,notified=0 WHERE account=?3 AND credit=?4",
-                params![state, now, account, id],
+                "UPDATE attempts SET state=?1,at=?2,notified=0 WHERE account=?3 AND credit=?4 AND token=?5 AND state='unknownOutcome'",
+                params![state, settled_at, account, id, token],
             )?;
+            if state == "nothingToReset" && matches!(policy, Policy::BeforeExpiry { .. }) {
+                next = next.min(next_window_retry(&policy, settled_at, expiry));
+            }
         } else {
-            next = next.min(now + 60);
+            next = next.min(next_window_retry(&policy, clock(), expiry));
         }
     }
     if let Policy::At { credit_id, .. } = &policy {
-        let done: bool = db.0.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE account=?1 AND credit=?2 AND state<>'unknownOutcome')",
-            params![account,credit_id],|r|r.get(0))?;
+        let done = read_attempt(&db.0, &account, credit_id)?
+            .is_some_and(|a| a.terminal_for(&profile.id, revision, &policy));
         if done {
             db.configure(&profile.id, "", revision, &Policy::Off, &json!([]))?;
             return Ok(());
@@ -502,8 +636,8 @@ fn tick_profile(
         }
         // Detail lists can be truncated; retain previously scheduled rows for later reconciliation.
         let id = saved["id"].as_str().context("invalid cached credit")?;
-        let terminal: bool = db.0.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE account=?1 AND credit=?2 AND state<>'unknownOutcome')",
-            params![account,id],|r|r.get(0))?;
+        let terminal = read_attempt(&db.0, &account, id)?
+            .is_some_and(|a| a.terminal_for(&profile.id, revision, &policy));
         if !terminal {
             cached.push(saved);
         }
@@ -526,6 +660,11 @@ pub fn start_worker() {
                 let ids = db.0.prepare("SELECT profile FROM policy WHERE refresh<=?1 AND json_extract(body,'$.mode')<>'off' ORDER BY refresh")?
                     .query_map([now],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 for id in ids {
+                    let _admission = match crate::profiles::cleanup_admission::admit([id.clone()]) {
+                        Ok(admission) => admission,
+                        Err(error) if error.is::<crate::profiles::cleanup_admission::Busy>() => continue,
+                        Err(error) => return Err(error),
+                    };
                     if let Some(profile) = crate::profiles::quota::find_profile(&id)?.filter(|profile|
                         profile.id==id && super::profile_reset_credits::target(profile)==Target::Codex) {
                         if let Err(error) = tick_profile(&mut db,&profile,&LiveBackend,|| chrono::Utc::now().timestamp()) {
@@ -540,7 +679,7 @@ pub fn start_worker() {
             };
             if let Err(error) = run() { eprintln!("reset credit schedule: {error:#}"); }
             first = false;
-            std::thread::sleep(std::time::Duration::from_secs(10));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(WORKER_POLL_SECONDS as u64)));
         }
     }).expect("start reset credit scheduler");
 }
@@ -652,7 +791,7 @@ pub(crate) fn peer_status(
 fn notify_results(db: &ScheduleDb) -> Result<()> {
     use crate::owner_notify::store::{Level, NewNotification, OwnerNotifyStore};
     let mut q = db.0.prepare(
-        "SELECT account,credit,profile,state FROM attempts WHERE notified=0 ORDER BY at LIMIT 32",
+        "SELECT account,credit,profile,state,policy_revision FROM attempts WHERE notified=0 ORDER BY at LIMIT 32",
     )?;
     let rows = q
         .query_map([], |r| {
@@ -661,6 +800,7 @@ fn notify_results(db: &ScheduleDb) -> Result<()> {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -669,7 +809,7 @@ fn notify_results(db: &ScheduleDb) -> Result<()> {
     }
     let store = OwnerNotifyStore::open_default()?;
     let (settings, evaluator) = crate::notification_levels::Evaluator::current_with_owner();
-    for (account, id, profile, state) in rows {
+    for (account, id, profile, state, revision) in rows {
         let name =
             crate::profiles::quota::find_profile(&profile)?.map_or(profile.clone(), |p| p.name);
         let result = match state.as_str() {
@@ -697,12 +837,11 @@ fn notify_results(db: &ScheduleDb) -> Result<()> {
             turn_id: None,
         };
         let now = chrono::Utc::now();
-        let key = crate::asks::sha256_hex(&serde_json::to_vec(&(
-            "credit-schedule-notice",
-            &account,
-            &id,
-            &state,
-        ))?);
+        let identity = match revision {
+            Some(revision) => serde_json::to_vec(&("credit-schedule-notice-v2", &account, &id, &state, &profile, revision))?,
+            None => serde_json::to_vec(&("credit-schedule-notice", &account, &id, &state))?,
+        };
+        let key = crate::asks::sha256_hex(&identity);
         let caller = super::services::HOST_EVENT_SESSION_ID;
         store.create_action(caller, Some(&key), now, |records| {
             if matches!(records.replay(caller, &key, &key), Ok(None)) {
@@ -719,8 +858,8 @@ fn notify_results(db: &ScheduleDb) -> Result<()> {
             }
         })?;
         db.0.execute(
-            "UPDATE attempts SET notified=1 WHERE account=?1 AND credit=?2 AND state=?3",
-            params![account, id, state],
+            "UPDATE attempts SET notified=1 WHERE account=?1 AND credit=?2 AND state=?3 AND profile=?4 AND policy_revision IS ?5",
+            params![account, id, state, profile, revision],
         )?;
     }
     super::owner_notify::publish_pending_notices(&store);
@@ -731,15 +870,47 @@ fn notify_results(db: &ScheduleDb) -> Result<()> {
 mod simulation {
     use super::*;
     use crate::profiles::claude_resets;
+    use crate::profiles::lifecycle::tests::TestHome;
     use std::sync::Mutex;
+
+    #[test]
+    fn exact_selection_and_expiry() {
+        let at = Policy::At { credit_id: "a".into(), at: 100 };
+        assert_eq!(at.due("b", None), None);
+        assert_eq!(at.due("a", Some(100)), None);
+        assert_eq!(at.due("a", None), Some(100));
+        let before = Policy::BeforeExpiry { minutes: 60 };
+        assert_eq!(before.due("a", Some(7200)), Some(3600));
+        assert_eq!(before.due("a", None), None);
+        assert_ne!(redemption_key("ab", "c"), redemption_key("a", "bc"));
+    }
+
+    #[test]
+    fn account_cleanup_disables_only_the_reviewed_schedule_revision() {
+        let _home = TestHome::new();
+        assert!(cleanup_reference("fixture").unwrap().is_none());
+        let mut db = default_db().unwrap();
+        let policy = Policy::BeforeExpiry { minutes: 90 };
+        assert!(db.configure("fixture", "private-fixture", 0, &policy, &json!([])).unwrap());
+        let review = cleanup_reference("fixture").unwrap().unwrap();
+        assert!(db.configure("fixture", "private-fixture", 1, &Policy::BeforeExpiry { minutes: 60 }, &json!([])).unwrap());
+        assert!(revoke_for_cleanup("fixture", &review).is_err());
+        let review = cleanup_reference("fixture").unwrap().unwrap();
+        revoke_for_cleanup("fixture", &review).unwrap();
+        assert!(cleanup_reference("fixture").unwrap().is_none());
+    }
     struct Fake {
         calls: Mutex<Vec<Value>>,
         outcome: &'static str,
     }
     impl ResetBackend for Fake {
         fn codex_read(&self, _: &StoredAccount) -> Result<Value, String> {
+            if self.outcome == "readFailure" {
+                return Err("mock Native quota read failure".into());
+            }
             let sparse = match self.outcome {
                 "truncated" => Some(json!({"credits":[],"availableCount":1})),
+                "detailsUnavailable" => Some(json!({"credits":null,"availableCount":1})),
                 "absent" => Some(json!({"credits":[],"availableCount":0})),
                 "redeemed" => {
                     Some(json!({"credits":[{"id":"one","status":"redeemed"}],"availableCount":0}))
@@ -834,6 +1005,187 @@ mod simulation {
             assert_eq!(fake.calls.lock().unwrap().len(), count);
         }
     }
+    #[test]
+    fn rescheduling_an_unused_credit_preserves_new_due_time_and_advances_key() {
+        let home = TestHome::new();
+        let profile: StoredAccount =
+            serde_json::from_value(json!({"id":"p","name":"test","cli_kind":"codex"})).unwrap();
+        let fake = Fake { calls: Mutex::default(), outcome: "nothingToReset" };
+        let account = account_fingerprint(&fake.codex_read(&profile).unwrap()).unwrap();
+        let mut db = ScheduleDb::open(home.root()).unwrap();
+        let at = |at| Policy::At { credit_id: "one".into(), at };
+        assert!(db.configure("p", &account, 0, &at(100), &json!([])).unwrap());
+        tick_profile(&mut db, &profile, &fake, || 100).unwrap();
+        assert_eq!(db.view("p").unwrap()["revision"], 2);
+        assert_eq!(db.view("p").unwrap()["policy"]["mode"], "off");
+        assert!(db.configure("p", &account, 2, &at(300), &json!([])).unwrap());
+        drop(db);
+        let mut db = ScheduleDb::open(home.root()).unwrap();
+        tick_profile(&mut db, &profile, &fake, || 200).unwrap();
+        assert_eq!(db.view("p").unwrap()["policy"]["mode"], "at");
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        tick_profile(&mut db, &profile, &fake, || 300).unwrap();
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0]["idempotencyKey"], calls[1]["idempotencyKey"]);
+        let view = db.view("p").unwrap();
+        assert_eq!(view["history"][0]["state"], "nothingToReset");
+        assert_eq!(view["revision"], 4);
+        assert_eq!(view["policy"]["mode"], "off");
+    }
+
+    #[test]
+    fn before_expiry_retries_a_definitively_unused_credit_even_in_one_minute_window() {
+        let home = TestHome::new();
+        let profile: StoredAccount =
+            serde_json::from_value(json!({"id":"p","name":"test","cli_kind":"codex"})).unwrap();
+        let mut fake = Fake { calls: Mutex::default(), outcome: "nothingToReset" };
+        let account = account_fingerprint(&fake.codex_read(&profile).unwrap()).unwrap();
+        let mut db = ScheduleDb::open(home.root()).unwrap();
+        assert!(db.configure("p", &account, 0, &Policy::BeforeExpiry { minutes: 1 }, &json!([])).unwrap());
+        tick_profile(&mut db, &profile, &fake, || 940).unwrap();
+        tick_profile(&mut db, &profile, &fake, || 969).unwrap();
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        fake.outcome = "reset";
+        tick_profile(&mut db, &profile, &fake, || 970).unwrap();
+        tick_profile(&mut db, &profile, &fake, || 1000).unwrap();
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0]["idempotencyKey"], calls[1]["idempotencyKey"]);
+        assert_eq!(db.view("p").unwrap()["history"][0]["state"], "reset");
+    }
+
+    #[test]
+    fn last_minute_timeout_retries_with_the_same_key_before_expiry() {
+        // Keep TestHome's environment changes local to the schedule simulation.
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::reset_credit_schedule::simulation::last_minute_timeout_retries_with_the_same_key_before_expiry",
+        ) {
+            return;
+        }
+        let home = TestHome::new();
+        let profile: StoredAccount =
+            serde_json::from_value(json!({"id":"p","name":"test","cli_kind":"codex"})).unwrap();
+        let fake = Fake { calls: Mutex::default(), outcome: "timeout" };
+        let read = fake.codex_read(&profile).unwrap();
+        let account = account_fingerprint(&read).unwrap();
+        let policy = Policy::BeforeExpiry { minutes: 1 };
+        let mut db = ScheduleDb::open(home.root()).unwrap();
+        assert!(db.configure("p", &account, 0, &policy, &json!(available(&read, &policy))).unwrap());
+        tick_profile(&mut db, &profile, &fake, || 940).unwrap();
+        assert_eq!(db.view("p").unwrap()["history"][0]["state"], "unknownOutcome");
+        tick_profile(&mut db, &profile, &fake, || 969).unwrap();
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        tick_profile(&mut db, &profile, &fake, || 970).unwrap();
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["idempotencyKey"], calls[1]["idempotencyKey"]);
+        assert_eq!(db.view("p").unwrap()["history"][0]["state"], "alreadyRedeemed");
+    }
+
+    #[test]
+    fn last_minute_quota_read_failure_retries_using_cached_expiry() {
+        let home = TestHome::new();
+        let profile: StoredAccount =
+            serde_json::from_value(json!({"id":"p","name":"test","cli_kind":"codex"})).unwrap();
+        let mut fake = Fake { calls: Mutex::default(), outcome: "reset" };
+        let read = fake.codex_read(&profile).unwrap();
+        let account = account_fingerprint(&read).unwrap();
+        let policy = Policy::BeforeExpiry { minutes: 1 };
+        let mut db = ScheduleDb::open(home.root()).unwrap();
+        assert!(db.configure("p", &account, 0, &policy, &json!(available(&read, &policy))).unwrap());
+        fake.outcome = "readFailure";
+        assert!(tick_profile(&mut db, &profile, &fake, || 940).is_err());
+        fake.outcome = "reset";
+        tick_profile(&mut db, &profile, &fake, || 969).unwrap();
+        assert!(fake.calls.lock().unwrap().is_empty());
+        tick_profile(&mut db, &profile, &fake, || 970).unwrap();
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        assert_eq!(db.view("p").unwrap()["history"][0]["state"], "reset");
+    }
+
+    #[test]
+    fn last_minute_missing_details_retries_without_sending_until_details_return() {
+        let home = TestHome::new();
+        let profile: StoredAccount =
+            serde_json::from_value(json!({"id":"p","name":"test","cli_kind":"codex"})).unwrap();
+        let mut fake = Fake { calls: Mutex::default(), outcome: "reset" };
+        let read = fake.codex_read(&profile).unwrap();
+        let account = account_fingerprint(&read).unwrap();
+        let policy = Policy::BeforeExpiry { minutes: 1 };
+        let mut db = ScheduleDb::open(home.root()).unwrap();
+        assert!(db.configure("p", &account, 0, &policy, &json!(available(&read, &policy))).unwrap());
+
+        fake.outcome = "detailsUnavailable";
+        tick_profile(&mut db, &profile, &fake, || 940).unwrap();
+        assert!(fake.calls.lock().unwrap().is_empty());
+        assert_eq!(db.view("p").unwrap()["history"], json!([]));
+
+        fake.outcome = "reset";
+        tick_profile(&mut db, &profile, &fake, || 969).unwrap();
+        assert!(fake.calls.lock().unwrap().is_empty());
+        tick_profile(&mut db, &profile, &fake, || 970).unwrap();
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        assert_eq!(db.view("p").unwrap()["history"][0]["state"], "reset");
+    }
+
+    #[test]
+    fn before_expiry_cadence_increases_in_last_ten_minutes() {
+        let policy = Policy::BeforeExpiry { minutes: 60 };
+        let expiry = Some(9000);
+        assert_eq!(next_window_retry(&policy, 7000, expiry), 7600);
+        assert_eq!(next_window_retry(&policy, 8300, expiry), 8400);
+        assert_eq!(next_window_retry(&policy, 8400, expiry), 8460);
+        assert_eq!(next_window_retry(&policy, 8940, expiry), 8970);
+        assert_eq!(next_window_retry(&policy, 8970, expiry), 9000);
+        let at = Policy::At { credit_id: "one".into(), at: 7000 };
+        assert_eq!(next_window_retry(&at, 7000, expiry), 7060);
+    }
+
+    #[test]
+    fn upgrade_backup_preserves_a_legacy_unknown_key_across_rescheduling() {
+        let private = TestHome::new();
+        let home = private.root().join("source");
+        let backup = private.root().join("backup");
+        let db_file = home.join(crate::store::domain::RESET_CREDIT_SCHEDULE.path);
+        let directory = db_file.parent().unwrap();
+        crate::management::client_tokens::ensure_private_dir(directory).unwrap();
+        let profile: StoredAccount =
+            serde_json::from_value(json!({"id":"p","name":"test","cli_kind":"codex"})).unwrap();
+        let fake = Fake { calls: Mutex::default(), outcome: "alreadyRedeemed" };
+        let account = account_fingerprint(&fake.codex_read(&profile).unwrap()).unwrap();
+        {
+            let legacy = Connection::open(&db_file).unwrap();
+            legacy.execute_batch("CREATE TABLE attempts(account TEXT NOT NULL, credit TEXT NOT NULL, profile TEXT NOT NULL,
+                token TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, notified INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(account,credit));").unwrap();
+            legacy.execute("INSERT INTO attempts(account,credit,profile,token,state,at)
+                VALUES (?1,'one','p','legacy-pinned-key','unknownOutcome',100)", [&account]).unwrap();
+            legacy.execute("INSERT INTO attempts(account,credit,profile,token,state,at)
+                VALUES (?1,'two','p','legacy-unused-key','nothingToReset',99)", [&account]).unwrap();
+        }
+        let at = |at| Policy::At { credit_id: "one".into(), at };
+        {
+            let mut db = ScheduleDb::open(directory).unwrap();
+            assert!(db.configure("p", &account, 0, &at(100), &json!([])).unwrap());
+            assert!(db.configure("p", &account, 1, &at(200), &json!([])).unwrap());
+        }
+        crate::upgrade::backup::backup(&home, &backup).unwrap();
+        let restored = backup.join("home").join(crate::store::domain::RESET_CREDIT_SCHEDULE.path);
+        let mut db = ScheduleDb::open(restored.parent().unwrap()).unwrap();
+        let pending = read_attempt(&db.0, &account, "one").unwrap().unwrap();
+        assert_eq!(pending.revision, None);
+        assert!(pending.unknown());
+        let unused = read_attempt(&db.0, &account, "two").unwrap().unwrap();
+        assert!(!unused.terminal_for("p", 2, &at(200)));
+        tick_profile(&mut db, &profile, &fake, || 200).unwrap();
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["idempotencyKey"], "legacy-pinned-key");
+        assert_eq!(db.view("p").unwrap()["revision"], 3);
+        assert_eq!(db.view("p").unwrap()["history"][0]["state"], "alreadyRedeemed");
+    }
+
     #[test]
     fn changed_account_turns_off_and_audits_once() {
         let root = std::env::temp_dir().join(format!("reset-{}", uuid::Uuid::new_v4()));

@@ -32,7 +32,7 @@ pub(super) struct StartSessionMenuRow {
 
 pub(super) fn print_start_wizard_menu(quick_actions: &[StartQuickAction]) -> usize {
     println!();
-    println!("{BOLD}{CYAN}cutex Start{RESET}");
+    println!("{BOLD}{CYAN}TethysUNE Core Start{RESET}");
     for (idx, action) in quick_actions.iter().enumerate() {
         println!(
             "  {BOLD}{:>2}{RESET}. {} {CYAN}{}{RESET}  {DIM}{}{RESET}",
@@ -185,7 +185,7 @@ pub(super) fn print_session_edit_menu(record: &CutexSessionRecord, id: &str, sta
         wizard_value(groups_label(record))
     );
     println!(
-        "  8. {} cutex managed session                 {}",
+        "  8. {} TethysUNE Core managed session        {}",
         checkbox(cutex_session_is_managed(record)),
         if cutex_session_is_managed(record) {
             "managed"
@@ -214,7 +214,7 @@ pub(super) fn print_cutex_sessions_table(
     filter: &CutexSessionListFilter,
     rows: &[CutexSessionListRow],
 ) {
-    println!("{BOLD}{CYAN}cutex sessions{RESET}");
+    println!("{BOLD}{CYAN}TethysUNE Core sessions{RESET}");
     print_session_filter_note(hidden_count, filter);
     println!(
         "  {DIM}{:<11} {:<22} {:<9} {:<10} {:<10} {:<24} {:<28} {RESET}",
@@ -295,8 +295,8 @@ fn print_cutex_session_list_record(row: &CutexSessionListRow) {
         truncate_middle(&cwd, 28),
     );
     if let Some(name) = row.attach_session_name.as_deref() {
-        println!("    {GREEN}attach{RESET} cutex session attach --name {name}");
-        println!("    {YELLOW}takeover{RESET} cutex session attach --name {name} --takeover");
+        println!("    {GREEN}attach{RESET} tethys-une-core session attach --name {name}");
+        println!("    {YELLOW}takeover{RESET} tethys-une-core session attach --name {name} --takeover");
     }
     if let Some(managed_cwd) = row.managed_cwd.as_deref() {
         println!(
@@ -324,8 +324,8 @@ fn print_cute_alden_list_record(session: &CuteAldenSession, store: &CutexSession
         truncate_end(&linked_label, 22)
     );
     if session.name.is_some() {
-        println!("    {GREEN}attach{RESET} cutex session attach --name {name}");
-        println!("    {YELLOW}takeover{RESET} cutex session attach --name {name} --takeover");
+        println!("    {GREEN}attach{RESET} tethys-une-core session attach --name {name}");
+        println!("    {YELLOW}takeover{RESET} tethys-une-core session attach --name {name} --takeover");
     }
 }
 

@@ -172,6 +172,8 @@ pub struct SafetyBlock {
     pub tool_name: String,
     /// The exact tool input the runtime declined.
     pub tool_input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_cwd: Option<String>,
     /// Display form (the shell command for `Bash`).
     pub command: String,
     /// The runtime's reason (Claude Code's own text).
@@ -191,6 +193,25 @@ pub struct SafetyBlock {
     pub notice_read_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<SafetyStaleReason>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SafetyStaleReason {
+    Aged,
+    TurnMovedOn,
+    Superseded,
+    SameCommandSucceeded,
+}
+
+impl SafetyStaleReason {
+    pub fn prevents_grant(self) -> bool {
+        matches!(self, Self::Superseded | Self::SameCommandSucceeded)
+    }
 }
 
 impl SafetyBlock {
@@ -199,6 +220,35 @@ impl SafetyBlock {
     /// Still waiting for the owner.
     pub fn is_open(&self) -> bool {
         self.state == Self::BLOCKED
+    }
+
+    pub fn stale(&self) -> bool {
+        self.stale_reason.is_some()
+    }
+
+    fn merge_stale(&mut self, newer: &Self) {
+        if let Some(reason) = newer.stale_reason {
+            if self.stale_reason.is_none_or(|current| current != reason && !current.prevents_grant() && reason != SafetyStaleReason::Aged) {
+                self.stale_at.clone_from(&newer.stale_at);
+                self.stale_reason = Some(reason);
+            }
+        }
+    }
+
+    fn matching_input(&self) -> Value {
+        let shell = matches!(self.tool_name.as_str(), "Bash" | "PowerShell");
+        let mut input = self.tool_input.clone();
+        if let Some(object) = input.as_object_mut() {
+            object.remove("description");
+            if shell {
+                object.remove("timeout");
+                object.remove("run_in_background");
+                if object.get("dangerouslyDisableSandbox") == Some(&Value::Bool(false)) {
+                    object.remove("dangerouslyDisableSandbox");
+                }
+            }
+        }
+        if shell { json!([input, self.hook_cwd]) } else { input }
     }
 }
 
@@ -212,6 +262,13 @@ pub struct TemplateReview {
 }
 
 impl OwnerNotification {
+    fn quiet_stale_safety_block(&mut self) {
+        if self.safety_block.as_ref().is_some_and(SafetyBlock::stale) {
+            self.channels.clear();
+            self.actions = Some(Vec::new());
+        }
+    }
+
     pub fn is_final(&self) -> bool {
         if let Some(block) = &self.safety_block {
             return !block.is_open();
@@ -232,7 +289,7 @@ impl OwnerNotification {
         // A safety block needs the owner until decided, also after the
         // owner read the agent (`mark_agent_read` only acknowledges it).
         if let Some(block) = &self.safety_block {
-            return block.is_open() && self.actions.as_ref().is_some_and(|actions| actions.iter().any(|a| a == "needsYou"));
+            return block.is_open() && !block.stale() && self.actions.as_ref().is_some_and(|actions| actions.iter().any(|a| a == "needsYou"));
         }
         if self.needs_reply && self.origin == Origin::Agent {
             return matches!(self.state, State::Open | State::Acknowledged);
@@ -246,14 +303,16 @@ impl OwnerNotification {
     /// OS notifications / the big alert still show: open agent messages, and
     /// open cutex notices the owner gave a channel (notification levels).
     pub fn alerting(&self) -> bool {
-        self.state == State::Open && (self.origin != Origin::System || (self.actions.is_some() && !self.channels.is_empty()))
+        !self.safety_block.as_ref().is_some_and(SafetyBlock::stale)
+            && self.state == State::Open && (self.origin != Origin::System || (self.actions.is_some() && !self.channels.is_empty()))
     }
 
     /// Reaches the phone (`messageToOwner`, webhook `agent.message_to_owner`):
     /// channel `phone`; cutex notices only when notification levels decided
     /// it (older system records may list the phone).
     pub fn to_phone(&self) -> bool {
-        self.has_channel("phone") && (self.origin != Origin::System || self.actions.is_some())
+        !self.safety_block.as_ref().is_some_and(SafetyBlock::stale)
+            && self.has_channel("phone") && (self.origin != Origin::System || self.actions.is_some())
     }
 
     /// The notification level: decided at creation, or derived for older
@@ -637,7 +696,7 @@ impl OwnerNotifyState {
         &mut self,
         agent_id: &str,
         agent_name: Option<String>,
-        block: SafetyBlock,
+        mut block: SafetyBlock,
         settings: &OwnerNotifySettings,
         evaluator: &Evaluator,
         project: Option<Option<&str>>,
@@ -645,6 +704,11 @@ impl OwnerNotifyState {
     ) -> (OwnerNotification, bool) {
         if let Some(existing) = self.safety_record(agent_id, &block.block_id) {
             return (existing.clone(), false);
+        }
+        let cutoff = now - Duration::hours(i64::from(settings.safety_block_stale_hours));
+        if !block.stale() && crate::asks::parse_time(&block.blocked_at).is_some_and(|at| at <= cutoff) {
+            block.stale_reason = Some(SafetyStaleReason::Aged);
+            block.stale_at = Some(now_rfc3339(now));
         }
         let text = crate::asks::truncate_chars(
             &format!("Claude Code 安全检查拦下了一条命令：{}\n原因：{}", block.command, block.reason),
@@ -664,6 +728,7 @@ impl OwnerNotifyState {
         // create_decided queued `created` without the block: replace it.
         self.notices.pop();
         record.safety_block = Some(block);
+        record.quiet_stale_safety_block();
         self.notifications.insert(record.notification_id.clone(), record.clone());
         self.notice(super::CREATED_EVENT, &record);
         (record, true)
@@ -674,6 +739,55 @@ impl OwnerNotifyState {
         self.notifications.values().find(|record| {
             record.agent_id == agent_id && record.safety_block.as_ref().is_some_and(|block| block.block_id == block_id)
         })
+    }
+
+    /// Recompute open safety records after a block, an upgrade, a level change or an age tick.
+    pub fn refresh_safety_blocks(&mut self, evaluator: &Evaluator, now: DateTime<Utc>, deduplicate: bool) -> bool {
+        let mut latest = std::collections::HashMap::new();
+        if deduplicate {
+            for record in self.notifications.values() {
+                let Some(block) = &record.safety_block else { continue };
+                let Some(at) = crate::asks::parse_time(&block.blocked_at) else { continue };
+                let key = (&record.agent_id, &block.thread_id, &block.tool_name, block.matching_input().to_string());
+                latest.entry(key).and_modify(|entry| *entry = std::cmp::max(*entry, at)).or_insert(at);
+            }
+        }
+        let cutoff = now - Duration::hours(i64::from(evaluator.owner_settings().safety_block_stale_hours));
+        let mut updates = Vec::new();
+        for record in self.notifications.values() {
+            let Some(block) = record.safety_block.as_ref().filter(|block| block.is_open()) else { continue };
+            let mut next = record.clone();
+            let next_block = next.safety_block.as_mut().expect("safety record");
+            if let Some(at) = crate::asks::parse_time(&block.blocked_at).or_else(|| crate::asks::parse_time(&record.created_at)) {
+                let superseded = deduplicate && latest.get(&(&record.agent_id, &block.thread_id, &block.tool_name, block.matching_input().to_string()))
+                    .is_some_and(|newest| *newest > at);
+                if superseded && !block.stale_reason.is_some_and(SafetyStaleReason::prevents_grant) {
+                    next_block.stale_reason = Some(SafetyStaleReason::Superseded);
+                    next_block.stale_at = Some(now_rfc3339(now));
+                } else if !block.stale() && at <= cutoff {
+                    next_block.stale_reason = Some(SafetyStaleReason::Aged);
+                    next_block.stale_at = Some(now_rfc3339(now));
+                }
+            }
+            if next_block.stale() {
+                next.quiet_stale_safety_block();
+            } else {
+                let decision = evaluator.decide(&["system.safetyBlock"], Scope { agent: Some(&record.agent_id), project: None });
+                next.notification_level = Some(decision.level);
+                next.notification_event = Some(decision.event);
+                next.actions = Some(decision.actions);
+                next.channels = decision.channels;
+            }
+            if &next != record {
+                updates.push(next);
+            }
+        }
+        let changed = !updates.is_empty();
+        for record in updates {
+            self.notifications.insert(record.notification_id.clone(), record.clone());
+            self.notice(super::UPDATED_EVENT, &record);
+        }
+        changed
     }
 
     /// Apply a newer block state (the runtime's, or the owner's decision as
@@ -696,6 +810,12 @@ impl OwnerNotifyState {
         if block.notice_input_id.is_none() {
             block.notice_input_id = record.safety_block.as_ref().and_then(|old| old.notice_input_id.clone());
         }
+        if let Some(old) = &record.safety_block {
+            let mut merged = old.clone();
+            merged.merge_stale(&block);
+            block.stale_at = merged.stale_at;
+            block.stale_reason = merged.stale_reason;
+        }
         if record.safety_block.as_ref() == Some(&block) {
             return Ok((record.clone(), false));
         }
@@ -708,6 +828,7 @@ impl OwnerNotifyState {
             record.closed_at.get_or_insert(at);
         }
         record.safety_block = Some(block);
+        record.quiet_stale_safety_block();
         let record = record.clone();
         self.notice(super::UPDATED_EVENT, &record);
         Ok((record, true))

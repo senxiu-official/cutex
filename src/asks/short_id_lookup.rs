@@ -139,7 +139,7 @@ fn read_matches(
                         "archived record digest mismatch"
                     );
                 }
-                let ask: AskRecord = serde_json::from_slice(&bytes)?;
+                let ask = super::overview::summary_from_bytes(db,&bytes,false)?;
                 anyhow::ensure!(id == ask.ask_id, "ask record key mismatch");
                 matches.insert(id, ask);
             }

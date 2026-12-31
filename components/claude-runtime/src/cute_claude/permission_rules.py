@@ -61,12 +61,19 @@ def from_suggestions(suggestions) -> list[str]:
     return rules
 
 
+def shell_rule(name: str, arguments: dict) -> str | None:
+    if name == 'Bash':
+        command = arguments.get('command')
+        if isinstance(command, str) and command.strip() and not any(char in command for char in '*?()\\'):
+            return rule_string(name, command.strip())
+    return None
+
+
 def fallback(name: str, arguments: dict, workspace: Path) -> list[str]:
     """A narrow rule when the runtime suggested none: the exact Bash command,
     edits below the edited file's folder (workspace-relative), else the tool."""
-    if name == 'Bash':
-        command = arguments.get('command')
-        rule = rule_string('Bash', command.strip()) if isinstance(command, str) and command.strip() else None
+    if name in {'Bash', 'PowerShell'}:
+        rule = shell_rule(name, arguments)
         return [rule] if rule else []
     if name in EDIT_TOOLS:
         raw = arguments.get('notebook_path' if name == 'NotebookEdit' else 'file_path')
@@ -82,8 +89,16 @@ def fallback(name: str, arguments: dict, workspace: Path) -> list[str]:
 
 
 def offered(name: str, arguments: dict, context, workspace: Path) -> list[str]:
-    rules = from_suggestions(_field(context, 'suggestions'))
+    rules = suggested(name, context)
     return (rules or fallback(name, arguments, workspace))[:8]
+
+
+def suggested(name: str, context) -> list[str]:
+    rules = from_suggestions(_field(context, 'suggestions'))
+    if name in {'Bash', 'PowerShell'}:
+        rules = [rule for rule in rules
+                 if rule.startswith(f'{name}(') and rule[len(name) + 1:-1].strip() not in {'', '*', ':*'}]
+    return rules[:8]
 
 
 def load(state_dir: Path) -> list[str]:

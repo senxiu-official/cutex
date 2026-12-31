@@ -617,11 +617,12 @@ mod tests {
 
     #[test]
     fn owner_close_serializes_history_proof_and_commit_with_same_session_revert_lane() {
-        let fixture = Fixture::new();
+        // The lane registry is process-wide and keyed only by session ID.
+        let fixture = Fixture::for_recipient("cutex.8a46c40f-1f45-4650-a6d0-374e6c092edd");
         let now = Utc::now();
         let evidence = fixture.reviewed("lane-proof", now, "held");
         let request = fixture.request("lane-proof");
-        let lane = super::super::session_coordination::session_lane(TO).unwrap();
+        let lane = super::super::session_coordination::session_lane(fixture.recipient).unwrap();
         let assert_revert_blocked = || {
             let other = lane.clone();
             assert!(std::thread::spawn(move || matches!(
@@ -654,15 +655,20 @@ mod tests {
     struct Fixture {
         repository: AgentBusMessageRepository,
         root: PathBuf,
+        recipient: &'static str,
     }
     impl Fixture {
         fn new() -> Self {
+            Self::for_recipient(TO)
+        }
+        fn for_recipient(recipient: &'static str) -> Self {
             model::register_runtime_fence(|evidence| Ok(evidence.actual_turn_id != "unavailable"));
             let root =
                 std::env::temp_dir().join(format!("settlement-handler-{}", uuid::Uuid::new_v4()));
             Self {
                 repository: AgentBusMessageRepository::open(&root).unwrap(),
                 root,
+                recipient,
             }
         }
         fn queued(&self, id: &str, protected: bool) {
@@ -671,9 +677,9 @@ mod tests {
                 id: id.into(),
                 kind: AgentBusEnvelopeKind::Message,
                 from: FROM.into(),
-                to: TO.into(),
+                to: self.recipient.into(),
                 from_cutex_session_id: Some(FROM.into()),
-                to_cutex_session_id: Some(TO.into()),
+                to_cutex_session_id: Some(self.recipient.into()),
                 content: content.clone(),
                 delivery_mode: crate::agent_bus::delivery::AgentDeliveryMode::AfterTurn,
                 trigger_turn: true,
@@ -692,10 +698,10 @@ mod tests {
             };
             self.repository
                 .record_queued_isolated(AgentBusQueuedMessage {
-                    owner_cutex_session_id: TO.into(),
+                    owner_cutex_session_id: self.recipient.into(),
                     message_id: id.into(),
                     from_cutex_session_id: Some(FROM.into()),
-                    to_cutex_session_id: TO.into(),
+                    to_cutex_session_id: self.recipient.into(),
                     from_runtime_agent_id: Some("sender".into()),
                     to_runtime_agent_id: Some("recipient".into()),
                     delivery_mode: "after_turn".into(),
@@ -717,11 +723,11 @@ mod tests {
             self.queued(id, false);
             let frozen = self
                 .repository
-                .freeze_external_input(TO, id, |message| {
+                .freeze_external_input(self.recipient, id, |message| {
                     use crate::app_server::external_input::*;
                     let mut envelope = Envelope {
                         version: 1,
-                        owner_id: TO.into(),
+                        owner_id: self.recipient.into(),
                         thread_id: "11111111-1111-4111-8111-111111111111".into(),
                         runtime_generation: 1,
                         message: Message { images:vec![],
@@ -746,7 +752,7 @@ mod tests {
                 observing_generation: None,
                 schema_version: 1,
                 runtime: "claude".into(),
-                recipient_id: TO.into(),
+                recipient_id: self.recipient.into(),
                 runtime_generation: 1,
                 thread_id: frozen.thread_id.clone(),
                 message_id: id.into(),
@@ -949,6 +955,14 @@ mod tests {
         assert_eq!(failed.external_input_receipt, before.external_input_receipt);
         assert!(AgentBusMessageRepository::settlement_observation_failed(&failed, 9));
         assert!(!AgentBusMessageRepository::settlement_observation_failed(&failed, 10));
+        // A pre-upgrade failure can be re-observed even if the runtime did
+        // not restart. Only the failure cache changes, never the input.
+        let mut legacy = failed.clone();
+        legacy.error.as_mut().unwrap()["details"].as_object_mut().unwrap().remove("collectorRevision");
+        assert!(!AgentBusMessageRepository::settlement_observation_failed(&legacy, 9));
+        assert_eq!(legacy.external_input, before.external_input);
+        assert_eq!(legacy.external_input_last_observed, before.external_input_last_observed);
+        assert!(legacy.external_input_receipt.is_none() && legacy.a4_receipt.is_none());
         assert!(!fixture.repository.record_settlement_observation_failure(&before, 9).unwrap(), "stale CAS changed a newer row");
         assert!(!fixture.repository.record_settlement_observation_failure(&failed, 9).unwrap(), "same failure rewrote storage");
         let row = fixture.repository.stuck_view_by_id("unknown", Utc::now().timestamp() as u64).unwrap().unwrap();

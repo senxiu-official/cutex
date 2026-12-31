@@ -1,3 +1,6 @@
+use cutex::platform::lock_accounting::checked_operation;
+use cutex::asks::store::MaintenancePauseProbe;
+use anyhow::Context as _;
 use cutex::management::v2::session_coordination::{OperationLane, OperationReservation};
 
 use cutex::im::registry::ImRegistry;
@@ -8,17 +11,36 @@ use cutex::session::service::coding_registration_from_cutex_session_record;
 use cutex::session::model::CutexSessionRecord;
 use cutex::session::store::load_cutex_session_store;
 
-use cutex::session::lifecycle_gate::MANAGEMENT_V2_SESSION_MUTATION_LOCK;
+use cutex::session::lifecycle_gate::{MANAGEMENT_V2_SESSION_MUTATION_LOCK, RuntimeAdmission};
+use cutex::store::sqlite_contention::runtime_phase;
+use std::time::Instant;
 
-/// The lock every Management v2 session mutation holds (delete/fork too).
+/// Deletion requires whole-store exclusion, including unpublished adapter launches.
 pub(super) fn lock_session_mutations() -> Result<
     OperationReservation<'static>,
     cutex::management::v2::user_input::UserInputExecutionError,
 > {
-    MANAGEMENT_V2_SESSION_MUTATION_LOCK
-        .get_or_init(OperationLane::new)
-        .lock()
-        .map_err(|_| session_mutation_invalid("management v2 session mutation lock poisoned"))
+    use cutex::session::lifecycle_gate::AdapterFence;
+    cutex::session::lifecycle_gate::lock().map_err(|error| {
+        if let Some(fence) = error.downcast_ref::<AdapterFence>() {
+            let retryable = *fence == AdapterFence::Busy;
+            let code = if retryable {
+                cutex::asks::pause_admission::ADMISSION_BUSY_CODE
+            } else {
+                fence.code()
+            };
+            cutex::management::v2::user_input::UserInputExecutionError {
+                stage: "route".into(),
+                code: code.into(),
+                message: error.to_string(),
+                retryable,
+                details: serde_json::json!({"reason": fence.code()}),
+                outcome_unknown: false,
+            }
+        } else {
+            session_mutation_invalid("management v2 session mutation lock poisoned")
+        }
+    })
 }
 
 pub(crate) fn load_management_v2_registry() -> anyhow::Result<ImRegistry> {
@@ -26,6 +48,10 @@ pub(crate) fn load_management_v2_registry() -> anyhow::Result<ImRegistry> {
 }
 
 pub(crate) fn management_request_context() -> ManagementRequestContext {
+    cutex::management::v2::owner_ingress::install_turn_hint(|session| {
+        super::claude_runtime::turn_running_hint(session)
+            .or_else(|| super::app_server_runtime::turn_running_hint(session))
+    });
     // r274 cutex/input/interruptSend: the runtime half.
     cutex::management::v2::input_interrupt_send::install(super::app_server_user_input::interrupt_send_v2);
     cutex::management::v2::input_interrupt_send::install_many(super::app_server_user_input::interrupt_send_many_v2);
@@ -51,7 +77,7 @@ pub(crate) fn management_request_context() -> ManagementRequestContext {
         handle_user_input: super::app_server_user_input::submit_v2,
         flush_user_input_queue: flush_management_user_input_queue,
         steer_user_input_queue: super::app_server_user_input::steer_queued_v2,
-        interrupt_active_turn: super::app_server_user_input::interrupt_active_turn_v2,
+        interrupt_active_turn: super::app_server_user_input::interrupt_reviewed_turn_v2,
         load_bootstrap_state: load_management_bootstrap_state,
         load_latest_plan: super::session_history::latest_plan_for_management,
         // r290 P6
@@ -87,8 +113,12 @@ pub(super) fn auto_clear_dead_launch_claim(key: &str) -> anyhow::Result<()> {
     let result = clear_dead_launch_claim_once(key);
     // r271: a lane holder only tried the host fence. The lane-free sweep
     // clears a dead claim once the fence is free; the caller reports hostBusy.
+    // audit3 P2-2 M2: a stop that already failed for this claim is reported
+    // with its reason, and the sweep is queued again to retry it.
     if let Err(error) = &result {
-        if cutex::asks::pause_admission::is_deferred(error) {
+        if cutex::asks::pause_admission::is_deferred(error)
+            || cutex::agent_management::launch_stop_failed(error).is_some()
+        {
             super::owner_admission::sweep_launch_claim(key);
         }
     }
@@ -115,14 +145,57 @@ pub(super) fn review_runtime_claim_check(key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Test seam (audit3 P2-2): a simulated launch owner probe and runtime stop
+/// for this thread's launch-claim checks, so the entry → sweep → retry flow
+/// runs without terminating anything.
+#[cfg(test)]
+pub(super) type TestWedgedLaunch = (
+    Box<dyn FnMut(&cutex::session::model::CutexSessionRecord, Option<&cutex::agent_management::StockRuntimeReceipt>) -> anyhow::Result<bool>>,
+    Box<dyn FnMut(&cutex::session::model::CutexSessionRecord) -> anyhow::Result<()>>,
+);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_WEDGED_LAUNCH: std::cell::RefCell<Option<TestWedgedLaunch>> = const { std::cell::RefCell::new(None) };
+}
+
 /// One check, blocking on the fence only when this thread holds no lane.
 pub(super) fn clear_dead_launch_claim_once(key: &str) -> anyhow::Result<()> {
     let id = cutex::role_revision::CutexSessionId::new(key.to_string())
         .map_err(|_| anyhow::anyhow!("invalid durable Agent ID"))?;
-    let cleared = management_agent_provider()?.clear_dead_launch_claim(
+    #[cfg(test)]
+    {
+        if let Some((mut alive, mut stop)) = TEST_WEDGED_LAUNCH.with(|hooks| hooks.borrow_mut().take()) {
+        let result = management_agent_provider()?.clear_dead_launch_claim(
+            &cutex::session::store::cutex_sessions_path()?,
+            &id,
+            &mut *alive,
+            &mut *stop,
+        );
+        TEST_WEDGED_LAUNCH.with(|hooks| *hooks.borrow_mut() = Some((alive, stop)));
+        return result.map(|_| ());
+        }
+    }
+    // Held from the proof that a Spawned launch's creator exited until its
+    // orphaned runtime is stopped and the claim released.
+    let mut creator_lease: Option<std::fs::File> = None;
+    let cleared = management_agent_provider()?.clear_dead_launch_claim_with_creator(
         &cutex::session::store::cutex_sessions_path()?,
         &id,
         &mut super::stock_lifecycle::launch_claim_owner_alive,
+        &mut |record, receipt| {
+            let Some(lease) = super::stock_lifecycle::published_creator_gone(receipt)? else {
+                return Ok(false);
+            };
+            eprintln!(
+                "launch claim {}: no live creator holds Spawned action {}; stopping its orphaned runtime (PID {:?})",
+                record.cutex_session_id,
+                receipt.action_id.as_str(),
+                receipt.binding.as_ref().map(|binding| binding.pid),
+            );
+            creator_lease = Some(lease);
+            Ok(true)
+        },
         // A child whose launch already failed readiness is abandoned: stop
         // that exact occurrence (PID + start time verified) before clearing.
         &mut |record| {
@@ -131,8 +204,10 @@ pub(super) fn clear_dead_launch_claim_once(key: &str) -> anyhow::Result<()> {
             Ok(())
         },
     )?;
+    // The claim is released (or kept): a later creator may take the lease.
+    drop(creator_lease);
     if cleared {
-        eprintln!("cleared abandoned launch claim for {key}: owner process absent");
+        eprintln!("cleared abandoned launch claim for {key}");
     }
     Ok(())
 }
@@ -249,6 +324,9 @@ fn explicit_launch_action(
     explicit_launch_operation(principal, request).map_err(|e| {
         if let Some(id) = cutex::agent_management::creator_paths::changed_session_id(&e) {
             return cutex::agent_management::AgentManagementError::CreatorPathsChanged(id.to_string());
+        }
+        if e.is::<cutex::app_server::startup::NativeStartupCapacity>() {
+            return cutex::agent_management::AgentManagementError::RuntimeStartBusy(format!("{e:#}"));
         }
         if let Some(cutex::agent_management::AgentManagementError::HostBusy(message)) =
             e.downcast_ref::<cutex::agent_management::AgentManagementError>()
@@ -411,7 +489,15 @@ fn fork_management_session(
     request: &cutex::management::v2::session_fork::SessionForkRequest,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
     // DSH sources fork through `dsh_structure::fork` (inside fork_for_management).
-    super::session_fork::fork_for_management(principal, id, request)
+    use cutex::management::v2::storage_directories as directories;
+    let temp = directories::selected_temp_root().map_err(|error| directory_creation_error(error, "fork_failed"))?;
+    let fork = || directories::with_temp_root(temp, || super::session_fork::fork_for_management(principal, id, request));
+    if request.worktree.is_some() {
+        let action = cutex::management::v2::managed_worktrees::creation_action(id, &request.request_id);
+        cutex::session::creation_identity::with_action(&action, fork)
+    } else {
+        fork()
+    }
 }
 
 fn delete_management_session(
@@ -485,11 +571,14 @@ fn adopt_native(
         let mut timing = super::light_new::CreateTiming::new("adopt_saved_native");
         let path = cutex::session::store::cutex_sessions_path()?;
         let store = cutex::session::store::load_cutex_session_store()?;
-        if !source_verified
-            && !store
-                .human_adoption_receipts
-                .contains_key(request.action_id.as_str())
-        {
+        let fresh = !store.human_adoption_receipts.contains_key(request.action_id.as_str());
+        use cutex::management::v2::storage_directories;
+        let temp = if !source_verified && fresh && request.owner_created_native {
+            storage_directories::selected_temp_root()?
+        } else {
+            storage_directories::creation_temp_root()
+        };
+        if !source_verified && fresh {
             use cutex::catalog::CatalogEndpoint;
             let launch = super::session_native_workflow::NativeLaunch {
                 cwd: request.cwd.clone().into(),
@@ -517,7 +606,8 @@ fn adopt_native(
         }
         timing.phase("verify thread/read");
         let creator = created_by.cloned().or_else(|| request.owner_created_native.then_some(cutex::session::model::SessionCreatedBy::Owner));
-        let result = management_agent_provider()?.adopt_saved_native_with_creation(
+        let provider = management_agent_provider()?;
+        let result = storage_directories::with_temp_root(temp, || provider.adopt_saved_native_with_creation(
             principal,
             &path,
             request,
@@ -526,12 +616,15 @@ fn adopt_native(
             source_profile,
             fork_source,
             creator.as_ref(),
-        );
+        ));
         timing.phase("provider adopt");
         result
     };
-    operation().map_err(|e| {
-        cutex::agent_management::AgentManagementError::OwnerActionRequired(format!("{e:#}"))
+    operation().map_err(|error| {
+        if let Some(name) = error.downcast_ref::<cutex::agent_names::NameError>() {
+            return cutex::agent_management::AgentManagementError::Conflict(name.code);
+        }
+        cutex::agent_management::AgentManagementError::OwnerActionRequired(format!("{error:#}"))
     })
 }
 
@@ -563,9 +656,18 @@ pub(super) fn permanently_retire_agent(
     let _operation = lane.reserve().map_err(|_| cutex::agent_management::AgentManagementError::PersistenceUnavailable)?;
     let path = cutex::session::store::cutex_sessions_path()
         .map_err(|_| cutex::agent_management::AgentManagementError::PersistenceUnavailable)?;
-    management_agent_provider()?.permanently_retire_agent(
+    let receipt = management_agent_provider()?.permanently_retire_agent(
         principal, &path, request, &mut super::management_archive::StoppingArchiveRuntime,
-    )
+    )?;
+    drop(_operation);
+    if receipt.stage == cutex::agent_management::AgentArchiveStage::Committed {
+        let id = request.cutex_session_id.as_str();
+        if let Err(error) = cutex::config::owner_notify::forget_deleted_agent(id) {
+            eprintln!("permanent retirement: notification settings cleanup queued for {id}: {error:#}");
+            super::owner_admission::sweep_retired_notification_settings(id);
+        }
+    }
+    Ok(receipt)
 }
 
 /// Agent Bus-authenticated managed Archive/Restore route. No owner principal
@@ -606,16 +708,12 @@ fn execute_agent_archive(
 > {
     let path = cutex::session::store::cutex_sessions_path()
         .map_err(|_| cutex::agent_management::AgentManagementError::PersistenceUnavailable)?;
-    let mutation_lane: &'static OperationLane = MANAGEMENT_V2_SESSION_MUTATION_LOCK.get_or_init(OperationLane::new);
     let provider = management_agent_provider()?;
     if request.review.operation == cutex::agent_management::AgentArchiveOperation::Archive {
-        // Pre-stop under the lanes as before (no fence wait in here).
+        // Only the target session is reserved during the exact runtime stop.
         let lane = cutex::management::v2::user_input::session_input_lock(request.review.cutex_session_id.as_str())
             .map_err(|_| cutex::agent_management::AgentManagementError::PersistenceUnavailable)?;
         let _operation = lane.reserve()
-            .map_err(|_| cutex::agent_management::AgentManagementError::PersistenceUnavailable)?;
-        let _guard = mutation_lane
-            .lock()
             .map_err(|_| cutex::agent_management::AgentManagementError::PersistenceUnavailable)?;
         let blockers = provider.agent_archive_blockers(&request.review.cutex_session_id)?;
         if !blockers.director_projects.is_empty() {
@@ -632,9 +730,8 @@ fn execute_agent_archive(
             }
         })?;
     }
-    // r271 (051 §2): no lane held here; the archive takes the host fence
-    // first and then only tries the session lane and the mutation lane.
-    cutex::agent_management::with_archive_fence_first(Some(mutation_lane), || provider.execute_agent_archive(
+    // The archive takes the host fence first and only tries the target lane.
+    cutex::agent_management::with_archive_fence_first(None, || provider.execute_agent_archive(
         principal,
         &path,
         request,
@@ -707,13 +804,71 @@ fn human_agent_error(
     }
 }
 
+fn directory_creation_error(
+    error: anyhow::Error,
+    fallback: &str,
+) -> cutex::management::v2::user_input::UserInputExecutionError {
+    let Some(directory) = error.downcast_ref::<cutex::management::v2::storage_directories::DirectoryError>() else {
+        return human_agent_error(fallback, format!("{error:#}"), serde_json::json!({}));
+    };
+    let mut response = human_agent_error(directory.code, directory.to_string(), directory.details());
+    response.retryable = matches!(directory.code, "directory_unavailable" | "directory_settings_unavailable");
+    response
+}
+
 fn create_profile_error(error: anyhow::Error) -> cutex::management::v2::user_input::UserInputExecutionError {
+    if error.is::<cutex::profiles::ProfileModelUnset>() {
+        return human_agent_validation("profile_model_unset", format!("{error:#}"));
+    }
     if let Some(refused) = error.downcast_ref::<cutex::management::v2::feature_profiles::AgentRefusal>() {
         let mut error = refused.user_input_error();
         error.stage = "validation".into();
         return error;
     }
-    human_agent_validation("unsupported_profile", format!("{error:#}"))
+    if let Some(refused) = error.downcast_ref::<cutex::launch::stock::UnsupportedStockProfile>() {
+        let mut response = human_agent_validation("unsupported_stock_profile", refused.to_string());
+        response.details = serde_json::json!({ "profile": refused.profile, "fields": refused.fields });
+        return response;
+    }
+    if let Some(refused) = error.downcast_ref::<cutex::profiles::pinned_selection::Unavailable>() {
+        let mut response = human_agent_validation("unsupported_profile", refused.to_string());
+        response.details = refused.details();
+        return response;
+    }
+    let mut response = launch_path_error(&error)
+        .unwrap_or_else(|| human_agent_validation("unsupported_profile", format!("{error:#}")));
+    response.stage = "validation".into();
+    response
+}
+
+fn launch_path_error(error: &anyhow::Error) -> Option<cutex::management::v2::user_input::UserInputExecutionError> {
+    use std::io::ErrorKind::NotFound;
+
+    let location = error.downcast_ref::<cutex::launch::LaunchPath>()?;
+    let missing = error.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == NotFound);
+    #[cfg(windows)]
+    let (missing, credential_acl) = {
+        use cutex::platform::private_fs::PrivateFsError;
+        let private_error = error.downcast_ref::<PrivateFsError>();
+        (missing || matches!(private_error, Some(PrivateFsError::Io(io)) if io.kind() == NotFound),
+            matches!(private_error, Some(PrivateFsError::DaclNotPrivate | PrivateFsError::OwnerMismatch)))
+    };
+    #[cfg(not(windows))]
+    let credential_acl = false;
+    let (code, message, recovery) = if missing {
+        ("launch_file_missing", format!("Required launch file or directory is missing: {error:#}"), None)
+    } else if credential_acl
+        && matches!(location.source, "selected_profile_credential" | "selected_profile_credential_directory")
+    {
+        ("profile_credential_acl", format!("Restore private access for the daemon account on the reported path, or reconnect the Profile to recreate its credentials. {error:#}"), Some("repairPrivateAclOrReconnectProfile"))
+    } else {
+        return None;
+    };
+    let mut details = serde_json::json!({ "path": location.path.to_string_lossy(), "source": location.source });
+    if let Some(recovery) = recovery {
+        details["recovery"] = recovery.into();
+    }
+    Some(human_agent_error(code, message, details))
 }
 
 fn human_agent_validation(
@@ -725,18 +880,44 @@ fn human_agent_validation(
     error
 }
 
+fn saved_native_name_conflict(error: &anyhow::Error) -> Option<cutex::management::v2::user_input::UserInputExecutionError> {
+    use cutex::agent_management::AgentManagementError;
+    let saved = error.downcast_ref::<super::light_new::SavedNativeAdoption>()?;
+    let AgentManagementError::Conflict(code @ ("agent_name_conflict" | "agent_name_taken" | "agent_name_reserved")) =
+        error.downcast_ref::<AgentManagementError>()? else { return None; };
+    Some(human_agent_error(
+        code,
+        "The requested name is unavailable. Choose a different name and adopt the saved native thread.",
+        serde_json::json!({ "nativeThreadId": saved.0.native_id, "recovery": "adoptSavedNative", "adoptRequest": saved.0 }),
+    ))
+}
+
+fn created_agent_start_failed(
+    id: &str,
+    error: cutex::management::v2::user_input::UserInputExecutionError,
+) -> cutex::management::v2::user_input::UserInputExecutionError {
+    human_agent_error(
+        "agent_setup_incomplete",
+        format!("agent {id} was created but start failed: {}", error.message),
+        serde_json::json!({
+            "cutexSessionId": id, "step": "start", "startRetryable": !error.outcome_unknown,
+            "startError": {"code": error.code, "details": error.details, "outcomeUnknown": error.outcome_unknown},
+        }),
+    )
+}
+
 /// Launch settings of an owner-created Claude agent / quick chat: the
 /// profile's Claude defaults (model, effort, write / exec rules), the
 /// per-profile new-session model, then the request's model / effort. The
-/// Codex-only permission overrides are refused (Claude uses the profile's
-/// write / exec rules).
+/// Resolve the Claude model, effort and the offered native mode.
 fn claude_launch_defaults(
     account: &cutex::profiles::model::StoredAccount,
     config: &cutex::profiles::model::CodezConfig,
     launch: Option<&cutex::config::new_thread::LaunchOverrides>,
 ) -> Result<cutex::profiles::appearance::ClaudeDefaults, cutex::management::v2::user_input::UserInputExecutionError>
 {
-    if launch.is_some_and(|launch| launch.has_permission_overrides()) {
+    if launch.is_some_and(|launch| launch.approvals_reviewer.is_some()
+        || launch.network_access.is_some() || launch.writable_roots.is_some()) {
         return Err(human_agent_validation(
             "unsupported_launch_option",
             CLAUDE_CODEX_ONLY_LAUNCH_OPTIONS,
@@ -767,6 +948,74 @@ fn claude_launch_defaults(
         }
     }
     Ok(defaults)
+}
+
+fn claude_create_permissions(
+    config: &cutex::profiles::model::CodezConfig,
+    kind: cutex::config::new_thread::ThreadKind,
+    launch: Option<&cutex::config::new_thread::LaunchOverrides>,
+    offered_modes: &[String],
+) -> Result<(cutex::runtime::claude::CreatePermissions, Option<&'static str>), cutex::management::v2::user_input::UserInputExecutionError> {
+    let (mut sandbox, mut approval) = cutex::config::new_thread::resolve_runtime_permissions(
+        &config.new_thread_defaults, kind, launch,
+    ).map_err(|error| human_agent_validation("unsupported_launch_option", error.to_string()))?;
+    let explicit_mode = launch.and_then(|options| options.claude_permission_mode.as_deref());
+    let mut note = None;
+    let mode = match explicit_mode {
+        Some(mode) => {
+            let (mode_sandbox, mode_approval) = match mode {
+                "bypassPermissions" => ("danger-full-access", "never"),
+                "default" | "plan" => ("read-only", "on-request"),
+                _ => ("workspace-write", "on-request"),
+            };
+            if launch.is_some_and(|options| {
+                options.sandbox.as_deref().is_some_and(|requested| requested != mode_sandbox)
+                    || options.approval_policy.as_deref().is_some_and(|requested| requested != mode_approval)
+            }) {
+                return Err(human_agent_validation("unsupported_launch_option",
+                    format!("Claude mode `{mode}` maps to sandbox `{mode_sandbox}` and approvalPolicy `{mode_approval}`. The explicit launch permissions conflict with this mode.")));
+            }
+            (sandbox, approval) = (mode_sandbox.into(), mode_approval.into());
+            mode
+        }
+        None if sandbox == "danger-full-access" && approval == "never"
+            && offered_modes.iter().any(|mode| mode == "bypassPermissions") => "bypassPermissions",
+        None => {
+            note = match (sandbox.as_str(), approval.as_str()) {
+                ("read-only", "never") => Some("Claude uses its Default mode with write and exec disabled because it cannot combine read-only tools with Never Ask."),
+                ("read-only", _) => Some("Claude uses its Default mode with write and exec disabled. Claude does not provide an OS sandbox."),
+                ("workspace-write", _) => Some("Claude uses its Default mode and native tool approval. Claude does not provide a workspace sandbox."),
+                (_, "never") => Some("The installed Claude runtime cannot use Never Ask. Claude uses its Default mode and native tool approval."),
+                _ => None,
+            };
+            approval = "on-request".into();
+            "default"
+        }
+    };
+    if !offered_modes.iter().any(|offered| offered == mode) {
+        return Err(human_agent_validation("unsupported_launch_option",
+            format!("the installed Claude runtime cannot enforce permission mode `{mode}`; update the claude-runtime component")));
+    }
+    let disable_write_and_exec = sandbox == "read-only"
+        && (explicit_mode.is_none() || launch.is_some_and(|options| options.sandbox.is_some()));
+    Ok((cutex::runtime::claude::CreatePermissions { sandbox, approval, mode: mode.into(), disable_write_and_exec }, note))
+}
+
+fn plan_claude_create_permissions(
+    config: &cutex::profiles::model::CodezConfig,
+    kind: cutex::config::new_thread::ThreadKind,
+    launch: Option<&cutex::config::new_thread::LaunchOverrides>,
+) -> Result<cutex::runtime::claude::CreatePermissions, cutex::management::v2::user_input::UserInputExecutionError> {
+    let (permissions, note) = claude_create_permissions(config, kind, launch, &cutex::runtime::claude::launch_permission_modes())?;
+    if let Some(note) = note {
+        cutex::management::v2::human_agents::note_permission_fallback(note);
+    }
+    Ok(permissions)
+}
+
+fn has_foreign_acp_permissions(launch: &cutex::config::new_thread::LaunchOverrides) -> bool {
+    launch.approvals_reviewer.is_some() || launch.network_access.is_some()
+        || launch.writable_roots.is_some() || launch.claude_permission_mode.is_some()
 }
 
 /// Resolve a reviewed Director's saved launch defaults before writing the
@@ -835,6 +1084,7 @@ fn variant_plan_for_launch(
     profile: Option<&str>,
     variant: Option<&str>,
     launch: Option<&cutex::config::new_thread::LaunchOverrides>,
+    managed: bool,
 ) -> Result<Option<cutex::profiles::runtime_variants::LaunchPlan>, cutex::management::v2::user_input::UserInputExecutionError> {
     let Some(profile) = profile else {
         return match variant {
@@ -843,9 +1093,18 @@ fn variant_plan_for_launch(
         };
     };
     let store = cutex::profiles::settings_api::load_store()
-        .map_err(|error| human_agent_validation("unsupported_profile", format!("{error:#}")))?;
+        .map_err(create_profile_error)?;
     let account = cutex::profiles::settings_api::find(&store, profile)
         .ok_or_else(|| human_agent_validation("unsupported_profile", "profile not found"))?;
+    variant_plan_for_account(account, variant, launch, managed)
+}
+
+fn variant_plan_for_account(
+    account: &cutex::profiles::model::StoredAccount,
+    variant: Option<&str>,
+    launch: Option<&cutex::config::new_thread::LaunchOverrides>,
+    managed: bool,
+) -> Result<Option<cutex::profiles::runtime_variants::LaunchPlan>, cutex::management::v2::user_input::UserInputExecutionError> {
     let plan = cutex::profiles::runtime_variants::plan(account, variant).map_err(|refusal| {
         let mut error = human_agent_validation(refusal.code, refusal.message);
         error.details = refusal.details;
@@ -855,16 +1114,15 @@ fn variant_plan_for_launch(
         if cutex::management::users::current_principal().is_some_and(|principal| !principal.is_owner()) {
             return Err(human_agent_validation("antigravity_owner_only", "Antigravity uses the host owner’s personal subscription"));
         }
-        if launch.is_some_and(|launch| launch.has_permission_overrides() || launch.claude_permission_mode.is_some()) {
-            return Err(human_agent_validation("unsupported_launch_option", "Antigravity uses its own approval policy"));
+        if launch.is_some_and(|launch| has_foreign_acp_permissions(launch) || (!managed && launch.has_permission_overrides())) {
+            return Err(human_agent_validation("unsupported_launch_option", "Antigravity agents accept only sandbox and approvalPolicy permission options"));
         }
         return Ok(Some(plan));
     }
     if plan.runtime() == &cutex::profiles::model::CliKind::Kimi {
         // r266: Kimi Code maps the cutex sandbox / approval levels onto its
         // own modes and rules (no OS sandbox); nothing else applies.
-        if launch.is_some_and(|launch| launch.approvals_reviewer.is_some() || launch.network_access.is_some()
-            || launch.writable_roots.is_some() || launch.claude_permission_mode.is_some()) {
+        if launch.is_some_and(has_foreign_acp_permissions) {
             return Err(human_agent_validation("unsupported_launch_option", "Kimi Code agents accept only sandbox and approvalPolicy permission options"));
         }
         if let Some(launch) = launch {
@@ -878,8 +1136,8 @@ fn variant_plan_for_launch(
         return Ok(Some(plan));
     }
     if plan.runtime() != &cutex::profiles::model::CliKind::Dsh { return Ok(Some(plan)); }
-    if launch.is_some_and(|launch| launch.has_permission_overrides() || launch.claude_permission_mode.is_some()) {
-        return Err(human_agent_validation("unsupported_launch_option", "DSH profiles do not accept Codex or Claude permission options"));
+    if launch.is_some_and(|launch| has_foreign_acp_permissions(launch) || (!managed && launch.has_permission_overrides())) {
+        return Err(human_agent_validation("unsupported_launch_option", "DSH agents accept only sandbox and approvalPolicy permission options"));
     }
     let mut options = plan.dsh_options();
     if let Some(launch) = launch {
@@ -904,24 +1162,30 @@ fn create_acp_profile_variant(
     managed: bool,
     creator: Option<cutex::session::model::SessionCreatedBy>,
     launch: Option<&cutex::config::new_thread::LaunchOverrides>,
+    permissions: Option<(String, String)>,
+    before_commit: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<cutex::session::model::CutexSessionRecord> {
+    let (sandbox, approval) = permissions.map_or_else(
+        || (launch.and_then(|launch| launch.sandbox.clone()), launch.and_then(|launch| launch.approval_policy.clone())),
+        |(sandbox, approval)| (Some(sandbox), Some(approval)),
+    );
+    let mut overrides = cutex::runtime::dsh::DshCreateOverrides {
+        model: launch.and_then(|launch| launch.model.clone()),
+        reasoning_effort: launch.and_then(|launch| launch.reasoning_effort.clone()),
+        permissions: sandbox.clone(),
+        sandbox_mode: sandbox,
+        approval_policy: approval,
+    };
     if plan.runtime() == &cutex::profiles::model::CliKind::Antigravity {
         let defaults = account.variants.antigravity_defaults.clone().unwrap_or_default();
-        let model = launch.and_then(|launch| launch.model.clone()).or(defaults.model);
-        let effort = cutex::runtime::antigravity::launch_effort(launch.and_then(|launch| launch.reasoning_effort.clone()), defaults.reasoning_effort);
-        return cutex::runtime::antigravity::create_profile_agent(name, cwd, plan, model, effort, managed, creator);
+        overrides.model = overrides.model.or(defaults.model);
+        overrides.reasoning_effort = cutex::runtime::antigravity::launch_effort(overrides.reasoning_effort, defaults.reasoning_effort);
+        return cutex::runtime::antigravity::create_profile_agent_before_commit(name, cwd, plan, managed, creator, overrides, before_commit);
     }
     if plan.runtime() == &cutex::profiles::model::CliKind::Kimi {
-        let overrides = cutex::runtime::dsh::DshCreateOverrides {
-            model: launch.and_then(|launch| launch.model.clone()),
-            reasoning_effort: launch.and_then(|launch| launch.reasoning_effort.clone()),
-            permissions: launch.and_then(|launch| launch.sandbox.clone()),
-            sandbox_mode: launch.and_then(|launch| launch.sandbox.clone()),
-            approval_policy: launch.and_then(|launch| launch.approval_policy.clone()),
-        };
-        return cutex::runtime::kimi::create_profile_variant(name, cwd, &account.name, Some(plan.variant.id.as_str()), managed, creator, overrides);
+        return cutex::runtime::kimi::create_profile_variant_before_commit(name, cwd, &account.name, Some(plan.variant.id.as_str()), managed, creator, overrides, before_commit);
     }
-    cutex::runtime::dsh::create_profile_variant(name, cwd, Some(account.name.clone()), Some(plan.variant.id.as_str()), managed, creator)
+    cutex::runtime::dsh::create_profile_variant_before_commit(name, cwd, Some(account.name.clone()), Some(plan.variant.id.as_str()), managed, creator, overrides, before_commit)
 }
 
 #[cfg(test)]
@@ -929,7 +1193,7 @@ fn dsh_profile_for_launch(
     profile: Option<&str>,
     launch: Option<&cutex::config::new_thread::LaunchOverrides>,
 ) -> Result<Option<cutex::profiles::model::StoredAccount>, cutex::management::v2::user_input::UserInputExecutionError> {
-    Ok(variant_plan_for_launch(profile, None, launch)?
+    Ok(variant_plan_for_launch(profile, None, launch, true)?
         .filter(|plan| plan.runtime() == &cutex::profiles::model::CliKind::Dsh)
         .map(|plan| plan.account))
 }
@@ -942,7 +1206,7 @@ fn stamp_variant_binding(
     launch: Option<&cutex::config::new_thread::LaunchOverrides>,
 ) -> anyhow::Result<()> {
     let Some(plan) = plan.filter(|plan| !is_acp_plan(plan)) else { return Ok(()); };
-    let inherited = cutex::config::new_session::inherited(&plan.account.name).ok();
+    let inherited = cutex::config::new_session::inherited_for_account(&plan.account).ok();
     let model = launch.and_then(|launch| launch.model.clone()).or_else(|| inherited.as_ref().and_then(|defaults| defaults.model.clone()));
     let effort = launch.and_then(|launch| launch.reasoning_effort.clone()).or_else(|| inherited.and_then(|defaults| defaults.reasoning));
     cutex::profiles::runtime_variants::stamp_binding(id, plan.binding(model, effort, None))
@@ -972,7 +1236,7 @@ fn apply_dsh_launch_overrides(
     })
 }
 
-const CLAUDE_CODEX_ONLY_LAUNCH_OPTIONS: &str = "Claude profiles use their own write/exec permissions; sandbox, approvalPolicy, networkAccess and writableRoots are Codex-only";
+const CLAUDE_CODEX_ONLY_LAUNCH_OPTIONS: &str = "Claude does not support approvalsReviewer, networkAccess or writableRoots in launch options.";
 
 /// `launch.claudePermissionMode` on a Codex profile.
 fn refresh_stock_reasoning(
@@ -1014,10 +1278,19 @@ fn create_human_agent(
     let _name_scope = cutex::agent_names::mutation_scope::enter(
         cutex::agent_names::NameScope::for_project(request.project_id.as_deref()),
     );
-    cutex::session::creation_identity::with_action(
-        &format!("human-agent:{}", request.request_id),
-        || create_human_agent_bound(principal, request),
-    )
+    let action = if request.worktree.is_some() {
+        cutex::management::v2::managed_worktrees::creation_action(
+            cutex::management::v2::human_agents::HUMAN_AGENT_IDEMPOTENCY_SCOPE,
+            &request.request_id,
+        )
+    } else {
+        format!("human-agent:{}", request.request_id)
+    };
+    use cutex::management::v2::storage_directories as directories;
+    let temp = directories::selected_temp_root().map_err(|error| directory_creation_error(error, "scratch_dir_failed"))?;
+    cutex::session::creation_identity::with_action(&action, || {
+        directories::with_temp_root(temp, || create_human_agent_bound(principal, request))
+    })
 }
 
 fn create_human_agent_bound(
@@ -1033,7 +1306,9 @@ fn create_human_agent_bound(
         .map_err(|error|human_agent_validation("persistence_unavailable",format!("{error:#}")))?;
     cutex::session::store::assert_formal_name_available_at(
         &name_path,&cutex::agent_names::mutation_scope::current(),&request.name,None,
-    ).map_err(|error| {
+    ).and_then(|()| cutex::session::store::assert_host_formal_name_available_at(&name_path, &request.name, None))
+    .and_then(|()| cutex::agent_names::require_new_formal_name(&request.name))
+    .map_err(|error| {
         let code = error.downcast_ref::<cutex::agent_names::NameError>().map(|error|error.code).unwrap_or("persistence_unavailable");
         human_agent_validation(code,format!("{error:#}"))
     })?;
@@ -1092,6 +1367,12 @@ fn create_human_agent_bound(
         }
         None => None,
     };
+    let requested_profile = match (requested_profile, project.as_ref()) {
+        (None, Some(project)) => cutex::agent_management::profile_scope::owner_default(&project.project_id)
+            .and_then(|id| id.as_deref().map(cutex::config::new_session::resolve_profile_name).transpose())
+            .map_err(create_profile_error)?,
+        (profile, _) => profile,
+    };
     // `None` = neither cwd nor Project: a private scratch workspace
     // (`human-agent-scratch-cwd`), allocated only after every validation.
     let given_cwd = match (&request.cwd, project.as_ref()) {
@@ -1126,11 +1407,11 @@ fn create_human_agent_bound(
             .transpose()
             .map_err(create_profile_error)?,
     };
-    let plan = variant_plan_for_launch(effective_profile.as_deref(), request.variant_id.as_deref(), request.launch.as_ref())?;
+    let plan = variant_plan_for_launch(effective_profile.as_deref(), request.variant_id.as_deref(), request.launch.as_ref(), true)?;
     let dsh = plan.as_ref().filter(|plan| is_acp_plan(plan)).map(|plan| plan.account.clone());
     let claude = match &effective_profile {
         Some(profile) => super::claude_profile::account(profile)
-            .map_err(|error| human_agent_validation("unsupported_profile", format!("{error:#}")))?,
+            .map_err(create_profile_error)?,
         None => None,
     };
 
@@ -1140,6 +1421,23 @@ fn create_human_agent_bound(
         .as_ref()
         .map(|account| claude_launch_defaults(account, &config, request.launch.as_ref()))
         .transpose()?;
+    let runtime_permissions = if plan.as_ref().is_some_and(|plan| plan.runtime() == &cutex::profiles::model::CliKind::Antigravity) {
+        let permissions = cutex::config::new_thread::resolve_antigravity_permissions(
+            &config.new_thread_defaults, request.launch.as_ref(),
+        ).map_err(|error| human_agent_validation("unsupported_launch_option", error.to_string()))?;
+        cutex::management::v2::human_agents::note_permission_fallback(
+            "Antigravity uses its native Default mode. TethysUNE Core applies the approval policy to requests sent by the runtime. Antigravity does not provide a TethysUNE Core workspace sandbox.");
+        Some(permissions)
+    } else if dsh.is_some() {
+        Some(cutex::config::new_thread::resolve_runtime_permissions(
+            &config.new_thread_defaults, cutex::config::new_thread::ThreadKind::Agent, request.launch.as_ref(),
+        ).map_err(|error| human_agent_validation("unsupported_launch_option", error.to_string()))?)
+    } else {
+        None
+    };
+    let claude_permissions = claude.as_ref().map(|_| plan_claude_create_permissions(
+        &config, cutex::config::new_thread::ThreadKind::Agent, request.launch.as_ref(),
+    )).transpose()?;
     if claude.is_none() && dsh.is_none() {
         refuse_claude_mode_for_codex(request.launch.as_ref())?;
     }
@@ -1152,26 +1450,59 @@ fn create_human_agent_bound(
                 cutex::config::new_thread::ThreadKind::Agent,
                 request.launch.as_ref(),
             )
-            .map_err(|error| human_agent_validation("unsupported_profile", format!("{error:#}")))?,
+            .map_err(create_profile_error)?,
         ),
     };
+    use cutex::management::v2::managed_worktrees;
+    let mut worktree = request.worktree.as_ref().map(|options| {
+        let source = given_cwd.as_deref().ok_or_else(|| managed_worktrees::error(
+            "worktree_not_git", "select a Git working directory for the agent", false,
+        ))?;
+        managed_worktrees::prepare(
+            cutex::management::v2::human_agents::HUMAN_AGENT_IDEMPOTENCY_SCOPE,
+            &request.request_id, &request.name, std::path::Path::new(source), options,
+        )
+    }).transpose()?;
     let scratch = match &given_cwd {
         Some(_) => None,
-        None => Some(cutex::management::v2::human_agents::create_agent_scratch_dir().map_err(|error| {
-            human_agent_error("scratch_dir_failed", format!("{error:#}"), serde_json::json!({}))
-        })?),
+        None => Some(cutex::management::v2::human_agents::create_agent_scratch_dir()
+            .map_err(|error| directory_creation_error(error, "scratch_dir_failed"))?),
     };
-    let cwd = match (&given_cwd, &scratch) {
+    let mut cwd = match (&given_cwd, &scratch) {
         (Some(cwd), _) => cwd.clone(),
         (None, Some(dir)) => dir.to_string_lossy().into_owned(),
         (None, None) => unreachable!("scratch allocated above"),
     };
+    if let Some(worktree) = &worktree {
+        cwd = worktree.cwd().to_string_lossy().into_owned();
+    }
     // Creation failed before an agent exists: drop an untouched scratch dir.
     let creation_failed = |error: anyhow::Error| {
+        if let Some(recovery) = saved_native_name_conflict(&error) {
+            // The native thread still points to this cwd, including a private scratch cwd.
+            return recovery;
+        }
         if let Some(dir) = &scratch {
             let _ = std::fs::remove_dir(dir);
         }
-        human_agent_error("agent_creation_failed", format!("{error:#}"), serde_json::json!({}))
+        if error.is::<cutex::profiles::ProfileModelUnset>() {
+            return create_profile_error(error);
+        }
+        launch_path_error(&error).unwrap_or_else(|| human_agent_error("agent_creation_failed", format!("{error:#}"), serde_json::json!({})))
+    };
+    let mark_worktree = |worktree: &mut Option<managed_worktrees::WorktreeReservation>| -> anyhow::Result<()> {
+        if let Some(worktree) = worktree {
+            managed_worktrees::mark_native_started(worktree)?;
+        }
+        Ok(())
+    };
+    let creation_error = |error: anyhow::Error, worktree: Option<&managed_worktrees::WorktreeReservation>| {
+        if let Some(typed) = error.downcast_ref::<cutex::management::v2::user_input::UserInputExecutionError>() {
+            return typed.clone();
+        }
+        let mut failure = creation_failed(error);
+        failure.outcome_unknown = worktree.is_some_and(|tree| tree.native_started());
+        failure
     };
 
     // 2. Create the agent: a Claude profile through the Claude creator
@@ -1180,12 +1511,14 @@ fn create_human_agent_bound(
     let id = if let Some(account) = &dsh {
         let record = super::light_new::canonical_cwd(std::path::Path::new(&cwd))
             .and_then(|cwd| create_acp_profile_variant(&request.name, &cwd,
-                account, plan.as_ref().expect("ACP plan resolved above"), true, Some(cutex::session::model::SessionCreatedBy::Owner), request.launch.as_ref()))
-            .map_err(creation_failed)?;
+                account, plan.as_ref().expect("ACP plan resolved above"), true, Some(cutex::session::model::SessionCreatedBy::Owner), request.launch.as_ref(), runtime_permissions, || mark_worktree(&mut worktree)))
+            .map_err(|error| creation_error(error, worktree.as_ref()))?;
         let id = record.cutex_session_id;
-        apply_dsh_launch_overrides(&id, request.launch.as_ref()).map_err(|error|
-            human_agent_error("agent_setup_incomplete", format!("agent {id} was created but launch defaults failed: {error:#}"),
-                serde_json::json!({"cutexSessionId":id,"step":"launch defaults"})))?;
+        if plan.as_ref().is_some_and(|plan| plan.runtime() != &cutex::profiles::model::CliKind::Dsh) {
+            apply_dsh_launch_overrides(&id, request.launch.as_ref()).map_err(|error|
+                human_agent_error("agent_setup_incomplete", format!("agent {id} was created but launch defaults failed: {error:#}"),
+                    serde_json::json!({"cutexSessionId":id,"step":"launch defaults"})))?;
+        }
         super::claude_structure::import_claude_agent(principal, &id, &request.name, "human-agent-dsh-import")
             .map_err(|error| human_agent_error("agent_setup_incomplete", format!("agent {id} was created but roster import failed: {error:#}"),
                 serde_json::json!({"cutexSessionId":id,"step":"roster import"})))?;
@@ -1193,19 +1526,14 @@ fn create_human_agent_bound(
     } else { match (&claude, configuration) {
         (Some(account), _) => {
             let defaults = claude_defaults.expect("Claude defaults resolved above");
+            let permissions = claude_permissions.expect("Claude permissions resolved above");
             let record = super::light_new::canonical_cwd(std::path::Path::new(&cwd))
-                .and_then(|cwd| super::claude_profile::create(account, &request.name, &cwd, true, defaults, (None, None)))
-                .map_err(creation_failed)?;
+                .and_then(|cwd| cutex::runtime::claude::create_profile_before_commit(
+                    &request.name, &cwd, &defaults.model, None, None, Some(account.name.clone()), true,
+                    defaults.effort, Some(cutex::session::model::SessionCreatedBy::Owner), Some(permissions), || mark_worktree(&mut worktree),
+                ))
+                .map_err(|error| creation_error(error, worktree.as_ref()))?;
             let id = record.cutex_session_id.clone();
-            if let Some(mode) = request.launch.as_ref().and_then(|launch| launch.claude_permission_mode.as_deref()) {
-                cutex::runtime::claude::set_initial_permission_mode(&id, mode).map_err(|error| {
-                    human_agent_error(
-                        "agent_setup_incomplete",
-                        format!("agent {id} was created but its permission mode failed: {error:#}"),
-                        serde_json::json!({ "cutexSessionId": id, "step": "permission mode" }),
-                    )
-                })?;
-            }
             let incomplete = |step: &str, message: String| {
                 human_agent_error(
                     "agent_setup_incomplete",
@@ -1223,14 +1551,15 @@ fn create_human_agent_bound(
             id
         }
         (None, Some(configuration)) => {
-            let adopted = super::light_new::create_configured_with(
+            let adopted = super::light_new::create_configured_before_start(
                 &request.name,
                 &cwd,
                 configuration,
                 notification,
-                |adopt| adopt_created_native(principal, adopt).map_err(|error| anyhow::anyhow!("{error}")),
+                || mark_worktree(&mut worktree),
+                |adopt| adopt_created_native(principal, adopt).map_err(anyhow::Error::new),
             )
-            .map_err(creation_failed)?;
+            .map_err(|error| creation_error(error, worktree.as_ref()))?;
             let id = adopted.adopted.record.cutex_session_id.clone();
             if let Some(error) = &adopted.error {
                 return Err(human_agent_error(
@@ -1351,7 +1680,7 @@ fn create_human_agent_bound(
             &id,
             serde_json::json!({ "expectedRuntimeGeneration": snapshot.runtime_generation, "openVisibleTerminal": false }),
         )
-        .map_err(|error| incomplete("start", error.message))?;
+        .map_err(|error| created_agent_start_failed(&id, error))?;
     }
     Ok(id)
 }
@@ -1361,6 +1690,15 @@ fn create_human_agent_bound(
 /// visible, optionally named and started. Without cwd a private scratch
 /// directory `<config dir>/chats/<id>` is used.
 fn create_human_session(
+    principal: &cutex::management::control_plane::HumanManagementPrincipal,
+    request: &cutex::management::v2::human_sessions::HumanCreateSessionRequest,
+) -> Result<String, cutex::management::v2::user_input::UserInputExecutionError> {
+    use cutex::management::v2::storage_directories as directories;
+    let temp = directories::selected_temp_root().map_err(|error| directory_creation_error(error, "scratch_dir_failed"))?;
+    directories::with_temp_root(temp, || create_human_session_bound(principal, request))
+}
+
+fn create_human_session_bound(
     principal: &cutex::management::control_plane::HumanManagementPrincipal,
     request: &cutex::management::v2::human_sessions::HumanCreateSessionRequest,
 ) -> Result<String, cutex::management::v2::user_input::UserInputExecutionError> {
@@ -1379,9 +1717,6 @@ fn create_human_session(
             "no profile given and no quick-chat or default profile is selected in Settings",
         )
     })?;
-    // Selected by name or id; defaults and the record use the name.
-    let profile = cutex::config::new_session::resolve_profile_name(&profile)
-        .map_err(create_profile_error)?;
     if let Some(cwd) = &request.cwd {
         if !std::path::Path::new(cwd).is_dir() {
             return Err(human_agent_validation(
@@ -1390,37 +1725,53 @@ fn create_human_session(
             ));
         }
     }
-    let plan = variant_plan_for_launch(Some(&profile), request.variant_id.as_deref(), request.launch.as_ref())?;
+    // Workflow requests carry a stable id. Resolve it once and keep it through
+    // runtime selection, native bootstrap, durable adoption and online.
+    let plan = if let Some(expected) = request.profile.as_ref().filter(|_| request.hidden) {
+        let account = cutex::profiles::store::account_by_id(expected).map_err(create_profile_error)?.ok_or_else(|| {
+            human_agent_validation("account_identity_changed", "The approved account changed before the workflow step could start.")
+        })?;
+        variant_plan_for_account(&account, request.variant_id.as_deref(), request.launch.as_ref(), false)?
+    } else {
+        let name = cutex::config::new_session::resolve_profile_name(&profile).map_err(create_profile_error)?;
+        variant_plan_for_launch(Some(&name), request.variant_id.as_deref(), request.launch.as_ref(), false)?
+    };
+    let account = &plan.as_ref().expect("an explicit or default profile was selected").account;
+    let profile = if request.hidden { &account.id } else { &account.name };
     let dsh = plan.as_ref().filter(|plan| is_acp_plan(plan)).map(|plan| plan.account.clone());
-    let claude = super::claude_profile::account(&profile)
-        .map_err(|error| human_agent_validation("unsupported_profile", format!("{error:#}")))?;
+    let claude = (account.cli_kind == cutex::profiles::model::CliKind::Claude).then(|| account.clone());
     // 1. Validate everything that needs no side effect.
     let claude_defaults = claude
         .as_ref()
         .map(|account| claude_launch_defaults(account, &config, request.launch.as_ref()))
         .transpose()?;
+    let claude_permissions = claude.as_ref().map(|_| plan_claude_create_permissions(
+        &config, cutex::config::new_thread::ThreadKind::QuickChat, request.launch.as_ref(),
+    )).transpose()?;
     if claude.is_none() && dsh.is_none() {
         refuse_claude_mode_for_codex(request.launch.as_ref())?;
     }
     let configuration = match &claude {
         _ if dsh.is_some() => None,
         Some(_) => None,
+        None if request.hidden => Some(
+            super::light_new::workflow_configuration(account, request.launch.as_ref()).map_err(create_profile_error)?,
+        ),
         None => Some(
             super::light_new::human_configuration(
-                Some(&profile),
+                Some(profile),
                 cutex::config::new_thread::ThreadKind::QuickChat,
                 request.launch.as_ref(),
             )
-            .map_err(|error| human_agent_validation("unsupported_profile", format!("{error:#}")))?,
+            .map_err(create_profile_error)?,
         ),
     };
     timing.phase("validate+configuration");
     // 2. cwd: as given, else a fresh private scratch directory.
     let scratch = match &request.cwd {
         Some(_) => None,
-        None => Some(cutex::management::v2::human_sessions::create_scratch_dir().map_err(|error| {
-            human_agent_error("scratch_dir_failed", format!("{error:#}"), serde_json::json!({}))
-        })?),
+        None => Some(cutex::management::v2::human_sessions::create_scratch_dir()
+            .map_err(|error| directory_creation_error(error, "scratch_dir_failed"))?),
     };
     let cwd = scratch
         .clone()
@@ -1433,13 +1784,15 @@ fn create_human_session(
     let created = if let Some(account) = &dsh {
         super::light_new::canonical_cwd(&cwd).and_then(|cwd| {
             let name = format!("Session {}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-            let record = create_acp_profile_variant(&name, &cwd, account, plan.as_ref().expect("ACP plan resolved above"), false, Some(creator.clone()), request.launch.as_ref())?;
-            apply_dsh_launch_overrides(&record.cutex_session_id, request.launch.as_ref())?;
+            let record = create_acp_profile_variant(&name, &cwd, account, plan.as_ref().expect("ACP plan resolved above"), false, Some(creator.clone()), request.launch.as_ref(), None, || Ok(()))?;
+            if plan.as_ref().is_some_and(|plan| plan.runtime() != &cutex::profiles::model::CliKind::Dsh) {
+                apply_dsh_launch_overrides(&record.cutex_session_id, request.launch.as_ref())?;
+            }
             Ok(record.cutex_session_id)
         })
     } else { match (configuration, &claude) {
         (Some(configuration), _) => super::light_new::create_owned_session_with(
-            &profile,
+            profile,
             &cwd,
             configuration,
             |_| {},
@@ -1449,12 +1802,17 @@ fn create_human_session(
             let defaults = claude_defaults.clone().expect("Claude defaults resolved above");
             let cwd = super::light_new::canonical_cwd(&cwd)?;
             let name = format!("Session {}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-            let id = super::claude_profile::create_with_creator(account, &name, &cwd, false, defaults, (None, None), creator.clone())?.cutex_session_id;
-            if let Some(mode) = request.launch.as_ref().and_then(|launch| launch.claude_permission_mode.as_deref()) {
-                cutex::runtime::claude::set_initial_permission_mode(&id, mode)
-                    .map_err(|error| anyhow::anyhow!("session {id} was created but its permission mode failed: {error:#}"))?;
-            }
-            Ok(id)
+            let record = if request.hidden {
+                cutex::runtime::claude::create_workflow_session(
+                    &name, &cwd, &defaults.model, account, defaults.effort, claude_permissions,
+                )?
+            } else {
+                cutex::runtime::claude::create_profile_with_permissions(
+                    &name, &cwd, &defaults.model, None, None, Some(account.name.clone()), false, defaults.effort,
+                    Some(creator.clone()), claude_permissions,
+                )?
+            };
+            Ok(record.cutex_session_id)
         })(),
         (None, None) => unreachable!("Codex configuration resolved above"),
     }};
@@ -1464,6 +1822,9 @@ fn create_human_session(
             if let Some(dir) = &scratch {
                 // Only an untouched scratch directory is removed.
                 let _ = std::fs::remove_dir(dir);
+            }
+            if error.is::<cutex::profiles::ProfileModelUnset>() {
+                return Err(create_profile_error(error));
             }
             return Err(human_agent_error(
                 "session_creation_failed",
@@ -1484,19 +1845,23 @@ fn create_human_session(
     };
     let current = |id: &str| -> Result<CutexSessionRecordSnapshot, String> {
         cutex::session::store::with_cutex_session_store(|store| {
-            store
-                .sessions
-                .get(id)
-                .map(|record| CutexSessionRecordSnapshot {
-                    memory_injection: record.memory_injection,
-                    revision: record.durable_revision(),
-                    exposed: record.exposed_to_backend,
-                    profile: record.profile.clone(),
-                    runtime_generation: record.runtime_generation,
-                })
+            let record = store.sessions.get(id).ok_or_else(|| "session disappeared".to_string())?;
+            // Check the binding in the same snapshot as the start generation.
+            if request.hidden && (
+                !record.profile_binding.as_ref().is_some_and(|binding| binding.profile_id == account.id)
+                    || (dsh.is_none() && record.profile.as_ref() != Some(&account.id))
+            ) {
+                return Err("workflow account changed before launch".to_string());
+            }
+            Ok(CutexSessionRecordSnapshot {
+                memory_injection: record.memory_injection,
+                revision: record.durable_revision(),
+                exposed: record.exposed_to_backend,
+                profile: record.profile.clone(),
+                runtime_generation: record.runtime_generation,
+            })
         })
         .map_err(|error| format!("{error:#}"))?
-        .ok_or_else(|| "session disappeared".to_string())
     };
     // Background writers (runtime reconciliation, activity) may race the
     // whole-store CAS right after creation; these follow-ups are plain
@@ -1520,7 +1885,7 @@ fn create_human_session(
                             || error.message.contains("store revision conflict")) =>
                 {
                     attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+                    checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50 * attempt)));
                 }
                 Err(error) => return Err(incomplete(step, error.message)),
             }
@@ -1625,7 +1990,14 @@ pub(super) fn execute_management_project_mutation(
             cutex::agent_management::AgentManagementError::Conflict("personal_assistant_lifecycle_managed")
         } else {cutex::agent_management::AgentManagementError::PersistenceUnavailable}
     })?;
-    execute_personal_assistant_project_lifecycle(principal,request)
+    project_member_lifecycle::execute(principal, request)
+}
+
+#[path = "project_member_lifecycle.rs"]
+mod project_member_lifecycle;
+
+pub(super) fn start_project_member_recovery() -> std::io::Result<()> {
+    project_member_lifecycle::start_recovery()
 }
 
 fn execute_personal_assistant_project_lifecycle(
@@ -1773,11 +2145,14 @@ pub(super) fn mutate_management_v2_session(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
-    mutate_management_v2_session_using(
+    mutate_management_v2_session_with_commit(
         cutex_session_id,
         method,
         params,
-        cutex::session::service::persist_cutex_session_store_and_im_record,
+        |store, key, metadata_before| match metadata_before {
+            Some(before) => cutex::session::im_bridge::persist_session_metadata(store, key, before),
+            None => cutex::session::service::persist_cutex_session_store_and_im_record(store, key),
+        },
     )
 }
 
@@ -1788,6 +2163,17 @@ pub(super) fn mutate_management_v2_session_using(
     method: &str,
     params: serde_json::Value,
     mut persist: impl FnMut(&cutex::session::model::CutexSessionStore, &str) -> anyhow::Result<()>,
+) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
+    mutate_management_v2_session_with_commit(cutex_session_id, method, params,
+        |store, key, _| persist(store, key))
+}
+
+fn mutate_management_v2_session_with_commit(
+    cutex_session_id: &str,
+    method: &str,
+    params: serde_json::Value,
+    mut persist: impl FnMut(&cutex::session::model::CutexSessionStore, &str,
+        Option<&cutex::session::model::CutexSessionRecord>) -> anyhow::Result<()>,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
     let _runtime_reference = cutex::runtime::reference_guard::acquire_shared().map_err(runtime_mutation_error)?;
     // Take the session capability before the whole-store lifecycle barrier.
@@ -1801,22 +2187,73 @@ pub(super) fn mutate_management_v2_session_using(
     let lane = cutex::management::v2::user_input::session_input_lock(cutex_session_id)
         .map_err(session_mutation_invalid_error)?;
     let _operation = lane.reserve().map_err(|error| session_mutation_invalid_error(error.into()))?;
-    let _guard = MANAGEMENT_V2_SESSION_MUTATION_LOCK
-        .get_or_init(OperationLane::new)
-        .lock()
-        .map_err(|_| session_mutation_invalid("management v2 session mutation lock poisoned"))?;
+    // Stopping is the safe state: an unconfirmed same-service recovery must
+    // never hold the owner's offline. Every other mutation waits for it.
+    let owner_stop = matches!(method, "cutex/runtime/offline" | "cutex/runtime/offline-cleanup");
+    if owner_stop {
+        require_same_service_switch_stop_allowed(cutex_session_id)?;
+    } else {
+        require_same_service_switch_idle(cutex_session_id)?;
+    }
+    if cutex::management::v2::workspace_migrations::blocks_admission(cutex_session_id)
+        .map_err(session_mutation_persistence_error)?
+    {
+        return Err(workspace_migration_pending());
+    }
+    let cleanup_idle = method == "cutex/runtime/offline-cleanup";
+    let method = if cleanup_idle { "cutex/runtime/offline" } else { method };
     if matches!(
         method,
         "cutex/runtime/online" | "cutex/runtime/offline" | "cutex/runtime/close"
     ) {
-        let result = mutate_management_v2_runtime(cutex_session_id, method, &params);
-        note_runtime_intent(cutex_session_id, method, &result);
-        return result;
+        // Open, warm and eventually drop the reader outside the global
+        // mutation lane. Failure cannot turn a conditional stop into a stop
+        // without evidence. The locked path first checks the generation.
+        let mut pause_probe = if method == "cutex/runtime/offline" && !params["maintenanceStop"].is_null()
+            && cutex::management::users::caller_is_owner()
+        {
+            cutex::asks::store::AskStore::open_default()
+                .and_then(|store| store.prepare_maintenance_pause(cutex_session_id)).ok()
+        } else { None };
+        let mut stopped_claude = None;
+        let result = with_probed_runtime_mutation(
+            || {
+                if method == "cutex/runtime/offline" && params["requireIdle"] == true {
+                    prepare_idle_stop(cutex_session_id, &params, cleanup_idle)
+                } else {
+                    Ok(None)
+                }
+            },
+            |idle_probe, admission| {
+                let result = mutate_management_v2_runtime_with_probe(
+                    cutex_session_id, method, &params, idle_probe.as_ref(), cleanup_idle, pause_probe.as_mut(),
+                    &mut stopped_claude, Some(admission),
+                );
+                note_runtime_intent(cutex_session_id, method, &result);
+                if owner_stop && result.is_ok() {
+                    settle_same_service_recovery_after_stop(cutex_session_id);
+                }
+                result
+            },
+        );
+        // Keep the session reservation for the stop token and any Claude
+        // teardown, with the global mutation lane already released.
+        let stop_token = if result.is_ok() && matches!(method, "cutex/runtime/offline" | "cutex/runtime/close") {
+            cutex::management::v2::record_runtime_stop(cutex_session_id).map_err(|error|
+                session_mutation_persistence_uncertain(format!("recording runtime stop intent: {error:#}")))
+        } else {
+            Ok(())
+        };
+        let result = finish_claude_stop(stopped_claude, result);
+        return result.and_then(|result| stop_token.map(|()| result));
     }
-    if matches!(method, "cutex/session/retire" | "cutex/session/restore") {
-        // The archive itself runs fence-first after the pre-stop releases the
-        // lanes (r271, 051 §2).
-        return archive_management_v2_session(cutex_session_id, method, &params, (_operation, _guard));
+    let _guard = MANAGEMENT_V2_SESSION_MUTATION_LOCK
+        .get_or_init(OperationLane::new)
+        .lock()
+        .map_err(|_| session_mutation_invalid("management v2 session mutation lock poisoned"))?;
+    if matches!(method, "cutex/session/retire" | "cutex/session/restore" | "cutex/session/retire-account-idle" | "cutex/session/retire-cleanup-idle") {
+        drop(_guard);
+        return archive_management_v2_session(cutex_session_id, method, &params, _operation);
     }
     let mut attempt = 1;
     loop {
@@ -1828,7 +2265,7 @@ pub(super) fn mutate_management_v2_session_using(
                         "session store kept changing over {SESSION_MUTATION_STORE_CAS_ATTEMPTS} attempts"
                     ))));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt)));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt))));
                 attempt += 1;
             }
         }
@@ -1947,7 +2384,8 @@ fn apply_management_v2_session_mutation(
     cutex_session_id: &str,
     method: &str,
     params: &serde_json::Value,
-    persist: &mut impl FnMut(&cutex::session::model::CutexSessionStore, &str) -> anyhow::Result<()>,
+    persist: &mut impl FnMut(&cutex::session::model::CutexSessionStore, &str,
+        Option<&cutex::session::model::CutexSessionRecord>) -> anyhow::Result<()>,
 ) -> Result<SessionMutationAttempt, cutex::management::v2::user_input::UserInputExecutionError> {
     use cutex::management::v2::user_input::UserInputExecutionError;
     use cutex::session::model::parse_cutex_session_runtime_backend;
@@ -2096,8 +2534,11 @@ fn apply_management_v2_session_mutation(
             record.claude_session.as_mut().expect("Claude session").model = model.clone();
             record.model_defaults = Some(model);
         }
-        refresh_stock_reasoning(store.sessions.get_mut(&key).expect("profile-updated session"))?;
-        match persist(&store, &key) {
+        let record = store.sessions.get_mut(&key).expect("profile-updated session");
+        cutex::personal_assistants::runtime_policy::prepare_profile_change(record)
+            .map_err(|error| cutex::management::v2::profile_switch::assistant_profile_error(&error, "route"))?;
+        refresh_stock_reasoning(record)?;
+        match persist(&store, &key, None) {
             Ok(()) => {}
             Err(error) if is_store_revision_conflict(&error) => {
                 return Ok(SessionMutationAttempt::StoreChanged(error));
@@ -2302,7 +2743,7 @@ fn apply_management_v2_session_mutation(
     if let Some(before) = &metadata_before {
         cutex::session::metadata::note_session_metadata_changes(before, record);
     }
-    match persist(&store, &key) {
+    match persist(&store, &key, metadata_before.as_ref()) {
         Ok(()) => {}
         Err(error) if is_store_revision_conflict(&error) => {
             return Ok(SessionMutationAttempt::StoreChanged(error));
@@ -2327,17 +2768,19 @@ fn apply_management_v2_session_mutation(
 /// is the Director of an active project, has open task assignments, or has a
 /// live launch in progress; a running runtime is stopped as part of Archive.
 /// Plain (non-Agent) sessions keep the original lifecycle transaction.
-/// Caller holds `MANAGEMENT_V2_SESSION_MUTATION_LOCK`.
+/// The caller reserves only this session through the optional stop.
 fn archive_management_v2_session(
     cutex_session_id: &str,
     method: &str,
     params: &serde_json::Value,
-    lanes: impl Sized,
+    operation_reservation: impl Sized,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
     let _runtime_reference = cutex::runtime::reference_guard::acquire_shared().map_err(runtime_mutation_error)?;
     use cutex::agent_management::{AgentArchiveOperation, AgentArchiveStage};
     use cutex::management::v2::user_input::UserInputExecutionError;
     let restoring = method == "cutex/session/restore";
+    let account_archive = method == "cutex/session/retire-account-idle";
+    let idle_archive = account_archive || method == "cutex/session/retire-cleanup-idle";
     let object = params
         .as_object()
         .ok_or_else(|| session_mutation_invalid("params must be an object"))?;
@@ -2383,7 +2826,8 @@ fn archive_management_v2_session(
             retryable:false,details:serde_json::json!({"cutexSessionId":key}),outcome_unknown:false,
         });
     }
-    if let Some(expected) = optional_expected_revision(params)? {
+    let expected_revision = optional_expected_revision(params)?;
+    if let Some(expected) = expected_revision {
         if expected != record.durable_revision() {
             return Err(session_revision_conflict(expected, record.durable_revision()));
         }
@@ -2410,6 +2854,17 @@ fn archive_management_v2_session(
     if record.is_retired() != restoring {
         return Err(archive_state_conflict(restoring));
     }
+    if account_archive {
+        let id = object.get("profileId").and_then(serde_json::Value::as_str)
+            .ok_or_else(|| session_mutation_invalid("account archive requires a stable profileId"))?;
+        if !cutex::profiles::lifecycle::account_archive_matches(id, &record).map_err(session_mutation_persistence_error)? {
+            return Err(UserInputExecutionError {
+                stage: "route".into(), code: "archive_profile_scope_changed".into(),
+                message: "agent no longer belongs to the reviewed account".into(), retryable: false,
+                details: serde_json::json!({}), outcome_unknown: false,
+            });
+        }
+    }
     let durable_agent = record.agent_enabled
         && record.registration_class
             == cutex::agent_bus::model::AgentRegistrationClass::Persistent;
@@ -2421,6 +2876,10 @@ fn archive_management_v2_session(
                 legacy["reason"] = serde_json::json!(reason);
             }
         }
+        if idle_archive {
+            require_account_archive_idle(&record)?;
+        }
+        let method = if idle_archive { "cutex/session/retire" } else { method };
         return super::management_archive::mutate_management_v2_archive(&key, method, &legacy);
     }
     let id = cutex::role_revision::CutexSessionId::new(key.clone())
@@ -2436,23 +2895,27 @@ fn archive_management_v2_session(
         if !blockers.is_empty() {
             return Err(archive_blocked_error(&blockers));
         }
-        stop_runtime_before_archive(&key)?;
+        if idle_archive {
+            require_account_archive_idle(&record)?;
+        } else {
+            stop_runtime_before_archive(&key)?;
+        }
     }
     let operation = if restoring {
         AgentArchiveOperation::Restore
     } else {
         AgentArchiveOperation::Archive
     };
-    // r271 (051 §2): release the session and mutation lanes; the archive takes
-    // the host fence first and then only tries them.
-    drop(lanes);
-    let mutation_lane: &'static OperationLane = MANAGEMENT_V2_SESSION_MUTATION_LOCK.get_or_init(OperationLane::new);
-    let receipt = cutex::agent_management::with_archive_fence_first(Some(mutation_lane), || provider
-        .archive_agent(
+    // Release the session lane before fence-first archive admission.
+    drop(operation_reservation);
+    let receipt = cutex::agent_management::with_archive_fence_first(None, || provider
+        .archive_agent_with_fences(
             &path,
             &id,
             operation,
             reason,
+            (idle_archive || (restoring && expected_revision.is_some()))
+                .then_some((record.durable_revision(), record.runtime_generation)),
             &mut super::management_archive::OfflineArchiveRuntime,
         ))
         .map_err(|error| match error {
@@ -2494,14 +2957,28 @@ fn archive_management_v2_session(
     }))
 }
 
+fn require_account_archive_idle(record: &cutex::session::model::CutexSessionRecord)
+    -> Result<(), cutex::management::v2::user_input::UserInputExecutionError>
+{
+    if record.pending_launch_id.is_some() || record.app_server_launch_claim_id.is_some() {
+        return Err(runtime_not_idle(record));
+    }
+    super::management_archive::ensure_archive_runtime_offline(record)
+        .map_err(|_| runtime_not_idle(record))
+}
+
 /// Clears a dead launch claim, then stops a running runtime through the
 /// ordinary offline path. A live launch in progress is refused.
 pub(super) fn stop_runtime_before_archive(
     key: &str,
 ) -> Result<(), cutex::management::v2::user_input::UserInputExecutionError> {
+    cutex::platform::lock_accounting::check_slow_operation(cutex::platform::lock_accounting::SlowOperation::RuntimeStop);
     if let Err(error) = auto_clear_dead_launch_claim(key) {
         if cutex::asks::pause_admission::is_deferred(&error) {
             return Err(cutex::management::v2::server::admission_busy_user_input_error("runtime", error));
+        }
+        if let Some(failed) = cutex::management::v2::server::launch_stop_failed_user_input_error("runtime", &error) {
+            return Err(failed);
         }
         eprintln!("archive: launch claim check failed for {key}: {error:#}");
     }
@@ -2522,7 +2999,7 @@ pub(super) fn stop_runtime_before_archive(
         let stopped = mutate_management_v2_runtime(
             key,
             "cutex/runtime/offline",
-            &serde_json::json!({ "force": true }),
+            &serde_json::json!({ "force": true, "expectedRuntimeGeneration": record.runtime_generation }),
         )?;
         if stopped.get("status").and_then(serde_json::Value::as_str) != Some("offline") {
             return Err(cutex::management::v2::user_input::UserInputExecutionError {
@@ -2603,6 +3080,9 @@ fn archive_provider_error(
         AgentManagementError::Conflict("archive_state_conflict") => {
             ("route", "archive_state_conflict", false)
         }
+        AgentManagementError::Conflict("archive_confirmation_stale") => {
+            ("route", "revision_conflict", true)
+        }
         AgentManagementError::Conflict("requires_exact_persistent_durable_agent") => {
             ("route", "not_a_durable_agent", false)
         }
@@ -2664,18 +3144,45 @@ pub(crate) fn online_management_v2_session(
     id: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
-    // r290 P9: kit restoration is conditional on the exact confirmed-offline
-    // record. Repeated owner offline can leave the generation unchanged.
-    let result = with_runtime_updated_at_fence(id, params.get("expectedRuntimeUpdatedAt"), || {
-        online_management_v2_session_inner(owner, id, params.clone())
+    require_same_service_switch_idle(id)?;
+    let offline_submit = params.get(cutex::management::v2::EXPECTED_RUNTIME_STOP);
+    let result = runtime_pa_preflight(id).and_then(|()| {
+        let start = || online_management_v2_session_inner(owner, id, params.clone());
+        // The outer submit worker owns its retry budget. Each attempt checks
+        // the original stop token again and releases the guards before backoff.
+        if let Some(expected_stop) = offline_submit {
+            return with_runtime_stop_fence(id, expected_stop, start);
+        }
+        let start = || with_runtime_updated_at_fence(id, params.get("expectedRuntimeUpdatedAt"), start);
+        if owner.is_some() {
+            cutex::management::v2::server::retry_owner_online_admission(id, start)
+        } else {
+            start()
+        }
     });
+    log_runtime_contention("online", &result);
     note_runtime_intent(id, "cutex/runtime/online", &result);
     result
 }
 
-// r290 P9: reserve the existing reentrant session lane across comparison and
-// launch. No new store or authority bypass; ordinary owner online omits this
-// optional maintenance precondition and keeps its current behavior.
+pub(super) fn runtime_pa_preflight(id: &str) -> Result<(), cutex::management::v2::user_input::UserInputExecutionError> {
+    let started = Instant::now();
+    runtime_phase(cutex::personal_assistants::lifecycle::preflight_runtime_start(id), "pa_preflight", started)
+        .map_err(runtime_mutation_error)
+}
+
+fn log_runtime_contention<T>(
+    entry: &str,
+    result: &Result<T, cutex::management::v2::user_input::UserInputExecutionError>,
+) {
+    if let Err(error) = result {
+        if let Some(diagnostic) = error.details.get("sqliteContention").and_then(serde_json::Value::as_str) {
+            eprintln!("cutex runtime {entry}: {diagnostic}");
+        }
+    }
+}
+
+// Reserve the reentrant session lane across comparison and launch.
 fn with_runtime_updated_at_fence<T>(
     id: &str,
     expected: Option<&serde_json::Value>,
@@ -2684,6 +3191,38 @@ fn with_runtime_updated_at_fence<T>(
     let Some(expected) = expected else { return run(); };
     let expected = expected.as_str().filter(|value| !value.is_empty() && value.len() <= 128)
         .ok_or_else(|| session_mutation_invalid("expectedRuntimeUpdatedAt must be a non-empty string of at most 128 bytes"))?;
+    with_runtime_launch_fence(id, |record| {
+        if record.updated_at != expected {
+            return Err(cutex::management::v2::user_input::UserInputExecutionError {
+                stage:"route".into(), code:"revision_conflict".into(),
+                message:"session changed after the kit's confirmed stop".into(),
+                retryable:false, outcome_unknown:false,
+                details:serde_json::json!({"reason":"runtime_intent_changed","expectedRuntimeUpdatedAt":expected,
+                                           "currentRuntimeUpdatedAt":record.updated_at}),
+            });
+        }
+        Ok(())
+    }, run)
+}
+
+fn with_runtime_stop_fence<T>(
+    id: &str,
+    expected: &serde_json::Value,
+    run: impl FnOnce() -> Result<T, cutex::management::v2::user_input::UserInputExecutionError>,
+) -> Result<T, cutex::management::v2::user_input::UserInputExecutionError> {
+    let expected: Option<uuid::Uuid> = serde_json::from_value(expected.clone())
+        .map_err(|_| session_mutation_invalid("invalid offline submit stop token"))?;
+    with_runtime_launch_fence(id, |record| {
+        cutex::management::v2::check_offline_submit_stop(id, expected, record.last_runtime_stop)
+    }, run)
+}
+
+fn with_runtime_launch_fence<T>(
+    id: &str,
+    check: impl FnOnce(&CutexSessionRecord) -> Result<(), cutex::management::v2::user_input::UserInputExecutionError>,
+    run: impl FnOnce() -> Result<T, cutex::management::v2::user_input::UserInputExecutionError>,
+) -> Result<T, cutex::management::v2::user_input::UserInputExecutionError> {
+    let _reference = cutex::runtime::reference_guard::acquire_shared().map_err(runtime_mutation_error)?;
     let current = cutex::session::store::shared_session_row(id).map_err(session_mutation_persistence_error)?
         .ok_or_else(|| session_mutation_invalid("cutex session not found"))?;
     let key = current.cutex_session_id.clone();
@@ -2692,15 +3231,7 @@ fn with_runtime_updated_at_fence<T>(
     let _reservation = lane.reserve().map_err(|error| session_mutation_invalid_error(error.into()))?;
     let record = cutex::session::store::shared_session_row(&key).map_err(session_mutation_persistence_error)?
         .ok_or_else(|| session_mutation_invalid("agent disappeared"))?;
-    if record.updated_at != expected {
-        return Err(cutex::management::v2::user_input::UserInputExecutionError {
-            stage:"route".into(), code:"revision_conflict".into(),
-            message:"runtime intent changed after the kit's confirmed stop; owner action retained".into(),
-            retryable:false, outcome_unknown:false,
-            details:serde_json::json!({"reason":"runtime_intent_changed","expectedRuntimeUpdatedAt":expected,
-                                       "currentRuntimeUpdatedAt":record.updated_at}),
-        });
-    }
+    check(&record)?;
     run()
 }
 
@@ -2710,10 +3241,116 @@ fn with_runtime_updated_at_fence<T>(
 pub(crate) fn automatic_online_management_v2_session(
     id:&str,
 ) -> Result<serde_json::Value,cutex::management::v2::user_input::UserInputExecutionError> {
-    let result=automatic_online_management_v2_session_using(id,|key,params|
-        mutate_management_v2_runtime(key,"cutex/runtime/online",params));
+    automatic_online_if_intended(id, || Ok(true))
+}
+
+pub(super) fn automatic_online_if_intended(
+    id: &str, intended: impl FnOnce() -> anyhow::Result<bool>,
+) -> Result<serde_json::Value,cutex::management::v2::user_input::UserInputExecutionError> {
+    let result = runtime_pa_preflight(id).and_then(|()| automatic_online_checked(id, intended,
+        |key, params, admission| mutate_admitted_runtime(key, "cutex/runtime/online", params, Some(admission))));
+    log_runtime_contention("auto_wake", &result);
     note_runtime_intent(id,"cutex/runtime/online",&result);
     result
+}
+
+/// Reserve the same session lane as an owner stop or setting change while
+/// claiming the boot attempt and invoking the ordinary managed-start fences.
+pub(super) fn boot_online_management_v2_session(
+    epoch: &str, id: &str, attempt: &mut super::management::restore::Attempt<'_>,
+) -> anyhow::Result<super::management::restore::Next> {
+    use super::management::restore::Next;
+    use cutex::session::runtime_intent;
+    let Some(_dispatch) = cutex::maintenance::reserve_background_dispatch()? else {
+        return Ok(Next::Busy);
+    };
+    let maintenance = runtime_intent::reserve_boot_online_admission()?;
+    // Keep the runtime-reference fence before the session lane, as on the
+    // ordinary online path. Its nested shared acquisition is reentrant.
+    let _reference = maintenance.as_ref()
+        .map(|_| cutex::runtime::reference_guard::acquire_shared()).transpose()?;
+    let lane = cutex::management::v2::user_input::session_input_lock(id)?;
+    let _reservation = match lane.try_lock() {
+        Ok(reservation) => reservation,
+        Err(cutex::management::v2::session_coordination::ReservationError::WouldBlock) => return Ok(Next::Busy),
+        Err(error) => return Err(error.into()),
+    };
+    let record = cutex::session::store::shared_session_row(id)?;
+    if cutex::app_server::runtime::acp_daemon_stopping() {
+        return Ok(Next::Done);
+    }
+    let Some(record) = record else {
+        runtime_intent::claim_boot_online(epoch, id)?;
+        return Ok(Next::Done);
+    };
+    if let Some(token) = record.workspace_migration_id.filter(|_| {
+        maintenance.is_some() && cutex::management::v2::workspace_migrations::blocks_runtime(&record)
+    }) {
+        if !runtime_intent::pending_boot_online(epoch)?.contains(id) {
+            return Ok(Next::Done);
+        }
+        return attempt.held(token, || {
+            if !cutex::agent_management::agent_execution_blocked(&record)
+                && record.effective_auto_online_on_boot()
+                && super::management::migration_timeout_eligible(&record)?
+            {
+                runtime_intent::fail_pending_boot_online(epoch, id, super::management::WORKSPACE_RESTORE_TIMEOUT)?;
+            }
+            Ok(())
+        });
+    }
+    if cutex::agent_management::agent_execution_blocked(&record)
+        || !record.effective_auto_online_on_boot()
+        || runtime_intent::record_online(&record)
+    {
+        runtime_intent::claim_boot_online(epoch, id)?;
+        return Ok(Next::Done);
+    }
+    let Some(_maintenance) = maintenance else {
+        return Ok(Next::Maintenance);
+    };
+    start_pending_boot(epoch, id, || {
+        if record.explicit_launch.is_some() {
+            let result = relaunch_reviewed_management_v2_session_using(id, "owner-boot", true);
+            note_runtime_intent(id, "cutex/runtime/online", &result);
+            result
+        } else {
+            automatic_online_management_v2_session(id)
+        }
+    })
+}
+
+fn start_pending_boot(
+    epoch: &str, id: &str,
+    start: impl FnOnce() -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError>,
+) -> anyhow::Result<super::management::restore::Next> {
+    use super::management::restore::Next;
+    use cutex::session::runtime_intent;
+    match cutex::asks::store::AskStore::open_default()?.try_boot_owner_offline(id)? {
+        None => return Ok(Next::Busy),
+        Some(true) => {
+            runtime_intent::claim_boot_online(epoch, id)?;
+            return Ok(Next::Done);
+        }
+        Some(false) => (),
+    }
+    if cutex::app_server::runtime::acp_daemon_stopping() || !runtime_intent::claim_boot_online(epoch, id)? {
+        return Ok(Next::Done);
+    }
+    let result = start();
+    let code = match result {
+        Ok(value) if value["status"] == "online" => return Ok(Next::Done),
+        Ok(_) => "runtime_not_online".to_owned(),
+        Err(error) if matches!(error.code.as_str(), "owner_stopped" | "agent_paused")
+            || error.message.starts_with("ownerStopped:") || error.message.contains("agent_paused:") => return Ok(Next::Done),
+        Err(error) if super::management::restore_admission_busy(&error) => {
+            return Ok(if runtime_intent::defer_claimed_boot_online(epoch, id)? { Next::Busy } else { Next::Done });
+        }
+        Err(error) => error.code,
+    };
+    runtime_intent::note_boot_online_failure(epoch, id, &code)?;
+    eprintln!("boot_auto_online_failed ({id}): {code}");
+    Ok(Next::Done)
 }
 
 // r290 P5: the owner authorized this schedule; use the existing automatic
@@ -2730,14 +3367,21 @@ pub(crate) fn scheduled_online_management_v2_session(id: &str, run_id: &str) -> 
     let result = if record.explicit_launch.is_some() {
         relaunch_reviewed_management_v2_session_using(id, &format!("owner-schedule:{run_id}"), true)
     } else {
-        automatic_online_management_v2_session(id)
+        runtime_pa_preflight(id).and_then(|()| automatic_online_management_v2_session_using(id, |key, params, admission|
+            mutate_admitted_runtime(key, "cutex/runtime/online", params, Some(admission))))
     };
+    log_runtime_contention("scheduled", &result);
+    if record.explicit_launch.is_none() {
+        note_runtime_intent(id, "cutex/runtime/online", &result);
+    }
     match result {
         Ok(value) if value["status"] == "online" => Ok(()),
         Ok(_) => Err(anyhow::Error::new(RuntimeOnlineFailure::StartFailed)
             .context("scheduled target did not become online")),
         Err(error) if error.code == "owner_stopped" || error.message.starts_with("ownerStopped:") => Err(cutex::schedules::runtime::OwnerStopped.into()),
         Err(error) if error.code == "agent_paused" || error.message.contains("agent_paused:") => Err(cutex::schedules::runtime::Paused.into()),
+        Err(error) if error.code == "admission_busy" && error.details["reason"] == "pa_lifecycle_busy" =>
+            Err(anyhow::Error::new(RuntimeOnlineFailure::RegistrationBusy).context(error.message)),
         Err(error) => {
             if let Some(reason) = RuntimeOnlineFailure::from_code(&error.code) {
                 Err(anyhow::Error::new(reason).context(error.message))
@@ -2753,16 +3397,32 @@ pub(crate) fn scheduled_online_management_v2_session(id: &str, run_id: &str) -> 
 // exact caller/lock boundary. There is no configurable provenance bypass.
 fn automatic_online_management_v2_session_using(
     id:&str,
-    start:impl FnOnce(&str,&serde_json::Value)->Result<serde_json::Value,cutex::management::v2::user_input::UserInputExecutionError>,
+    start:impl FnOnce(&str,&serde_json::Value,&mut RuntimeAdmission)->Result<serde_json::Value,cutex::management::v2::user_input::UserInputExecutionError>,
+) -> Result<serde_json::Value,cutex::management::v2::user_input::UserInputExecutionError> {
+    automatic_online_checked(id, || Ok(true), start)
+}
+
+fn automatic_online_checked(
+    id: &str, intended: impl FnOnce() -> anyhow::Result<bool>,
+    start: impl FnOnce(&str,&serde_json::Value,&mut RuntimeAdmission)->Result<serde_json::Value,cutex::management::v2::user_input::UserInputExecutionError>,
 ) -> Result<serde_json::Value,cutex::management::v2::user_input::UserInputExecutionError> {
     let _runtime_reference = cutex::runtime::reference_guard::acquire_shared().map_err(runtime_mutation_error)?;
     let store=load_cutex_session_store().map_err(session_mutation_persistence_error)?;
     let key=cutex::session::service::cutex_session_key_for_user_id(&store,id)
         .ok_or_else(||session_mutation_invalid("cutex session not found"))?;
+    cutex::asks::store::AskStore::open_default()
+        .and_then(|asks| asks.prepare_runtime_start_controls())
+        .map_err(automatic_runtime_start_error)?;
     let lane=cutex::management::v2::user_input::session_input_lock(&key)
         .map_err(session_mutation_invalid_error)?;
     let _operation=lane.reserve().map_err(|error|session_mutation_invalid_error(error.into()))?;
-    let _barrier=lock_session_mutations()?;
+    let mut admission = RuntimeAdmission::acquire()
+        .map_err(|_| session_mutation_invalid("management v2 session mutation lock poisoned"))?;
+    // The startup probe had to release its lane before acquiring the
+    // runtime reference. Never start a replaced intent across that gap.
+    if !intended().map_err(session_mutation_persistence_error)? {
+        return Ok(serde_json::Value::Null);
+    }
     let current=load_cutex_session_store().map_err(session_mutation_persistence_error)?;
     let record=current.sessions.get(&key).ok_or_else(||session_mutation_invalid("cutex session disappeared"))?;
     if record.explicit_launch.is_some() {
@@ -2782,7 +3442,7 @@ fn automatic_online_management_v2_session_using(
             .map_err(session_mutation_persistence_error)?;
         // A foreground terminal can later fall back to owner-online after the
         // automatic fence is gone. Automatic starts must remain background.
-        start(&key,&serde_json::json!({"openVisibleTerminal":false}))
+        start(&key,&serde_json::json!({"openVisibleTerminal":false}), &mut admission)
     })())).map_err(automatic_runtime_start_error)?
 }
 
@@ -2823,7 +3483,8 @@ fn online_management_v2_session_inner(
         return reconnect_live_explicit_runtime(&key);
     };
     start_explicit_runtime(&key, &params, false, |key| {
-        let review: StockRuntimeReview = serde_json::from_value(explicit_launch_operation(
+        let review_started = Instant::now();
+        let review: StockRuntimeReview = serde_json::from_value(runtime_phase(explicit_launch_operation(
             owner,
             &ExplicitLaunchRequest::ReviewRuntime {
                 cutex_session_id: cutex::role_revision::CutexSessionId::new(key.to_string())
@@ -2832,7 +3493,7 @@ fn online_management_v2_session_inner(
                 receiver_canonical_byte_limit: Default::default(),
                 job_mcp: None,
             },
-        )?)?;
+        ), "explicit_launch_review", review_started)?)?;
         let action_id = cutex::agent_management::AgentActionId::new(format!(
             "api-runtime-{}",
             uuid::Uuid::new_v4()
@@ -2857,7 +3518,9 @@ pub(crate) fn relaunch_reviewed_management_v2_session(
     id: &str,
     requester: &str,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
-    relaunch_reviewed_management_v2_session_using(id, requester, false)
+    let result = relaunch_reviewed_management_v2_session_using(id, requester, false);
+    log_runtime_contention("relaunch", &result);
+    result
 }
 
 fn relaunch_reviewed_management_v2_session_using(
@@ -2866,12 +3529,16 @@ fn relaunch_reviewed_management_v2_session_using(
     defer_busy: bool,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
     let result = (|| {
+        runtime_pa_preflight(id)?;
         let store = load_cutex_session_store().map_err(session_mutation_persistence_error)?;
         let key = cutex::session::service::cutex_session_key_for_user_id(&store, id)
             .ok_or_else(|| session_mutation_invalid("cutex session not found"))?;
         if store.sessions[&key].explicit_launch.is_none() {
             return Err(session_mutation_invalid("reviewed relaunch applies only to explicit-launch agents"));
         }
+        cutex::asks::store::AskStore::open_default()
+            .and_then(|asks| asks.prepare_runtime_start_controls())
+            .map_err(automatic_runtime_start_error)?;
         // As the owner's start does (launch follows the explicit sandbox).
         cutex::session::store::repair_cutex_session_permission_alias(&key)
             .map_err(session_mutation_persistence_error)?;
@@ -2923,7 +3590,17 @@ fn start_explicit_runtime(
     defer_busy: bool,
     launch: impl FnOnce(&str) -> anyhow::Result<cutex::agent_management::StockRuntimeReceipt>,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
+    with_online_ultrafast_result(key, || start_explicit_runtime_inner(key, params, defer_busy, launch))
+}
+
+fn start_explicit_runtime_inner(
+    key: &str,
+    params: &serde_json::Value,
+    defer_busy: bool,
+    launch: impl FnOnce(&str) -> anyhow::Result<cutex::agent_management::StockRuntimeReceipt>,
+) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
     use cutex::agent_management::{StockRuntimeReceipt, StockRuntimeStage};
+    let preflight_started = Instant::now();
     let key = key.to_string();
     let lane = cutex::management::v2::user_input::session_input_lock(&key)
         .map_err(session_mutation_invalid_error)?;
@@ -2944,12 +3621,17 @@ fn start_explicit_runtime(
     }
     let operation_reservation = reserve(&lane, defer_busy)?;
     let mutation_guard = reserve(mutation_lane, defer_busy)?;
-    let current = load_cutex_session_store().map_err(session_mutation_persistence_error)?;
+    let current = runtime_phase(load_cutex_session_store(), "explicit_preflight", preflight_started)
+        .map_err(session_mutation_persistence_error)?;
+    if current.sessions.get(&key).is_some_and(cutex::management::v2::workspace_migrations::blocks_runtime) {
+        return Err(workspace_migration_pending());
+    }
     let generation = current
         .sessions
         .get(&key)
         .ok_or_else(|| session_mutation_invalid("agent disappeared"))?
         .runtime_generation;
+    let temp_root = current.sessions[&key].runtime_temp_root_id.clone();
     let supplied_generation = params
         .get("expectedRuntimeGeneration")
         .and_then(serde_json::Value::as_u64);
@@ -2986,11 +3668,12 @@ fn start_explicit_runtime(
             ),
             "manage this runtime on its owning host"
         );
-        anyhow::ensure!(params.get("launchProfile").is_none(), "native runtime uses its saved profile; use cutex session profile set {key} PROFILE before starting");
+        anyhow::ensure!(params.get("launchProfile").is_none(), "native runtime uses its saved profile; use tethys-une-core session profile set {key} PROFILE before starting");
         if record.app_server_launch_claim_id.is_some() {
             // A crashed launch leaves its claim behind: clear it when the
             // owner is gone, then continue with the refreshed record.
-            auto_clear_dead_launch_claim(&key)?;
+            let started = Instant::now();
+            runtime_phase(auto_clear_dead_launch_claim(&key), "explicit_clear_dead_claim", started)?;
         }
         let store = load_cutex_session_store()?;
         let record = store
@@ -3009,20 +3692,24 @@ fn start_explicit_runtime(
         }
         Ok(None)
     };
-    let prepared = prepare();
+    let prepared = runtime_phase(prepare(), "explicit_prepare", preflight_started);
     // r271.1 (051 §2): the launch waits for the host fence, so it holds no
     // lane: the provider takes the fence first and then only tries this
     // session's lane and the mutation lane. It re-checks the record under
     // its locks (a concurrent start meets "no duplicate launch").
     drop(mutation_guard);
     drop(operation_reservation);
-    let receipt = match prepared {
+    let launch_started = Instant::now();
+    let receipt = runtime_phase(match prepared {
         Ok(Some(receipt)) => Ok(receipt),
         // Under an HTTP request lane (or an asks relaunch) the provider only
         // tries the execution mutex and the fence (`fence_first` module).
-        Ok(None) => cutex::agent_management::with_fence_first(Some(&key), Some(mutation_lane), || launch(&key)),
+        Ok(None) => {
+            let available = temp_root.as_deref().map(cutex::management::v2::storage_directories::temp_path).transpose();
+            available.and_then(|_| cutex::agent_management::with_fence_first(Some(&key), Some(mutation_lane), || launch(&key)))
+        }
         Err(error) => Err(error),
-    }
+    }, "explicit_launch", launch_started)
     .map_err(runtime_mutation_error)?;
     if receipt.stage != StockRuntimeStage::Ready || receipt.error.is_some() {
         if receipt.stage == StockRuntimeStage::Abandoned {
@@ -3037,11 +3724,15 @@ fn start_explicit_runtime(
                 details: serde_json::json!({"actionId": receipt.action_id, "receipt": receipt}),
             });
         }
+        // Readiness failed with the runtime kept (Spawned, error): queue the
+        // background launch-claim sweep now, as the message says, instead of
+        // waiting for the next start (lock-slim-da3d review, suggestion 1).
+        super::owner_admission::sweep_launch_claim(&key);
         return Err(cutex::management::v2::user_input::UserInputExecutionError {
             stage: "runtime".into(),
             code: "runtime_readiness_incomplete".into(),
             message: format!(
-                "{}; inspect cutex human action {} (the next start stops its runtime and retries)",
+                "{}; inspect tethys-une-core human action {} (the background launch-claim sweep stops its runtime; start again afterwards)",
                 receipt.error.as_deref().unwrap_or("runtime readiness incomplete"),
                 receipt.action_id.as_str()
             ),
@@ -3050,7 +3741,9 @@ fn start_explicit_runtime(
             details: serde_json::json!({"actionId": receipt.action_id, "receipt": receipt}),
         });
     }
-    let store = load_cutex_session_store().map_err(session_mutation_persistence_error)?;
+    let readback_started = Instant::now();
+    let store = runtime_phase(load_cutex_session_store(), "explicit_readback", readback_started)
+        .map_err(session_mutation_persistence_error)?;
     let record = &store.sessions[&key];
     let mut result = serde_json::json!({"runtimeGeneration": record.runtime_generation, "runtimeAgentId": record.current_runtime_agent_id, "status": "online", "actionId": receipt.action_id, "attachCommand": format!("cutex session takeover {key}")});
     if params
@@ -3145,6 +3838,93 @@ fn mutate_management_v2_runtime(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
+    mutate_admitted_runtime(cutex_session_id, method, params, None)
+}
+
+fn mutate_admitted_runtime(
+    cutex_session_id: &str,
+    method: &str,
+    params: &serde_json::Value,
+    admission: Option<&mut RuntimeAdmission>,
+) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
+    let mut stopped_claude = None;
+    let result = mutate_management_v2_runtime_with_probe(
+        cutex_session_id, method, params, None, false, None, &mut stopped_claude, admission,
+    );
+    finish_claude_stop(stopped_claude, result)
+}
+
+fn finish_claude_stop(
+    stopped: Option<Box<CutexSessionRecord>>,
+    result: Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError>,
+) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
+    // A post-close read can fail too. Still clean up the stopped observer.
+    if let Some(record) = stopped {
+        super::claude_runtime::disconnect_stopped(&record).map_err(runtime_mutation_error)?;
+    }
+    result
+}
+
+fn mutate_management_v2_runtime_with_probe(
+    cutex_session_id: &str,
+    method: &str,
+    params: &serde_json::Value,
+    idle_probe: Option<&IdleStopProbe>,
+    cleanup_idle: bool,
+    pause_probe: Option<&mut MaintenancePauseProbe>,
+    stopped_claude: &mut Option<Box<CutexSessionRecord>>,
+    admission: Option<&mut RuntimeAdmission>,
+) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
+    let apply = || mutate_management_v2_runtime_inner(cutex_session_id, method, params, idle_probe, cleanup_idle, pause_probe, stopped_claude, admission);
+    if method == "cutex/runtime/online" {
+        with_online_ultrafast_result(cutex_session_id, apply)
+    } else {
+        apply()
+    }
+}
+
+fn with_online_ultrafast_result(
+    session: &str,
+    online: impl FnOnce() -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError>,
+) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
+    use cutex::agent_management::profile_scope;
+    profile_scope::capture_launch_outcome(|| {
+        let mut result = online()?;
+        if result["status"] == "online" {
+            let record = cutex::session::store::shared_session_row(session).ok().flatten();
+            if let Some(record) = record.as_ref().filter(|record| {
+                record.claude_session.is_some() || record.dsh_session.is_some()
+            }) {
+                profile_scope::observe_unsupported_launch(record).map_err(runtime_mutation_error)?;
+            }
+            if let Some(policy) = result["runtimeGeneration"].as_u64()
+                .and_then(|generation| profile_scope::observed_launch(session, generation))
+            {
+                result["ultrafastPolicy"] = policy;
+            }
+        }
+        Ok(result)
+    })
+}
+
+// Replace only the backend effect in the calling test thread. Exercise the
+// real management admission, generation check and reservation lifetimes.
+#[cfg(test)]
+thread_local! {
+    static SYNTHETIC_ADAPTER_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn mutate_management_v2_runtime_inner(
+    cutex_session_id: &str,
+    method: &str,
+    params: &serde_json::Value,
+    idle_probe: Option<&IdleStopProbe>,
+    cleanup_idle: bool,
+    pause_probe: Option<&mut MaintenancePauseProbe>,
+    stopped_claude: &mut Option<Box<CutexSessionRecord>>,
+    admission: Option<&mut RuntimeAdmission>,
+) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
     use cutex::management::v2::model::MAX_SAFE_SEQUENCE;
     use cutex::management::v2::user_input::UserInputExecutionError;
     use cutex::session::service::cutex_session_key_for_user_id;
@@ -3162,7 +3942,9 @@ fn mutate_management_v2_runtime(
                 })?,
         ),
     };
-    let store = load_cutex_session_store().map_err(session_mutation_persistence_error)?;
+    let preflight_started = Instant::now();
+    let store = runtime_phase(load_cutex_session_store(), "runtime_preflight", preflight_started)
+        .map_err(session_mutation_persistence_error)?;
     let key = cutex_session_key_for_user_id(&store, cutex_session_id).ok_or_else(|| {
         UserInputExecutionError {
             stage: "route".to_string(),
@@ -3178,6 +3960,9 @@ fn mutate_management_v2_runtime(
         .get(&key)
         .cloned()
         .ok_or_else(|| session_mutation_invalid("cutex session disappeared during mutation"))?;
+    if cutex::management::v2::workspace_migrations::blocks_runtime(&record) {
+        return Err(workspace_migration_pending());
+    }
     if record.claude_session.is_none()
         && record.explicit_launch.is_some()
         && method == "cutex/runtime/online"
@@ -3188,6 +3973,10 @@ fn mutate_management_v2_runtime(
         return Err(native_online_route_error(&key));
     }
     let expected_generation = supplied_generation.unwrap_or(record.runtime_generation);
+    let require_idle = method == "cutex/runtime/offline" && params["requireIdle"] == true;
+    if require_idle && (supplied_generation.is_none() || (!cleanup_idle && record.explicit_launch.is_none())) {
+        return Err(session_mutation_invalid("idle-only stop requires a reviewed Native runtime and expectedRuntimeGeneration"));
+    }
     if record.runtime_generation != expected_generation {
 
         return Err(UserInputExecutionError {
@@ -3206,27 +3995,93 @@ fn mutate_management_v2_runtime(
             outcome_unknown: false,
         });
     }
+    if require_idle {
+        let status = load_app_server_runtime_status(&key).map_err(|_| runtime_not_idle(&record))?;
+        let probe = idle_probe.filter(|probe| probe.still_valid(&record, status.as_ref()))
+            .ok_or_else(|| runtime_not_idle(&record))?;
+        if probe.state == IdleStop::AlreadyOffline {
+            return Ok(idle_offline_receipt(&record));
+        }
+    }
+    let conditional = match maintenance_stop_claim(method, params, supplied_generation, require_idle)? {
+        Some(claim) => Some((claim, pause_probe
+            .ok_or_else(|| maintenance_stop_refused(&record, "pause-unavailable", None))?)),
+        None => None,
+    };
+    // Recheck after each backend's preparatory work, adjacent to the actual
+    // stop. Never retain an AskStore lock through the stop itself.
+    let verify_stop = || {
+        let Some((claim, probe)) = conditional else { return Ok(()) };
+        let status = load_app_server_runtime_status(&key)
+            .map_err(|_| maintenance_stop_refused(&record, "runtime-unobserved", None))?;
+        use cutex::session::model::CutexSessionRuntimeBackend;
+        if (record.runtime_backend == CutexSessionRuntimeBackend::ClaudeSubscription) != record.claude_session.is_some()
+            || record.runtime_backend.is_acp() != record.dsh_session.is_some()
+        {
+            return Err(maintenance_stop_refused(&record, "runtime-backend-mismatch", None));
+        }
+        let target = cutex::app_server::maintenance_stop::StopTarget {
+            cutex_session_id: &record.cutex_session_id,
+            runtime_generation: record.runtime_generation,
+            thread_id: record.app_server_thread_id(),
+            backend: record.runtime_backend,
+        };
+        verify_maintenance_pause(&record, probe, |presence| claim.verify(&target, status.as_ref(), presence))?
+            .map_err(|(reason, observed)| maintenance_stop_refused(&record, reason, Some(observed)))
+    };
+    // Native and explicit routes keep their original whole-store ordering.
+    // ACP and Claude publish through their controller and a fenced row CAS.
+    if record.explicit_launch.is_none() && (record.dsh_session.is_some() || record.claude_session.is_some()) {
+        if let Some(admission) = admission {
+            if key != cutex_session_id || key != record.cutex_session_id {
+                return Err(session_mutation_invalid("adapter session identity changed"));
+            }
+            admission.enter_adapter(&key).map_err(session_mutation_persistence_error)?;
+        }
+    }
+    #[cfg(test)]
+    if record.dsh_session.is_some() || record.claude_session.is_some() {
+        if let Some(wait) = SYNTHETIC_ADAPTER_WAIT.take() {
+            cutex::agent_management::outside_host_fence("synthetic adapter wait", wait)
+                .map_err(|error| runtime_mutation_error(error.into()))?;
+            return Err(session_mutation_invalid("synthetic adapter returned"));
+        }
+    }
     if record.dsh_session.is_some() {
+        cutex::runtime::reference_guard::convert_held_acp_lifecycle().map_err(runtime_mutation_error)?;
         cutex::runtime::dsh::require_control(&record).map_err(runtime_mutation_error)?;
         if params.get("launchProfile").is_some() || params.get("openVisibleTerminal") == Some(&serde_json::Value::Bool(true)) {
             return Err(session_mutation_invalid("DSH sessions use their saved profile and do not support a visible terminal"));
         }
         match method {
             "cutex/runtime/online" => {
-                if record.app_server_runtime.as_ref().is_some_and(|b| cutex::platform::process::process_is_running(b.pid)) {
+                if let Some(binding) = record.app_server_runtime.as_ref().filter(|binding| {
+                    cutex::app_server::runtime::is_acp_daemon_binding(binding)
+                        && !cutex::app_server::runtime::owns_acp_daemon_transport(binding)
+                }) {
+                    // A previous daemon's lease may still be open in an
+                    // orphan. Stop only the existing session-owned scope.
+                    super::app_server_runtime::retire_orphaned_acp(&record, binding).map_err(runtime_mutation_error)?;
+                }
+                let current = cutex::session::store::shared_session_row(&key).map_err(runtime_mutation_error)?
+                    .ok_or_else(|| session_mutation_invalid("ACP session disappeared"))?;
+                if current.app_server_runtime.as_ref().is_some_and(|b| cutex::platform::process::process_is_running(b.pid)) {
                     let config = cutex::config::store::load_codez_config_checked().map_err(runtime_mutation_error)?;
-                    super::app_server_runtime::recover_persisted_runtime_for_lifecycle(&config, &record).map_err(runtime_mutation_error)?;
+                    super::app_server_runtime::recover_persisted_runtime_for_lifecycle(&config, &current).map_err(runtime_mutation_error)?;
                 } else {
                     // A revert swap a crash interrupted is finished before DSH reads the files.
                     if let Some(session) = &record.dsh_session {
                         super::dsh_structure::finish_pending_revert(session).map_err(runtime_mutation_error)?;
                     }
-                    let current = cutex::runtime::dsh::start(&key).map_err(runtime_mutation_error)?;
+                    let started = Instant::now();
+                    let current = runtime_phase(cutex::runtime::dsh::start(&key), "acp_spawn", started)
+                        .map_err(runtime_mutation_error)?;
                     let config = cutex::config::store::load_codez_config_checked().map_err(runtime_mutation_error)?;
                     super::app_server_runtime::connect_runtime(&config, &current, current.app_server_runtime.as_ref().unwrap(), current.current_runtime_agent_id.as_deref().unwrap()).map_err(runtime_mutation_error)?;
                 }
             }
             "cutex/runtime/offline" | "cutex/runtime/close" => {
+                verify_stop()?;
                 cutex::runtime::dsh::close(&key, expected_generation).map_err(runtime_mutation_error)?;
                 super::app_server_runtime::disconnect_runtime(&key).map_err(runtime_mutation_error)?;
             }
@@ -3242,13 +4097,18 @@ fn mutate_management_v2_runtime(
         }
         let outcome = match method {
             "cutex/runtime/online" => {
-                cutex::runtime::claude::start_expected(&key, Some(expected_generation)).map_err(runtime_mutation_error)?;
-                super::claude_runtime::observe(&key).map_err(runtime_mutation_error)?;
+                let started = Instant::now();
+                runtime_phase(cutex::runtime::claude::start_expected(&key, Some(expected_generation)), "claude_spawn", started)
+                    .map_err(runtime_mutation_error)?;
+                let started = Instant::now();
+                runtime_phase(super::claude_runtime::observe(&key), "claude_observe", started)
+                    .map_err(runtime_mutation_error)?;
                 "online"
             }
             "cutex/runtime/offline" | "cutex/runtime/close" => {
+                verify_stop()?;
                 cutex::runtime::claude::close_expected(&key, Some(expected_generation)).map_err(runtime_mutation_error)?;
-                super::claude_runtime::disconnect(&key).map_err(runtime_mutation_error)?;
+                *stopped_claude = Some(Box::new(record));
                 if method == "cutex/runtime/close" { "closed" } else { "offline" }
             }
             _ => return Err(session_mutation_invalid("unsupported Claude runtime method")),
@@ -3428,12 +4288,13 @@ fn mutate_management_v2_runtime(
                     } => break 'decide Some((reason, pid)),
                 };
                 if launch_new_runtime {
-                    let outcome =
+                    let started = Instant::now();
+                    let outcome = runtime_phase(
                         super::management_lifecycle::start_cutex_session_online_with_profile(
                             &config,
                             &entry,
                             launch_profile.as_ref(),
-                        )
+                        ), "native_launch", started)
                         .map_err(runtime_launch_error)?;
                     profile_application.runtime |= outcome.runtime_launched;
                     profile_application.tui |= outcome.tui_launched;
@@ -3445,12 +4306,13 @@ fn mutate_management_v2_runtime(
                 // Offline→online cutover is done automatically: stop whatever
                 // the stale claim points at, then launch a fresh generation.
                 auto_cutover_runtime(&record, &entry, &config, reason, pid)?;
-                let outcome =
+                let started = Instant::now();
+                let outcome = runtime_phase(
                     super::management_lifecycle::start_cutex_session_online_with_profile(
                         &config,
                         &entry,
                         launch_profile.as_ref(),
-                    )
+                    ), "native_cutover_launch", started)
                     .map_err(runtime_launch_error)?;
                 profile_application.runtime |= outcome.runtime_launched;
                 profile_application.tui |= outcome.tui_launched;
@@ -3502,8 +4364,13 @@ fn mutate_management_v2_runtime(
                     .unwrap_or(false),
                 cfg!(windows),
             );
-            let live_agents =
-                super::management_lifecycle::live_agents_for_management_entry(&config, &entry);
+            let live_agents = if require_idle {
+                // The reviewed stop uses the exact durable runtime binding.
+                Vec::new()
+            } else {
+                super::management_lifecycle::live_agents_for_management_entry(&config, &entry)
+            };
+            verify_stop()?;
             let stop = super::management_lifecycle::stop_cutex_session_runtime_for_entry_fenced(
                 &entry,
                 &live_agents,
@@ -3535,6 +4402,9 @@ fn mutate_management_v2_runtime(
         "runtimeAgentId": record.current_runtime_agent_id,
         "status": status.0,
     });
+    if require_idle && status.0 == "offline" {
+        return Ok(idle_offline_receipt(record));
+    }
     if let Some(reason) = status.1 {
         result
             .as_object_mut()
@@ -3582,6 +4452,201 @@ fn mutate_management_v2_runtime(
 fn runtime_stop_force_policy(method: &str, requested_force: bool, windows: bool) -> bool {
     requested_force
         || (windows && matches!(method, "cutex/runtime/offline" | "cutex/runtime/close"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IdleStop {
+    AlreadyOffline,
+    Exited,
+    Observed(IdleTurnObservation),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IdleTurnObservation {
+    active_turn_at: Option<String>,
+    thread_status_at: Option<String>,
+    resume_at: Option<String>,
+    started_count: u64,
+}
+
+use cutex::app_server::manager::AppServerManagedRuntimeStatus;
+
+impl IdleTurnObservation {
+    fn read(record: &CutexSessionRecord, status: &AppServerManagedRuntimeStatus) -> Option<Self> {
+        (status.connected
+            && status.cutex_session_id == record.cutex_session_id
+            && status.runtime_generation == record.runtime_generation
+            && record.app_server_thread_id() == Some(status.thread_id.as_str())
+            && status.active_turn_id.is_none()
+            && status.work_state() == cutex::app_server::work_state::WorkState::Idle
+            && !status.background_work.as_ref().is_some_and(|work| work.running))
+            .then(|| Self {
+                active_turn_at: status.active_turn_observed_at.clone(),
+                thread_status_at: status.thread_status_observed_at.clone(),
+                resume_at: status.resume_snapshot_observed_at.clone(),
+                started_count: status.event_method_counts.get("turn/started").copied().unwrap_or(0),
+            })
+    }
+}
+
+struct IdleStopProbe {
+    record: std::sync::Arc<CutexSessionRecord>,
+    state: IdleStop,
+}
+
+impl IdleStopProbe {
+    fn still_valid(&self, record: &CutexSessionRecord, status: Option<&AppServerManagedRuntimeStatus>) -> bool {
+        let previous = &self.record;
+        if previous.cutex_session_id != record.cutex_session_id
+            || previous.runtime_generation != record.runtime_generation
+            || previous.app_server_runtime != record.app_server_runtime
+            || previous.app_server_thread_id() != record.app_server_thread_id()
+            || previous.current_runtime_agent_id != record.current_runtime_agent_id
+            || previous.runtime_pid != record.runtime_pid
+            || previous.alden_pid != record.alden_pid
+            || record.pending_launch_id.is_some()
+            || record.app_server_launch_claim_id.is_some()
+        {
+            return false;
+        }
+        match &self.state {
+            IdleStop::AlreadyOffline | IdleStop::Exited => !status.is_some_and(|status| status.connected),
+            IdleStop::Observed(observed) => status.and_then(|status| IdleTurnObservation::read(record, status))
+                .as_ref() == Some(observed),
+        }
+    }
+}
+
+fn with_probed_runtime_mutation<T, P>(
+    probe: impl FnOnce() -> Result<P, cutex::management::v2::user_input::UserInputExecutionError>,
+    mutate: impl FnOnce(P, &mut RuntimeAdmission) -> Result<T, cutex::management::v2::user_input::UserInputExecutionError>,
+) -> Result<T, cutex::management::v2::user_input::UserInputExecutionError> {
+    let evidence = probe()?;
+    let mut admission = RuntimeAdmission::acquire()
+        .map_err(|_| session_mutation_invalid("management v2 session mutation lock poisoned"))?;
+    mutate(evidence, &mut admission)
+}
+
+fn prepare_idle_stop(
+    id: &str,
+    params: &serde_json::Value,
+    cleanup_idle: bool,
+) -> Result<Option<IdleStopProbe>, cutex::management::v2::user_input::UserInputExecutionError> {
+    let record = cutex::session::store::shared_session_row(id)
+        .map_err(session_mutation_persistence_error)?
+        .ok_or_else(|| session_mutation_invalid("cutex session not found"))?;
+    // Let the locked mutation return its usual generation conflict.
+    if params["expectedRuntimeGeneration"].as_u64() != Some(record.runtime_generation)
+        || (!cleanup_idle && record.explicit_launch.is_none()) {
+        return Ok(None);
+    }
+    let state = observe_idle_stop_for(&record, cleanup_idle).ok().flatten().ok_or_else(|| runtime_not_idle(&record))?;
+    Ok(Some(IdleStopProbe { record, state }))
+}
+
+/// Already-reconciled offline runtimes need only an online fence. A dead
+/// owner with a retained binding still needs normal stop reconciliation.
+fn observe_idle_stop(record: &CutexSessionRecord) -> anyhow::Result<Option<IdleStop>> {
+    observe_idle_stop_for(record, false)
+}
+
+fn observe_idle_stop_for(record: &CutexSessionRecord, cleanup_idle: bool) -> anyhow::Result<Option<IdleStop>> {
+    if record.pending_launch_id.is_some() || record.app_server_launch_claim_id.is_some() {
+        return Ok(None);
+    }
+    if let Some(binding) = &record.app_server_runtime {
+        let status = load_app_server_runtime_status(&record.cutex_session_id)?;
+        if let Some(status) = status.filter(|status| status.connected) {
+            let Some(observed) = IdleTurnObservation::read(record, &status) else { return Ok(None); };
+            let idle = if cleanup_idle {
+                super::active_turn::migration_idle(&record.cutex_session_id, &status.thread_id, status.runtime_generation)?
+            } else {
+                workspace_idle(record)? == Some(true)
+            };
+            return Ok(idle.then_some(IdleStop::Observed(observed)));
+        }
+        if record.explicit_launch.is_some() && super::stock_lifecycle::stock_runtime_has_exited(record, binding)? {
+            return Ok(Some(IdleStop::Exited));
+        }
+    } else if !super::management_archive::runtime_registration_live(record)? {
+        return Ok(Some(IdleStop::AlreadyOffline));
+    }
+    Ok(None)
+}
+
+/// B3held (feature `maintenance-held-stop`): the kit's claim
+/// (`params.maintenanceStop`), valid only on the owner's generation-fenced,
+/// non-forced maintenance offline. The claim itself is checked by
+/// `cutex::app_server::maintenance_stop`.
+fn maintenance_stop_claim(
+    method: &str,
+    params: &serde_json::Value,
+    supplied_generation: Option<u64>,
+    require_idle: bool,
+) -> Result<Option<cutex::app_server::maintenance_stop::MaintenanceStopClaim>, cutex::management::v2::user_input::UserInputExecutionError> {
+    let Some(claim) = cutex::app_server::maintenance_stop::MaintenanceStopClaim::parse(params)
+        .map_err(|message| session_mutation_invalid(&message))? else {
+        return Ok(None);
+    };
+    let invalid = |message: &str| Err(session_mutation_invalid(&format!("maintenanceStop: {message}")));
+    if method != "cutex/runtime/offline" || require_idle
+        || params.get("reason").and_then(serde_json::Value::as_str)
+            != Some(cutex::agent_bus::operation_notices::UPGRADE_MAINTENANCE_REASON)
+    {
+        return invalid("only for cutex/runtime/offline with the upgrade-maintenance reason");
+    }
+    if supplied_generation.is_none() {
+        return invalid("requires expectedRuntimeGeneration");
+    }
+    if params.get("force").is_some_and(|force| force != false) {
+        return invalid("a conditional stop is never forced");
+    }
+    if !cutex::management::users::caller_is_owner() {
+        return invalid("owner only");
+    }
+    Ok(Some(claim))
+}
+
+fn verify_maintenance_pause<T>(
+    record: &CutexSessionRecord,
+    probe: &mut MaintenancePauseProbe,
+    verify: impl FnOnce(Option<&cutex::asks::store::Presence>) -> T,
+) -> Result<T, cutex::management::v2::user_input::UserInputExecutionError> {
+    probe.recheck(&record.cutex_session_id, verify)
+        .map_err(|reason| maintenance_stop_refused(record, reason, None))
+}
+
+fn maintenance_stop_refused(
+    record: &CutexSessionRecord,
+    reason: &str,
+    observed: Option<cutex::app_server::work_state::WorkState>,
+) -> cutex::management::v2::user_input::UserInputExecutionError {
+    let mut error = runtime_not_idle(record);
+    error.details["maintenanceStop"] = serde_json::json!({
+        "refused": reason,
+        "workState": observed.unwrap_or_default(),
+    });
+    error
+}
+
+fn runtime_not_idle(record: &CutexSessionRecord) -> cutex::management::v2::user_input::UserInputExecutionError {
+    cutex::management::v2::user_input::UserInputExecutionError {
+        stage: "route".into(),
+        code: "runtime_not_idle".into(),
+        message: "the runtime is busy or its idle state could not be confirmed".into(),
+        retryable: true,
+        details: serde_json::json!({"runtimeGeneration": record.runtime_generation}),
+        outcome_unknown: false,
+    }
+}
+
+fn idle_offline_receipt(record: &CutexSessionRecord) -> serde_json::Value {
+    serde_json::json!({
+        "status": "offline",
+        "runtimeGeneration": record.runtime_generation,
+        "runtimeAgentId": record.current_runtime_agent_id,
+        "runtimeUpdatedAt": record.updated_at,
+    })
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -3694,12 +4759,25 @@ fn pinned_selection_error(error: &anyhow::Error) -> Option<cutex::management::v2
 fn runtime_mutation_error(
     error: anyhow::Error,
 ) -> cutex::management::v2::user_input::UserInputExecutionError {
+    if error.downcast_ref::<cutex::personal_assistants::Fault>().is_some_and(|fault|
+        fault.0 == cutex::personal_assistants::runtime_policy::PROFILE_BINDING_MISMATCH
+    ) {
+        return cutex::management::v2::profile_switch::assistant_profile_error(&error, "runtime");
+    }
+    if let Some(refusal) = cutex::management::v2::server::pa_runtime_admission_error(&error) {
+        return refusal;
+    }
+    if error.is::<cutex::management::v2::storage_directories::DirectoryError>() {
+        let mut result = directory_creation_error(error, "runtime_launch_failed");
+        result.stage = "runtime".into();
+        return result;
+    }
     if let Some(reason) = cutex::schedules::runtime::RuntimeOnlineFailure::from_error(&error) {
         return cutex::management::v2::user_input::UserInputExecutionError {
             stage: "runtime".into(),
             code: reason.code().into(),
             message: format!("{error:#}"),
-            retryable: true,
+            retryable: reason.retryable(),
             outcome_unknown: false,
             details: serde_json::json!({}),
         };
@@ -3724,6 +4802,9 @@ fn runtime_mutation_error(
         };
     }
 
+    if let Some(failed) = cutex::management::v2::server::launch_stop_failed_user_input_error("runtime", &error) {
+        return failed;
+    }
     // r271: the launch claim check met a busy host fence under the lane;
     // r271.1: a fence-first start/review stayed busy for its budget.
     if cutex::asks::pause_admission::is_deferred(&error)
@@ -3748,7 +4829,7 @@ fn runtime_mutation_error(
         code: refusal.unwrap_or("runtime_mutation_failed").to_string(),
         message: format!("{error:#}"),
         retryable: refusal.is_none(),
-        details: serde_json::json!({}),
+        details: sqlite_contention_details(&error),
         outcome_unknown: false,
     }
 }
@@ -3946,9 +5027,14 @@ fn session_mutation_persistence_error(
         code: "event_persistence_unavailable".to_string(),
         message: format!("{error:#}"),
         retryable: true,
-        details: serde_json::json!({}),
+        details: sqlite_contention_details(&error),
         outcome_unknown: false,
     }
+}
+
+fn sqlite_contention_details(error: &anyhow::Error) -> serde_json::Value {
+    cutex::store::sqlite_contention::describe(error)
+        .map_or_else(|| serde_json::json!({}), |diagnostic| serde_json::json!({"sqliteContention": diagnostic}))
 }
 
 fn session_mutation_persistence_uncertain(
@@ -4154,7 +5240,7 @@ fn forward_deadline_recheck(
             }
             match lane.try_lock() {
                 Ok(reservation) => break Some(reservation),
-                Err(ReservationError::WouldBlock) => std::thread::sleep(remaining.min(Duration::from_millis(25))),
+                Err(ReservationError::WouldBlock) => checked_operation!(RetrySleep, std::thread::sleep(remaining.min(Duration::from_millis(25)))),
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -4187,6 +5273,9 @@ fn forward_management_native_request(
 ) -> Result<serde_json::Value, ManagementNativeForwardError> {
     use cutex::app_server::client::AppServerClientError;
 
+    if message["method"] == cutex::maintenance::INTERRUPT_FORWARD_METHOD {
+        return interrupt_maintenance_turn(cutex_session_id, message);
+    }
     if message["method"]==cutex::agent_bus::native_subagent::PROOF_METHOD {
         let principal:cutex::agent_bus::native_subagent::ChildPrincipal=serde_json::from_value(message["params"].clone())
             .map_err(|_|ManagementNativeForwardError::BeforeForward("invalid child principal".into()))?;
@@ -4195,20 +5284,22 @@ fn forward_management_native_request(
             .map(serde_json::Value::Bool).map_err(|error|ManagementNativeForwardError::BeforeForward(error.to_string()));
     }
     let mut message = message;
+    if message["method"].as_str().is_some_and(|m|m.starts_with("thread/realtime/")) {
+        return forward_voice(cutex_session_id, message);
+    }
     let expected_generation = message.as_object_mut()
         .and_then(|object| object.remove("_cutexMemberSettingsGeneration"))
         .and_then(|value| value.as_u64());
     with_native_mutation_reservation(cutex_session_id, message, |message| {
         let annotate_model_list = message["method"] == "model/list";
 
-        if message["method"]=="turn/interrupt" {
-            if let Some(thread)=message["params"]["threadId"].as_str() {
-                super::asks_runtime::revoke_internal_interrupt(cutex_session_id,thread)
-                    .map_err(|error|ManagementNativeForwardError::BeforeForward(format!("{error:#}")))?;
-            }
-        }
         if message.get("method").and_then(serde_json::Value::as_str)
             .is_none_or(cutex::management::v2::request_idempotency::method_needs_idempotency) {
+            if cutex::management::v2::workspace_migrations::blocks_admission(cutex_session_id)
+                .map_err(|error| ManagementNativeForwardError::BeforeForward(error.to_string()))?
+            {
+                return Err(ManagementNativeForwardError::BeforeForward("workspace_migration_in_progress".into()));
+            }
             super::management_archive::api::ensure_input_allowed(cutex_session_id)
                 .map_err(|error| ManagementNativeForwardError::BeforeForward(error.to_string()))?;
         }
@@ -4229,7 +5320,7 @@ fn forward_management_native_request(
         if let Some(record) = super::asks_runtime::record(cutex_session_id) {
             effort_selection = NativeEffortSelection::from_request(&record, &message);
             if let Some(thread) = record.app_server_thread_id() {
-                if cutex::memory::idle_note::transport::triggers_turn(&message, thread) ||
+                if cutex::app_server::pre_turn_notes::triggers_turn(&message, thread) ||
                     message["method"] == "review/start" && message["params"]["threadId"] == thread {
                     passive_notes=super::turn_notes::synchronize_in_lane(cutex_session_id, thread, Some(record.runtime_generation));
                     if let Some(id)=message["params"]["clientUserMessageId"].as_str() {passive_notes.attach_to_input(cutex_session_id,id);}
@@ -4244,14 +5335,31 @@ fn forward_management_native_request(
                 .map_err(|error| format!("{error:#}")),
             None => manager.handle(cutex_session_id).map_err(|error| format!("{error:#}")),
         }.map_err(ManagementNativeForwardError::BeforeForward)?;
+        let stop_hold = if message["method"] == "turn/interrupt" {
+            let status = manager.status(cutex_session_id)
+                .map_err(|error| ManagementNativeForwardError::BeforeForward(error.to_string()))?;
+            let thread = message["params"]["threadId"].as_str();
+            let hold = cutex::asks::control::hold_queue_for_owner_interrupt(
+                cutex_session_id, status.as_ref(), thread, message["params"]["turnId"].as_str(),
+            ).map_err(|error| ManagementNativeForwardError::BeforeForward(error.to_string()))?;
+            if hold.is_none() {
+                if let Some(thread) = thread {
+                    super::asks_runtime::revoke_internal_interrupt(cutex_session_id, thread)
+                        .map_err(|error| ManagementNativeForwardError::BeforeForward(error.to_string()))?;
+                }
+            }
+            hold
+        } else {
+            None
+        };
         let response = if expected_generation.is_some() {
-            // The Director mutation can hold the roster authority fence while
-            // Native applies its settings. Bound that wait on a silent runtime.
+            // Keep a silent runtime from holding the session lane
+            // while the Director's request waits for Native.
             handle.request_raw_message_with_timeout(message, std::time::Duration::from_secs(3))
         } else {
-            handle.request_raw_message(message)
+            super::native_history_forward::forward(&handle, message)
         };
-        let mut response = response.map_err(|error| match error {
+        let response = response.map_err(|error| match error {
                 AppServerClientError::RequestIdInUse(message) => {
                     ManagementNativeForwardError::NativeRequestIdInUse(message)
                 }
@@ -4284,7 +5392,17 @@ fn forward_management_native_request(
                         error.code, error.message
                     ))
                 }
-            })?;
+            });
+        if matches!(&response, Err(ManagementNativeForwardError::BeforeForward(_)
+            | ManagementNativeForwardError::NativeRequestIdInUse(_)))
+        {
+            if let Some(hold) = stop_hold {
+                if let Err(error) = cutex::asks::control::undo_owner_interrupt_hold(cutex_session_id, hold) {
+                    eprintln!("raw interrupt: could not restore the prior queue hold of {cutex_session_id}: {error:#}");
+                }
+            }
+        }
+        let mut response = response?;
         if let Some(selection) = effort_selection.filter(|_| response.get("result").is_some()) {
             let save = cutex::session::store::cutex_sessions_path().and_then(|path|
                 cutex::session::store::update_session_row(&path, cutex_session_id, |record| {
@@ -4295,37 +5413,99 @@ fn forward_management_native_request(
             )))?;
         }
         if annotate_model_list {
+            cutex::profiles::catalog_api::complete_native_model_list(&mut response);
             let status = manager.status(cutex_session_id).ok().flatten();
-            let exists = response.pointer("/result/data").and_then(serde_json::Value::as_array)
-                .is_some_and(|rows| rows.iter().any(|row|
-                    row["serviceTiers"].as_array().is_some_and(|tiers| !tiers.is_empty())
-                    || row["additionalSpeedTiers"].as_array().is_some_and(|tiers| !tiers.is_empty())
-                ));
-            if exists {
-                let thread = status.as_ref().map(|status| status.thread_id.as_str());
-                let policy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                let read = |method: &str, params: serde_json::Value| {
-                    handle.request_raw_message_until(serde_json::json!({
-                        "id": uuid::Uuid::new_v4().to_string(), "method": method, "params": params
-                    }), policy_deadline).ok().and_then(|mut raw| raw.as_object_mut().and_then(|o| o.remove("result")))
-                };
-                let requirements = read("configRequirements/read", serde_json::json!({}));
-                let features = read("experimentalFeature/list", serde_json::json!({"threadId":thread,"limit":200}));
-                cutex::management::v2::member_settings::annotate_available_tiers(
-                    &mut response, requirements.as_ref(), features.as_ref(),
-                    status.as_ref().is_some_and(|status| status.claude_diagnostics.is_some()),
-                );
-            } else {
-                cutex::management::v2::member_settings::annotate_available_tiers(
-                    &mut response, None, None, false,
-                );
-            }
+            cutex::app_server::ultrafast::annotate_catalog(
+                &handle, &mut response, status.as_ref().map(|status| status.thread_id.as_str()),
+                status.as_ref().is_some_and(|status| status.claude_diagnostics.is_some()),
+            );
         }
         if !passive_notes.is_empty() {
             response["passiveNotes"] = serde_json::json!(passive_notes);
         }
         Ok(response)
     })
+}
+
+fn interrupt_maintenance_turn(
+    session: &str,
+    mut message: serde_json::Value,
+) -> Result<serde_json::Value, ManagementNativeForwardError> {
+    use cutex::app_server::manager::AppServerExactRuntimeHandleError;
+    let expected = message["params"]["generation"].as_u64().filter(|value| *value > 0)
+        .ok_or_else(|| ManagementNativeForwardError::BeforeForward("maintenance target generation is required".into()))?;
+    message["method"] = "turn/interrupt".into();
+    with_native_mutation_reservation(session, message, |mut message| {
+        let before = |error: anyhow::Error| ManagementNativeForwardError::BeforeForward(error.to_string());
+        let manager = selected_native_manager(session).map_err(before)?;
+        let handle = manager.handle_for_generation(session, expected).map_err(|error| match error {
+            AppServerExactRuntimeHandleError::StaleGeneration { expected, actual } => {
+                ManagementNativeForwardError::StaleRuntimeGeneration { expected, actual }
+            }
+            AppServerExactRuntimeHandleError::Unavailable(message) => ManagementNativeForwardError::BeforeForward(message),
+        })?;
+        let status = manager.status(session).map_err(before)?.filter(|status| {
+            status.connected && status.runtime_generation == expected
+                && status.active_turn_id.is_some()
+                && status.active_turn_id.as_deref() == message["params"]["turnId"].as_str()
+        });
+        let Some(status) = status else {
+            return Ok(serde_json::json!({"error":{"code":"maintenance_target_changed"}}));
+        };
+        message["params"] = serde_json::json!({"threadId": status.thread_id, "turnId": status.active_turn_id});
+        handle.request_raw_message_with_timeout(message, std::time::Duration::from_secs(5))
+            .map_err(|error| ManagementNativeForwardError::OutcomeUnknown(error.to_string()))
+    })
+}
+
+// Only the private voice route constructs these envelopes. Never use the
+// generic history forwarder or surface Native error text for signalling.
+fn forward_voice(
+    session: &str, mut message: serde_json::Value,
+) -> Result<serde_json::Value, ManagementNativeForwardError> {
+    use cutex::app_server::manager::AppServerExactRuntimeHandleError as HandleError;
+    use cutex::app_server::client::AppServerClientError as ClientError;
+    use ManagementNativeForwardError as Failure;
+    let generation = message.as_object_mut()
+        .and_then(|object| object.remove("_cutexVoiceGeneration"))
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| Failure::BeforeForward("missing voice generation".into()))?;
+    let dispatch = |message| {
+        let handle = super::app_server_runtime::runtime_manager()
+            .handle_for_generation(session, generation)
+            .map_err(|error| match error {
+                HandleError::StaleGeneration { expected, actual } => Failure::StaleRuntimeGeneration { expected, actual },
+                HandleError::Unavailable(_) => Failure::BeforeForward("offline".into()),
+            })?;
+        handle.request_raw_message_with_timeout(message, std::time::Duration::from_secs(3))
+            .map_err(|error| match error {
+                ClientError::Timeout { .. } | ClientError::Transport(_) | ClientError::Disconnected(_) =>
+                    Failure::OutcomeUnknown("voice request outcome unknown".into()),
+                _ => Failure::BeforeForward("voice request failed".into()),
+            })
+    };
+    match message["method"].as_str() {
+        Some("thread/realtime/start") => with_native_mutation_reservation(session, message, |message| {
+            if cutex::management::v2::workspace_migrations::blocks_admission(session)
+                .map_err(|_| Failure::BeforeForward("voice_unavailable".into()))? {
+                return Err(Failure::BeforeForward("workspace_migration_in_progress".into()));
+            }
+            super::management_archive::api::ensure_input_allowed(session)
+                .map_err(|_| Failure::BeforeForward("archive_unavailable".into()))?;
+            dispatch(message)
+        }).map_err(|error| match error {
+            // The shared pause gate reports a migration as Deferred. Resolve
+            // the specific hold after dropping the mutation reservation.
+            Failure::BeforeForward(ref reason) if reason == "admission_deferred"
+                && matches!(cutex::management::v2::workspace_migrations::blocks_admission(session), Ok(true)) =>
+                Failure::BeforeForward("workspace_migration_in_progress".into()),
+            other => other,
+        }),
+        // A lease timeout must be able to close an existing call even after
+        // admission closes. The two catalog/history reads never create calls.
+        Some("thread/realtime/stop" | "thread/realtime/list" | "thread/realtime/listVoices") => dispatch(message),
+        _ => Err(Failure::BeforeForward("unsupported voice operation".into())),
+    }
 }
 
 pub(super) fn with_native_mutation_reservation<T>(
@@ -4352,8 +5532,16 @@ pub(super) fn with_native_mutation_reservation<T>(
         .map(|lane| lane.reserve())
         .transpose()
         .map_err(|error| ManagementNativeForwardError::BeforeForward(error.to_string()))?;
+    if mutating {
+        if let Some(refusal) = same_service_gate(cutex_session_id)
+            .map_err(|error| ManagementNativeForwardError::BeforeForward(error.to_string()))?
+        {
+            return Err(ManagementNativeForwardError::BeforeForward(refusal.code.into()));
+        }
+    }
 
-    if matches!(message.get("method").and_then(serde_json::Value::as_str), Some("turn/start" | "turn/steer" | "review/start")) {
+    if matches!(message.get("method").and_then(serde_json::Value::as_str),
+        Some("turn/start" | "turn/steer" | "review/start" | "thread/realtime/start" | "thread/goal/set" | "thread/compact/start")) {
         let gate = cutex::asks::store::AskStore::open_default()
             .and_then(|store| cutex::asks::pause_admission::gate(&store, cutex_session_id))
             .map_err(|e| ManagementNativeForwardError::BeforeForward(e.to_string()))?;
@@ -4364,6 +5552,75 @@ pub(super) fn with_native_mutation_reservation<T>(
         }
     }
     forward(message)
+}
+
+pub(super) struct SameServiceRefusal {
+    pub(super) code: &'static str,
+    pub(super) message: &'static str,
+    pub(super) details: serde_json::Value,
+}
+
+/// None when the same-service claim allows this owner action. An unconfirmed
+/// recovery on an offline agent first lands on the source account, so the
+/// owner's action (going online, sending input) proceeds; while the agent
+/// is still running the owner is told to take it offline.
+pub(super) fn same_service_gate(session: &str) -> anyhow::Result<Option<SameServiceRefusal>> {
+    if !cutex::session::same_service_switch_blocks_mutation(session)? {
+        return Ok(None);
+    }
+    if let Some(action) = cutex::session::same_service_switch_recovery_pending(session)? {
+        let reason = match cutex::management::v2::settle_same_service_offline_recovery(session) {
+            Ok(true) => return Ok(None),
+            Ok(false) => "source recovery has not been confirmed".to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+        return Ok(Some(SameServiceRefusal {
+            code: "profile_switch_recovery_unconfirmed",
+            message: "Account switch recovery is not confirmed. Take the agent offline to restore its source account.",
+            details: serde_json::json!({ "actionId": action, "reason": reason }),
+        }));
+    }
+    Ok(Some(SameServiceRefusal {
+        code: "profile_switch_busy",
+        message: "A same-service account switch is already pending",
+        details: serde_json::json!({}),
+    }))
+}
+
+fn require_same_service_switch_idle(session: &str) -> Result<(), cutex::management::v2::user_input::UserInputExecutionError> {
+    let Some(refusal) = same_service_gate(session).map_err(session_mutation_persistence_error)? else {
+        return Ok(());
+    };
+    let mut error = session_mutation_invalid(refusal.message);
+    error.code = refusal.code.into();
+    error.retryable = true;
+    error.details = refusal.details;
+    Err(error)
+}
+
+fn require_same_service_switch_stop_allowed(session: &str) -> Result<(), cutex::management::v2::user_input::UserInputExecutionError> {
+    if cutex::session::same_service_switch_blocks_stop(session).map_err(session_mutation_persistence_error)? {
+        let mut error = session_mutation_invalid("A same-service account switch is already pending");
+        error.code = "profile_switch_busy".into();
+        error.retryable = true;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// After an owner stop, finish an unconfirmed recovery on the source account.
+/// A failure stays in the switch receipt and is retried by the next owner action.
+fn settle_same_service_recovery_after_stop(session: &str) {
+    // The recovery worker's own stop runs inside its execution and settles
+    // itself; only an owner stop finishes the recovery here.
+    if !matches!(cutex::session::same_service_switch_blocks_mutation(session), Ok(true))
+        || !matches!(cutex::session::same_service_switch_recovery_pending(session), Ok(Some(_)))
+    {
+        return;
+    }
+    if let Err(error) = cutex::management::v2::settle_same_service_offline_recovery(session) {
+        eprintln!("same-service recovery after offline is still pending for {session}: {error:#}");
+    }
 }
 
 /// Picks the runtime manager for a native forward. Only the record's kind is
@@ -4391,12 +5648,554 @@ pub(crate) fn load_app_server_runtime_status(
     super::app_server_runtime::runtime_manager().status(cutex_session_id)
 }
 
+pub(super) fn workspace_migration_pending() -> cutex::management::v2::user_input::UserInputExecutionError {
+    cutex::management::v2::user_input::UserInputExecutionError {
+        stage: "runtime".into(), code: "workspace_migration_in_progress".into(),
+        message: "The workspace migration holds this session".into(), retryable: true,
+        details: serde_json::json!({"reasonCode":"workspace_migration_in_progress"}), outcome_unknown: false,
+    }
+}
+
+pub(super) fn workspace_migration_runtime() -> cutex::management::v2::workspace_migrations::Runtime {
+    cutex::management::v2::workspace_migrations::Runtime {
+        idle: workspace_idle,
+        stop: workspace_stop,
+        owner_allows_restore: |id| {
+            cutex::asks::store::AskStore::open_default()?.inspect(|state|!state.owner_offline.contains(id))
+        },
+        startup_wants_online: |record| {
+            use cutex::asks::pause_admission::{gate, Gate};
+            Ok(!cutex::agent_management::agent_execution_blocked(record)
+                && cutex::session::runtime_intent::startup_wants_online(record)?
+                && gate(&cutex::asks::store::AskStore::open_default()?, &record.cutex_session_id)? == Gate::Open)
+        },
+        restart: workspace_restart,
+        release: |id| { let _ = super::app_server_user_input::flush_queued_if_idle(id); },
+    }
+}
+
+fn workspace_idle(record: &CutexSessionRecord) -> anyhow::Result<Option<bool>> {
+    let id = &record.cutex_session_id;
+    if cutex::asks::store::AskStore::open_default()?.try_has_session_lease(id)? != Some(false) {
+        return Ok(None);
+    }
+    let status = load_app_server_runtime_status(id)?;
+    let Some(status) = status.filter(|status| status.connected) else {
+        if record.pending_launch_id.is_some() || super::management_archive::runtime_registration_live(record)? {
+            return Ok(None);
+        }
+        return Ok(Some(false));
+    };
+    if record.pending_launch_id.is_some() || record.app_server_launch_claim_id.is_some()
+        || status.runtime_generation != record.runtime_generation
+        || record.app_server_thread_id() != Some(status.thread_id.as_str())
+        || status.active_turn_id.is_some()
+        || status.background_work.is_some_and(|work| work.running)
+    {
+        return Ok(None);
+    }
+    Ok(super::active_turn::migration_idle(id, &status.thread_id, status.runtime_generation)?.then_some(true))
+}
+
+fn workspace_stop(record: &CutexSessionRecord) -> anyhow::Result<()> {
+    if record.dsh_session.is_none() && record.claude_session.is_none() && record.app_server_runtime.is_some() {
+        let current=cutex::session::store::shared_session_row(&record.cutex_session_id)?
+            .ok_or_else(||anyhow::anyhow!("workspace owner missing"))?;
+        let job=current.workspace_migration_id.ok_or_else(||anyhow::anyhow!("workspace hold lost"))?;
+        cutex::asks::automatic_gate::hold_for_quiescence(&record.cutex_session_id,record.runtime_generation,Some(job))?;
+    }
+    anyhow::ensure!(workspace_idle(record)? == Some(true), "workspace runtime is no longer proven idle");
+    let stopped = mutate_management_v2_runtime(
+        &record.cutex_session_id, "cutex/runtime/offline",
+        &serde_json::json!({"force":false,"expectedRuntimeGeneration":record.runtime_generation}),
+    ).map_err(|error|anyhow::anyhow!("{}",error.message))?;
+    anyhow::ensure!(stopped["status"] == "offline", "workspace runtime stop pending");
+    Ok(())
+}
+
+fn workspace_restart(
+    record: &CutexSessionRecord,
+    _action: &str,
+    owner: &cutex::management::control_plane::HumanManagementPrincipal,
+) -> anyhow::Result<()> {
+    let id = &record.cutex_session_id;
+    runtime_pa_preflight(id).map_err(|error|anyhow::anyhow!("{}",error.message))?;
+    let result = online_management_v2_session_inner(Some(owner),id,serde_json::json!({"openVisibleTerminal":false}))
+        .map_err(|error|anyhow::anyhow!("{}",error.message))?;
+    anyhow::ensure!(result["status"] == "online", "workspace runtime has not resumed");
+    let (live, receipt) = cutex::session::store::with_cutex_session_store(|sessions| {
+        let live = sessions.sessions.get(id)?;
+        Some((live.clone(), super::stock_lifecycle::matching_ready_receipt(live,sessions).cloned()))
+    })?.context("resumed session disappeared")?;
+    let thread = live.app_server_thread_id().context("resumed native thread missing")?;
+    anyhow::ensure!(record.app_server_thread_id() == Some(thread), "native thread changed during migration");
+    let status = load_app_server_runtime_status(id)?.context("workspace runtime observation missing")?;
+    anyhow::ensure!(status.connected && status.runtime_generation == live.runtime_generation
+        && status.thread_id == thread, "resumed runtime does not match the exact thread and generation");
+    if live.explicit_launch.is_some() {
+        let receipt = receipt.context("workspace Ready occurrence missing")?;
+        anyhow::ensure!(cutex::session::reviewed_registration::occurrence_launch_cwd(&receipt)?
+            == cutex::session::service::cutex_session_launch_cwd(&live), "resumed occurrence cwd did not match");
+        cutex::management::v2::stock_temp::verify_workspace_migration_temp(&live)?;
+    }
+    cutex::session::runtime_intent::note_online(id);
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "pinned_selection_http_tests.rs"]
 mod pinned_selection_http_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn b3held_busy_ask_writer_cannot_block_another_session_mutation() {
+        use cutex::asks::store::AskStore;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let record = cutex::session::model::CutexSessionRecord::from_codex_session_id("busy-pause").unwrap();
+        let dir = std::env::temp_dir().join(format!("cutex-b3held-{}", uuid::Uuid::new_v4()));
+        let store = AskStore::at(&dir);
+        store.with_state(|state| {
+            cutex::asks::agent_pause::pause(state, &record.cutex_session_id, "owner", None, chrono::Utc::now());
+        }).unwrap();
+        let (ready, prepared) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let (checking, inside) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(move || {
+                super::with_probed_runtime_mutation(
+                    || {
+                        let probe = store.prepare_maintenance_pause(&record.cutex_session_id).unwrap();
+                        ready.send(()).unwrap();
+                        go.recv().unwrap();
+                        Ok(probe)
+                    },
+                    |mut probe, _| {
+                        checking.send(()).unwrap();
+                        super::verify_maintenance_pause(&record, &mut probe, |_| ())
+                    },
+                )
+            });
+            prepared.recv_timeout(Duration::from_secs(10)).unwrap();
+            // The writer arrives after preflight and stays active until
+            // another session has run through the same global mutation lane.
+            let file = std::fs::OpenOptions::new().read(true).write(true)
+                .open(dir.join("asks-v1.lock")).unwrap();
+            fs2::FileExt::try_lock_exclusive(&file).unwrap();
+            resume.send(()).unwrap();
+            inside.recv_timeout(Duration::from_secs(10)).unwrap();
+            let online = scope.spawn(|| super::with_probed_runtime_mutation(
+                || Ok(()), |(), _| Ok(done.send(()).unwrap()),
+            ));
+            let progressed = completed.recv_timeout(Duration::from_secs(2));
+            drop(file);
+            let refusal = stop.join().unwrap().unwrap_err();
+            online.join().unwrap().unwrap();
+            progressed.expect("the maintenance stop waited for the AskStore writer inside the mutation lane");
+            assert_eq!(refusal.code, "runtime_not_idle");
+            assert_eq!(refusal.details["maintenanceStop"]["refused"], "pause-unavailable");
+            assert!(refusal.retryable && !refusal.outcome_unknown);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn b3held_maintenance_stop_claim_is_only_for_the_fenced_unforced_maintenance_offline() {
+        let reason = cutex::agent_bus::operation_notices::UPGRADE_MAINTENANCE_REASON;
+        let claim = serde_json::json!({"workState":"held","turnId":"t","callId":"c","pauseId":"maintenance:1",
+            "maintenancePauseId":"maintenance:1"});
+        let ok = serde_json::json!({"expectedRuntimeGeneration":3,"force":false,"reason":reason,"maintenanceStop":claim});
+        assert!(super::maintenance_stop_claim("cutex/runtime/offline", &ok, Some(3), false).unwrap().unwrap().held);
+        assert_eq!(super::maintenance_stop_claim("cutex/runtime/offline",
+            &serde_json::json!({"expectedRuntimeGeneration":3,"reason":reason}), Some(3), false).unwrap(), None);
+        let refused = |method: &str, params: serde_json::Value, generation: Option<u64>, require_idle: bool| {
+            let error = super::maintenance_stop_claim(method, &params, generation, require_idle).unwrap_err();
+            assert!(!error.retryable && !error.outcome_unknown, "{error:?}");
+        };
+        refused("cutex/runtime/close", ok.clone(), Some(3), false);
+        refused("cutex/runtime/offline", ok.clone(), Some(3), true);
+        refused("cutex/runtime/offline", ok.clone(), None, false);
+        let mut forced = ok.clone(); forced["force"] = serde_json::json!(true);
+        refused("cutex/runtime/offline", forced, Some(3), false);
+        let mut other_reason = ok.clone(); other_reason["reason"] = serde_json::json!("owner");
+        refused("cutex/runtime/offline", other_reason, Some(3), false);
+        let mut incomplete = ok.clone(); incomplete["maintenanceStop"]["pauseId"] = serde_json::Value::Null;
+        refused("cutex/runtime/offline", incomplete, Some(3), false);
+    }
+
+    #[test]
+    fn b3held_maintenance_stop_refusal_is_retryable_and_names_the_reason() {
+        let record = cutex::session::model::CutexSessionRecord::from_codex_session_id("b3held-refusal").unwrap();
+        let error = super::maintenance_stop_refused(&record, "pause-changed",
+            Some(cutex::app_server::work_state::WorkState::Held));
+        assert_eq!(error.code, "runtime_not_idle");
+        assert!(error.retryable && !error.outcome_unknown);
+        assert_eq!(error.details["maintenanceStop"], serde_json::json!({"refused":"pause-changed","workState":"held"}));
+    }
+
+    #[test]
+    fn idle_stop_rechecks_turn_after_waiting_for_mutation_lock() {
+        let lane = super::MANAGEMENT_V2_SESSION_MUTATION_LOCK.get_or_init(super::OperationLane::new);
+        let held = lane.lock().unwrap();
+        let mut record = cutex::session::model::CutexSessionRecord::from_codex_session_id("idle-fence-test").unwrap();
+        record.runtime_generation = 7;
+        let matching = super::AppServerManagedRuntimeStatus {
+            cutex_session_id: record.cutex_session_id.clone(),
+            thread_id: record.app_server_thread_id().unwrap().into(),
+            runtime_generation: 7,
+            connected: true,
+            active_turn_id: None,
+            active_turn_observed_at: None,
+            thread_status: Some(serde_json::json!({"type": "idle"})),
+            thread_status_observed_at: None,
+            thread_settings: None,
+            thread_settings_source: None,
+            thread_settings_complete: false,
+            thread_settings_observed_at: None,
+            runtime_workspace_roots: None,
+            instruction_sources: None,
+            resume_snapshot_observed_at: None,
+            work: cutex::app_server::work_state::WorkEvidence::bootstrap(
+                &serde_json::json!({"thread":{"status":"idle"}})),
+            event_method_counts: Default::default(),
+            same_service_context_v1: false,
+            initialized_user_agent: None,
+            last_event_at: None,
+            last_error: None,
+            claude_diagnostics: None,
+            background_work: None,
+        };
+        let mut unconfirmed = matching.clone();
+        unconfirmed.work = Default::default();
+        unconfirmed.thread_status = None;
+        assert!(super::IdleTurnObservation::read(&record, &unconfirmed).is_none());
+        let observed = super::IdleTurnObservation::read(&record, &matching).unwrap();
+        let probe = super::IdleStopProbe { record: std::sync::Arc::new(record.clone()), state: super::IdleStop::Observed(observed) };
+        assert!(probe.still_valid(&record, Some(&matching)));
+        let status = std::sync::Mutex::new(matching);
+        let (waiting, entered) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                super::with_probed_runtime_mutation(
+                    || {
+                        waiting.send(()).unwrap();
+                        Ok(probe)
+                    },
+                    |probe, _| {
+                        assert!(lane.held_by_current_thread());
+                        probe.still_valid(&record, Some(&*status.lock().unwrap()))
+                            .then_some(()).ok_or_else(|| super::runtime_not_idle(&record))
+                    },
+                )
+            });
+            let observed_before_lock = entered.recv_timeout(std::time::Duration::from_secs(2));
+            if observed_before_lock.is_ok() {
+                status.lock().unwrap().active_turn_id = Some("new-native-turn".into());
+            }
+            drop(held);
+            let result = request.join().unwrap();
+            observed_before_lock.expect("Native probe waited for the shared mutation lock");
+            assert_eq!(result.unwrap_err().code, "runtime_not_idle");
+        });
+        let receipt = super::idle_offline_receipt(&record);
+        assert_eq!(receipt["status"], "offline");
+        assert_eq!(receipt["runtimeGeneration"], 7);
+        assert_eq!(receipt["runtimeUpdatedAt"], record.updated_at);
+    }
+
+    fn assert_adapter_wait_is_local(automatic: bool, close: bool) {
+        use std::sync::mpsc;
+        let _home = IsolatedTestHome::new_private("l3rt01-adapter-wait").unwrap();
+        let other = "cutex.l3rt01-bystander";
+        save_cas_fixture("cutex.l3rt01-claude", other);
+        let id = if close {
+            let mut store = load_cutex_session_store().unwrap();
+            let id = "cutex.l3rt01-claude";
+            let row = store.sessions.get_mut(id).unwrap();
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            row.runtime_backend = cutex::session::model::CutexSessionRuntimeBackend::ClaudeSubscription;
+            row.runtime_generation = 7;
+            row.claude_session = Some(serde_json::from_value(json!({
+                "deployment":{"python":dir.join("python"),"adapter_source":dir.join("adapter"),
+                    "claude_cli":dir.join("cli"),"claude_home":dir.join("account"),"tui_binary":dir.join("tui")},
+                "thread_id":"thread", "state_dir":dir, "model":"sonnet"
+            })).unwrap());
+            save_cutex_session_store(&store).unwrap();
+            id.to_owned()
+        } else {
+            save_dsh_immutable_mutation_fixture()
+        };
+        let before = load_cutex_session_store().unwrap().sessions[&id].clone();
+        let lane = cutex::management::v2::user_input::session_input_lock(&id).unwrap();
+        let (ready, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (progress, observed) = mpsc::channel();
+        let worker_id = id.clone();
+        let worker = thread::spawn(move || {
+            SYNTHETIC_ADAPTER_WAIT.set(Some(Box::new(move || {
+                ready.send(()).unwrap();
+                let _ = resume.recv_timeout(Duration::from_secs(15));
+            })));
+            if automatic {
+                automatic_online_management_v2_session(&worker_id)
+            } else if close {
+                mutate_management_v2_session(&worker_id, "cutex/runtime/offline",
+                    json!({"expectedRuntimeGeneration":7}))
+            } else {
+                mutate_management_v2_session(&worker_id, "cutex/runtime/online", json!({}))
+            }
+        });
+        entered.recv_timeout(Duration::from_secs(5)).expect("did not reach synthetic adapter");
+        let same_busy = lane.try_lock().is_err();
+        let bystander = thread::spawn(move || {
+            let result = mutate_management_v2_session(other, "cutex/session/metadata/update",
+                json!({"displayName":"during adapter wait"}));
+            let cleanup_blocked = cutex::session::lifecycle_gate::lock().is_err();
+            let _ = progress.send((result, cleanup_blocked));
+        });
+        let early = observed.recv_timeout(Duration::from_secs(3));
+        let _ = release.send(());
+        let failure = worker.join().unwrap().unwrap_err();
+        bystander.join().unwrap();
+        assert!(failure.message.contains("synthetic adapter returned"), "{failure:?}");
+        assert!(same_busy, "session A lost its operation reservation");
+        let (metadata, cleanup_blocked) = early.expect("session B queued behind the adapter wait");
+        metadata.unwrap();
+        assert!(cleanup_blocked, "cleanup crossed an in-flight adapter effect");
+        assert!(cutex::session::lifecycle_gate::lock().is_ok());
+        assert_eq!(load_cutex_session_store().unwrap().sessions[&id], before);
+    }
+
+    #[test]
+    fn l3rt01_cleanup_exclusion_lasts_until_the_last_adapter_finishes() {
+        let _home = IsolatedTestHome::new_private("l3rt01-overlap").unwrap();
+        let first = cutex::management::v2::user_input::session_input_lock("cutex.l3rt01-first").unwrap();
+        let second = cutex::management::v2::user_input::session_input_lock("cutex.l3rt01-second").unwrap();
+        let _first = first.reserve().unwrap();
+        let mut a = RuntimeAdmission::acquire().unwrap();
+        assert!(a.enter_adapter("cutex.l3rt01-second").is_err());
+        a.enter_adapter("cutex.l3rt01-first").unwrap();
+        let _second = second.reserve().unwrap();
+        let mut b = RuntimeAdmission::acquire().unwrap();
+        b.enter_adapter("cutex.l3rt01-second").unwrap();
+        drop(a);
+        let busy = lock_session_mutations().unwrap_err();
+        assert!(busy.retryable && !busy.outcome_unknown);
+        assert_eq!(busy.details["reason"], "adapter_lifecycle_busy");
+        drop(b);
+        assert!(lock_session_mutations().is_ok());
+    }
+
+    #[test]
+    fn l3rt01_stale_generation_never_reaches_adapter() {
+        let _home = IsolatedTestHome::new_private("l3rt01-stale").unwrap();
+        let id = save_dsh_immutable_mutation_fixture();
+        let before = load_cutex_session_store().unwrap().sessions[&id].clone();
+        let error = thread::spawn(move || {
+            SYNTHETIC_ADAPTER_WAIT.set(Some(Box::new(|| panic!("stale generation reached adapter"))));
+            mutate_management_v2_session(&id, "cutex/runtime/offline",
+                json!({"expectedRuntimeGeneration":before.runtime_generation + 1})).unwrap_err()
+        }).join().unwrap();
+        assert_eq!(error.code, "revision_conflict");
+    }
+
+    #[test]
+    fn rv186_same_session_lifecycle_waits_for_the_adapter_phase() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        let _home = IsolatedTestHome::new_private("rv186-same").unwrap();
+        let id = save_dsh_immutable_mutation_fixture();
+        let before = load_cutex_session_store().unwrap().sessions[&id].clone();
+        let generation = before.runtime_generation;
+        let released = Arc::new(AtomicBool::new(false));
+        let (ready, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel::<()>();
+        let first_id = id.clone();
+        let first = thread::spawn(move || {
+            SYNTHETIC_ADAPTER_WAIT.set(Some(Box::new(move || {
+                ready.send(()).unwrap();
+                let _ = resume.recv_timeout(Duration::from_secs(15));
+            })));
+            mutate_management_v2_session(&first_id, "cutex/runtime/online", json!({}))
+        });
+        entered.recv_timeout(Duration::from_secs(5)).expect("first start did not reach the adapter phase");
+        let (done_tx, done_rx) = mpsc::channel();
+        let second_id = id.clone();
+        let flag = released.clone();
+        let overlapped = Arc::new(AtomicBool::new(false));
+        let seen = overlapped.clone();
+        let second = thread::spawn(move || {
+            SYNTHETIC_ADAPTER_WAIT.set(Some(Box::new(move || {
+                if !flag.load(Ordering::SeqCst) { seen.store(true, Ordering::SeqCst); }
+            })));
+            let result = mutate_management_v2_session(&second_id, "cutex/runtime/offline",
+                json!({"expectedRuntimeGeneration": generation}));
+            done_tx.send(()).unwrap();
+            result
+        });
+        let early = done_rx.recv_timeout(Duration::from_secs(2));
+        released.store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+        eprintln!("RV186 same-session: early_done={} first={:?} second={:?}", early.is_ok(),
+            first.as_ref().err().map(|e| &e.message), second.as_ref().map_err(|e| (&e.code, &e.message)));
+        assert!(!overlapped.load(Ordering::SeqCst), "two lifecycle effects for one session overlapped");
+        if early.is_ok() {
+            let error = second.expect_err("same-session stop completed during the start's adapter phase");
+            assert!(error.retryable, "early same-session refusal must be retryable: {error:?}");
+        }
+        assert_eq!(load_cutex_session_store().unwrap().sessions[&id], before);
+        assert!(cutex::session::lifecycle_gate::lock().is_ok(), "adapter count leaked after normal return");
+    }
+
+    // The panic fence persists for the process lifetime. Isolate it from other tests.
+    #[test]
+    fn rv186_isolated_panic_in_adapter_phase_keeps_destructive_fence() {
+        // Do not inherit a sibling's temporary HOME: its teardown can remove
+        // the child's SQLite files while the bystander mutation is running.
+        if crate::cli_app::test_home::runs_in_private_process(
+            "cli_app::management_context::tests::rv186_isolated_panic_in_adapter_phase_keeps_destructive_fence",
+        ) {
+            return;
+        }
+        let _home = IsolatedTestHome::new_private("rv186-panic").unwrap();
+        let other = "cutex.rv186-bystander";
+        save_cas_fixture("cutex.rv186-claude", other);
+        // Inject the panic after admission, independent of provider preflight.
+        // A setup failure must not satisfy the panic assertion.
+        let worker = thread::spawn(|| {
+            let id = "cutex.rv186-claude";
+            let lane = cutex::management::v2::user_input::session_input_lock(id).unwrap();
+            let _reservation = lane.reserve().unwrap();
+            let mut admission = RuntimeAdmission::acquire().unwrap();
+            admission.enter_adapter(id).unwrap();
+            panic!("rv186 synthetic adapter panic");
+        });
+        let payload = worker.join().unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"rv186 synthetic adapter panic"));
+        let busy = lock_session_mutations().unwrap_err();
+        assert_eq!(busy.code, "adapter_lifecycle_restart_required");
+        assert_eq!(busy.details["reason"], busy.code);
+        assert!(!busy.retryable);
+        assert!(busy.message.contains("restart"));
+        assert!(!lock_session_mutations().unwrap_err().retryable);
+        mutate_management_v2_session(other, "cutex/session/metadata/update",
+            json!({"displayName":"after adapter panic"})).unwrap();
+    }
+
+    #[test]
+    fn l3rt01_owner_start_leaves_other_sessions_available() {
+        assert_adapter_wait_is_local(false, false);
+    }
+
+    #[test]
+    fn l3rt01_automatic_start_leaves_other_sessions_available() {
+        assert_adapter_wait_is_local(true, false);
+    }
+
+    #[test]
+    fn l3rt01_claude_close_leaves_other_sessions_available() {
+        assert_adapter_wait_is_local(false, true);
+    }
+
+    #[test]
+    fn blocked_idle_probe_leaves_other_session_online_mutation_unblocked() {
+        use std::sync::mpsc;
+        let (probing, probe_entered) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (online, online_done) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(move || {
+                super::with_probed_runtime_mutation(
+                    || {
+                        probing.send(()).unwrap();
+                        released.recv().unwrap();
+                        Ok(())
+                    },
+                    |(), _| Ok(()),
+                )
+            });
+            probe_entered.recv().unwrap();
+            let start = scope.spawn(move || {
+                super::with_probed_runtime_mutation(
+                    || Ok(()),
+                    |(), _| {
+                        online.send(()).unwrap();
+                        Ok(())
+                    },
+                )
+            });
+            let started_while_probe_waited = online_done.recv_timeout(std::time::Duration::from_secs(2));
+            release.send(()).unwrap();
+            stop.join().unwrap().unwrap();
+            start.join().unwrap().unwrap();
+            started_while_probe_waited.expect("a blocked Native probe held the shared online mutation lock");
+        });
+    }
+    #[test]
+    fn create_errors_keep_the_launch_path_and_source() {
+        let path = std::path::Path::new("legacy-native/bundle.json");
+        let error = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context(cutex::launch::LaunchPath::new(path, "selected_native_manifest"));
+        let response = super::launch_path_error(&error).unwrap();
+        assert_eq!(response.code, "launch_file_missing");
+        assert_eq!(response.details["path"], path.to_str().unwrap());
+        assert_eq!(response.details["source"], "selected_native_manifest");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_profile_reports_credential_acl_recovery() {
+        let path = std::path::Path::new("fixtures/private-profile/auth.json");
+        let error = anyhow::Error::new(cutex::platform::private_fs::PrivateFsError::DaclNotPrivate)
+            .context(cutex::launch::LaunchPath::new(path, "selected_profile_credential"));
+        let response = super::create_profile_error(error);
+        assert_eq!(response.code, "profile_credential_acl");
+        assert_eq!(response.stage, "validation");
+        assert_eq!(response.details["path"], path.to_str().unwrap());
+        assert_eq!(response.details["recovery"], "repairPrivateAclOrReconnectProfile");
+    }
+
+    #[test]
+    fn create_name_conflict_returns_the_same_thread_for_adoption() {
+        use cutex::agent_management::{AgentActionId, AgentManagementError, HumanAdoptRequest};
+        let native_id = "018e0000-0000-7000-8000-0000c0004901";
+        let request = HumanAdoptRequest {
+            owner_created_native: true,
+            session_only: false,
+            creation_defaults: None,
+            native_id: native_id.into(),
+            cwd: std::env::temp_dir().display().to_string(),
+            formal_name: "Busy Name".into(),
+            action_id: AgentActionId::new(format!("human-new-{native_id}")).unwrap(),
+        };
+        let error = anyhow::Error::new(AgentManagementError::Conflict("agent_name_conflict"))
+            .context(super::super::light_new::SavedNativeAdoption(request.clone()));
+        let response = super::saved_native_name_conflict(&error).unwrap();
+        assert_eq!(response.code, "agent_name_conflict");
+        assert_eq!(response.details["nativeThreadId"], native_id);
+        assert_eq!(response.details["adoptRequest"], serde_json::to_value(request).unwrap());
+        assert!(!response.retryable);
+    }
+
+    #[test]
+    fn create_start_failure_distinguishes_start_retry_from_create_replay() {
+        for outcome_unknown in [true, false] {
+            let mut cause = super::human_agent_error("native_failure", "failed to read thread", serde_json::json!({}));
+            cause.outcome_unknown = outcome_unknown;
+            let response = super::created_agent_start_failed("cutex.created", cause);
+            assert_eq!(response.code, "agent_setup_incomplete");
+            assert_eq!(response.details["cutexSessionId"], "cutex.created");
+            assert_eq!(response.details["startRetryable"], !outcome_unknown);
+            assert_eq!(response.details["startError"]["code"], "native_failure");
+            assert!(!response.retryable);
+            assert!(!response.outcome_unknown);
+        }
+    }
+
     // r290 P9: exercise the actual already-offline Claude producer as well
     // as the conditional restore consumer, with no adapter process needed.
     #[test]
@@ -4428,6 +6227,7 @@ mod tests {
         })).unwrap();
         let current = cutex::session::store::shared_session_row(&id).unwrap().unwrap();
         assert_ne!(confirmed.updated_at, current.updated_at);
+        assert_ne!(confirmed.last_runtime_stop, current.last_runtime_stop);
         assert_eq!(current.runtime_generation, 7);
         assert!(current.runtime_pid.is_none());
         assert_eq!(current.claude_session, confirmed.claude_session);
@@ -4435,12 +6235,54 @@ mod tests {
             panic!("older kit confirmation reached launch after a repeated owner stop")
         }).unwrap_err();
         assert_eq!(error.details["reason"], "runtime_intent_changed");
+        let error = super::with_runtime_stop_fence::<()>(&id, &serde_json::json!(confirmed.last_runtime_stop), || {
+            panic!("queued start reached launch after the owner's newer offline")
+        }).unwrap_err();
+        assert_eq!(error.details["reason"], "runtime_intent_changed");
+        assert!(!error.retryable);
+    }
+
+    #[test]
+    fn offline_submit_stop_fence_survives_metadata_and_startup_repair() {
+        use cutex::session::store::{cutex_sessions_path, repair_cutex_session_permission_alias,
+            shared_session_row, with_locked_session_rows};
+
+        let _home = super::super::test_home::IsolatedTestHome::new("submit-stop-fence").unwrap();
+        let id = "cutex.submit-stop-fence";
+        let mut row = cutex::session::model::CutexSessionRecord::new(
+            id.into(), Some("thread".into()), cutex::platform::host::current_host_name(),
+            std::env::temp_dir().display().to_string(), None,
+        ).unwrap();
+        row.last_runtime_stop = Some(uuid::Uuid::new_v4());
+        row.permission_defaults = Some("workspace-write".into());
+        row.sandbox_mode = Some("read-only".into());
+        let expected = serde_json::json!(row.last_runtime_stop);
+        with_locked_session_rows(&cutex_sessions_path().unwrap(), |rows| {
+            rows.insert_session(id, row.clone());
+            rows.commit()?;
+            Ok(())
+        }).unwrap();
+        super::mutate_management_v2_session(id, "cutex/session/metadata/update", serde_json::json!({"displayName":"renamed"})).unwrap();
+        super::mutate_management_v2_session(id, "cutex/session/visibility/hide", serde_json::json!({})).unwrap();
+        let edited = shared_session_row(id).unwrap().unwrap();
+        assert_ne!(row.updated_at, edited.updated_at);
+        let busy = super::with_runtime_stop_fence::<()>(&id, &expected, || {
+            assert!(repair_cutex_session_permission_alias(id).unwrap().is_some());
+            Err(cutex::management::v2::server::admission_busy_user_input_error(
+                "route", anyhow::anyhow!("simulated busy after alias repair")))
+        }).unwrap_err();
+        assert_eq!(busy.code, cutex::asks::pause_admission::ADMISSION_BUSY_CODE);
+        let repaired = shared_session_row(id).unwrap().unwrap();
+        assert_ne!(edited.updated_at, repaired.updated_at);
+        assert_eq!(repaired.last_runtime_stop, row.last_runtime_stop);
+        assert_eq!(super::with_runtime_stop_fence(&id, &expected, || Ok("launch")).unwrap(), "launch");
     }
 
     // r290 P9: an owner can stop an already-offline runtime without changing
     // its generation. The older kit confirmation must not start it again.
     #[test]
     fn maintenance_online_updated_at_fence_keeps_newer_owner_offline() {
+        let _home = super::super::test_home::IsolatedTestHome::new("maintenance-online-fence").unwrap();
         let id = format!("cutex.p9-intent-{}", uuid::Uuid::new_v4());
         let mut record = cutex::session::model::CutexSessionRecord::new(
             id.clone(), None, "private".into(), std::env::temp_dir().display().to_string(), None,
@@ -4755,6 +6597,24 @@ mod tests {
         assert!(store.sessions[&key].app_server_launch_claim_id.is_none());
     }
 
+    /// audit3 P2-2 M2: a start whose launch-claim check met a stop that
+    /// already failed answers runtime_stop_failed with the reason, not hostBusy.
+    #[test]
+    fn start_reports_a_failed_wedged_stop_with_its_reason() {
+        let error = anyhow::Error::new(cutex::agent_management::LaunchStopFailed {
+            cutex_session_id: "cutex.start-stop-failed".into(),
+            claim_id: "claim-wedged".into(),
+            reason: "stopping the runtime of failed launch a: process identity unverifiable".into(),
+        })
+        .context("starting the runtime");
+        let mapped = super::runtime_mutation_error(error);
+        assert_eq!((mapped.code.as_str(), mapped.stage.as_str(), mapped.retryable), ("runtime_stop_failed", "runtime", true));
+        assert_eq!(mapped.details["reason"], "launchStopFailed");
+        assert_eq!(mapped.details["claimId"], "claim-wedged");
+        assert!(mapped.message.contains("process identity unverifiable"), "{}", mapped.message);
+        assert!(!mapped.message.contains("hostBusy"));
+    }
+
     #[test]
     fn saved_runtime_relay_refusals_preserve_client_error_codes() {
         for code in ["variant_base_url_missing", "relay_runtime_unavailable"] {
@@ -4779,12 +6639,50 @@ mod tests {
         let _home=IsolatedTestHome::new_private("automatic-online-background").unwrap();
         let id="cutex.automatic-online-background";
         save_cas_fixture(id,"cutex.automatic-online-background-bystander");
-        let result=super::automatic_online_management_v2_session_using(id,|key,params|{
+        let result=super::automatic_online_management_v2_session_using(id,|key,params,_|{
             assert_eq!(key,id);
             assert_eq!(params,&json!({"openVisibleTerminal":false}));
             Ok(json!({"status":"online"}))
         }).unwrap();
         assert_eq!(result["status"],"online");
+    }
+
+    #[test]
+    fn acp_restart_rechecks_replaced_intent_after_entering_the_start_lane() {
+        let _home = IsolatedTestHome::new_private("acp-replaced").unwrap();
+        let id = "cutex.acp-replaced";
+        save_cas_fixture(id, "cutex.acp-bystander");
+        let path = cutex::session::runtime_intent::store_path().unwrap();
+        cutex::session::runtime_intent::note_online_at(&path, id, "old").unwrap();
+        let before = cutex::session::runtime_intent::load().unwrap().intents[id].clone();
+        let current = || Ok(cutex::session::runtime_intent::load()?.intents.get(id) == Some(&before));
+        let result = super::super::management::restore_acp_agent(current, || {
+            cutex::session::runtime_intent::note_online_at(&path, id, "new").unwrap();
+            super::automatic_online_checked(id, current, |_, _, _| {
+                panic!("a newer online request replaced this restore")
+            })
+        });
+        assert!(matches!(result, Ok(super::super::management::restore::Next::Done)));
+        assert_eq!(cutex::session::runtime_intent::load().unwrap().intents[id].last_online_at, "new");
+    }
+
+    #[test]
+    fn acp_restart_respects_owner_stop_without_reporting_restore_failure() {
+        let _home = IsolatedTestHome::new_private("acp-restart-owner-stopped").unwrap();
+        let id = "cutex.acp-restart-owner-stopped";
+        save_cas_fixture(id, "cutex.acp-restart-bystander");
+        let asks = cutex::asks::store::AskStore::open_default().unwrap();
+        asks.with_state(|state| { state.owner_offline.insert(id.into()); }).unwrap();
+
+        let mut attempts = 0;
+        let result = super::super::management::restore_acp_agent(|| Ok(true), || {
+            attempts += 1;
+            super::automatic_online_management_v2_session_using(id, |_, _, _| {
+                panic!("an owner-stopped agent must never reach runtime launch")
+            })
+        });
+        assert!(result.is_ok(), "owner stop would be logged as a failure: {result:?}");
+        assert_eq!(attempts, 1, "owner stop also ends the retry loop");
     }
 
     #[test]
@@ -4832,7 +6730,7 @@ mod tests {
         let (ready_tx,ready_rx)=std::sync::mpsc::channel();
         let worker=thread::spawn(move||{
             ready_tx.send(()).unwrap();
-            super::automatic_online_management_v2_session_using(id,|_,_|{
+            super::automatic_online_management_v2_session_using(id,|_,_,_|{
                 invoked.store(true,Ordering::SeqCst);Ok(json!({"status":"online"}))
             })
         });
@@ -4892,8 +6790,142 @@ mod tests {
     }
 
     #[test]
-    fn review_forward_defers_on_pause_and_lifecycle_but_stop_and_reads_remain_available() {
+    fn boot_and_acp_retry_ask_contention_without_consuming_the_boot_epoch() {
+        use super::super::management::{restore::Next, restore_acp_agent};
+        use cutex::session::runtime_intent as intent;
+        use std::sync::mpsc;
+        let _home = IsolatedTestHome::new_private("boot-ask-retry").unwrap();
+        let (epoch, id) = ("boot-test", "cutex.boot-retry");
+        let path = intent::store_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, json!({
+            "intents": {}, "bootOnline": {"epoch":epoch, "detectedAt":"t0", "pending":[id], "failures":{}}
+        }).to_string()).unwrap();
+        let asks = cutex::asks::store::AskStore::open_default().unwrap();
+        asks.with_state(|s| s.notice("fixture", vec![], json!(null))).unwrap();
+        let (held, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let writer = thread::spawn(move || {
+            asks.with_state(|_| {
+                held.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+            }).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        let result = super::start_pending_boot(epoch, id, || panic!("writer still holds AskStore"));
+        drop(release);
+        writer.join().unwrap();
+        assert!(matches!(result.unwrap(), Next::Busy));
+        assert!(intent::set_restore_deferred(epoch, id, None, Some("admission_busy")).unwrap());
+        let deferred = || Err(super::automatic_runtime_start_error(cutex::asks::pause_admission::Deferred.into()));
+        assert!(matches!(restore_acp_agent(|| Ok(true), deferred).unwrap(), Next::Busy));
+        // Simulate a second collision between preflight and publication.
+        assert!(matches!(super::start_pending_boot(epoch, id, deferred).unwrap(), Next::Busy));
+        assert!(intent::pending_boot_online(epoch).unwrap().contains(id));
+        assert!(intent::set_restore_deferred(epoch, id, None, Some("admission_busy")).unwrap());
+        let mut starts = 0;
+        assert!(matches!(super::start_pending_boot(epoch, id, || {
+            starts += 1;
+            Ok(json!({"status":"online"}))
+        }).unwrap(), Next::Done));
+        assert_eq!(starts, 1);
+        assert!(!intent::pending_boot_online(epoch).unwrap().contains(id));
+        assert!(!intent::defer_claimed_boot_online("old-epoch", id).unwrap());
+        assert!(matches!(super::start_pending_boot(epoch, id, || panic!("duplicate start")).unwrap(), Next::Done));
+    }
+
+    #[test]
+    fn automatic_online_ask_writer_defers_before_runtime_preparation() {
+        assert_automatic_online_defers_behind_ask_writer(false);
+    }
+
+    #[test]
+    fn automatic_online_ask_writer_defers_at_final_recheck() {
+        assert_automatic_online_defers_behind_ask_writer(true);
+    }
+
+    fn assert_automatic_online_defers_behind_ask_writer(late: bool) {
+        use cutex::asks::pause_admission::{try_with_authority, Admission};
+        use std::sync::mpsc;
+
+        let _home = IsolatedTestHome::new_private("automatic-online-ask-writer").unwrap();
+        let id = "cutex.automatic-online-ask-writer";
+        save_cas_fixture(id, "cutex.automatic-online-ask-writer-bystander");
+        let before = serde_json::to_value(load_cutex_session_store().unwrap()).unwrap();
+        let asks = cutex::asks::store::AskStore::open_default().unwrap();
+        // A populated AskStore follows the real reader-lock path.
+        asks.with_state(|state| state.notice("fixture", vec![], json!(null))).unwrap();
+        assert!(asks.snapshot().unwrap().revision > 0);
+
+        let (begin, begin_rx) = mpsc::channel();
+        let (held, held_rx) = mpsc::channel();
+        let (held_for_start, held_for_start_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let writer = thread::spawn(move || {
+            if begin_rx.recv().is_err() {
+                return;
+            }
+            // An independent Ask writer does not need either lifecycle gate.
+            asks.with_state(|state| {
+                held.send(()).unwrap();
+                if late {
+                    held_for_start.send(()).unwrap();
+                }
+                let _ = release_rx.recv();
+                // This decision did not exist when the attempt started.
+                if late {
+                    state.owner_offline.insert(id.into());
+                } else {
+                    cutex::asks::agent_pause::pause(state, id, "owner", None, chrono::Utc::now());
+                }
+            }).unwrap();
+        });
+        let held_before_start = if late {
+            None
+        } else {
+            begin.send(()).unwrap();
+            Some(held_rx.recv_timeout(Duration::from_secs(3)))
+        };
+        let (done, done_rx) = mpsc::channel();
+        let attempt = thread::spawn(move || {
+            let result = super::automatic_online_management_v2_session_using(id, |key, _, _| {
+                assert!(late, "initially busy AskStore admitted runtime preparation");
+                begin.send(()).unwrap();
+                held_for_start_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                cutex::agent_management::recheck_automatic_runtime_start(key)
+                    .map_err(super::runtime_mutation_error)?;
+                panic!("a busy final recheck admitted publication");
+            });
+            done.send(result).unwrap();
+        });
+
+        let held_result = held_before_start.unwrap_or_else(|| held_rx.recv_timeout(Duration::from_secs(3)));
+        let result = done_rx.recv_timeout(Duration::from_secs(3));
+        let global_available = super::MANAGEMENT_V2_SESSION_MUTATION_LOCK.get()
+            .is_some_and(|lane| lane.try_lock().is_ok());
+        let roster_available = try_with_authority(|_| Ok(()));
+        drop(release);
+        writer.join().unwrap();
+        attempt.join().unwrap();
+
+        held_result.expect("fixture did not acquire the Ask writer");
+        let error = result.expect("automatic start waited for the Ask writer").unwrap_err();
+        assert_eq!(error.code, if late { "admission_busy" } else { "admission_deferred" });
+        assert!(error.retryable && !error.outcome_unknown);
+        assert!(global_available, "the Ask writer stranded the global lifecycle gate");
+        assert_eq!(roster_available.unwrap(), Admission::Ready(()));
+
+        let error = super::automatic_online_management_v2_session_using(id, |_, _, _| {
+            panic!("retry must see the committed pause or owner stop")
+        }).unwrap_err();
+        assert_eq!(error.code, if late { "owner_stopped" } else { "agent_paused" });
+        assert_eq!(serde_json::to_value(load_cutex_session_store().unwrap()).unwrap(), before);
+    }
+
+    #[test]
+    fn native_turn_methods_defer_on_pause_and_lifecycle_but_stop_and_reads_remain_available() {
         use cutex::asks::{project_control as p,routing_policy::{RoutingActor,RoutingContext}};
+        let _home = IsolatedTestHome::new_private("native-turn-admission").unwrap();
         let store=cutex::asks::store::AskStore::open_default().unwrap();
         let session=format!("cutex.review-{}",uuid::Uuid::new_v4());
         let project=format!("review-{}",uuid::Uuid::new_v4());
@@ -4902,11 +6934,18 @@ mod tests {
             p::pause(s,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::AfterTurn,scope:p::Scope::Members, note: None },
                 &p::Membership{revision:0,members:[session.clone()].into(),excluded:Default::default()},"test-host",chrono::Utc::now()).unwrap();
         }).unwrap();
-        let review=serde_json::json!({"method":"review/start","params":{"threadId":"thread","target":{"type":"uncommittedChanges"}}});
-        assert!(super::with_native_mutation_reservation(&session,review.clone(),|_|->Result<(),super::ManagementNativeForwardError>{panic!("paused review forwarded")}).is_err());
+        let methods = ["review/start", "thread/goal/set", "thread/compact/start"];
+        for method in methods {
+            let message = serde_json::json!({"method": method});
+            assert!(matches!(super::with_native_mutation_reservation(&session, message, |_| Ok(())),
+                Err(super::ManagementNativeForwardError::BeforeForward(reason)) if reason == "agent_paused"), "{method}");
+        }
         let held=cutex::asks::pause_admission::try_with_authority(|_|{
-            assert!(super::with_native_mutation_reservation(&session,review,|_|->Result<(),super::ManagementNativeForwardError>{panic!("contended review forwarded")}).is_err());
-            for method in ["thread/read","turn/interrupt"] {
+            for method in methods {
+                let message = serde_json::json!({"method": method});
+                assert!(super::with_native_mutation_reservation(&session, message, |_| Ok(())).is_err(), "{method}");
+            }
+            for method in ["thread/read", "thread/goal/get", "thread/goal/clear", "turn/interrupt"] {
                 super::with_native_mutation_reservation(&session,serde_json::json!({"method":method}),|_|Ok(())).unwrap();
             }
             Ok(())
@@ -5066,8 +7105,6 @@ mod tests {
         assert_eq!(presented["detail"]["editable"]["allowSessionSwitch"], false);
 
         for launch in [
-            serde_json::json!({"sandbox":"workspace-write"}),
-            serde_json::json!({"approvalPolicy":"never"}),
             serde_json::json!({"networkAccess":false}),
             serde_json::json!({"writableRoots":[]}),
             serde_json::json!({"claudePermissionMode":"plan"}),
@@ -5077,8 +7114,50 @@ mod tests {
             let error = super::dsh_profile_for_launch(Some(&account.name), Some(&launch)).unwrap_err();
             assert_eq!(error.code, "unsupported_launch_option");
         }
-        let launch = serde_json::from_value(serde_json::json!({"model":"deepseek-custom","reasoningEffort":"off"})).unwrap();
+        let launch = serde_json::from_value(serde_json::json!({"model":"deepseek-custom","reasoningEffort":"off","sandbox":"workspace-write","approvalPolicy":"never"})).unwrap();
         assert!(super::dsh_profile_for_launch(Some(&account.name), Some(&launch)).unwrap().is_some());
+    }
+
+    #[test]
+    fn claude_agent_create_permissions_preserve_native_mode_and_safe_fallback() {
+        use cutex::config::new_thread::ThreadKind;
+        let offered = ["default".into(), "bypassPermissions".into(), "plan".into()];
+        let mut config = cutex::profiles::model::CodezConfig::default();
+        config.new_thread_defaults.agent.sandbox = Some("danger-full-access".into());
+        config.new_thread_defaults.agent.approval = Some("never".into());
+        config.new_thread_defaults.quick_chat.sandbox = Some("read-only".into());
+        config.new_thread_defaults.quick_chat.approval = Some("never".into());
+        let resolve = |kind, launch: serde_json::Value| {
+            let launch = serde_json::from_value(launch).unwrap();
+            super::claude_create_permissions(&config, kind, Some(&launch), &offered)
+        };
+        let (inherited, note) = resolve(ThreadKind::Agent, serde_json::json!({})).unwrap();
+        assert_eq!(inherited.mode, "bypassPermissions");
+        assert_eq!(inherited.approval, "never");
+        assert!(note.is_none());
+        let (readonly, note) = resolve(ThreadKind::QuickChat, serde_json::json!({})).unwrap();
+        assert_eq!(readonly.sandbox, "read-only");
+        assert_eq!(readonly.mode, "default");
+        assert_eq!(readonly.approval, "on-request");
+        assert!(readonly.disable_write_and_exec);
+        assert!(note.is_some());
+        let (explicit, _) = resolve(ThreadKind::Agent, serde_json::json!({"claudePermissionMode": "plan"})).unwrap();
+        assert_eq!(explicit.mode, "plan");
+        assert_eq!(explicit.approval, "on-request");
+        assert!(super::claude_create_permissions(&config, ThreadKind::Agent, None, &[]).is_err());
+        for kind in [ThreadKind::Agent, ThreadKind::QuickChat] {
+            for launch in [
+                serde_json::json!({"claudePermissionMode": "bypassPermissions", "sandbox": "read-only"}),
+                serde_json::json!({"claudePermissionMode": "bypassPermissions", "approvalPolicy": "on-request"}),
+            ] {
+                let Err(error) = resolve(kind, launch) else { panic!("conflicting launch permissions accepted"); };
+                assert_eq!(error.code, "unsupported_launch_option");
+            }
+            let (agreeing, _) = resolve(kind, serde_json::json!({
+                "claudePermissionMode": "bypassPermissions", "sandbox": "danger-full-access", "approvalPolicy": "never"
+            })).unwrap();
+            assert_eq!(agreeing.mode, "bypassPermissions");
+        }
     }
 
     #[test]
@@ -5560,12 +7639,13 @@ mod tests {
 
     #[cfg(unix)]
     struct ProductionHandlerFixture {
+        // Restore aliases while the test home's environment lock is held.
+        _aliases: crate::cli_app::fixture_env::Aliases,
         home: IsolatedTestHome,
         bus_stop: Arc<AtomicBool>,
         bus_thread: Option<thread::JoinHandle<()>>,
         old_cutex_codex_bin: Option<std::ffi::OsString>,
         old_cutex_alden_bin: Option<std::ffi::OsString>,
-        old_alden_registry: Option<std::ffi::OsString>,
     }
 
     #[cfg(unix)]
@@ -5643,10 +7723,36 @@ while True:
 "##,
             )
             .expect("write fake app-server program");
+            // Both --server-only and --list run with product variables
+            // filtered. Share the registry via the private script directory.
             let alden = root.join("fake-alden.sh");
             fs::write(
                 &alden,
-                "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  if [ -f \"$CUTEX_TEST_ALDEN_REGISTRY\" ]; then\n    while read -r pid name; do\n      if kill -0 \"$pid\" 2>/dev/null; then printf '%s\\t%s\\n' \"$pid\" \"$name\"; fi\n    done < \"$CUTEX_TEST_ALDEN_REGISTRY\"\n  fi\n  exit 0\nfi\nname=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--name\" ]; then name=\"$2\"; shift 2; continue; fi\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nprintf '%s\\t%s\\n' \"$$\" \"$name\" > \"$CUTEX_TEST_ALDEN_REGISTRY\"\nexec \"$@\"\n",
+                r##"#!/bin/sh
+set -eu
+registry="${0%/*}/alden-registry"
+if [ "${CUTEX_ALDEN_BIN+x}${CUTEX_CODEX_BIN+x}" != "" ]; then
+  echo "fixture program selectors leaked into cute-alden" >&2
+  exit 1
+fi
+if [ "$1" = "--list" ]; then
+  if [ -f "$registry" ]; then
+    while read -r pid name; do
+      if kill -0 "$pid" 2>/dev/null; then printf '%s\t%s\n' "$pid" "$name"; fi
+    done < "$registry"
+  fi
+  exit 0
+fi
+name=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--name" ]; then name="$2"; shift 2; continue; fi
+  if [ "$1" = "--" ]; then shift; break; fi
+  shift
+done
+[ -n "$name" ]
+printf '%s\t%s\n' "$$" "$name" > "$registry"
+exec "$@"
+"##,
             )
             .expect("write fake cute-alden program");
             fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))
@@ -5655,6 +7761,7 @@ while True:
                 .expect("make fake cute-alden executable");
 
             let listener = (24_000..25_000)
+                .filter(|port| !cutex::config::instance::RESERVED_DEFAULT_PORTS.contains(port))
                 .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
                 .expect("bind fixture Agent Bus in the permitted port range");
             listener
@@ -5668,10 +7775,39 @@ while True:
             let registered_for_thread = Arc::clone(&registered);
             let bus_stop = Arc::new(AtomicBool::new(false));
             let bus_stop_for_thread = Arc::clone(&bus_stop);
+            // Since the Agent Bus instance check (e564d85f) the production
+            // start requires a root credential and a listener that proves
+            // this instance. A test-generated private credential, and the
+            // real Agent Bus handler answers the identity proof for this
+            // isolated HOME's service root; everything else stays fake.
+            let bus_token = format!("c20-private-fixture-{}", uuid::Uuid::new_v4().simple());
+            let service_root = cutex::agent_bus::service_identity::service_root()
+                .expect("fixture Agent Bus service root");
+            cutex::management::client_tokens::ensure_private_dir(&service_root)
+                .expect("create private fixture Agent Bus service root");
+            let identity = cutex::agent_bus::service_identity::ServiceIdentity::of_directory(&service_root)
+                .expect("fixture Agent Bus service identity");
+            let bus_token_for_thread = bus_token.clone();
             let bus_thread = thread::spawn(move || {
+                let proof_state = Arc::new(Mutex::new(cutex::agent_bus::store::AgentBusState::default()));
                 while !bus_stop_for_thread.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut head = [0u8; 64];
+                            let peeked = stream.peek(&mut head).unwrap_or(0);
+                            if head[..peeked].starts_with(b"GET /api/agent-bus/") {
+                                cutex::agent_bus::server::handle_agent_bus_request(
+                                    &mut stream,
+                                    &proof_state,
+                                    Some(&bus_token_for_thread),
+                                    None,
+                                    super::super::agent_bus_server::request_handlers(),
+                                    Some(identity),
+                                )
+                                .expect("answer fixture Agent Bus identity proof");
+                                continue;
+                            }
                             let request = read_simple_http_request(&mut stream)
                                 .expect("read fixture Agent Bus request");
                             let path = request.path.split('?').next().unwrap_or(&request.path);
@@ -5762,27 +7898,29 @@ while True:
                 }
             });
 
+            let aliases = crate::cli_app::fixture_env::Aliases::legacy_only(&[
+                "CUTEX_CODEX_BIN", "CUTEX_ALDEN_BIN",
+            ]);
             let old_cutex_codex_bin = std::env::var_os("CUTEX_CODEX_BIN");
             let old_cutex_alden_bin = std::env::var_os("CUTEX_ALDEN_BIN");
-            let old_alden_registry = std::env::var_os("CUTEX_TEST_ALDEN_REGISTRY");
             unsafe {
                 std::env::set_var("CUTEX_CODEX_BIN", &codex);
                 std::env::set_var("CUTEX_ALDEN_BIN", &alden);
-                std::env::set_var("CUTEX_TEST_ALDEN_REGISTRY", root.join("alden-registry"));
             }
             let config = cutex::profiles::model::CodezConfig {
                 agent_bus_enabled: true,
                 agent_bus_port: Some(port),
+                agent_bus_token: Some(bus_token),
                 ..Default::default()
             };
             save_codez_config(&config).expect("save fixture config");
             Self {
+                _aliases: aliases,
                 home,
                 bus_stop,
                 bus_thread: Some(bus_thread),
                 old_cutex_codex_bin,
                 old_cutex_alden_bin,
-                old_alden_registry,
             }
         }
     }
@@ -5790,8 +7928,8 @@ while True:
     #[cfg(unix)]
     impl Drop for ProductionHandlerFixture {
         fn drop(&mut self) {
+            // The nonblocking accept loop observes this flag on its own.
             self.bus_stop.store(true, Ordering::Release);
-            let _ = std::net::TcpStream::connect(("127.0.0.1", 9));
             if let Some(thread) = self.bus_thread.take() {
                 let _ = thread.join();
             }
@@ -5803,10 +7941,6 @@ while True:
                 match self.old_cutex_alden_bin.take() {
                     Some(value) => std::env::set_var("CUTEX_ALDEN_BIN", value),
                     None => std::env::remove_var("CUTEX_ALDEN_BIN"),
-                }
-                match self.old_alden_registry.take() {
-                    Some(value) => std::env::set_var("CUTEX_TEST_ALDEN_REGISTRY", value),
-                    None => std::env::remove_var("CUTEX_TEST_ALDEN_REGISTRY"),
                 }
             }
             // `user_input_repository` is process-global. Keep this disposable

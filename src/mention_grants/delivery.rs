@@ -66,7 +66,7 @@ pub(crate) fn complete(
 }
 
 pub(crate) fn fail(db: &mut Connection, session: &str, message: &str, code: &str) -> Result<()> {
-    fail_item(db, session, message, code, None)
+    fail_item(db, session, message, code, None, None)
 }
 
 pub(crate) fn fail_item(
@@ -75,6 +75,7 @@ pub(crate) fn fail_item(
     message: &str,
     code: &str,
     chip: Option<&str>,
+    details: Option<&Value>,
 ) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let stored: Option<String> = tx.query_row(
@@ -117,6 +118,9 @@ pub(crate) fn fail_item(
     let mut outcome = serde_json::json!({"mentionGrantFailure":code, "messageId":message});
     if let Some(chip) = chip {
         outcome["chipId"] = Value::from(chip);
+    }
+    if let Some(details) = details {
+        outcome["details"] = details.clone();
     }
     complete(&tx, session, message, &outcome)?;
     tx.commit()?;

@@ -6,6 +6,9 @@
 //! variables read with `option_env!` (no build script work, no extra
 //! rebuilds; rustc tracks them and recompiles when they change):
 //!
+//! Each build setting uses TETHYS_UNE_* first and accepts the old names below
+//! when the corresponding setting is absent.
+//!
 //! - `CUTEX_RELEASE` — release label, e.g. `r224`;
 //! - `CUTEX_COMMIT` — full commit sha (`CUTEX_GIT_SHA`, the older name, is
 //!   still honoured);
@@ -37,11 +40,11 @@ const fn first(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'sta
 
 /// Product SemVer from `Cargo.toml`. Private builds use `<target>-rNNN`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const RELEASE: Option<&str> = non_empty(option_env!("CUTEX_RELEASE"));
+pub const RELEASE: Option<&str> = non_empty(crate::option_env_compat!("RELEASE"));
 pub const COMMIT: Option<&str> =
-    first(non_empty(option_env!("CUTEX_COMMIT")), non_empty(option_env!("CUTEX_GIT_SHA")));
-pub const BUILT_AT: Option<&str> = non_empty(option_env!("CUTEX_BUILD_TIME"));
-const CHANNEL_ENV: Option<&str> = non_empty(option_env!("CUTEX_CHANNEL"));
+    first(non_empty(crate::option_env_compat!("COMMIT")), non_empty(crate::option_env_compat!("GIT_SHA")));
+pub const BUILT_AT: Option<&str> = non_empty(crate::option_env_compat!("BUILD_TIME"));
+const CHANNEL_ENV: Option<&str> = non_empty(crate::option_env_compat!("CHANNEL"));
 pub const PROFILE: &str = if cfg!(debug_assertions) { "debug" } else { "release" };
 
 pub const CHANNEL_RELEASE: &str = "release";

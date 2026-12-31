@@ -243,6 +243,7 @@ pub fn publish_pending_notices(store: &OwnerNotifyStore) {
 /// Publish whatever another process queued (scheduler tick).
 pub fn publish_default() {
     if let Ok(store) = OwnerNotifyStore::open_default() {
+        super::safety_checks::maintain(&store);
         publish_pending_notices(&store);
     }
 }

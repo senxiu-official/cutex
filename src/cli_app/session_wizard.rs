@@ -117,7 +117,7 @@ fn execute_start_quick_action(action: StartQuickAction) -> anyhow::Result<()> {
         .sessions
         .get(&action.key)
         .cloned()
-        .ok_or_else(|| anyhow!("cutex session disappeared while starting: {}", action.key))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while starting: {}", action.key))?;
     if record.explicit_launch.is_some() {
         anyhow::ensure!(
             action.kind == StartQuickActionKind::OpenDetails,
@@ -140,7 +140,7 @@ fn execute_start_quick_action(action: StartQuickAction) -> anyhow::Result<()> {
             let name = record
                 .alden_session_name
                 .as_deref()
-                .ok_or_else(|| anyhow!("cutex session has no cute-alden session name"))?;
+                .ok_or_else(|| anyhow!("TethysUNE Core session has no cute-alden session name"))?;
             session_attach::cmd_session_attach(name, false)
         }
         StartQuickActionKind::Takeover => session::cmd_session_takeover(&id),
@@ -168,7 +168,7 @@ fn session_start_wizard_loop(initial_key: &str, list: &SessionListArgs) -> anyho
             .sessions
             .get(&key)
             .cloned()
-            .ok_or_else(|| anyhow!("cutex session disappeared while starting: {key}"))?;
+            .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while starting: {key}"))?;
         let id = record
             .codex_session_id
             .as_deref()
@@ -289,7 +289,7 @@ fn session_adopt_wizard_loop(initial_key: &str, list: &SessionListArgs) -> anyho
             .sessions
             .get(&key)
             .cloned()
-            .ok_or_else(|| anyhow!("cutex session disappeared while adopting: {key}"))?;
+            .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while adopting: {key}"))?;
         let id = record
             .codex_session_id
             .as_deref()
@@ -334,7 +334,7 @@ fn choose_session_for_wizard(list: &SessionListArgs) -> anyhow::Result<Option<St
     session_reconcile::mirror_im_registry_into_cutex_session_store(&load_im_registry()?)?;
     let store = load_cutex_session_store()?;
     if !store.sessions.values().any(|record| record.is_active()) {
-        println!("{DIM}No durable cutex sessions are known yet.{RESET}");
+        println!("{DIM}No durable TethysUNE Core sessions are known yet.{RESET}");
         return Ok(None);
     }
     let alden_sessions = cute_alden_sessions().unwrap_or_default();
@@ -378,7 +378,7 @@ fn session_wizard_loop(initial_key: &str, list: &SessionListArgs) -> anyhow::Res
             .sessions
             .get(&key)
             .cloned()
-            .ok_or_else(|| anyhow!("cutex session disappeared while editing: {key}"))?;
+            .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while editing: {key}"))?;
         let id = record
             .codex_session_id
             .as_deref()

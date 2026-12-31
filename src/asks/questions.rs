@@ -178,6 +178,9 @@ pub fn resolve(
     record.state = QuestionState::Resolved;
     record.resolution = Some(QuestionResolution { by, answers: answers.clone(), at: now_rfc3339(now) });
     let resolved = record.clone();
+    if matches!(responder, Responder::Owner | Responder::Human(crate::management::v2::interaction_history::Actor::Owner)) {
+        super::wake::record_owner_activity(state, &ask.target_cutex_session_id, now);
+    }
     let human_actor = match responder {
         Responder::Human(actor) => Some(actor.clone()),
         _ => None,
@@ -315,6 +318,7 @@ mod tests {
     fn questions_first_response_wins_and_fall_through() {
         let (world, dir) = world("questions");
         let (store, store_dir) = temp_store("questions");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();

@@ -15,7 +15,8 @@
 //! With the runtime connected, or without the flag, the request behaves
 //! exactly like a plain submit.
 
-use std::collections::HashSet;
+use crate::platform::lock_accounting::checked_operation;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
@@ -25,7 +26,7 @@ use serde_json::Value;
 use super::repository::management_v2_repository;
 use super::repository::EventRepository;
 use super::server::append_cutex_event;
-use super::server::dispatch_runtime_mutation;
+use super::server::dispatch_runtime_mutation_with_fence;
 use super::server::dispatch_user_input_submit;
 use super::server::invalid_user_input_error;
 use super::server::ValidatedCutexRequest;
@@ -37,8 +38,58 @@ use crate::management::server::ManagementUserInputHandler;
 
 pub const START_IF_OFFLINE: &str = "startIfOffline";
 pub const START_REASON: &str = "offline-submit";
+/// Internal callback parameter, added after public runtime validation.
+pub const EXPECTED_RUNTIME_STOP: &str = "expectedRuntimeStop";
 
-static STARTS_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+#[derive(Default)]
+struct PendingStart {
+    stopped: bool,
+}
+
+fn pending_starts() -> std::sync::MutexGuard<'static, HashMap<String, PendingStart>> {
+    static STARTS: OnceLock<Mutex<HashMap<String, PendingStart>>> = OnceLock::new();
+    STARTS.get_or_init(Default::default).lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Called after a successful stop, still under the canonical session reservation.
+pub fn record_runtime_stop(id: &str) -> anyhow::Result<()> {
+    use crate::session::store::{cutex_sessions_path, update_session_row};
+
+    record_runtime_stop_with(id, || {
+        update_session_row(&cutex_sessions_path()?, id, |record| {
+            record.last_runtime_stop = Some(uuid::Uuid::new_v4());
+            Ok(())
+        })?.ok_or_else(|| anyhow::anyhow!("session disappeared after runtime stop"))
+    })
+}
+
+fn record_runtime_stop_with(id: &str, write: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    write().inspect_err(|_| {
+        // An already-offline stop may also leave the generation unchanged.
+        // Only this process's live worker can outlast the failed write.
+        // Keep the error for the caller and the cancellation until slot drop.
+        if let Some(start) = pending_starts().get_mut(id) {
+            start.stopped = true;
+        }
+    })
+}
+
+/// Check under the session reservation retained through launch on every attempt.
+pub fn check_offline_submit_stop(
+    id: &str,
+    expected: Option<uuid::Uuid>,
+    current: Option<uuid::Uuid>,
+) -> Result<(), UserInputExecutionError> {
+    if current != expected || pending_starts().get(id).is_some_and(|start| start.stopped) {
+        return Err(UserInputExecutionError {
+            stage: "route".into(), code: "revision_conflict".into(),
+            message: "a newer runtime stop superseded the queued start".into(),
+            retryable: false, outcome_unknown: false,
+            details: json!({"reason": "runtime_intent_changed"}),
+        });
+    }
+    Ok(())
+}
 
 /// How long one background start keeps retrying a busy host (r271.1): the
 /// 050 `admission_busy` / `hostBusy` answer means nothing started, so the
@@ -81,15 +132,22 @@ pub fn start_outcome(cutex_session_id: &str) -> Option<StartOutcome> {
 /// `online` again while the host answers `admission_busy` (nothing started),
 /// pausing `retryAfterMs` plus jitter, holding no lane or fence, within
 /// [`HOST_BUSY_START_BUDGET`]. Any other answer is returned as is.
-fn retry_host_busy(
+fn retry_host_busy<P>(
+    id: &str,
+    permit: &mut Option<P>,
+    reader: &mut Option<super::history::OfflineReaderFence>,
     mut online: impl FnMut() -> Result<Value, UserInputExecutionError>,
+    reserve: impl Fn() -> anyhow::Result<P>,
+    mut sleep: impl FnMut(std::time::Duration),
 ) -> Result<Value, UserInputExecutionError> {
     let deadline = std::time::Instant::now() + HOST_BUSY_START_BUDGET;
     loop {
         match online() {
             Err(error)
                 if error.code == crate::asks::pause_admission::ADMISSION_BUSY_CODE
-                    && error.retryable
+                    && error.retryable && !error.outcome_unknown
+                    && matches!(error.details["reason"].as_str(),
+                        Some(crate::asks::pause_admission::HOST_BUSY_REASON | "pa_lifecycle_busy"))
                     && std::time::Instant::now() < deadline =>
             {
                 let after = error.details.get("retryAfterMs").and_then(Value::as_u64).unwrap_or(1_000);
@@ -97,7 +155,20 @@ fn retry_host_busy(
                 let pause = std::time::Duration::from_millis(after + jitter);
                 #[cfg(test)]
                 let pause = pause.min(std::time::Duration::from_millis(20));
-                std::thread::sleep(pause);
+                // Only a definite pre-launch refusal can yield these guards.
+                // A real or uncertain launch keeps both through settlement.
+                drop(reader.take());
+                drop(permit.take());
+                checked_operation!(RetrySleep, sleep(pause.min(deadline.saturating_duration_since(std::time::Instant::now()))));
+                if std::time::Instant::now() >= deadline { return Err(error); }
+                *permit = Some(reserve().map_err(|failure| {
+                    let (_, _, code, message, details) = super::server::maintenance_dispatch_refusal(&failure);
+                    UserInputExecutionError {
+                        stage: "runtime".into(), code: code.into(), message: message.into(),
+                        retryable: true, details, outcome_unknown: false,
+                    }
+                })?);
+                *reader = Some(super::history::fence_offline_reader(id));
             }
             other => return other,
         }
@@ -193,18 +264,17 @@ pub(super) fn start_for_offline_steer(
         eprintln!("\x1b[33mwarning:\x1b[0m failed to let offline steer {queue_id} through the queue pause: {mark:#}");
     }
     super::input_ledger_owner::offline_waiting(cutex_session_id, &item.client_user_message_id);
-    if session.pointer("/runtime/status").and_then(Value::as_str) != Some("starting") {
-        spawn_start(context, owner, StartPlan {
+    let starting = session.pointer("/runtime/status").and_then(Value::as_str) == Some("starting")
+        || spawn_start(context, owner, StartPlan {
             cutex_session_id: cutex_session_id.to_string(),
             session: session.clone(),
             submit_request_id: request.request_id.clone(),
         });
-    }
     let mut error = error;
     if !error.details.is_object() {
         error.details = json!({});
     }
-    error.details["runtimeStarting"] = Value::Bool(true);
+    error.details["runtimeStarting"] = Value::Bool(starting);
     error
 }
 
@@ -286,7 +356,7 @@ pub(super) fn dispatch_with(
         cutex_session_id,
         session,
         request,
-        start,
+        |plan| { start(plan); true },
         |_| {},
     )
 }
@@ -301,7 +371,7 @@ pub(super) fn dispatch_marking_bypass(
     cutex_session_id: &str,
     session: &Value,
     request: &ValidatedCutexRequest,
-    start: impl FnOnce(StartPlan),
+    start: impl FnOnce(StartPlan) -> bool,
     mark_bypass: impl FnOnce(&str),
 ) -> Result<Value, UserInputExecutionError> {
     let mut request = request.clone();
@@ -376,17 +446,16 @@ pub(super) fn dispatch_marking_bypass(
             }
         }
         // A start already requested elsewhere flushes the queue itself.
-        if session.pointer("/runtime/status").and_then(Value::as_str) != Some("starting") {
-            start(StartPlan {
+        let starting = session.pointer("/runtime/status").and_then(Value::as_str) == Some("starting")
+            || start(StartPlan {
                 cutex_session_id: cutex_session_id.to_string(),
                 session: session.clone(),
                 submit_request_id: request.request_id.clone(),
             });
-        }
         result
             .as_object_mut()
             .expect("submit result object")
-            .insert("runtimeStarting".to_string(), Value::Bool(true));
+            .insert("runtimeStarting".to_string(), Value::Bool(starting));
     }
     Ok(result)
 }
@@ -402,52 +471,85 @@ fn take_start_flag(params: &mut Value) -> Result<bool, UserInputExecutionError> 
     }
 }
 
+// The task owns the slot even before the OS accepts the thread. Dropping
+// an unstarted closure and unwinding a worker both release it.
+struct StartSlot(String);
+
+impl Drop for StartSlot {
+    fn drop(&mut self) {
+        if start_outcome(&self.0) == Some(StartOutcome::Starting) {
+            let panicked = std::thread::panicking();
+            note_start_outcome(&self.0, StartOutcome::Failed {
+                code: if panicked { "runtime_start_interrupted" } else { "runtime_start_unavailable" }.into(),
+                message: "The background runtime start did not complete.".into(),
+                retryable: !panicked,
+            });
+        }
+        pending_starts().remove(&self.0);
+    }
+}
+
+fn launch_once(id: &str, spawn: impl FnOnce(StartSlot) -> std::io::Result<()>) -> bool {
+    {
+        let mut starts = pending_starts();
+        let std::collections::hash_map::Entry::Vacant(entry) = starts.entry(id.to_owned()) else {
+            return true;
+        };
+        entry.insert(PendingStart::default());
+    }
+    let slot = StartSlot(id.to_owned());
+    note_start_outcome(id, StartOutcome::Starting);
+    if let Err(error) = spawn(slot) {
+        eprintln!("failed to spawn offline submit start: {error}");
+        return false;
+    }
+    true
+}
+
 fn spawn_start(
     context: ManagementRequestContext,
     owner: Option<HumanManagementPrincipal>,
     plan: StartPlan,
-) {
-    {
-        let mut starts = STARTS_IN_FLIGHT
-            .get_or_init(|| Mutex::new(HashSet::new()))
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !starts.insert(plan.cutex_session_id.clone()) {
-            return;
-        }
-    }
-    note_start_outcome(&plan.cutex_session_id, StartOutcome::Starting);
-    let spawned = std::thread::Builder::new()
-        .name("cutex-offline-submit-start".to_string())
-        .spawn(move || {
-            let outcome = management_v2_repository().and_then(|repository| {
+) -> bool {
+    debug_assert!(super::user_input::session_input_lock(&plan.cutex_session_id)
+        .is_ok_and(|lane| lane.held_by_current_thread()));
+    launch_once(&plan.cutex_session_id.clone(), |slot| {
+        // The submitting route retains the session lane through this capture.
+        // None is the persisted default for a session without a recorded stop.
+        let expected_stop = crate::session::store::shared_session_row(&plan.cutex_session_id)
+            .and_then(|row| row.map(|row| row.last_runtime_stop)
+                .ok_or_else(|| anyhow::anyhow!("session disappeared before offline submit could schedule its start")))
+            .map_err(super::server::persistence_user_input_error);
+        std::thread::Builder::new().name("cutex-offline-submit-start".to_string()).spawn(move || {
+            let _slot = slot;
+            let outcome = (|| {
+                let repository = management_v2_repository()?;
                 run_start(
                     repository,
                     &plan,
+                    expected_stop,
                     |id, params| (context.online_session)(owner.as_ref(), id, params),
                     |id| (context.flush_user_input_queue)(id, 100, false),
                     queued_queue_ids,
                     crate::asks::wake::note_owner_start,
                 )
-            });
+            })();
             if let Err(error) = outcome {
+                let (code, message) = if error.is::<crate::maintenance::Hold>() {
+                    ("maintenance_in_progress", error.to_string())
+                } else {
+                    ("persistence_unavailable", format!("{error:#}"))
+                };
                 note_start_outcome(&plan.cutex_session_id, StartOutcome::Failed {
-                    code: "persistence_unavailable".into(), message: format!("{error:#}"), retryable: true,
+                    code: code.into(), message, retryable: true,
                 });
                 eprintln!(
                     "\x1b[33mwarning:\x1b[0m offline submit start for {} failed: {error:#}",
                     plan.cutex_session_id
                 );
             }
-            STARTS_IN_FLIGHT
-                .get_or_init(|| Mutex::new(HashSet::new()))
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&plan.cutex_session_id);
-        });
-    if let Err(error) = spawned {
-        eprintln!("\x1b[33mwarning:\x1b[0m failed to spawn offline submit start: {error}");
-    }
+        }).map(drop)
+    })
 }
 
 /// Start the runtime for queued offline input. Returns `Ok(true)` when the
@@ -456,6 +558,7 @@ fn spawn_start(
 pub(super) fn run_start(
     repository: &EventRepository,
     plan: &StartPlan,
+    expected_stop: Result<Option<uuid::Uuid>, UserInputExecutionError>,
     online: impl Fn(&str, Value) -> Result<Value, UserInputExecutionError>,
     flush: impl Fn(&str) -> anyhow::Result<usize>,
     queued_ids: impl Fn(&str) -> Vec<String>,
@@ -476,11 +579,19 @@ pub(super) fn run_start(
             "openVisibleTerminal": false,
         }),
     };
-    match dispatch_runtime_mutation(
+    let reserve = || crate::maintenance::reserve_recipient_dispatch(id);
+    let mut permit = Some(reserve()?);
+    match dispatch_runtime_mutation_with_fence(
         repository,
         // One start: a busy host is retried inside it, so its events are one
         // `onlineRequested` and one outcome (r271.1).
-        |session_id, _method, params| retry_host_busy(|| online(session_id, params.clone())),
+        |session_id, _method, mut params, reader| {
+            let expected_stop = expected_stop.as_ref().map_err(Clone::clone)?;
+            params[EXPECTED_RUNTIME_STOP] = json!(expected_stop);
+            retry_host_busy(
+                session_id, &mut permit, reader, || online(session_id, params.clone()), reserve, std::thread::sleep,
+            )
+        },
         id,
         &plan.session,
         &start_request,
@@ -657,6 +768,7 @@ mod tests {
 
     fn session(connected: bool, status: &str) -> Value {
         json!({
+            "updatedAt": "2026-12-30T00:00:00Z",
             "native": { "threadId": "thread-1" },
             "runtime": {
                 "backend": "host",
@@ -696,6 +808,7 @@ mod tests {
                 // Marked before the start is requested.
                 assert_eq!(marked.borrow().len(), 1);
                 *starts.borrow_mut() += 1;
+                true
             },
             |queue_id| marked.borrow_mut().push(queue_id.to_string()),
         )
@@ -713,11 +826,46 @@ mod tests {
             "bypass-b",
             &session(false, "offline"),
             &queued,
-            |_| {},
+            |_| true,
             |_| panic!("queue submits must not bypass a pause"),
         )
         .expect("queued");
         std::fs::remove_dir_all(root).expect("remove event repository");
+    }
+
+    #[test]
+    fn failed_start_spawn_keeps_the_queue_and_releases_the_session() {
+        let (root, repository) = repository();
+        let id = format!("spawn-{}", uuid::Uuid::new_v4());
+        let result = dispatch_marking_bypass(
+            &repository, fake_submit, &id, &session(false, "offline"), &request(Some(json!(true))),
+            |plan| launch_once(&plan.cutex_session_id, |_slot| Err(std::io::Error::other("no threads"))),
+            |_| {},
+        ).unwrap();
+        assert_eq!(result["queue"]["queueId"], "queue-1");
+        assert_eq!(result["runtimeStarting"], false);
+        assert!(matches!(start_outcome(&id), Some(StartOutcome::Failed { retryable: true, .. })));
+        assert!(launch_once(&id, |_slot| {
+            assert_eq!(start_outcome(&id), Some(StartOutcome::Starting));
+            assert!(launch_once(&id, |_| panic!("duplicate start")));
+            note_start_outcome(&id, StartOutcome::Online);
+            Ok(())
+        }));
+        assert_eq!(start_outcome(&id), Some(StartOutcome::Online));
+        drop(repository);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unwinding_start_is_not_left_in_flight() {
+        let id = format!("unwind-{}", uuid::Uuid::new_v4());
+        assert!(std::panic::catch_unwind(|| launch_once(&id, |_slot| panic!("worker"))).is_err());
+        assert!(matches!(start_outcome(&id), Some(StartOutcome::Failed { retryable: false, .. })));
+        assert!(launch_once(&id, |_slot| {
+            note_start_outcome(&id, StartOutcome::Online);
+            Ok(())
+        }));
+        assert_eq!(start_outcome(&id), Some(StartOutcome::Online));
     }
 
     #[test]
@@ -867,12 +1015,15 @@ mod tests {
             order.borrow_mut().push(format!("online {id}"));
             assert_eq!(id, "start-d");
             assert_eq!(params["expectedRuntimeGeneration"], 3);
+            assert_eq!(params.get(EXPECTED_RUNTIME_STOP), Some(&Value::Null));
+            assert!(params.get("expectedRuntimeUpdatedAt").is_none());
             assert_eq!(params["reason"], START_REASON);
             Ok(json!({ "runtimeGeneration": 4, "status": "online", "runtimeAgentId": "agent-1" }))
         };
         let started = run_start(
             &repository,
             &plan("start-d"),
+            Ok(None),
             online,
             |_| {
                 *flushed.borrow_mut() += 1;
@@ -900,24 +1051,187 @@ mod tests {
         )
     }
 
+    #[test]
+    fn busy_retry_yields_both_guards_and_observes_new_maintenance() {
+        use crate::management::v2::history::{fence_offline_reader, is_fenced};
+        let home = crate::profiles::lifecycle::tests::TestHome::new();
+        let root = home.root().join("maintenance");
+        #[cfg(unix)]
+        crate::profiles::materialize::create_private_dir_all(&root).unwrap();
+        #[cfg(windows)]
+        crate::platform::private_fs::create_private_directory(&root).unwrap();
+        let store = crate::maintenance::Store::open(root, "test".into()).unwrap();
+        let id = "offline-retry-maintenance";
+        let mut permit = Some(store.reserve_dispatch().unwrap());
+        let mut fence = Some(fence_offline_reader(id));
+        let mut maintenance = None;
+        let mut calls = 0;
+        let error = retry_host_busy(id, &mut permit, &mut fence, || {
+            calls += 1;
+            assert!(is_fenced(id));
+            assert!(store.try_dispatch_lock(true).unwrap().is_none());
+            Err(host_busy())
+        }, || store.reserve_dispatch(), |_| {
+            assert!(!is_fenced(id));
+            maintenance = Some(store.try_dispatch_lock(true).unwrap().expect("maintenance can drain"));
+        }).unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error.code, "maintenance_in_progress");
+        assert!(permit.is_none() && fence.is_none());
+    }
+
+    #[test]
+    fn unknown_start_never_releases_protection_for_another_attempt() {
+        let id = "offline-uncertain";
+        let mut permit = Some(());
+        let mut fence = Some(crate::management::v2::history::fence_offline_reader(id));
+        let error = retry_host_busy(id, &mut permit, &mut fence, || {
+            Err(UserInputExecutionError { outcome_unknown: true, ..host_busy() })
+        }, || panic!("no retry"), |_| panic!("no sleep")).unwrap_err();
+        assert!(error.outcome_unknown);
+        assert!(permit.is_some() && fence.is_some());
+    }
+
+    #[test]
+    fn failed_stop_write_invalidates_only_the_waiting_offline_start() {
+        let (root, repository) = repository();
+        let id = "offline-stop-write-failed";
+        let lane = super::super::user_input::session_input_lock(id).unwrap();
+        let current = Some(uuid::Uuid::new_v4());
+        assert!(launch_once(id, |_slot| {
+            {
+                let _stop = lane.reserve().unwrap();
+                let error = record_runtime_stop_with(id, || anyhow::bail!("stop write failed")).unwrap_err();
+                assert_eq!(error.to_string(), "stop write failed");
+            }
+            assert!(launch_once(id, |_| panic!("duplicate must not replace a cancelled start")));
+            assert!(!run_start(&repository, &plan(id), Ok(current), |session, params| {
+                let _launch = lane.reserve().unwrap();
+                assert_eq!(params["expectedRuntimeGeneration"], 3);
+                let expected = serde_json::from_value(params[EXPECTED_RUNTIME_STOP].clone()).unwrap();
+                assert_eq!(expected, current);
+                check_offline_submit_stop(session, expected, current)?;
+                panic!("a failed token write let the queued start reach launch")
+            }, |_| panic!("must not flush"), |_| vec!["queued".into()],
+                |_| panic!("must not clear the owner stop")).unwrap());
+            Ok(())
+        }));
+        let events = repository.page(ReplayQuery {
+            cutex_session_id: Some(id.into()), ..Default::default()
+        }).unwrap().events;
+        for method in ["cutex/runtime/failed", "cutex/userInput/startFailed"] {
+            let failed = events.iter().filter_map(|event| event.cutex.as_ref())
+                .find(|event| event.method == method).unwrap();
+            if method == "cutex/runtime/failed" {
+                assert_eq!(failed.params["reason"], START_REASON);
+            } else {
+                assert_eq!(failed.params["queueIds"], json!(["queued"]));
+            }
+            assert_eq!(failed.params["error"]["source"], "cutex");
+            assert_eq!(failed.params["error"]["code"], "revision_conflict");
+            assert_eq!(failed.params["error"]["details"]["reason"], "runtime_intent_changed");
+            assert_eq!(failed.params["error"]["retryable"], false);
+        }
+        assert!(launch_once(id, |_slot| {
+            let _launch = lane.reserve().unwrap();
+            check_offline_submit_stop(id, current, current).unwrap();
+            note_start_outcome(id, StartOutcome::Online);
+            Ok(())
+        }));
+        drop(repository);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_busy_start_keeps_the_newer_offline_intent_and_queued_input() {
+        let (root, repository) = repository();
+        use super::super::user_input::{parse_user_input_submit_params, UserInputRepository};
+
+        let plan = plan("busy-owner-stopped");
+        let queue = UserInputRepository::open(root.join("input")).unwrap();
+        let input = parse_user_input_submit_params(&json!({
+            "clientUserMessageId": "client-1", "origin": {"kind": "other", "clientId": "desktop"},
+            "strategy": "queue", "input": [{"type": "text", "text": "hello", "text_elements": []}]
+        })).unwrap();
+        queue.enqueue_from_submit(&plan.cutex_session_id, "thread-1", "request", &input).unwrap();
+        let persisted = RefCell::new(plan.session.clone());
+        let original_stop = uuid::Uuid::new_v4();
+        persisted.borrow_mut()[EXPECTED_RUNTIME_STOP] = json!(original_stop);
+        let attempts = std::cell::Cell::new(0);
+        let online = |_: &str, params: Value| {
+            attempts.set(attempts.get() + 1);
+            let mut current = persisted.borrow_mut();
+            assert_eq!(params["expectedRuntimeGeneration"], current["runtime"]["runtimeGeneration"]);
+            if attempts.get() == 1 {
+                // A repeated explicit offline during the retry hold writes the
+                // row without incrementing its runtime generation.
+                current["updatedAt"] = json!("2026-12-30T00:00:01Z");
+                current[EXPECTED_RUNTIME_STOP] = json!(uuid::Uuid::new_v4());
+                return Err(host_busy());
+            }
+            if params.get(EXPECTED_RUNTIME_STOP).is_some_and(|token| token != &current[EXPECTED_RUNTIME_STOP]) {
+                return Err(super::super::input_ledger::route_error(
+                    "revision_conflict", "newer owner offline".into(), false));
+            }
+            panic!("stale offline submit reached launch after explicit offline");
+        };
+        let id = plan.cutex_session_id.clone();
+        let started = run_start(&repository, &plan, Ok(Some(original_stop)), online,
+            |_| panic!("superseded start must not flush"),
+            |id| queue.list(id).unwrap().1.into_iter().map(|item| item.queue_id).collect(),
+            |_| panic!("superseded start must keep the owner stop"),
+        ).unwrap();
+        assert!(!started);
+        assert_eq!(attempts.get(), 2);
+        let (_, queued) = queue.list(&id).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].client_user_message_id, "client-1");
+        assert_eq!(methods(&repository, &id), ["cutex/runtime/onlineRequested", "cutex/runtime/failed", "cutex/userInput/startFailed"]);
+        drop(queue);
+        drop(repository);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// r271.1: a busy host (`admission_busy`, nothing started) is retried
     /// inside the one background start: one `onlineRequested`, no failure
     /// events, the queue flushed once it is up.
     #[test]
     fn a_busy_host_is_retried_inside_the_start() {
         let (root, repository) = repository();
+        // Each retry resolves maintenance admission again after dropping its permit.
+        let _instance = crate::config::instance::scoped_test_selection(
+            crate::config::instance::Selection::Custom(root.join("instance")),
+        );
         let calls = RefCell::new(0);
         let flushed = RefCell::new(0);
-        let online = |_: &str, _: Value| {
+        let mut plan = plan("busy-f");
+        let captured_stop = uuid::Uuid::new_v4();
+        let persisted = RefCell::new(plan.session.clone());
+        plan.session.as_object_mut().unwrap().remove("updatedAt");
+        let online = |_: &str, params: Value| {
             *calls.borrow_mut() += 1;
-            if *calls.borrow() <= 2 {
-                return Err(host_busy());
+            assert_eq!(params[EXPECTED_RUNTIME_STOP], json!(captured_stop));
+            assert!(params.get("expectedRuntimeUpdatedAt").is_none());
+            match *calls.borrow() {
+                1 => {
+                    // The owner renamed the session during retry backoff.
+                    persisted.borrow_mut()["displayName"] = json!("renamed");
+                    persisted.borrow_mut()["updatedAt"] = json!("2026-12-30T00:00:01Z");
+                    return Err(host_busy());
+                }
+                2 => {
+                    // The next launch attempt repaired an alias before finding the host busy.
+                    persisted.borrow_mut()["updatedAt"] = json!("2026-12-30T00:00:02Z");
+                    return Err(host_busy());
+                }
+                _ => {}
             }
             Ok(json!({ "runtimeGeneration": 4, "status": "online", "runtimeAgentId": "agent-1" }))
         };
         let started = run_start(
             &repository,
-            &plan("busy-f"),
+            &plan,
+            Ok(Some(captured_stop)),
             online,
             |_| {
                 *flushed.borrow_mut() += 1;
@@ -927,6 +1241,12 @@ mod tests {
             |_| {},
         )
         .expect("start");
+        if !started {
+            eprintln!(
+                "busy-f start outcome after {} attempts: {:?}",
+                *calls.borrow(), start_outcome("busy-f")
+            );
+        }
         assert!(started);
         assert_eq!(*calls.borrow(), 3);
         assert_eq!(*flushed.borrow(), 1);
@@ -943,6 +1263,10 @@ mod tests {
     #[test]
     fn a_host_busy_past_the_budget_fails_the_start_once() {
         let (root, repository) = repository();
+        // Every retry reacquires maintenance admission from the selected instance.
+        let _instance = crate::config::instance::scoped_test_selection(
+            crate::config::instance::Selection::Custom(root.join("instance")),
+        );
         let calls = RefCell::new(0);
         let online = |_: &str, _: Value| {
             *calls.borrow_mut() += 1;
@@ -951,6 +1275,7 @@ mod tests {
         let started = run_start(
             &repository,
             &plan("busy-g"),
+            Ok(None),
             online,
             |_| panic!("no flush"),
             |_| vec!["queue-1".into()],
@@ -991,6 +1316,7 @@ mod tests {
         let started = run_start(
             &repository,
             &plan("fail-e"),
+            Ok(None),
             online,
             |_| panic!("no flush"),
             |_| vec!["queue-1".into(), "queue-2".into()],
@@ -1040,7 +1366,7 @@ mod tests {
         let (root, repository) = repository();
         let starts = RefCell::new(0);
         let result = dispatch_marking_bypass(&repository, fake_submit, "owner-default", &session(false, "offline"),
-            &owner_starts_offline(true, &request(None)), |_| *starts.borrow_mut() += 1, |_| {}).expect("queued");
+            &owner_starts_offline(true, &request(None)), |_| { *starts.borrow_mut() += 1; true }, |_| {}).expect("queued");
         assert_eq!(result["runtimeStarting"], json!(true));
         assert_eq!(*starts.borrow(), 1);
         std::fs::remove_dir_all(root).unwrap();

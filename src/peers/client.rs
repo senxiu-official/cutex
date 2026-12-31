@@ -1,6 +1,7 @@
 //! Explicitly pinned, bounded HTTP transport. No redirects or proxy environment.
 use super::{
     policy::Settings,
+    relay_auth,
     store::{Peer, Store},
     Error, Result,
 };
@@ -67,6 +68,22 @@ pub fn addresses(raw: &str) -> Result<(url::Url, Vec<SocketAddr>)> {
     addresses_until(raw, Instant::now() + Duration::from_secs(Settings::default().connect_timeout_secs.into()))
 }
 
+pub(super) fn validate_relay_url(raw: &str) -> Result<()> {
+    let url = url::Url::parse(raw).map_err(|_| Error::new("peer_url_insecure", 400))?;
+    // A relay grant is for a literal loopback address with a port. It cannot
+    // authorize a callback name that resolves to loopback later.
+    if !matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        && !matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+    {
+        return Err(Error::new("peer_url_insecure", 400));
+    }
+    if !url.port().is_some_and(|port| port != 0) {
+        return Err(Error::new("peer_url_insecure", 400));
+    }
+    addresses(raw)?;
+    Ok(())
+}
+
 fn addresses_until(raw: &str, deadline: Instant) -> Result<(url::Url, Vec<SocketAddr>)> {
     let u = url::Url::parse(raw).map_err(|_| Error::new("peer_url_insecure", 400))?;
     if u.scheme() != "http"
@@ -87,8 +104,9 @@ fn addresses_until(raw: &str, deadline: Instant) -> Result<(url::Url, Vec<Socket
     {
         url::Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
         url::Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
-        url::Host::Domain(host) => resolver::resolve(host, port, deadline)
-            .map_err(|_| Error::new("peer_unreachable", 503))?,
+        url::Host::Domain(host) => crate::platform::lock_accounting::checked_operation!(
+            Http, resolver::resolve(host, port, deadline)
+        ).map_err(|_| Error::new("peer_unreachable", 503))?,
     };
     if addrs.is_empty() || addrs.iter().any(|a| !permitted(a.ip())) {
         return Err(Error::new("peer_url_insecure", 400));
@@ -130,12 +148,33 @@ fn request_resolved(
     allow_loopback: bool,
 ) -> Result<Value> {
     validate_callback_addresses(&addrs, allow_loopback)?;
-    if !path.starts_with("/peer/v1/")
-        || path.chars().any(|c| c.is_control() || c.is_whitespace())
-        || !matches!(method, "GET" | "POST" | "PUT" | "DELETE")
-    {
+    let bytes = exchange(&url, &addrs, method, path, token, body, settings, MAX_RESPONSE)?;
+    decode_request_response(&bytes, method, path)
+}
+
+pub(super) fn valid_rpc(method: &str, path: &str) -> bool {
+    path.starts_with("/peer/v1/")
+        && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+        && matches!(method, "GET" | "POST" | "PUT" | "DELETE")
+}
+
+const MAX_RESPONSE: usize = 1024 * 1024;
+
+#[allow(clippy::too_many_arguments)]
+fn exchange(
+    url: &url::Url,
+    addrs: &[SocketAddr],
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+    settings: &Settings,
+    response_limit: usize,
+) -> Result<Vec<u8>> {
+    if !valid_rpc(method, path) {
         return Err(Error::new("invalid_request", 400));
     }
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::Http);
     let connect_timeout = Duration::from_secs(settings.connect_timeout_secs.into());
     let read_timeout = Duration::from_secs(settings.read_timeout_secs.into());
     let deadline = Instant::now() + connect_timeout;
@@ -174,8 +213,47 @@ fn request_resolved(
         Ok(())
     };
     send().map_err(|_| Error::new("peer_unreachable", 503))?;
-    let bytes = read_response(&mut stream, read_timeout)?;
-    decode_response(&bytes).map_err(|error| request_error(method, path, error))
+    read_response(&mut stream, read_timeout, response_limit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relay_exchange(
+    url: &url::Url,
+    addrs: &[SocketAddr],
+    peer: &Peer,
+    secret: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    settings: &Settings,
+) -> Result<Vec<u8>> {
+    let result = (|| {
+        if !valid_rpc(method, path) || addrs.iter().any(|address| !address.ip().is_loopback()) {
+            return Err(Error::new("invalid_request", 400));
+        }
+        let auth = relay_auth::Outbound::new(peer, secret)?;
+        let mut challenge_settings = settings.clone();
+        challenge_settings.connect_timeout_secs = settings.connect_timeout_secs.min(2);
+        challenge_settings.read_timeout_secs = settings.read_timeout_secs.min(2);
+        let challenge = auth.challenge()?;
+        let reply = exchange(
+            url, addrs, "POST", relay_auth::CHALLENGE_PATH, None, Some(&challenge),
+            &challenge_settings, 4096,
+        )?;
+        let (request, response_key) = auth.request(decode_response(&reply)?, method, path, body)?;
+        let reply = exchange(
+            url, addrs, "POST", relay_auth::REQUEST_PATH, None, Some(&request),
+            settings, MAX_RESPONSE * 2,
+        )?;
+        let (status, value) = response_key.open(decode_response(&reply)?)?;
+        let mut bytes = format!("HTTP/1.1 {status}\r\n\r\n").into_bytes();
+        serde_json::to_writer(&mut bytes, &value)?;
+        if bytes.len() > MAX_RESPONSE {
+            return Err(Error::new("peer_response_too_large", 502));
+        }
+        Ok(bytes)
+    })();
+    result.map_err(|_: Error| Error::new("peer_unreachable", 503))
 }
 
 // A remote schema rejection describes this mutation, not the peer's negotiated
@@ -204,6 +282,67 @@ fn request_error(method: &str, path: &str, mut error: Error) -> Error {
     error
 }
 
+// Only create responses can describe a delegation quota. Reconstruct
+// settings links locally and discard arbitrary fields from the peer.
+fn ask_quota_details(body: &Value) -> Option<Value> {
+    let quota = &body["details"]["rateLimit"];
+    if quota["kind"] != "maxOpenAsks" {
+        return super::tells::quota::remote(body);
+    }
+    let peer = quota["peerId"].as_str()?;
+    let limit = quota["limit"].as_u64()?;
+    let count = quota["count"].as_u64()?;
+    if quota["scope"] != "peer" || !super::valid_id(peer)
+        || !(1..=10_000).contains(&limit) || count < limit {
+        return None;
+    }
+    Some(serde_json::json!({"rateLimit":{
+        "kind":"maxOpenAsks", "scope":"peer", "peerId":peer,
+        "limit":limit, "count":count, "settingsPath":format!("/v2/peers/{peer}")
+    }}))
+}
+
+fn decode_request_response(bytes: &[u8], method: &str, path: &str) -> Result<Value> {
+    use crate::personal_assistants::communications::peer;
+    decode_response(bytes).map_err(|mut error| {
+        if method == "PUT" && error.status == 429 && error.code == "peer_rate_limited"
+            && path.strip_prefix("/peer/v1/asks/").is_some_and(|tail| {
+                let id = tail.strip_suffix("/member-create")
+                    .or_else(|| tail.strip_suffix("/grant-create")).unwrap_or(tail);
+                !id.is_empty() && !id.contains('/')
+            })
+        {
+            if let Some(details) = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                .and_then(|split| serde_json::from_slice::<Value>(&bytes[split + 4..]).ok())
+                .and_then(|body| ask_quota_details(&body))
+            {
+                error.details = details;
+            }
+        }
+        if method == "POST" && matches!(path, super::tells::ROUTE | super::pa_members::TELL | "/peer/v1/mention-grants/tell")
+            && error.status == 429 && matches!(error.code.as_str(), "peer_rate_limited" | "peer_sender_capacity")
+        {
+            if let Some(details) = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                .and_then(|split| serde_json::from_slice::<Value>(&bytes[split + 4..]).ok())
+                .and_then(|body| super::tells::quota::remote(&body))
+            {
+                error.details = details;
+            }
+        }
+        if matches!(path, peer::ROUTE | peer::CHECK_DIRECTOR_ROUTE | super::owner_images::CHUNK_ROUTE) {
+            let remote_code = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                .and_then(|split| serde_json::from_slice::<Value>(&bytes[split + 4..]).ok())
+                .and_then(|body| body["code"].as_str().map(str::to_owned))
+                .filter(|code| !code.is_empty() && code.len() <= 80
+                    && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')));
+            if let Some(code) = remote_code {
+                error.details["remoteCode"] = code.into();
+            }
+        }
+        request_error(method, path, error)
+    })
+}
+
 /// This check is repeated on the pinned DNS result for every request. A remote
 /// pairing may never later rebind its callback name to a loopback address.
 pub fn validate_callback_addresses(addrs: &[SocketAddr], allow_loopback: bool) -> Result<()> {
@@ -213,7 +352,7 @@ pub fn validate_callback_addresses(addrs: &[SocketAddr], allow_loopback: bool) -
     Ok(())
 }
 
-fn read_response(stream: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>> {
+fn read_response(stream: &mut TcpStream, timeout: Duration, response_limit: usize) -> Result<Vec<u8>> {
     let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 8192];
@@ -232,7 +371,7 @@ fn read_response(stream: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>> {
         if count == 0 {
             return Ok(bytes);
         }
-        if bytes.len() + count > 1024 * 1024 {
+        if bytes.len() + count > response_limit {
             return Err(Error::new("peer_response_too_large", 502));
         }
         bytes.extend_from_slice(&buffer[..count]);
@@ -262,7 +401,9 @@ fn decode_response(bytes: &[u8]) -> Result<Value> {
     // or claims a non-retryable / protocol error. The remote retryable bit never
     // controls our retry policy.
     if status >= 500 {
-        return Err(Error::new("peer_unreachable", status));
+        let mut error = Error::new("peer_unreachable", status);
+        error.details["remoteStatus"] = serde_json::Value::from(status);
+        return Err(error);
     }
     if (300..400).contains(&status) {
         return Err(Error::new("peer_protocol_error", 502));
@@ -276,8 +417,8 @@ fn decode_response(bytes: &[u8]) -> Result<Value> {
     };
     if !(200..300).contains(&status) {
         // Only retain protocol fields, never arbitrary remote error bodies.
-        let code =
-            Error::remote_failure_code(value.get("code").and_then(Value::as_str).unwrap_or(""));
+        let remote_code = value.get("code").and_then(Value::as_str).unwrap_or("");
+        let code = Error::remote_failure_code(remote_code);
         let mut error = Error::new(code, status);
         error.retryable = status == 429;
         if let Some(delay) = value
@@ -293,6 +434,11 @@ fn decode_response(bytes: &[u8]) -> Result<Value> {
             {
                 error.details = serde_json::json!({"reason":reason});
             }
+        }
+        if !remote_code.is_empty() && remote_code.len() <= 96 && remote_code.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        {
+            error.details["remoteCode"] = serde_json::json!(remote_code);
         }
         return Err(error);
     }
@@ -322,7 +468,7 @@ fn call_with_lookup(
     // paired folder catalog. Each nested hop has its own bounded serial lane.
     let lane = match (method, path) {
         ("POST", super::owner_images::CHUNK_ROUTE | super::owner_images::DIRECTOR_CHUNK_ROUTE) => PeerLane::ImageChunk,
-        ("POST", "/peer/v1/pa/check-scope" | "/peer/v1/pa/check-delivery"
+        ("POST", super::pa_members::CHECK | super::pa_members::REPLY_CHECK | "/peer/v1/pa/check-scope" | "/peer/v1/pa/check-delivery"
             | "/peer/v1/pa/check-project-role") => PeerLane::Authority,
         ("POST", crate::personal_assistants::communications::peer::CHECK_DIRECTOR_ROUTE) => PeerLane::Authority,
         // PA delivery holds General while the recipient reads a pinned grant.
@@ -347,6 +493,7 @@ fn call_with_lookup(
     } else { None };
     let gate = peer_gate(store, peer, lane);
     let required = match (method, path) {
+        (_, super::owner_pair_upgrade::ROUTE) => Some(super::OWNER_PAIR_UPGRADE_FEATURE),
         (_, super::owner_images::CHUNK_ROUTE | super::owner_images::DIRECTOR_CHUNK_ROUTE) => Some(super::owner_images::FEATURE),
         (_, crate::personal_assistants::communications::peer::ROUTE
             | crate::personal_assistants::communications::peer::CHECK_DIRECTOR_ROUTE) =>
@@ -354,6 +501,8 @@ fn call_with_lookup(
         (_, crate::personal_assistants::project_admin::roles_peer::APPLY
             | crate::personal_assistants::project_admin::roles_peer::CHECK) =>
             Some(crate::personal_assistants::project_admin::roles_peer::FEATURE),
+        (_, super::pa_members::DIRECTORY | super::pa_members::CHECK | super::pa_members::TELL
+            | super::pa_members::REPLY_CHECK) => Some(super::pa_members::FEATURE),
         (_,path) if path.starts_with("/peer/v1/pa/") => Some(super::pa_scope::FEATURE),
         (_,path) if path.starts_with("/peer/v1/mention-grants/") => Some(crate::mention_grants::peer::FEATURE),
         (_,crate::personal_assistants::default_target::ROUTE)=>Some(crate::personal_assistants::default_target::FEATURE),
@@ -369,6 +518,7 @@ fn call_with_lookup(
         }
         ("GET", path) if path.starts_with("/peer/v1/asks/") => Some("asks.snapshot.v1"),
         (_, path) if path.starts_with(super::profiles::ROUTE) => Some(super::profiles::FEATURE),
+        ("PUT", path) if path.starts_with("/peer/v1/asks/") && path.ends_with("/member-create") => Some(super::pa_members::FEATURE),
         (_, path) if path.starts_with("/peer/v1/asks/") => Some("asks.v1"),
         _ => None,
     };
@@ -384,8 +534,14 @@ fn call_with_lookup(
         }
     }
     let settings = store.snapshot()?.settings;
+    let relay_port = peer.relay_url.as_deref()
+        .and_then(|raw| url::Url::parse(raw).ok())
+        .and_then(|url| url.port());
     let mut urls: Vec<_> = peer.urls.iter().collect();
-    if let Some(preferred) = &peer.last_successful_url {
+    if let Some(relay) = &peer.relay_url {
+        urls.retain(|url| *url != relay);
+        urls.insert(0, relay);
+    } else if let Some(preferred) = &peer.last_successful_url {
         if let Some(index) = urls.iter().position(|url| *url == preferred) {
             let url = urls.remove(index);
             urls.insert(0, url);
@@ -394,12 +550,27 @@ fn call_with_lookup(
     let dns_share = Duration::from_secs(settings.connect_timeout_secs.into()) / urls.len().max(1) as u32;
     let mut result = Err(Error::new("peer_unreachable", 503));
     for url in urls {
-        let resolved = lookup(url, Instant::now() + dns_share);
+        let is_relay = peer.relay_url.as_ref() == Some(url);
+        let resolved = if is_relay {
+            validate_relay_url(url).and_then(|()| lookup(url, Instant::now() + dns_share))
+        } else {
+            lookup(url, Instant::now() + dns_share)
+        };
         let _serial = gate.lock().unwrap_or_else(|poison| poison.into_inner());
         // Resolve outside all store locks, then read current credentials and
         // pin exactly those addresses through policy checking and connect.
         result = match resolved {
-            Ok((url, addresses)) => {
+            Ok((resolved_url, mut addresses)) => {
+                if !is_relay {
+                    // A differently spelled fallback must not send a bearer
+                    // to the same local listener as the protected relay.
+                    addresses.retain(|address| {
+                        !address.ip().is_loopback() || relay_port != Some(address.port())
+                    });
+                    if addresses.is_empty() {
+                        continue;
+                    }
+                }
                 let secret = store.secret(&peer.peer_id)?;
                 let wire;
                 let body = if crate::mention_grants::peer_envelope::applies(path) {
@@ -411,16 +582,36 @@ fn call_with_lookup(
                     wire = crate::mention_grants::peer_envelope::send(method,path,peer,&secret,body.ok_or_else(||Error::new("invalidIntent",400))?)?;
                     Some(&wire)
                 } else {body};
-                request_resolved(url, addresses, method, path, Some(&secret), body, &settings, peer.allow_loopback)
+                if is_relay {
+                    if body.map(serde_json::to_vec).transpose()?.is_some_and(|bytes| {
+                        bytes.len() > super::routes::MAX_REQUEST_BODY
+                    }) {
+                        continue;
+                    }
+                    let Some(attempt) = relay_auth::RelayAttempt::start(store, peer, url) else {
+                        continue;
+                    };
+                    let response = relay_exchange(
+                        &resolved_url, &addresses, peer, &secret, method, path, body, &settings,
+                    );
+                    attempt.finish(response.is_ok());
+                    response.and_then(|bytes| {
+                        decode_request_response(&bytes, method, path)
+                    })
+                } else {
+                    request_resolved(
+                        resolved_url, addresses, method, path, Some(&secret), body, &settings, peer.allow_loopback,
+                    )
+                }
             }
             Err(error) => Err(error),
         };
         match &result {
             Ok(_) => {
-                if peer.last_successful_url.as_ref() != Some(url) {
+                if peer.relay_url.is_none() && peer.last_successful_url.as_ref() != Some(url) {
                     store.with(|state| {
                         if let Some(current) = state.peers.get_mut(&peer.peer_id) {
-                            if current.urls.contains(url) {
+                            if current.relay_url.is_none() && current.urls.contains(url) {
                                 current.last_successful_url = Some(url.clone());
                             }
                         }
@@ -583,6 +774,37 @@ mod tests {
     }
 
     #[test]
+    fn delegation_quota_is_scoped_to_create_and_filters_remote_fields() {
+        let peer = "ci-000000000000000000000000000000bd";
+        let mut body = serde_json::json!({"code":"peer_rate_limited","details":{
+            "rateLimit":{"kind":"maxOpenAsks","scope":"peer","peerId":peer,
+            "limit":20,"count":21,"resetAt":"untrusted","settingsPath":"untrusted"}
+        }});
+        let decode = |path: &str, value: &serde_json::Value| {
+            super::decode_request_response(&http_response(429, &value.to_string()), "PUT", path)
+                .unwrap_err().details
+        };
+        for path in ["/peer/v1/asks/ask-a", "/peer/v1/asks/ask-a/grant-create",
+            "/peer/v1/asks/ask-a/member-create"] {
+            let details = decode(path, &body);
+            assert_eq!(details["rateLimit"]["count"], 21);
+            assert_eq!(details["rateLimit"]["settingsPath"], format!("/v2/peers/{peer}"));
+            assert!(!details.to_string().contains("untrusted"));
+        }
+        let path = "/peer/v1/asks/ask-a";
+        assert!(decode("/peer/v1/asks/ask-a/ops", &body)["rateLimit"].is_null());
+        body["details"]["rateLimit"]["limit"] = 0.into();
+        assert!(decode(path, &body)["rateLimit"].is_null());
+        body["details"] = serde_json::json!({"retryAfterSecs":710,"rateLimit":{
+            "peerId":peer,"senderSessionId":"cutex.00000000-0000-0000-0000-000000000001",
+            "kind":"asksPerHour","scope":"peerSender","limit":60,"count":60,"windowSecs":3600,
+            "retryAfterSecs":710,"resetAt":"2026-12-27T20:14:52Z"}});
+        assert_eq!(decode(path, &body)["retryAfterSecs"], 710);
+        body["details"]["rateLimit"]["scope"] = "peer".into();
+        assert!(decode(path, &body)["rateLimit"].is_null());
+    }
+
+    #[test]
     fn project_refusal_from_peer_is_scoped_to_create_and_keeps_transport_separate() {
         use crate::peers::receipt::{RoutingRefusal, UNSPECIFIED_CREATE_REFUSAL};
         let path = "/peer/v1/asks/ask-new";
@@ -602,6 +824,17 @@ mod tests {
     }
 
     #[test]
+    fn unknown_assistant_error_survives_transport_classification() {
+        use crate::personal_assistants::communications::peer;
+        let reply = http_response(503, r#"{"code":"future_communication_refusal"}"#);
+        let known_transport = decode_request_response(&reply, "POST", peer::ROUTE).unwrap_err();
+        assert_eq!(known_transport.code, "peer_unreachable");
+        assert_eq!(known_transport.details["remoteCode"], "future_communication_refusal");
+        let ordinary = decode_request_response(&reply, "POST", super::super::tells::ROUTE).unwrap_err();
+        assert!(ordinary.details.get("remoteCode").is_none());
+    }
+
+    #[test]
     fn error_classification_is_local_and_does_not_follow_redirects() {
         let refused = decode_response(&http_response(
             403,
@@ -609,6 +842,11 @@ mod tests {
         ))
         .unwrap_err();
         assert!(!refused.retryable);
+        let assistant = decode_response(&http_response(
+            403,
+            r#"{"code":"personal_assistant_request_required"}"#,
+        )).unwrap_err();
+        assert_eq!(assistant.code, crate::personal_assistants::boundaries::REQUEST_REQUIRED);
         let failed = decode_response(&http_response(
             503,
             r#"{"code":"peer_protocol_error","retryable":false}"#,
@@ -616,6 +854,8 @@ mod tests {
         .unwrap_err();
         assert!(failed.is_transport());
         assert!(failed.retryable);
+        assert_eq!(failed.details["remoteStatus"], 503);
+        assert!(decode_response(b"").unwrap_err().details.get("remoteStatus").is_none());
         assert!(
             !decode_response(&http_response(404, "gone"))
                 .unwrap_err()
@@ -644,7 +884,7 @@ mod tests {
         });
         let mut stream = TcpStream::connect(address).unwrap();
         let start = Instant::now();
-        let result = read_response(&mut stream, Duration::from_millis(80));
+        let result = read_response(&mut stream, Duration::from_millis(80), MAX_RESPONSE);
         done.send(()).unwrap();
         server.join().unwrap();
         assert_eq!(result.unwrap_err().code, "peer_unreachable");

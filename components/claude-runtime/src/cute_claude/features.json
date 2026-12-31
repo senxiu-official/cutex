@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "release": "claude-r66",
+  "release": "claude-r83",
   "comment": "Feature switches cutex reads before it starts or talks to this adapter (components/claude-runtime/README.md). Catalog entries do not confirm account access.",
   "features": {
     "personalAssistantTools": true,
@@ -10,6 +10,7 @@
     "turnStart": true,
     "launchModelUpdate": true,
     "offlineLaunchSelection": true,
+    "accountSwitch": true,
     "turnSteer": true,
     "queueWhileBusy": true,
     "turnInterrupt": true,
@@ -52,6 +53,8 @@
     "toolGate": true,
     "autoReconnect": true,
     "fileRewind": true,
+    "memoryRewindGuardV1": true,
+    "memoryWriteBarrierV1": true,
     "fileCheckpointing": true,
     "threadMetadata": true,
     "threadSearch": true,
@@ -89,7 +92,10 @@
     "mcpServers": true,
     "claudeAiConnectors": true,
     "forkProfileDefaults": true,
+    "forkWorktreeCwd": true,
     "approvalWait": true,
+    "liveRoleCatalog": true,
+    "jobServiceV1": true,
     "browserCommand": true,
     "browserScript": true
   }

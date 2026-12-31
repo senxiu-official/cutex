@@ -469,8 +469,8 @@ fn source_ticket(
 }
 
 fn as_ask(e: anyhow::Error) -> crate::asks::store::AskError {
-    let (_, code) = peer::failure(&e);
-    crate::asks::store::AskError::new(code, code)
+    let failure = peer::failure(&e);
+    crate::asks::store::AskError::new(failure.code, failure.code).with(json!({"cause":failure.cause}))
 }
 
 fn participant_call(host: &str, path: &str, ticket: &Ticket) -> Result<Value> {
@@ -486,14 +486,7 @@ fn participant_call(host: &str, path: &str, ticket: &Ticket) -> Result<Value> {
         "POST",
         path,
         Some(&serde_json::to_value(ticket)?),
-    )
-    .map_err(|error| {
-        anyhow::anyhow!(if error.is_transport() {
-            "peerUnavailable".to_string()
-        } else {
-            error.code.to_string()
-        })
-    })?;
+    )?;
     ensure!(
         result["digest"] == ticket.digest()? && result["childId"] == ticket.child_id,
         "peerPolicyDenied"
@@ -903,9 +896,11 @@ mod tests {
         assert_eq!(row["state"], "active");
         assert_eq!(row["parentId"], t.parent_id);
         assert_eq!(
-            super::super::views::page(&db, None, None, "", 50, 102)?["items"][0],
+            super::super::views::page(&db, None, None, None, "", 50, 102)?["items"][0],
             row
         );
+        assert_eq!(super::super::views::page(&db, None, Some(&t.target.session_id), Some("active"), "", 50, 102)?["items"], json!([row]));
+        assert_eq!(super::super::views::page(&db, None, Some("different-recipient"), None, "", 50, 102)?["items"], json!([]));
         let receipt = super::super::revoke(&mut db, &t.child_id, "revoke", 1, 103)?;
         assert_eq!(receipt["grant"]["state"], "revoked");
         assert_eq!(receipt["pendingPeerCount"], 2);

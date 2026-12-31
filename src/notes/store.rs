@@ -34,11 +34,16 @@ impl NotesStore {
     }
 
     pub fn open(root: impl Into<PathBuf>) -> NotesResult<Self> {
+        let root = root.into();
+        crate::management::client_tokens::ensure_private_dir(&root)?;
+        // SQLite NOFOLLOW rejects symlinked ancestors too. Resolve only the
+        // private directory, never the database file or its sidecars.
+        #[cfg(unix)]
+        let root = root.canonicalize().map_err(anyhow::Error::from)?;
         let store = Self {
-            root: root.into(),
+            root,
             publish: Arc::new(publish_change),
         };
-        crate::management::client_tokens::ensure_private_dir(&store.root)?;
         let mut connection = store.connection()?;
         // Read the version under the migration lock, including on concurrent first opens.
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -90,11 +95,19 @@ impl NotesStore {
         secure_file(&path, true)?;
         // Check pre-existing sidecars too, before SQLite follows their paths.
         self.secure_files()?;
+        #[cfg(unix)]
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        #[cfg(not(unix))]
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         enable_wal(&connection)?;
         connection.pragma_update(None, "synchronous", "FULL")?;
+        // On Unix, SQLite inherits the secured database mode for new sidecars.
+        #[cfg(not(unix))]
         self.secure_files()?;
         Ok(connection)
     }
@@ -400,32 +413,8 @@ fn secure_file(path: &Path, create: bool) -> NotesResult<()> {
         }
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(create)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(NotesError::Storage(error.into())),
-        };
-        if !file
-            .metadata()
-            .map_err(|error| NotesError::Storage(error.into()))?
-            .is_file()
-        {
-            return Err(NotesError::Storage(anyhow::anyhow!(
-                "notes database is not a regular file"
-            )));
-        }
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| NotesError::Storage(error.into()))?;
-    }
+    crate::platform::sqlite_file::secure(path, create)
+        .map_err(|error| NotesError::Storage(error.into()))?;
     Ok(())
 }
 

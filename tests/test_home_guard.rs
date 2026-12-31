@@ -27,8 +27,11 @@ fn debug_child_with_the_forbid_flag_refuses_the_real_home() {
     let output = Command::new(env!("CARGO_BIN_EXE_cutex"))
         .args(["instance", "show", "--json"])
         .env_remove("HOME")
+        .env_remove("TETHYS_UNE_HOME")
         .env_remove("CUTEX_HOME")
+        .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME")
         .env_remove("CUTEX_TEST_PRIVATE_HOME")
+        .env_remove("TETHYS_UNE_TEST_FORBID_REAL_HOME")
         .env(paths::FORBID_REAL_HOME_ENV, "1")
         .output()
         .expect("run cutex");

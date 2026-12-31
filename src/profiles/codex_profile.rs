@@ -355,7 +355,15 @@ pub fn apply_codex_profile_config_patch(
         }
         let provider = ensure_selected_provider_table(&mut root, provider_id)?;
         apply_optional_string(provider, "name", &patch.provider_name, true)?;
-        apply_optional_string(provider, "base_url", &patch.provider_base_url, false)?;
+        let echo = match &patch.provider_base_url {
+            ConfigValueUpdate::Set(url) => super::interface_urls::display_echo(
+                provider.get("base_url").and_then(|value| value.as_str()), url,
+            )?,
+            _ => false,
+        };
+        if !echo {
+            apply_optional_string(provider, "base_url", &patch.provider_base_url, false)?;
+        }
         apply_optional_string(provider, "env_key", &patch.provider_env_key, false)?;
         validate_wire_api_update(&patch.provider_wire_api)?;
         apply_optional_string(provider, "wire_api", &patch.provider_wire_api, false)?;

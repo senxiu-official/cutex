@@ -56,6 +56,7 @@ use super::profile_quota_native::STALE_FLOOR_SECS;
 const DEFAULT_SNAPSHOT_FILE: &str = "claude-subscription.json";
 const SNAPSHOT_VERSION: u32 = 1;
 const MAX_ERROR_CHARS: usize = 600;
+const LOGIN_REQUIRED: &str = "claude_quota_login_required";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,6 +75,8 @@ pub struct ClaudeQuotaSnapshot {
     pub windows: Vec<StoredWindow>,
     pub last_attempt_at: Option<i64>,
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
     pub consecutive_failures: u32,
     /// Unix seconds the stored login token expired at, while the last read
     /// was skipped for it (not a failure: Claude Code refreshes the token
@@ -88,6 +91,7 @@ pub enum ReadOutcome {
     Windows(Vec<ClaudeWindow>),
     /// The login token expired; no request was made.
     StaleCredentials { expires_at_ms: i64 },
+    MissingAccessToken,
     Failed(String),
 }
 
@@ -101,6 +105,14 @@ impl From<Result<Vec<ClaudeWindow>, String>> for ReadOutcome {
 }
 
 impl ClaudeQuotaSnapshot {
+    fn error_code(&self) -> Option<&str> {
+        self.last_error_code.as_deref().or_else(|| {
+            self.last_error.as_deref()
+                .filter(|error| error.ends_with(": Claude OAuth access token missing"))
+                .map(|_| LOGIN_REQUIRED)
+        })
+    }
+
     pub fn is_stale(&self, now: i64, interval_secs: i64) -> bool {
         let Some(fetched_at) = self.fetched_at else {
             return true;
@@ -148,6 +160,7 @@ impl ClaudeQuotaSnapshot {
             "stale": self.is_stale(now, interval_secs),
             "lastAttemptAt": self.last_attempt_at,
             "lastError": self.last_error,
+            "lastErrorCode": self.error_code(),
             "consecutiveFailures": self.consecutive_failures,
             "credentialsExpired": self.credentials_expired_at.is_some(),
             "credentialsExpiredAt": self.credentials_expired_at,
@@ -163,6 +176,7 @@ impl ClaudeQuotaSnapshot {
             "resetObserved": self.windows.iter().map(|window| window.reset_at.map(|reset|
                 self.fetched_at.is_some_and(|read| read >= reset))).collect::<Vec<_>>(),
             "failing": self.last_error.is_some(),
+            "lastErrorCode": self.error_code(),
             "credentialsExpired": self.credentials_expired_at.is_some(),
         })
     }
@@ -214,6 +228,7 @@ pub fn apply_read_at(
     let before = snapshot.fingerprint();
     snapshot.version = SNAPSHOT_VERSION;
     snapshot.last_attempt_at = Some(now);
+    snapshot.last_error_code = None;
     match outcome.into() {
         ReadOutcome::Windows(windows) => {
             snapshot.windows = windows
@@ -231,6 +246,12 @@ pub fn apply_read_at(
             snapshot.last_error = None;
             snapshot.consecutive_failures = 0;
             snapshot.credentials_expired_at = Some(expires_at_ms.div_euclid(1000));
+        }
+        ReadOutcome::MissingAccessToken => {
+            snapshot.credentials_expired_at = None;
+            snapshot.last_error = Some("Claude OAuth access token missing. Check the account's Claude Code sign-in on this host.".into());
+            snapshot.last_error_code = Some(LOGIN_REQUIRED.into());
+            snapshot.consecutive_failures = snapshot.consecutive_failures.saturating_add(1);
         }
         ReadOutcome::Failed(error) => {
             snapshot.credentials_expired_at = None;
@@ -262,7 +283,13 @@ fn read_windows(account: &str) -> ReadOutcome {
         UsageRead::Payload(payload) => claude_usage::windows(&payload).map(ReadOutcome::Windows),
         UsageRead::StaleCredentials { expires_at_ms } => Ok(ReadOutcome::StaleCredentials { expires_at_ms }),
     });
-    read.unwrap_or_else(|error| ReadOutcome::Failed(format!("read failed for Claude account {account}: {error:#}")))
+    read.unwrap_or_else(|error| {
+        if error.is::<claude_usage::MissingAccessToken>() {
+            ReadOutcome::MissingAccessToken
+        } else {
+            ReadOutcome::Failed(format!("read failed for Claude account {account}: {error:#}"))
+        }
+    })
 }
 
 pub fn interval_secs() -> i64 {
@@ -279,6 +306,19 @@ pub fn refresh_due(snapshot: Option<&ClaudeQuotaSnapshot>, now: i64, interval_se
     snapshot
         .last_attempt_at
         .is_none_or(|attempt| now.saturating_sub(attempt) >= backoff)
+}
+
+fn background_refresh_due(snapshot: Option<&ClaudeQuotaSnapshot>, now: i64, interval: i64) -> bool {
+    let Some(snapshot) = snapshot else { return true };
+    if snapshot.last_attempt_at.is_some_and(|at| now.saturating_sub(at) < MIN_FORCED_INTERVAL_SECS) {
+        return false;
+    }
+    if refresh_due(Some(snapshot), now, interval) {
+        return true;
+    }
+    snapshot.consecutive_failures == 0
+        && snapshot.credentials_expired_at.is_none()
+        && snapshot.gauges(now, interval).iter().any(|g| g.past_unobserved_reset(now))
 }
 
 /// One read in flight per account.
@@ -354,6 +394,28 @@ fn account_kind(account: &str) -> ClaudeAccountKind {
         .unwrap_or(ClaudeAccountKind::Subscription)
 }
 
+/// Display the local subscription snapshot without starting a provider probe.
+/// API accounts and Profiles with a separate reader have no subscription snapshot here.
+pub(super) fn cached_subscription_view(profile: &StoredAccount) -> anyhow::Result<Option<(Vec<Gauge>, Value)>> {
+    if !claude_quota_applies(profile) {
+        return Ok(None);
+    }
+    let account = profile_account(profile);
+    if account_kind(&account) != ClaudeAccountKind::Subscription {
+        return Ok(None);
+    }
+    let snapshot = load_at(&super::profile_quota_native::store_dir()?, &account);
+    Ok(Some(subscription_view(&account, snapshot, false, chrono::Utc::now().timestamp(), interval_secs())))
+}
+
+fn subscription_view(account: &str, snapshot: Option<ClaudeQuotaSnapshot>, spawned: bool, now: i64, interval: i64) -> (Vec<Gauge>, Value) {
+    let snapshot = snapshot.unwrap_or_default();
+    let mut meta = snapshot.meta(now, interval);
+    meta["refreshing"] = json!(spawned || in_flight(account));
+    meta["claudeAccount"] = account_ref(account);
+    (snapshot.gauges(now, interval), meta)
+}
+
 /// `GET /v2/profiles/{p}/quota` for a Claude profile: `(gauges, nativeQuota,
 /// source)`.
 pub fn quota_view(profile: &StoredAccount, force: bool) -> anyhow::Result<(Vec<Gauge>, Value, &'static str)> {
@@ -379,20 +441,14 @@ pub fn quota_view(profile: &StoredAccount, force: bool) -> anyhow::Result<(Vec<G
         refresh(&account)?
     } else {
         let snapshot = load_at(&dir, &account);
-        let past_reset = snapshot.as_ref().is_some_and(|s| s.gauges(now, interval).iter().any(|g| g.past_unobserved_reset(now)));
-        let recently_attempted = snapshot.as_ref().and_then(|s| s.last_attempt_at)
-            .is_some_and(|at| now.saturating_sub(at) < MIN_FORCED_INTERVAL_SECS);
-        if !recently_attempted && (past_reset || refresh_due(snapshot.as_ref(), now, interval)) {
+        if background_refresh_due(snapshot.as_ref(), now, interval) {
             spawn_refresh(&account);
             spawned = true;
         }
         snapshot
     };
-    let snapshot = snapshot.unwrap_or_default();
-    let mut meta = snapshot.meta(now, interval);
-    meta["refreshing"] = json!(spawned || in_flight(&account));
-    meta["claudeAccount"] = account_ref(&account);
-    Ok((snapshot.gauges(now, interval), meta, "claude"))
+    let (gauges, meta) = subscription_view(&account, snapshot, spawned, now, interval);
+    Ok((gauges, meta, "claude"))
 }
 
 fn publish(account: &str, snapshot: &ClaudeQuotaSnapshot) {
@@ -628,6 +684,42 @@ mod tests {
         snapshot.consecutive_failures = 2;
         assert!(!refresh_due(Some(&snapshot), 1199, 300));
         assert!(refresh_due(Some(&snapshot), 1200, 300));
+    }
+
+    #[test]
+    fn reset_triggered_background_read_respects_account_failure_backoff() {
+        let mut snapshot = ClaudeQuotaSnapshot {
+            fetched_at: Some(90),
+            last_attempt_at: Some(90),
+            windows: vec![StoredWindow { label: "5h".into(), used_percent: 80.0, reset_at: Some(125) }],
+            ..Default::default()
+        };
+        assert!(background_refresh_due(Some(&snapshot), 125, 300));
+        snapshot.last_attempt_at = Some(125);
+        snapshot.consecutive_failures = 2;
+        assert!(!background_refresh_due(Some(&snapshot), 200, 300));
+        assert!(background_refresh_due(Some(&snapshot), 1325, 300));
+        snapshot.consecutive_failures = 0;
+        snapshot.credentials_expired_at = Some(125);
+        assert!(!background_refresh_due(Some(&snapshot), 200, 300));
+        assert!(background_refresh_due(Some(&snapshot), 425, 300));
+    }
+
+    #[test]
+    fn missing_access_token_has_a_safe_recoverable_diagnostic_in_cached_view() {
+        let dir = temp_dir();
+        let (legacy, _) = apply_read_at(&dir, "ca-work1", Err("read failed for Claude account ca-work1: Claude OAuth access token missing".into()), 1000).unwrap();
+        assert_eq!(legacy.meta(1000, 300)["lastErrorCode"], LOGIN_REQUIRED);
+        let (snapshot, _) = apply_read_at(&dir, "ca-work1", ReadOutcome::MissingAccessToken, 1100).unwrap();
+        let (gauges, meta) = subscription_view("ca-work1", Some(snapshot), false, 1101, 300);
+        assert!(gauges.is_empty());
+        assert_eq!(meta["lastErrorCode"], LOGIN_REQUIRED);
+        assert_eq!(meta["consecutiveFailures"], 2);
+        let (fresh, changed) = apply_read_at(&dir, "ca-work1", Ok(vec![window("5h", 20.0)]), 1200).unwrap();
+        assert!(changed);
+        assert_eq!(fresh.meta(1200, 300)["lastErrorCode"], Value::Null);
+        assert_eq!(fresh.consecutive_failures, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -20,6 +20,7 @@ use super::{notify, Epoch, Revision, Seq};
 /// Longest row key the layer accepts (keys are not bodies).
 pub const MAX_KEY_BYTES: usize = 1024;
 const READER_POOL: usize = 4;
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS store_instance (
@@ -91,15 +92,34 @@ pub struct StoreHead {
     pub schema_version: u32,
 }
 
+mod writer;
+#[cfg(test)]
+mod open_tests;
+
 pub struct StoreDb {
     domain: &'static TxDomain,
     path: PathBuf,
     instance: String,
-    writer: Mutex<Connection>,
+    writer: writer::Writer,
     readers: Mutex<Vec<Connection>>,
+    // Keep the path slot discoverable for exactly as long as this database
+    // or an opener still needs it. The reverse link is weak.
+    _slot: Arc<OpenSlot>,
 }
 
-static OPEN: OnceLock<Mutex<HashMap<PathBuf, Weak<StoreDb>>>> = OnceLock::new();
+type OpenSlot = Mutex<Weak<StoreDb>>;
+static OPEN: OnceLock<Mutex<HashMap<PathBuf, Weak<OpenSlot>>>> = OnceLock::new();
+
+fn open_slot(path: &Path) -> Arc<OpenSlot> {
+    let mut slots = lock(OPEN.get_or_init(Default::default));
+    if let Some(slot) = slots.get(path).and_then(Weak::upgrade) {
+        return slot;
+    }
+    slots.retain(|_, slot| slot.strong_count() > 0);
+    let slot = Arc::new(Mutex::new(Weak::new()));
+    slots.insert(path.to_path_buf(), Arc::downgrade(&slot));
+    slot
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -108,7 +128,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn open_connection(path: &Path) -> anyhow::Result<Connection> {
     let db = Connection::open(path)
         .with_context(|| format!("open store database: {}", path.display()))?;
-    db.busy_timeout(Duration::from_secs(5))?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
     db.pragma_update(None, "foreign_keys", true)?;
     Ok(db)
 }
@@ -146,6 +166,13 @@ fn fresh_epoch() -> Epoch {
     Epoch(value.max(1))
 }
 
+/// Contention at the two non-blocking writer boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteBusy { LocalWriter, Sqlite }
+
+/// A connection queued outside every other lock. This owns no transaction.
+pub(crate) struct WriterTurn<'a>(&'a StoreDb, crate::platform::lock_accounting::runtime::Timed<writer::Lease<'a>>);
+
 impl StoreDb {
     /// Open (or reuse) the domain database under the cutex home.
     pub fn open(domain: &'static TxDomain, home: &Path) -> anyhow::Result<Arc<StoreDb>> {
@@ -154,13 +181,19 @@ impl StoreDb {
             "store domain {} is not a SQLite domain",
             domain.id
         );
+        anyhow::ensure!(domain.id != super::domain::MAINTENANCE_INBOX.id,
+            "maintenance inbox must open under its detached root");
         Self::open_at(domain, &home.join(domain.path))
     }
 
     /// Open (or reuse) a domain database at an explicit path (tests, kit tools).
     pub fn open_at(domain: &'static TxDomain, path: &Path) -> anyhow::Result<Arc<StoreDb>> {
-        let mut open = lock(OPEN.get_or_init(|| Mutex::new(HashMap::new())));
-        if let Some(existing) = open.get(path).and_then(Weak::upgrade) {
+        // Release the registry before waiting or touching the filesystem.
+        // On failure the slot unlocks with no published handle, so the next
+        // same-path caller can retry from scratch.
+        let slot = open_slot(path);
+        let mut current = lock(&slot);
+        if let Some(existing) = current.upgrade() {
             anyhow::ensure!(
                 existing.domain.id == domain.id,
                 "{} is already open as domain {}",
@@ -177,10 +210,18 @@ impl StoreDb {
         enable_wal(&writer)?;
         writer.pragma_update(None, "synchronous", "FULL")?;
         writer.execute_batch(SCHEMA)?;
+        #[cfg(test)]
+        let mut writer = writer;
+        #[cfg(test)]
+        let controlled = open_tests::watch_instance_insert(&mut writer)?;
         writer.execute(
             "INSERT OR IGNORE INTO store_instance(singleton, instance_id) VALUES (1, ?1)",
             [uuid::Uuid::new_v4().to_string()],
         )?;
+        #[cfg(test)]
+        if controlled {
+            writer.busy_timeout(BUSY_TIMEOUT)?;
+        }
         let instance: String = writer.query_row(
             "SELECT instance_id FROM store_instance WHERE singleton = 1",
             [],
@@ -190,11 +231,11 @@ impl StoreDb {
             domain,
             path: path.to_path_buf(),
             instance,
-            writer: Mutex::new(writer),
+            writer: writer::Writer::new(writer, domain.id == super::domain::OWNER_INPUT.id),
             readers: Mutex::new(Vec::new()),
+            _slot: Arc::clone(&slot),
         });
-        open.retain(|_, weak| weak.strong_count() > 0);
-        open.insert(path.to_path_buf(), Arc::downgrade(&db));
+        *current = Arc::downgrade(&db);
         Ok(db)
     }
 
@@ -240,8 +281,124 @@ impl StoreDb {
     /// `BEGIN IMMEDIATE` on the single writer. Never wait on runtimes or the
     /// network inside `f`. Subscribers are woken after the commit.
     pub fn write<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>) -> anyhow::Result<T> {
-        let mut connection = lock(&self.writer);
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write_guarded(f, None::<fn() -> anyhow::Result<()>>)
+    }
+
+    /// After pruning, the guard must use try-lock only. The writer and Bus
+    /// already precede authority/session here, reversing the lifecycle order.
+    /// Any contention must abort. Hold evidence through COMMIT, not notification.
+    pub(crate) fn write_guarded<T, G>(
+        &self,
+        f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>,
+        guard: Option<impl FnOnce() -> anyhow::Result<G>>,
+    ) -> anyhow::Result<T> {
+        let wait = crate::platform::lock_accounting::runtime::Wait::start();
+        self.write_with_connection(wait.guard(self.writer.take(), "sqlite_writer"), BUSY_TIMEOUT, f, guard)
+    }
+
+    /// Admission paths that already hold another store must defer if either
+    /// the local writer or a peer process holds the SQLite write slot.
+    pub(crate) fn try_write<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+        self.try_write_detailed(f).map(Result::ok)
+    }
+
+    pub(crate) fn try_write_detailed<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>) -> anyhow::Result<Result<T, WriteBusy>> {
+        self.write_reservation(Duration::ZERO, || {}, f)
+    }
+
+    pub(crate) fn write_reservation<T>(&self, budget: Duration, acquired: impl FnOnce(),
+        f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Result<T, WriteBusy>> {
+        let wait = crate::platform::lock_accounting::runtime::Wait::start();
+        let connection = self.writer.acquire(budget).map(|g| wait.guard(g, "sqlite_writer"));
+        acquired();
+        let Some(connection) = connection else { return Ok(Err(WriteBusy::LocalWriter)); };
+        match self.write_with_connection(connection, Duration::ZERO, f, None::<fn() -> anyhow::Result<()>>) {
+            Ok(value) => Ok(Ok(value)),
+            Err(error) if error.downcast_ref::<rusqlite::Error>().is_some_and(|error| {
+                matches!(error, rusqlite::Error::SqliteFailure(code, _)
+                    if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+            }) => Ok(Err(WriteBusy::Sqlite)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Only an unstarted transaction can be retried by a caller that
+    /// releases other locks. BUSY from the body, pruning or COMMIT is a
+    /// terminal error, even if a different database caused the contention.
+    pub(crate) fn try_begin_write<T>(
+        &self, f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Result<T, WriteBusy>> {
+        self.try_begin_on_turn(None, f)
+    }
+
+    pub(crate) fn wait_for_turn(&self) -> WriterTurn<'_> {
+        let wait = crate::platform::lock_accounting::runtime::Wait::start();
+        WriterTurn(self, wait.guard(self.writer.take(), "sqlite_writer"))
+    }
+
+    pub(crate) fn try_begin_on_turn<T>(
+        &self, turn: Option<WriterTurn<'_>>, f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Result<T, WriteBusy>> {
+        let connection = match turn {
+            Some(WriterTurn(db, lease)) => {
+                anyhow::ensure!(std::ptr::eq(self, db), "writer turn belongs to a different store");
+                lease
+            }
+            None => {
+                let wait = crate::platform::lock_accounting::runtime::Wait::start();
+                let Some(lease) = self.writer.acquire(Duration::ZERO) else {
+                    return Ok(Err(WriteBusy::LocalWriter));
+                };
+                wait.guard(lease, "sqlite_writer")
+            }
+        };
+        let mut entered = false;
+        match self.write_with_connection(connection, Duration::ZERO, |tx| {
+            entered = true;
+            f(tx)
+        }, None::<fn() -> anyhow::Result<()>>) {
+            Ok(value) => Ok(Ok(value)),
+            Err(error) if !entered && super::sqlite_contention::describe(&error).is_some() =>
+                Ok(Err(WriteBusy::Sqlite)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Blocking writers only. Drop every outer lock before calling. As in
+    /// write(), local queueing is separate from the SQLite busy timeout.
+    /// The probe grants no reservation: revalidate on the next attempt.
+    pub(crate) fn wait_for_writer(&self, busy: WriteBusy, remaining: &mut Duration) -> anyhow::Result<()> {
+        match busy {
+            WriteBusy::LocalWriter => drop(self.wait_for_turn()),
+            WriteBusy::Sqlite => {
+                anyhow::ensure!(!remaining.is_zero(), "SQLite writer remained busy");
+                // Never occupy the local slot while waiting for a peer.
+                let mut probe = Connection::open_with_flags(
+                    self.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                )?;
+                probe.busy_timeout(*remaining)?;
+                let start = std::time::Instant::now();
+                crate::platform::lock_accounting::runtime::Immediate::begin(&mut probe, "sqlite_immediate")?.rollback()?;
+                *remaining = remaining.saturating_sub(start.elapsed());
+            }
+        }
+        Ok(())
+    }
+
+    fn write_with_connection<T, G>(
+        &self,
+        mut connection: crate::platform::lock_accounting::runtime::Timed<writer::Lease<'_>>,
+        timeout: Duration,
+        f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>,
+        guard: Option<impl FnOnce() -> anyhow::Result<G>>,
+    ) -> anyhow::Result<T> {
+        #[cfg(test)]
+        let writer_at = std::time::Instant::now();
+        connection.busy_timeout(timeout)?;
+        let tx = crate::platform::lock_accounting::runtime::Immediate::begin(&mut connection, "sqlite_immediate")?;
+        #[cfg(test)]
+        let transaction_at = std::time::Instant::now();
         let mut write = WriteTx {
             sql: &tx,
             touched: Vec::new(),
@@ -258,8 +415,40 @@ impl StoreDb {
             prune_changes(&tx, spec)?;
         }
         drop(write);
-        tx.commit()?;
+        #[cfg(test)]
+        let mut timing = None;
+        if let Some(guard) = guard {
+            tx.busy_timeout(Duration::ZERO)?;
+            // Spill eligible uncommitted pages now. On a fresh WAL this also
+            // syncs its header and directory before locking authority/session.
+            // The commit marker and FULL commit sync still require both guards.
+            #[cfg(test)]
+            let flush_at = std::time::Instant::now();
+            tx.cache_flush()?;
+            #[cfg(test)]
+            let flush_elapsed = flush_at.elapsed();
+            let held = guard()?;
+            #[cfg(test)]
+            let start = std::time::Instant::now();
+            // Keep ownership of tx so even a failed COMMIT rolls back only
+            // after releasing the external locks.
+            let committed = tx.execute_batch("COMMIT");
+            #[cfg(test)]
+            {
+                timing = Some((start.elapsed(), flush_elapsed, transaction_at.elapsed()));
+            }
+            drop(held);
+            committed?;
+            drop(tx);
+        } else {
+            tx.commit()?;
+        }
         drop(connection);
+        #[cfg(test)]
+        if let Some((elapsed, flush, transaction)) = timing {
+            let writer = writer_at.elapsed();
+            eprintln!("guarded WAL COMMIT {elapsed:?} flush={flush:?} transaction={transaction:?} writer={writer:?}");
+        }
         for spec in stores {
             notify::publish(
                 spec.id,
@@ -672,10 +861,175 @@ pub(crate) mod tests {
 
     static SPEC: StoreSpec = crate::store::kv::tests::spec_for_tests("db-fixture", 3, 1_000_000);
 
+    #[test]
+    fn only_before_begin_is_busy_retryable() {
+        let (root, db) = temp_db("begin-only");
+        let mut budget = BUSY_TIMEOUT;
+        let lease = db.writer.take();
+        assert_eq!(db.try_begin_write::<()>(|_| unreachable!()).unwrap(), Err(WriteBusy::LocalWriter));
+        drop(lease);
+        db.wait_for_writer(WriteBusy::LocalWriter, &mut budget).unwrap();
+        assert_eq!(budget, BUSY_TIMEOUT);
+
+        let mut peer = Connection::open(db.path()).unwrap();
+        let busy = peer.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        assert_eq!(db.try_begin_write::<()>(|_| unreachable!()).unwrap(), Err(WriteBusy::Sqlite));
+        busy.rollback().unwrap();
+        db.wait_for_writer(WriteBusy::Sqlite, &mut budget).unwrap();
+        assert!(budget < BUSY_TIMEOUT);
+
+        peer.busy_timeout(Duration::ZERO).unwrap();
+        let error = db.try_begin_write(|tx| {
+            tx.sql().execute("CREATE TABLE discarded(x)", [])?;
+            peer.transaction_with_behavior(TransactionBehavior::Immediate)?.rollback()?;
+            Ok(())
+        }).unwrap_err();
+        assert!(crate::store::sqlite_contention::is_busy(&error));
+        assert!(!peer.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='discarded')",
+            [], |row| row.get::<_, bool>(0)).unwrap());
+        assert_eq!(db.try_begin_write(|_| Ok(42)).unwrap(), Ok(42));
+        drop(peer);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn guarded_spill_interruption_is_invisible_after_reopen() -> anyhow::Result<()> {
+        const CHILD: &str = "CUTEX_TEST_GUARDED_SPILL_CHILD";
+        if let Some(dir) = crate::config::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir).canonicalize()?;
+            anyhow::ensure!(dir.starts_with(std::env::temp_dir().canonicalize()?));
+            anyhow::ensure!(dir.file_name().unwrap().to_string_lossy().starts_with("cutex-store-spill-"));
+            let db = StoreDb::open_at(&TEST_DOMAIN, &dir.join("store.sqlite3"))?;
+            db.write_guarded(
+                |tx| {
+                    tx.sql().execute("INSERT INTO receipts VALUES (1)", [])?;
+                    tx.record_change(&SPEC, &Scope::Host, "new", 2, ChangeKind::Put, None)
+                },
+                Some(|| -> anyhow::Result<()> {
+                    // Exercise recovery with actual frames on disk. Exit without
+                    // running the transaction or connection destructors.
+                    anyhow::ensure!(std::fs::metadata(dir.join("store.sqlite3-wal"))?.len() > 32);
+                    std::process::exit(77)
+                }),
+            )?;
+            anyhow::bail!("child returned from interrupted commit")
+        }
+        let (root, db) = temp_db("spill");
+        db.write(|tx| {
+            tx.sql().execute_batch("CREATE TABLE receipts(id INTEGER PRIMARY KEY);")?;
+            tx.record_change(&SPEC, &Scope::Host, "old", 1, ChangeKind::Put, None)
+        })?;
+        let before = db.read(|tx| tx.head(&SPEC))?;
+        drop(db);
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "store::db::tests::guarded_spill_interruption_is_invisible_after_reopen", "--nocapture"])
+            .env_remove(crate::config::env::current_name(CHILD).as_ref())
+            .env(CHILD, &root)
+            .output()?;
+        assert_eq!(output.status.code(), Some(77), "{output:?}");
+        let db = StoreDb::open_at(&TEST_DOMAIN, &root.join("store.sqlite3"))?;
+        db.read(|tx| {
+            assert_eq!(tx.head(&SPEC)?, before);
+            let count: i64 = tx.sql().query_row("SELECT COUNT(*) FROM receipts", [], |r| r.get(0))?;
+            assert_eq!(count, 0);
+            Ok(())
+        })?;
+        db.write_guarded(
+            |tx| {
+                tx.sql().execute("INSERT INTO receipts VALUES (1)", [])?;
+                tx.record_change(&SPEC, &Scope::Host, "new", 2, ChangeKind::Put, None)
+            },
+            Some(|| Ok(())),
+        )?;
+        assert_eq!(db.read(|tx| tx.head(&SPEC))?.seq, 2);
+        drop(db);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_commit_failure_rolls_back_rows_pruning_and_head() -> anyhow::Result<()> {
+        let (root, db) = temp_db("guarded-commit");
+        db.write(|tx| {
+            tx.sql().execute_batch(
+                "CREATE TABLE owners(id INTEGER PRIMARY KEY);
+                 CREATE TABLE receipts(owner INTEGER REFERENCES owners(id)
+                     DEFERRABLE INITIALLY DEFERRED);",
+            )?;
+            for n in 1..=3 {
+                tx.record_change(&SPEC, &Scope::Host, "old", n, ChangeKind::Put, None)?;
+            }
+            Ok(())
+        })?;
+        let before = db.read(|tx| tx.head(&SPEC))?;
+        let checked = std::cell::Cell::new(false);
+        let failed = db.write_guarded(
+            |tx| {
+                tx.sql().execute("INSERT INTO receipts VALUES (1)", [])?;
+                tx.record_change(&SPEC, &Scope::Host, "new", 4, ChangeKind::Put, None)
+            },
+            Some(|| {
+                // A different connection sees neither the spilled receipt nor
+                // the pruned history until the same transaction commits.
+                db.read(|tx| {
+                    assert_eq!(tx.head(&SPEC)?, before);
+                    let count: i64 = tx.sql().query_row("SELECT COUNT(*) FROM receipts", [], |r| r.get(0))?;
+                    assert_eq!(count, 0);
+                    Ok(())
+                })?;
+                checked.set(true);
+                Ok(())
+            }),
+        );
+        assert!(checked.get(), "failure must occur during COMMIT");
+        assert!(failed.unwrap_err().to_string().contains("FOREIGN KEY"));
+        assert_eq!(db.read(|tx| tx.head(&SPEC))?, before);
+        let changes = db.read(|tx| tx.changes(&SPEC, &Scope::Host, 0, PageBudget::DELTA_DEFAULT))?;
+        assert_eq!(changes.rows.iter().map(|row| row.seq).collect::<Vec<_>>(), [1, 2, 3]);
+        db.write(|tx| {
+            let count: i64 = tx.sql().query_row("SELECT COUNT(*) FROM receipts", [], |r| r.get(0))?;
+            assert_eq!(count, 0);
+            tx.sql().execute_batch("INSERT INTO owners VALUES(1); INSERT INTO receipts VALUES(1);")?;
+            Ok(())
+        })?;
+        drop(db);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn try_write_defers_for_local_and_external_writers() {
+        let (root, db) = temp_db("try-writer");
+        {
+            let _local = db.writer.take();
+            assert_eq!(db.try_write_detailed::<()>(|_| unreachable!()).unwrap(), Err(WriteBusy::LocalWriter));
+            assert_eq!(db.try_write(|_| -> anyhow::Result<()> {
+                panic!("an occupied local writer must defer")
+            }).unwrap(), None);
+        }
+        let mut external = Connection::open(&db.path).unwrap();
+        let tx = external.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(db.try_write_detailed::<()>(|_| unreachable!()).unwrap(), Err(WriteBusy::Sqlite));
+        assert_eq!(db.try_write(|_| -> anyhow::Result<()> {
+            panic!("an occupied SQLite writer must defer")
+        }).unwrap(), None);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        tx.rollback().unwrap();
+        assert_eq!(db.try_write(|_| Ok(42)).unwrap(), Some(42));
+        db.write(|_| Ok(())).unwrap();
+        drop(external);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn init_child(root: &Path, slot: usize) -> std::process::Child {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "store::db::tests::private_wal_opener", "--ignored", "--nocapture", "--test-threads=1"])
+            .env_remove("TETHYS_UNE_STORE_INIT_FIXTURE")
             .env("CUTEX_STORE_INIT_FIXTURE", root)
+            .env_remove("TETHYS_UNE_STORE_INIT_SLOT")
             .env("CUTEX_STORE_INIT_SLOT", slot.to_string())
             .stdout(std::process::Stdio::null()).spawn().unwrap()
     }
@@ -706,9 +1060,9 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "owned cross-process SQLite opener fixture"]
     fn private_wal_opener() {
-        let root = PathBuf::from(std::env::var_os("CUTEX_STORE_INIT_FIXTURE").unwrap());
+        let root = PathBuf::from(crate::config::env::var_os("CUTEX_STORE_INIT_FIXTURE").unwrap());
         assert!(root.canonicalize().unwrap().starts_with(std::env::temp_dir().canonicalize().unwrap()));
-        let slot: usize = std::env::var("CUTEX_STORE_INIT_SLOT").unwrap().parse().unwrap();
+        let slot: usize = crate::config::env::var("CUTEX_STORE_INIT_SLOT").unwrap().parse().unwrap();
         std::fs::write(root.join(format!("ready-{slot}")), []).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !root.join("go").exists() {

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import os
+from pathlib import Path
+import shutil
 from dataclasses import replace
 
 import pytest
@@ -68,6 +71,25 @@ async def h(tmp_path):
     await harness.init()
     yield harness
     await harness.close()
+
+
+@pytest.fixture
+def native_git_bash(monkeypatch):
+    if os.name != 'nt':
+        return
+    configured = os.environ.get('CLAUDE_CODE_GIT_BASH_PATH')
+    if configured and Path(configured).is_file():
+        return
+    git = shutil.which('git')
+    roots = list(Path(git).resolve().parents) if git else []
+    roots.extend(Path(base) / 'Git' for name in ('ProgramFiles', 'ProgramFiles(x86)')
+                 if (base := os.environ.get(name)))
+    for root in roots:
+        bash = root / 'bin' / 'bash.exe'
+        if bash.is_file() and (root / 'cmd' / 'git.exe').is_file():
+            monkeypatch.setenv('CLAUDE_CODE_GIT_BASH_PATH', str(bash))
+            return
+    pytest.skip('This real Claude CLI test requires Git Bash on Windows (CLAUDE_CODE_GIT_BASH_PATH).')
 
 
 @pytest.fixture(autouse=True)

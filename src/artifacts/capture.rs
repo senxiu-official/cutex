@@ -441,6 +441,7 @@ pub fn scan_project(host: &dyn ArtifactHost, store: &ArtifactStore, project: &st
             }
         }
         let new = NewVersion {
+            notify_readers: false,
             scope: scope.clone(),
             default_kind: paths::default_kind_of(&name, &real.display().to_string()).to_string(),
             media_type: paths::media_type(&real.display().to_string(), &name, &sample),
@@ -805,11 +806,12 @@ mod tests {
         // Explicit publish wins on the same content.
         write(&root, "handoff/h.md", b"handoff", now_ms - 5_000);
         let request = PublishRequest {
+            notify_readers: false,
             scope: Scope::project("p"),
             path: "handoff/h.md".into(),
             base: Some(root.clone()),
             roots: vec![root.clone()],
-            pa_workspace: None,
+            private_workspaces: Vec::new(),
             name_bases: vec![root.clone()],
             name: None,
             kind: None,

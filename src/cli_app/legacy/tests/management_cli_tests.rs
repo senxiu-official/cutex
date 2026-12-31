@@ -101,6 +101,8 @@ fn management_remote_up_command_parses() {
 
 #[test]
 fn every_agent_management_operation_has_a_structured_cli_surface() {
+    let help = Cli::try_parse_from(["cutex", "agent", "manage", "--help"]).unwrap_err().to_string();
+    assert!(help.contains("Grant project Deputy access") && help.contains("Revoke project Deputy access"));
     let cases = [
         ("create", AgentOperationKind::Create),
         ("query-managed", AgentOperationKind::QueryManaged),

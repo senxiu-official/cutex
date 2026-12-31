@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) mod durable_receipts;
 pub mod manifest;
 pub const BATCH_ID_PREFIX: &str = "ordered-auto-";
 
@@ -25,6 +26,8 @@ pub struct AutomaticInputQueue {
 /// ask-store transaction. The snapshot is a compare-and-reserve guard.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PreparedResult {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegation_source_v1: bool,
     pub source: DeliveryRecord,
     pub native_message_id: String,
     pub artifact_id: String,
@@ -95,6 +98,7 @@ fn reserve_results_with_budget(
                         .filter(|event| {
                             event.delivery_ids.len() == 1
                                 && event.delivery_ids[0] == entry.source.delivery_id
+                                && event.delegation_source_v1 == entry.delegation_source_v1
                                 && event.event_artifact.as_deref()
                                     == Some(entry.artifact_id.as_str())
                                 && event.view.as_ref() == Some(&entry.view)
@@ -134,7 +138,7 @@ fn reserve_results_with_budget(
         }
         let mut reserved = Vec::with_capacity(prepared.len());
         for entry in prepared {
-            let id = delivery::coalesce_selected_into_event(
+            let id = delivery::coalesce_admitted_into_event(
                 state,
                 session,
                 &entry.native_message_id,
@@ -147,6 +151,7 @@ fn reserve_results_with_budget(
                 .get_mut(&id)
                 .expect("automatic result event just created");
             event.automatic_batch_id = Some(batch_id.into());
+            event.delegation_source_v1 = entry.delegation_source_v1;
             event.event_artifact = Some(entry.artifact_id.clone());
             event.view = Some(entry.view.clone());
             reserved.push(event.clone());
@@ -157,10 +162,10 @@ fn reserve_results_with_budget(
 
 impl AutomaticInputQueue {
     pub fn has_startable_results(store: &AskStore, session: &str) -> anyhow::Result<bool> {
-        store.inspect(|state| {
-            result_lane_open(state, session, true)
+        store.overview(crate::asks::overview::Scope::Admission).map(|state| {
+            result_lane_open(&state, session, true)
                 && state.deliveries.values().any(|delivery| {
-                    crate::asks::returns::ordinary_automatic_result(state, session, delivery)
+                    crate::asks::returns::ordinary_automatic_result(&state, session, delivery)
                 })
         })
     }
@@ -191,7 +196,7 @@ impl AutomaticInputQueue {
     ) -> anyhow::Result<Option<(std::sync::Arc<AskState>, Vec<Candidate>)>> {
         for _ in 0..2 {
             let lower = hot_store::automatic_input_order::watermark(&self.database)?;
-            let asks = store.shared()?;
+            let asks = store.overview(crate::asks::overview::Scope::Admission)?;
             let candidates = self.pending_for_boundary(session, &asks, bus, rides_start, pausing_tells)?;
             if hot_store::automatic_input_order::watermark(&self.database)? == lower {
                 return Ok(Some((asks, candidates)));
@@ -248,6 +253,7 @@ impl AutomaticInputQueue {
                     id: delivery.delivery_id.clone(),
                     received_at: crate::asks::parse_time(&delivery.created_at)?,
                     may_wake: true,
+                    skip_wait: false,
                 })
             }));
         }
@@ -382,7 +388,7 @@ mod tests {
             .unwrap();
         let snapshot = store.shared().unwrap();
         let prepared = ids.each_ref().map(|(_, result)| PreparedResult {
-            source: snapshot.deliveries[result].clone(),
+            delegation_source_v1: false, source: snapshot.deliveries[result].clone(),
             native_message_id: format!("native-{result}"),
             artifact_id: store
                 .put_artifact(result.as_bytes(), "text/plain", &[], None, now)

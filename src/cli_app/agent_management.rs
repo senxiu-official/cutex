@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -188,15 +189,23 @@ pub(crate) fn handle_personal_assistant_project_helper(
 ) -> anyhow::Result<serde_json::Value> {
     let store = cutex::personal_assistants::Store::open_default()?;
     let provider = super::management_context::management_agent_provider()?
-        .with_phase_observer(std::sync::Arc::new(ManagementPhasePublisher));
+        .with_phase_observer(ManagementPhasePublisher::background());
     let lifecycle = CutexAgentLifecycle { state: std::sync::Arc::clone(state) };
     let execute = || provider.execute_project_helper(&store,caller,request,&lifecycle,
         &mut management_archive::StoppingArchiveRuntime);
-    if matches!(request.operation, cutex::personal_assistants::project_admin::Operation::CreateHelper { .. }) {
+    let result = if matches!(request.operation, cutex::personal_assistants::project_admin::Operation::CreateHelper { .. }) {
         execute()
     } else {
         cutex::agent_management::with_archive_fence_first(None,execute)
+    };
+    if let Ok(reply) = &result {
+        if let Some(action) = reply["providerActionId"].as_str()
+            .and_then(|id| cutex::agent_management::AgentActionId::new(id.to_owned()).ok())
+        {
+            publish_action_phases(&provider, &action);
+        }
     }
+    result
 }
 
 /// Internal root-authenticated scheduler request. The persisted delegation is
@@ -275,10 +284,10 @@ fn execute_agent_management(
     super::agent_start_message::clear_effort_fallback();
     let action_id = request.action_id.clone();
     let caller_cutex_session = invocation.caller_cutex_session.clone();
+    let mut ultrafast_policy = None;
     let response = match AgentManagementProvider::open_default() {
         Ok(provider) => {
-            let publisher = std::sync::Arc::new(ManagementPhasePublisher);
-            let provider = provider.with_phase_observer(publisher.clone());
+            let provider = provider.with_phase_observer(ManagementPhasePublisher::background());
             let provider = match automatic {
                 Some(context) => provider.with_automatic_online(context),
                 None => provider,
@@ -287,21 +296,20 @@ fn execute_agent_management(
                 Some(authority) => provider.with_pa_director_runtime(authority),
                 None => provider,
             };
-            let response = provider.execute(
+            let response = cutex::agent_management::profile_scope::capture_launch_outcome(|| provider.execute(
                 &invocation,
                 &request,
                 &CutexAgentLifecycle {
                     state: std::sync::Arc::clone(state),
                 },
-            );
+            ));
+            if matches!(response.outcome, AgentManagementOutcome::Complete { .. }) {
+                ultrafast_policy = provider.store().action_ultrafast_policy(&request.action_id).ok().flatten();
+            }
             // Exact replay and process restart may not invoke a fresh phase
             // callback. Re-drain the durable per-action journal; the
             // Management v2 append is idempotent by phase-event identity.
-            if let Ok(phases) = provider.store().phase_events_for_action(&request.action_id) {
-                for phase in &phases {
-                    publisher.phase_committed(phase);
-                }
-            }
+            publish_action_phases(&provider, &request.action_id);
             response
         }
         Err(error) => AgentManagementResponse {
@@ -320,6 +328,9 @@ fn execute_agent_management(
         );
     }
     let mut value = serde_json::to_value(response).expect("Agent Management response is serializable");
+    if let Some(policy) = ultrafast_policy {
+        value["ultrafastPolicy"] = policy;
+    }
     super::agent_start_message::add_first_message(&mut value, started);
     super::agent_start_message::add_effort_fallback(&mut value);
     value
@@ -360,15 +371,53 @@ fn refresh_lifecycle_presence(response: &AgentManagementResponse) {
     }
 }
 
-struct ManagementPhasePublisher;
+struct ManagementPhasePublisher(Option<std::sync::mpsc::SyncSender<AgentManagementPhaseEvent>>);
+
+impl ManagementPhasePublisher {
+    fn background() -> std::sync::Arc<Self> {
+        static PUBLISHER: std::sync::OnceLock<std::sync::Arc<ManagementPhasePublisher>> =
+            std::sync::OnceLock::new();
+        PUBLISHER.get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(256);
+            match std::thread::Builder::new()
+                .name("cutex-management-phase".into())
+                .spawn(move || {
+                    while let Ok(phase) = receiver.recv() {
+                        publish_management_phase(&phase);
+                    }
+                })
+            {
+                Ok(_) => std::sync::Arc::new(Self(Some(sender))),
+                Err(error) => {
+                    eprintln!("warning: Agent Management phase publisher unavailable: {error}");
+                    std::sync::Arc::new(Self(None))
+                }
+            }
+        }).clone()
+    }
+}
 
 impl AgentManagementPhaseObserver for ManagementPhasePublisher {
     fn phase_committed(&self, phase: &AgentManagementPhaseEvent) {
-        if let Err(error) = append_agent_management_phase(phase) {
-            eprintln!(
-                "warning: failed to publish Agent Management phase into Management v2: {error:#}"
-            );
+        // The provider may still own authority. A durable phase can be
+        // re-drained on the response/replay path if the worker is saturated.
+        if let Some(sender) = &self.0 {
+            let _ = sender.try_send(phase.clone());
         }
+    }
+}
+
+fn publish_action_phases(provider: &AgentManagementProvider, action: &cutex::agent_management::AgentActionId) {
+    if let Ok(phases) = provider.store().phase_events_for_action(action) {
+        for phase in &phases {
+            publish_management_phase(phase);
+        }
+    }
+}
+
+fn publish_management_phase(phase: &AgentManagementPhaseEvent) {
+    if let Err(error) = append_agent_management_phase(phase) {
+        eprintln!("warning: failed to publish Agent Management phase into Management v2: {error:#}");
     }
 }
 
@@ -378,7 +427,7 @@ impl AgentManagementPhaseObserver for ManagementPhasePublisher {
 /// not touched again.
 pub(crate) fn finish_removed_director_rotations_at_startup() {
     let provider = match AgentManagementProvider::open_default() {
-        Ok(provider) => provider.with_phase_observer(std::sync::Arc::new(ManagementPhasePublisher)),
+        Ok(provider) => provider.with_phase_observer(ManagementPhasePublisher::background()),
         Err(error) => {
             eprintln!(
                 "warning: Agent Management is unavailable; in-flight director_rotate actions were not finished: {error:#}"
@@ -464,7 +513,9 @@ impl cutex::agent_management::CreateAbandonCleanup for CreateAbandonEffects {
 
     fn cleanup(&self, plan: &cutex::agent_management::CreateAbandonPlan) -> Result<Vec<String>, String> {
         if let Some(id) = &plan.durable_session {
-            let request = cutex::management::v2::session_delete::SessionDeleteRequest { expected_revision: None, only_if_empty: false };
+            let request = cutex::management::v2::session_delete::SessionDeleteRequest {
+                expected_revision: None, only_if_empty: false, project_recovery: None,
+            };
             super::session_delete::delete_for_management(id, &request)
                 .map_err(|error| format!("{}: {}", error.code, error.message))?;
             return Ok(vec![format!("durable session {id}: deleted with its native thread (recovery copy under runtime/session-deletes)")]);
@@ -863,6 +914,22 @@ struct CutexAgentLifecycle {
 }
 
 impl CutexAgentLifecycle {
+    /// The HTTP roster was read without global locks. A new local
+    /// registration need not have reached the durable session yet.
+    fn guard_offline_registration(
+        &self, id: &CutexSessionId, current: &CutexSessionRecord, expected: &RuntimeOccurrenceFence,
+    ) -> anyhow::Result<std::sync::MutexGuard<'_, cutex::agent_bus::store::AgentBusState>> {
+        let native = current.app_server_thread_id().context("offline native identity unavailable")?;
+        let bus = self.state.try_lock().map_err(|_| anyhow::anyhow!("offline Bus registration busy"))?;
+        anyhow::ensure!(!bus.registry_busy(), "offline Bus registration busy");
+        anyhow::ensure!(!bus.agents.values().any(|agent| {
+            agent.cutex_session_id.as_deref() == Some(id.as_str())
+                || agent.session_id.as_deref() == Some(native)
+                || expected.current_runtime_agent_id.as_deref() == Some(agent.id.as_str())
+        }), "Agent Bus acquired a runtime during offline recovery");
+        Ok(bus)
+    }
+
     fn configure_adopted_session(
         &self,
         cutex_session_id: &CutexSessionId,
@@ -1041,12 +1108,12 @@ impl CutexAgentLifecycle {
         // cute-codex start wait for it.
         for _ in 0..100 {
             let current = load_record(cutex_session_id)?;
-            let state = self.state.lock().map_err(|_| LifecycleFailure::outcome_unknown("bus_lock_failed", "Agent Bus unavailable"))?;
+            let state = cutex::agent_bus::store::AgentBusState::settled_roster(&self.state).map_err(|_| LifecycleFailure::outcome_unknown("bus_lock_failed", "Agent Bus unavailable"))?;
             if !dsh_bus_endpoints(&state, &current).is_empty() {
                 return Ok(());
             }
             drop(state);
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(100)));
         }
         Err(LifecycleFailure::outcome_unknown("dsh_registration_failed", "the DSH runtime did not register on the Agent Bus"))
     }
@@ -1075,6 +1142,104 @@ impl CutexAgentLifecycle {
     }
 }
 
+impl CutexAgentLifecycle {
+    fn bootstrap_native_for_publication(
+        &self,
+        spec: &ManagedAgentSpec,
+        creator: Option<&cutex::session::model::SessionCreatedBy>,
+        publish_adapter_member: bool,
+    ) -> Result<String, LifecycleFailure> {
+        let _runtime_reference = cutex::runtime::reference_guard::acquire_shared().map_err(definite("runtime_reference_unavailable"))?;
+        if is_kimi_spec(spec) {
+            // Saved before any process starts, like a DSH record.
+            let variant = runtime_variant_id(spec, cutex::profiles::model::CliKind::Kimi).map_err(definite("profile_preflight_failed"))?;
+            let profile = spec.profile.as_deref().context("Profile required").map_err(definite("profile_preflight_failed"))?;
+            let record = cutex::runtime::kimi::create_profile_variant(
+                &spec.name, Path::new(&spec.cwd), profile, Some(&variant), publish_adapter_member, creator.cloned(),
+                cutex::runtime::dsh::DshCreateOverrides {
+                    model: Some(spec.model.clone()),
+                    reasoning_effort: Some(spec.reasoning.clone()),
+                    permissions: Some(spec.permissions.clone()),
+                    sandbox_mode: Some(spec.sandbox_mode.clone()),
+                    approval_policy: Some(spec.approval_policy.clone()),
+                },
+            )
+            .map_err(unknown("kimi_bootstrap_failed"))?;
+            return Ok(record.app_server_thread_id().context("Kimi record has no thread").map_err(unknown("kimi_bootstrap_failed"))?.to_string());
+        }
+        if is_dsh_spec(spec) {
+            // The DSH record (state directory, binding, pinned deployment) is
+            // saved before any process starts, like a Claude adapter record.
+            let variant = dsh_variant_id(spec).map_err(definite("profile_preflight_failed"))?;
+            if !spec.model.trim().is_empty() {
+                cutex::profiles::dsh::validate_catalog_model(spec.model.trim())
+                    .map_err(definite("invalid_dsh_model"))?;
+            }
+            let record = cutex::runtime::dsh::create_profile_variant_with(
+                &spec.name, Path::new(&spec.cwd), spec.profile.clone(), Some(&variant), publish_adapter_member, creator.cloned(),
+                cutex::runtime::dsh::DshCreateOverrides {
+                    model: Some(spec.model.clone()),
+                    reasoning_effort: Some(spec.reasoning.clone()),
+                    permissions: Some(spec.permissions.clone()),
+                    sandbox_mode: Some(spec.sandbox_mode.clone()),
+                    approval_policy: Some(spec.approval_policy.clone()),
+                },
+            )
+            .map_err(unknown("dsh_bootstrap_failed"))?;
+            return Ok(record.app_server_thread_id().context("DSH record has no thread").map_err(unknown("dsh_bootstrap_failed"))?.to_string());
+        }
+        if is_claude_spec(spec).map_err(definite("profile_preflight_failed"))? {
+            let effort = cutex::profiles::appearance::ClaudeEffort::parse(&spec.reasoning)
+                .map_err(definite("invalid_claude_effort"))?;
+            // Write / exec follow the profile's rules (default on), as for
+            // owner-created Claude agents and quick chats.
+            let record = cutex::runtime::claude::create_profile_with_creator(&spec.name, Path::new(&spec.cwd),
+                &spec.model, None, None, spec.profile.clone(), publish_adapter_member, effort, creator.cloned())
+                .map_err(unknown("claude_bootstrap_failed"))?;
+            return Ok(record.app_server_thread_id().unwrap().to_string());
+        }
+        if cutex::launch::local_deployment::LocalDeployment::selected()
+            .map_err(definite("native_bootstrap_preflight_failed"))?
+            .is_some()
+        {
+            let configuration = cutex::launch::stock::local_bootstrap_configuration(spec)
+                .map_err(super::agent_start_message::preflight_failure)?;
+            let mut known_native_session_id = None;
+            use cutex::management::v2::storage_directories;
+            let temp = storage_directories::selected_temp_root().map_err(storage_bootstrap_failure)?;
+            return storage_directories::with_temp_root(temp, || super::light_new::create_native(
+                Path::new(&spec.cwd),
+                &configuration,
+                |native| known_native_session_id = Some(native.to_string()),
+            ))
+            .map_err(|error| {
+                if error.is::<cutex::app_server::startup::NativeStartupCapacity>() {
+                    return native_start_busy_failure(&error);
+                }
+                LifecycleFailure {
+                    code: "native_bootstrap_failed".into(),
+                    detail: format!("{error:#}"),
+                    outcome_unknown: !error.is::<super::light_new::NativeBootstrapConnectFailure>(),
+                    known_native_session_id,
+                }
+            });
+        }
+        // Validate the selected profile and its materialized credential/config
+        // files in this process. A failure here is provably before Command::output
+        // can spawn the native runtime and is therefore safe for exact retry.
+        super::launch::resolve_launch_profile_override(spec.profile.as_deref().ok_or_else(
+            || LifecycleFailure::definite("invalid_profile", "Create requires an explicit profile"),
+        )?)
+        .map_err(definite("native_bootstrap_preflight_failed"))?;
+        let plan = native_bootstrap_plan(spec).map_err(definite("bootstrap_plan_failed"))?;
+        let output = plan
+            .command()
+            .output()
+            .map_err(unknown("native_bootstrap_spawn_failed"))?;
+        captured_native_session_id(&output)
+    }
+}
+
 impl AgentLifecycle for CutexAgentLifecycle {
     fn capture_offline_occurrence(
         &self,
@@ -1100,10 +1265,11 @@ impl AgentLifecycle for CutexAgentLifecycle {
         &self,
         id: &CutexSessionId,
         expected: &RuntimeOccurrenceFence,
+        revalidate: &dyn Fn() -> anyhow::Result<()>,
     ) -> Result<RuntimeOccurrenceFence, LifecycleFailure> {
         let path = cutex::session::store::cutex_sessions_path()
             .map_err(unknown("scope_timeout_store_unavailable"))?;
-        cutex::session::offline_reconciliation::reconcile_offline_occurrence(
+        cutex::session::offline_reconciliation::reconcile_offline_occurrence_checked(
             &path,
             id.as_str(),
             &cutex::platform::host::current_host_name(),
@@ -1140,6 +1306,8 @@ impl AgentLifecycle for CutexAgentLifecycle {
                 }
                 Ok(())
             },
+            revalidate,
+            |current| self.guard_offline_registration(id, current, expected),
         )
         .map_err(unknown("scope_timeout_reconciliation_failed"))
     }
@@ -1148,7 +1316,10 @@ impl AgentLifecycle for CutexAgentLifecycle {
         &self,
         permit: &cutex::agent_management::BootstrapExecutionPermit<'_>,
     ) -> Result<String, LifecycleFailure> {
-        super::stock_lifecycle::bootstrap_native(permit, None)
+        use cutex::management::v2::storage_directories;
+        let temp = storage_directories::selected_temp_root()
+            .map_err(storage_bootstrap_failure)?;
+        storage_directories::with_temp_root(temp, || super::stock_lifecycle::bootstrap_native(permit, None))
     }
     fn confirm_reviewed_bootstrap(
         &self,
@@ -1183,7 +1354,12 @@ impl AgentLifecycle for CutexAgentLifecycle {
             );
             Ok(())
         };
-        operation().map_err(unknown("bootstrap_runtime_uncertain"))
+        operation().map_err(|error| {
+            if error.is::<cutex::app_server::startup::NativeStartupCapacity>() {
+                return native_start_busy_failure(&error);
+            }
+            unknown("bootstrap_runtime_uncertain")(error)
+        })
     }
     fn prepare_private_cwd(&self, spec: &ManagedAgentSpec) -> Result<(), LifecycleFailure> {
         prepare_private_managed_cwd(Path::new(&spec.cwd)).map_err(definite("private_cwd_failed"))
@@ -1295,83 +1471,15 @@ impl AgentLifecycle for CutexAgentLifecycle {
         spec: &ManagedAgentSpec,
         creator: Option<&cutex::session::model::SessionCreatedBy>,
     ) -> Result<String, LifecycleFailure> {
-        let _runtime_reference = cutex::runtime::reference_guard::acquire_shared().map_err(definite("runtime_reference_unavailable"))?;
-        if is_kimi_spec(spec) {
-            // Saved before any process starts, like a DSH record.
-            let variant = runtime_variant_id(spec, cutex::profiles::model::CliKind::Kimi).map_err(definite("profile_preflight_failed"))?;
-            let profile = spec.profile.as_deref().context("Profile required").map_err(definite("profile_preflight_failed"))?;
-            let record = cutex::runtime::kimi::create_profile_variant(
-                &spec.name, Path::new(&spec.cwd), profile, Some(&variant), true, creator.cloned(),
-                cutex::runtime::dsh::DshCreateOverrides {
-                    model: Some(spec.model.clone()),
-                    reasoning_effort: Some(spec.reasoning.clone()),
-                    permissions: Some(spec.permissions.clone()),
-                    sandbox_mode: Some(spec.sandbox_mode.clone()),
-                    approval_policy: Some(spec.approval_policy.clone()),
-                },
-            )
-            .map_err(unknown("kimi_bootstrap_failed"))?;
-            return Ok(record.app_server_thread_id().context("Kimi record has no thread").map_err(unknown("kimi_bootstrap_failed"))?.to_string());
-        }
-        if is_dsh_spec(spec) {
-            // The DSH record (state directory, binding, pinned deployment) is
-            // saved before any process starts, like a Claude adapter record.
-            let variant = dsh_variant_id(spec).map_err(definite("profile_preflight_failed"))?;
-            let record = cutex::runtime::dsh::create_profile_variant_with(
-                &spec.name, Path::new(&spec.cwd), spec.profile.clone(), Some(&variant), true, creator.cloned(),
-                cutex::runtime::dsh::DshCreateOverrides {
-                    model: Some(spec.model.clone()),
-                    reasoning_effort: Some(spec.reasoning.clone()),
-                    permissions: Some(spec.permissions.clone()),
-                    sandbox_mode: Some(spec.sandbox_mode.clone()),
-                    approval_policy: Some(spec.approval_policy.clone()),
-                },
-            )
-            .map_err(unknown("dsh_bootstrap_failed"))?;
-            return Ok(record.app_server_thread_id().context("DSH record has no thread").map_err(unknown("dsh_bootstrap_failed"))?.to_string());
-        }
-        if is_claude_spec(spec).map_err(definite("profile_preflight_failed"))? {
-            let effort = cutex::profiles::appearance::ClaudeEffort::parse(&spec.reasoning)
-                .map_err(definite("invalid_claude_effort"))?;
-            // Write / exec follow the profile's rules (default on), as for
-            // owner-created Claude agents and quick chats.
-            let record = cutex::runtime::claude::create_profile_with_creator(&spec.name, Path::new(&spec.cwd),
-                &spec.model, None, None, spec.profile.clone(), true, effort, creator.cloned())
-                .map_err(unknown("claude_bootstrap_failed"))?;
-            return Ok(record.app_server_thread_id().unwrap().to_string());
-        }
-        if cutex::launch::local_deployment::LocalDeployment::selected()
-            .map_err(definite("native_bootstrap_preflight_failed"))?
-            .is_some()
-        {
-            let configuration = cutex::launch::stock::local_bootstrap_configuration(spec)
-                .map_err(super::agent_start_message::preflight_failure)?;
-            let mut known_native_session_id = None;
-            return super::light_new::create_native(
-                Path::new(&spec.cwd),
-                &configuration,
-                |native| known_native_session_id = Some(native.to_string()),
-            )
-            .map_err(|error| LifecycleFailure {
-                code: "native_bootstrap_failed".into(),
-                detail: format!("{error:#}"),
-                outcome_unknown: true,
-                known_native_session_id,
-            });
-        }
-        // Validate the selected profile and its materialized credential/config
-        // files in this process. A failure here is provably before Command::output
-        // can spawn the native runtime and is therefore safe for exact retry.
-        super::launch::resolve_launch_profile_override(spec.profile.as_deref().ok_or_else(
-            || LifecycleFailure::definite("invalid_profile", "Create requires an explicit profile"),
-        )?)
-        .map_err(definite("native_bootstrap_preflight_failed"))?;
-        let plan = native_bootstrap_plan(spec).map_err(definite("bootstrap_plan_failed"))?;
-        let output = plan
-            .command()
-            .output()
-            .map_err(unknown("native_bootstrap_spawn_failed"))?;
-        captured_native_session_id(&output)
+        self.bootstrap_native_for_publication(spec, creator, true)
+    }
+
+    fn bootstrap_staged_replacement(
+        &self,
+        spec: &ManagedAgentSpec,
+        creator: Option<&cutex::session::model::SessionCreatedBy>,
+    ) -> Result<String, LifecycleFailure> {
+        self.bootstrap_native_for_publication(spec, creator, false)
     }
 
     fn reconcile_pre_sid_bootstrap(
@@ -1407,7 +1515,7 @@ impl AgentLifecycle for CutexAgentLifecycle {
         // this attempt started are not evidence for it.
         let durable = load_cutex_session_store()
             .map_err(unknown("native_bootstrap_reconciliation_unavailable"))?;
-        let state = self.state.lock().map_err(|_| {
+        let state = cutex::agent_bus::store::AgentBusState::settled_roster(&self.state).map_err(|_| {
             LifecycleFailure::outcome_unknown(
                 "native_bootstrap_reconciliation_unavailable",
                 "Agent Bus state lock is poisoned",
@@ -1579,27 +1687,35 @@ impl AgentLifecycle for CutexAgentLifecycle {
     ) -> Result<CutexSessionId, LifecycleFailure> {
         let _runtime_reference = cutex::runtime::reference_guard::acquire_shared().map_err(definite("runtime_reference_unavailable"))?;
         if is_acp_spec(spec) {
-            let store = load_cutex_session_store().map_err(definite("session_store_unavailable"))?;
-            let matches: Vec<_> = store.sessions.values().filter(|r| r.dsh_session.is_some()
-                && r.app_server_thread_id() == Some(native_session_id)).collect();
+            let matches = cutex::session::store::adapter_adoption_candidates(
+                native_session_id, |record| record.dsh_session.is_some(),
+            )
+                .map_err(definite("session_store_unavailable"))?;
             if let [record] = matches.as_slice() {
                 return CutexSessionId::new(record.cutex_session_id.clone()).map_err(|_| LifecycleFailure::definite("invalid_durable_session", "DSH ID"));
             }
             return Err(LifecycleFailure::definite("dsh_adoption_identity_mismatch", "Expected exactly one saved DSH agent record"));
         }
         if is_claude_spec(spec).map_err(definite("profile_preflight_failed"))? {
-            let store = load_cutex_session_store().map_err(definite("session_store_unavailable"))?;
-            let matches: Vec<_> = store.sessions.values().filter(|r| r.claude_session.is_some()
-                && r.app_server_thread_id() == Some(native_session_id)).collect();
+            let matches = cutex::session::store::adapter_adoption_candidates(
+                native_session_id, |record| record.claude_session.is_some(),
+            )
+                .map_err(definite("session_store_unavailable"))?;
             if let [record] = matches.as_slice() {
                 return CutexSessionId::new(record.cutex_session_id.clone()).map_err(|_| LifecycleFailure::definite("invalid_durable_session", "Claude ID"));
             }
             return Err(LifecycleFailure::definite("claude_adoption_identity_mismatch", "Expected exactly one saved Claude adapter thread"));
         }
+        cutex::session::store::prepare_cli_adoption(true)
+            .map_err(definite("session_store_unavailable"))?;
         let mut store =
-            load_cutex_session_store().map_err(definite("session_store_unavailable"))?;
+            cutex::session::store::load_cutex_session_store()
+                .map_err(definite("session_store_unavailable"))?;
         let before = store.clone();
-        let outcome = cutex::session::service::adopt_cutex_session_for_lifecycle(
+        let new_session = !store.sessions.values().any(|record| record.codex_session_id.as_deref() == Some(native_session_id));
+        let temp_root = cutex::management::v2::storage_directories::temp_root_for_adoption()
+            .map_err(storage_bootstrap_failure)?;
+        let prepared = cutex::session::service::adopt_cutex_session_for_lifecycle(
             &mut store,
             native_session_id,
             CutexSessionEnsureSeed {
@@ -1618,14 +1734,18 @@ impl AgentLifecycle for CutexAgentLifecycle {
             },
         )
         .map_err(definite("session_adopt_failed"))?;
-        store.sessions.get_mut(&outcome.key)
-            .ok_or_else(|| LifecycleFailure::definite("session_not_found", "newly adopted session disappeared"))?
-            .stamp_created_by_at_creation(creator)
+        let key = &prepared.outcome.key;
+        let record = store.sessions.get_mut(key)
+            .ok_or_else(|| LifecycleFailure::definite("session_not_found", "newly adopted session disappeared"))?;
+        if new_session {
+            record.runtime_temp_root_id = temp_root;
+        }
+        record.stamp_created_by_at_creation(creator)
             .map_err(definite("session_creator_conflict"))?;
-        cutex::session::store::save_cutex_session_record(&before, &store, &outcome.key)
-            .and_then(|_| cutex::session::im_bridge::persist_cutex_session_im_record(&store, &outcome.key))
+        prepared.persist(&before, &store)
+            .and_then(|_| cutex::session::im_bridge::persist_cutex_session_im_record(&store, key))
             .map_err(unknown("session_adopt_persistence_unknown"))?;
-        CutexSessionId::new(outcome.key)
+        CutexSessionId::new(key.clone())
             .map_err(|_| LifecycleFailure::definite("invalid_durable_session", "adopted ID"))
     }
 
@@ -1713,7 +1833,12 @@ impl AgentLifecycle for CutexAgentLifecycle {
         let record = load_record(cutex_session_id)?;
         if record.explicit_launch.is_some() {
             super::native_management_lifecycle::online(permit, &record)
-                .map_err(|error| unknown(online_failure_code(&error))(error))
+                .map_err(|error| {
+                    if error.is::<cutex::app_server::startup::NativeStartupCapacity>() {
+                        return native_start_busy_failure(&error);
+                    }
+                    unknown(online_failure_code(&error))(error)
+                })
         } else {
             self.online(cutex_session_id)
         }
@@ -1735,7 +1860,7 @@ impl AgentLifecycle for CutexAgentLifecycle {
             }
         };
         if record.claude_session.is_some() {
-            return outside("claude online", &|| {
+            outside("claude online", &|| {
                 cutex::runtime::claude::start(cutex_session_id.as_str()).map_err(|error| {
                     if cutex::runtime::claude::is_schema_start_refusal(&error) {
                         LifecycleFailure::definite(cutex::runtime::claude::SCHEMA_START_REFUSAL_CODE,
@@ -1743,10 +1868,12 @@ impl AgentLifecycle for CutexAgentLifecycle {
                     } else { unknown("claude_online_failed")(error) }
                 })?;
                 super::claude_runtime::observe(cutex_session_id.as_str()).map_err(unknown("claude_registration_failed"))
-            });
+            })?;
+            return observe_unsupported_ultrafast(cutex_session_id);
         }
         if record.dsh_session.is_some() {
-            return outside("dsh online", &|| self.online_dsh_and_wait(cutex_session_id));
+            outside("dsh online", &|| self.online_dsh_and_wait(cutex_session_id))?;
+            return observe_unsupported_ultrafast(cutex_session_id);
         }
         self.online_codex(cutex_session_id, &record)
     }
@@ -1791,6 +1918,35 @@ impl AgentLifecycle for CutexAgentLifecycle {
                 result.detail,
             ))
         }
+    }
+
+    fn finish_offline_scope_timeout(
+        &self, id: &CutexSessionId, expected: &RuntimeOccurrenceFence,
+        revalidate: &dyn Fn() -> anyhow::Result<()>,
+    ) -> Result<(), LifecycleFailure> {
+        // The original stop already happened. Re-issuing it could affect a
+        // later runtime. Recheck physical absence before settling its receipt.
+        if !expected.is_proven_absent() {
+            return Err(LifecycleFailure::outcome_unknown(
+                "runtime_occurrence_changed", "recovered stop requires proven absence",
+            ));
+        }
+        let path = cutex::session::store::cutex_sessions_path()
+            .map_err(unknown("scope_timeout_store_unavailable"))?;
+        cutex::session::offline_reconciliation::finish_recovered_stop_checked(
+            &path, id.as_str(), &cutex::platform::host::current_host_name(), expected,
+            |record| {
+                let observed = self.historical_runtime_occurrence_for_record(record)
+                    .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.detail))?;
+                anyhow::ensure!(
+                    matches!(observed, HistoricalRuntimeOccurrenceReconciliation::ProvenAbsent { fence, .. } if &fence == expected),
+                    "offline occurrence changed before stop receipt",
+                );
+                Ok(())
+            },
+            revalidate,
+            |fresh| self.guard_offline_registration(id, fresh, expected),
+        ).map_err(unknown("scope_timeout_completion_failed"))
     }
 
     fn offline_if_occurrence(
@@ -1930,10 +2086,10 @@ impl AgentLifecycle for CutexAgentLifecycle {
             .cloned()
             .collect::<Vec<_>>();
         let bus_ids = if record.dsh_session.is_some() {
-            let state = self.state.lock().map_err(|_| LifecycleFailure::outcome_unknown("bus_lock_failed", "Agent Bus unavailable"))?;
+            let state = cutex::agent_bus::store::AgentBusState::settled_roster(&self.state).map_err(|_| LifecycleFailure::outcome_unknown("bus_lock_failed", "Agent Bus unavailable"))?;
             dsh_bus_endpoints(&state, &record)
         } else if record.claude_session.is_some() {
-            let state = self.state.lock().map_err(|_| LifecycleFailure::outcome_unknown("bus_lock_failed", "Agent Bus unavailable"))?;
+            let state = cutex::agent_bus::store::AgentBusState::settled_roster(&self.state).map_err(|_| LifecycleFailure::outcome_unknown("bus_lock_failed", "Agent Bus unavailable"))?;
             claude_readiness_endpoints(&state, cutex_session_id, record.current_runtime_agent_id.as_deref())
         } else if let Some(entry) = coding_registration_from_cutex_session_record(&record) {
             let config = cutex::config::store::load_codez_config();
@@ -1946,11 +2102,20 @@ impl AgentLifecycle for CutexAgentLifecycle {
             Vec::new()
         };
         let manager = if record.claude_session.is_some() { super::claude_runtime::manager() } else { super::app_server_runtime::runtime_manager() };
-        let app_server_runtime = (record.app_server_runtime.is_some() || record.claude_session.is_some())
-            && manager
-                .status(cutex_session_id.as_str())
+        let app_server_runtime = if record.app_server_runtime.is_none() && record.claude_session.is_none() {
+            false
+        } else if let Some(status) = manager.status(cutex_session_id.as_str())
+            .map_err(unknown("app_server_observation_failed"))? {
+            status.connected
+        } else if record.dsh_session.as_ref().is_some_and(cutex::runtime::dsh::uses_daemon_transport) {
+            cutex::agent_management::outside_host_fence("observe ACP via its transport owner", || {
+                super::management_control_plane::ManagementControlClient::connect()?
+                    .acp_connected(cutex_session_id.as_str(), record.runtime_generation)
+            }).map_err(unknown("app_server_observation_failed"))?
                 .map_err(unknown("app_server_observation_failed"))?
-                .is_some_and(|status| status.connected);
+        } else {
+            false
+        };
         Ok(AgentRuntimeObservation {
             cutex_session_id: cutex_session_id.clone(),
             native_session_id,
@@ -2002,9 +2167,6 @@ impl AgentLifecycle for CutexAgentLifecycle {
         let record = cutex::session::store::shared_session_row(id.as_str())
             .map_err(unknown("session_store_unavailable"))?
             .ok_or_else(|| LifecycleFailure::definite("session_not_found", "managed Agent missing"))?;
-        if record.claude_session.is_none() {
-            return Ok(None);
-        }
         Ok(Some(cutex::session::offline_reconciliation::durable_offline_occurrence(&record)))
     }
 
@@ -2034,7 +2196,7 @@ impl AgentLifecycle for CutexAgentLifecycle {
                         || cutex::agent_bus::claude_occurrence::Occurrence::from_record(&record).as_ref() != Some(&expected)
                     {
                         return Err(LifecycleFailure::outcome_unknown(
-                            "claude_readiness_occurrence_changed", "Claude durable occurrence changed while awaiting registration"));
+                            "runtime_readiness_occurrence_changed", "Claude durable occurrence changed while awaiting registration"));
                     }
                     Ok(())
                 };
@@ -2045,7 +2207,7 @@ impl AgentLifecycle for CutexAgentLifecycle {
                     status.runtime_generation != expected.generation || status.thread_id != expected.thread_id)
                 {
                     return Err(LifecycleFailure::outcome_unknown(
-                        "claude_readiness_occurrence_changed", "Claude observer belongs to a different occurrence"));
+                        "runtime_readiness_occurrence_changed", "Claude observer belongs to a different occurrence"));
                 }
                 // Poll shared row/manager/roster projections only. Rebuilding
                 // the full directory observation on every wait would clone
@@ -2053,7 +2215,7 @@ impl AgentLifecycle for CutexAgentLifecycle {
                 let mut observed = baseline.clone();
                 observed.app_server_runtime = status.is_some_and(|status| status.connected);
                 observed.agent_bus_endpoint_ids = {
-                    let state = self.state.lock().map_err(|_| LifecycleFailure::outcome_unknown(
+                    let state = cutex::agent_bus::store::AgentBusState::settled_roster(&self.state).map_err(|_| LifecycleFailure::outcome_unknown(
                         "bus_lock_failed", "Agent Bus unavailable"))?;
                     claude_readiness_endpoints(&state, id, Some(expected.runtime_agent_id.as_str()))
                 };
@@ -2141,6 +2303,27 @@ fn claude_readiness_endpoints(
 #[cfg(test)]
 mod readiness_projection_tests {
     use super::*;
+
+    #[test]
+    fn offline_registration_guard_rejects_a_new_bus_binding_without_session_changes() {
+        let id = CutexSessionId::new("cutex.offline").unwrap();
+        let row = CutexSessionRecord::new(
+            id.as_str().into(), Some("native".into()), "private".into(), "/work".into(), None,
+        ).unwrap();
+        let expected = cutex::session::offline_reconciliation::durable_offline_occurrence(&row);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        let lifecycle = CutexAgentLifecycle { state };
+        let guard = lifecycle.guard_offline_registration(&id, &row, &expected).unwrap();
+        assert!(lifecycle.state.try_lock().is_err());
+        drop(guard);
+        let request = serde_json::from_value(serde_json::json!({
+            "id":"later","name":"runtime","profile":"fake","cwd":".","pid":1
+        })).unwrap();
+        let mut agent = cutex::agent_bus::groups::agent_from_register_request(request, 1);
+        agent.session_id = Some("native".into());
+        lifecycle.state.lock().unwrap().agents.insert("later".into(), agent);
+        assert!(lifecycle.guard_offline_registration(&id, &row, &expected).is_err());
+    }
 
     #[test]
     fn claude_readiness_projection_ignores_foreign_but_preserves_duplicate_exact_entries() {
@@ -2251,13 +2434,6 @@ pub(super) fn validate_managed_recovery_record(
         Some("memoryInjection")
     } else if record.quick_action != quick_action {
         Some("pin")
-    } else if record.permission_defaults.as_deref().unwrap_or_default() != spec.permissions {
-        Some("permissions")
-    } else if let Some(field) = spec.codex_policy_mismatch(
-        record.approval_policy.as_deref().unwrap_or_default(),
-        record.sandbox_mode.as_deref().unwrap_or_default(),
-    ) {
-        Some(field)
     } else if record.model_defaults.as_deref().unwrap_or_default() != spec.model {
         Some("model")
     } else if record.reasoning_defaults.as_deref().unwrap_or_default() != spec.reasoning {
@@ -2265,6 +2441,11 @@ pub(super) fn validate_managed_recovery_record(
     } else {
         None
     };
+    let mismatch = mismatch.map(str::to_owned).or_else(|| spec.permission_mismatch(
+        record.permission_defaults.as_deref().unwrap_or_default(),
+        record.approval_policy.as_deref().unwrap_or_default(),
+        record.sandbox_mode.as_deref().unwrap_or_default(),
+    ));
     match mismatch {
         Some(field) => Err(LifecycleFailure::definite(
             "runtime_recovery_spec_mismatch",
@@ -2312,7 +2493,7 @@ fn selected_profile_codex_home(
 ) -> anyhow::Result<PathBuf> {
     match &resolved.account.runtime {
         cutex::profiles::model::RuntimeConfig::Host => cutex::config::paths::host_codex_home_dir(),
-        cutex::profiles::model::RuntimeConfig::Docker { .. } => anyhow::bail!("Cutex Docker integration was retired"),
+        cutex::profiles::model::RuntimeConfig::Docker { .. } => anyhow::bail!("TethysUNE Core Docker integration was retired"),
     }
 }
 
@@ -2325,7 +2506,7 @@ impl NativeBootstrapPlan {
 }
 
 fn native_bootstrap_plan(spec: &ManagedAgentSpec) -> anyhow::Result<NativeBootstrapPlan> {
-    let executable = std::env::current_exe().context("failed to resolve Cutex executable")?;
+    let executable = std::env::current_exe().context("failed to resolve TethysUNE Core executable")?;
     let mut args = vec![
         "run".to_string(),
         spec.profile
@@ -2539,6 +2720,15 @@ fn dsh_bus_endpoints(state: &cutex::agent_bus::store::AgentBusState, record: &Cu
 /// Start a DSH agent's runtime and connect it to the Bus (the lifecycle path
 /// of `cutex/runtime/online`): a revert swap a crash left is finished first.
 fn online_dsh(record: &CutexSessionRecord) -> anyhow::Result<()> {
+    cutex::runtime::reference_guard::convert_held_acp_lifecycle()?;
+    if record.dsh_session.as_ref().is_some_and(cutex::runtime::dsh::uses_daemon_transport) {
+        // The Management process owns the provider's private transport and
+        // receives its approval events. The Bus must not spawn a second owner.
+        return cutex::agent_management::outside_host_fence("start ACP via its transport owner", || {
+            super::management_control_plane::ManagementControlClient::connect()?
+                .online_acp(&record.cutex_session_id, record.runtime_generation)
+        })?;
+    }
     let id = record.cutex_session_id.as_str();
     if super::app_server_runtime::runtime_manager().status(id).ok().flatten().is_some_and(|status| status.connected) {
         return Ok(());
@@ -2571,6 +2761,13 @@ fn definite<E: std::fmt::Display>(code: &'static str) -> impl FnOnce(E) -> Lifec
     move |error| LifecycleFailure::definite(code, error.to_string())
 }
 
+fn storage_bootstrap_failure(error: anyhow::Error) -> LifecycleFailure {
+    let code = error
+        .downcast_ref::<cutex::management::v2::storage_directories::DirectoryError>()
+        .map_or("directory_settings_unavailable", |directory| directory.code);
+    LifecycleFailure::definite(code, error.to_string())
+}
+
 /// A runtime start that failed because the agent bus was unreachable or
 /// overloaded is `agent_bus_unavailable` (retry the same action); any other
 /// start failure stays `session_online_failed`.
@@ -2582,6 +2779,19 @@ fn online_failure_code(error: &anyhow::Error) -> &'static str {
     } else {
         "session_online_failed"
     }
+}
+
+pub(super) fn native_start_busy_failure(error: &anyhow::Error) -> LifecycleFailure {
+    LifecycleFailure::definite(
+        cutex::schedules::runtime::RuntimeOnlineFailure::StartBusy.code(),
+        format!("{error:#}; retry the same action"),
+    )
+}
+
+fn observe_unsupported_ultrafast(id: &CutexSessionId) -> Result<(), LifecycleFailure> {
+    let record = load_record(id)?;
+    cutex::agent_management::profile_scope::observe_unsupported_launch(&record)
+        .map_err(unknown("ultrafast_policy_unavailable"))
 }
 
 fn unknown<E: std::fmt::Display>(code: &'static str) -> impl FnOnce(E) -> LifecycleFailure {
@@ -2672,6 +2882,72 @@ pub(super) fn bootstrap_with_creator_for_test(spec: &ManagedAgentSpec, creator: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn member_replace_phase_reaches_the_journal_without_scanning_on_the_fenced_thread() {
+        use super::*;
+        use cutex::management::v2::integration_events::AGENT_MANAGEMENT_PHASE_TRANSITION_METHOD;
+        use cutex::management::v2::repository::{management_v2_repository, ReplayQuery};
+        use cutex::platform::lock_accounting::{FileGuard, Lock};
+
+        // Daemon singletons stay pinned to the first test home that opens
+        // them. A separate child gives this journal and worker a fresh home.
+        const CHILD: &str = "CUTEX_REPLACE_PHASE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "cli_app::agent_management::tests::member_replace_phase_reaches_the_journal_without_scanning_on_the_fenced_thread",
+                "--test-threads=1",
+                "--nocapture",
+            ]).env(CHILD, "1");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                child.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            let result = child.output().unwrap();
+            let out = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && out.contains("1 passed"),
+                "isolated phase publisher test failed: {out}\n{}", String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+
+        let _home = crate::cli_app::test_home::IsolatedTestHome::new("replace-phase").unwrap();
+        let journal = management_v2_repository().unwrap();
+        let stream_id = journal.stream_metadata().unwrap().stream_id;
+        let publisher = ManagementPhasePublisher::background();
+        let owner = format!("cutex.{}", uuid::Uuid::new_v4());
+        let event: AgentManagementPhaseEvent = serde_json::from_value(serde_json::json!({
+            "event_id": "replace:adopted", "action_id": "replace", "project_id": "project",
+            "operation": "replace", "phase": "adopted", "phase_sequence": 1,
+            "committed_at": "2026-12-09T00:00:00Z", "presentation_owner_cutex_session_id": owner
+        })).unwrap();
+        let lock_path = cutex::config::paths::runtime_dir().unwrap().join("fixture-authority.lock");
+        {
+            let lock = fs::OpenOptions::new().read(true).write(true).create_new(true)
+                .open(lock_path).unwrap();
+            let _authority = FileGuard::acquire(lock, Lock::Authority).unwrap();
+            publisher.phase_committed(&event);
+        }
+        // The callback queued the phase without doing journal I/O on the
+        // mutation thread. Only the worker can publish it in this fixture.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let page = journal.page(ReplayQuery {
+                stream_id: Some(stream_id.clone()), after: None,
+                limit: 10, cutex_session_id: Some(owner.clone()),
+            }).unwrap();
+            if let Some(envelope) = page.events.first() {
+                let event = envelope.cutex.as_ref().unwrap();
+                assert_eq!(event.method, AGENT_MANAGEMENT_PHASE_TRANSITION_METHOD);
+                assert_eq!(event.params["phase_event_id"], "replace:adopted");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "phase publication timed out");
+            std::thread::park_timeout(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn memory_injection_create_configuration_persists_false_and_recovery_checks_it() {
         let _home = crate::cli_app::test_home::IsolatedTestHome::new("memory-create-configure").unwrap();
@@ -3027,6 +3303,18 @@ mod tests {
     }
 
     #[test]
+    fn member_startup_creation_requires_a_full_thread_start_window() {
+        use super::super::light_new::{require_thread_start_window, NativeBootstrapConnectFailure, THREAD_START_MINIMUM};
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + THREAD_START_MINIMUM;
+        let expired_preparation = require_thread_start_window(deadline - THREAD_START_MINIMUM).unwrap_err();
+        assert!(expired_preparation.is::<NativeBootstrapConnectFailure>());
+        let future_deadline = Instant::now() + THREAD_START_MINIMUM + Duration::from_secs(1);
+        require_thread_start_window(future_deadline - THREAD_START_MINIMUM).unwrap();
+    }
+
+    #[test]
     fn durable_recovery_distinguishes_claude_compatibility_fields_from_native_policy() {
         let _home = crate::cli_app::test_home::IsolatedTestHome::new("claude-recovery-policy").unwrap();
         let mut desired = spec();
@@ -3044,11 +3332,13 @@ mod tests {
         desired.approval_policy = "on-request".into();
         desired.sandbox_mode = "workspace-write".into();
         record.runtime_backend = CutexSessionRuntimeBackend::Host;
-        assert!(validate_managed_recovery_record(&record, &id, &native, &desired)
-            .unwrap_err().detail.ends_with("approval_policy"));
+        let error = validate_managed_recovery_record(&record, &id, &native, &desired).unwrap_err();
+        assert_eq!(error.code, "runtime_recovery_spec_mismatch");
+        assert!(error.detail.ends_with("approval_policy (expected \"on-request\", observed \"never\")"), "{}", error.detail);
         record.approval_policy = Some(desired.approval_policy.clone());
-        assert!(validate_managed_recovery_record(&record, &id, &native, &desired)
-            .unwrap_err().detail.ends_with("sandbox_mode"));
+        let error = validate_managed_recovery_record(&record, &id, &native, &desired).unwrap_err();
+        assert_eq!(error.code, "runtime_recovery_spec_mismatch");
+        assert!(error.detail.ends_with("sandbox_mode (expected \"workspace-write\", observed \"danger-full-access\")"), "{}", error.detail);
     }
 
     #[test]
@@ -3304,7 +3594,7 @@ mod tests {
         let host = resolved_profile(cutex::profiles::model::RuntimeConfig::Host);
         assert_eq!(
             selected_profile_codex_home(&host).unwrap(),
-            home.root().join(".cutex").join("codex-home")
+            home.root().join(".tethys-une").join("codex-home")
         );
 
         let docker = resolved_profile(cutex::profiles::model::RuntimeConfig::Docker {

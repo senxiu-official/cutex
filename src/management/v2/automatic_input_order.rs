@@ -10,21 +10,14 @@ use std::time::Duration;
 
 /// Unlike MAX(ordinal), this value does not move backwards after a deletion.
 pub(crate) fn watermark(path: &Path) -> anyhow::Result<i64> {
-    if !path.try_exists()? {
-        return Ok(0);
-    }
-    let db = super::read_connection(path)?;
-    if !super::table_exists(&db, "sqlite_sequence")? {
-        return Ok(0);
-    }
-    Ok(db
-        .query_row(
-            "SELECT seq FROM sqlite_sequence WHERE name='automatic_input_order'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?
-        .unwrap_or(0))
+    let ordinal = super::with_cached_reader(path, |db| {
+        if !super::table_exists(db, "sqlite_sequence")? {
+            return Ok(None);
+        }
+        Ok(db.prepare_cached("SELECT seq FROM sqlite_sequence WHERE name='automatic_input_order'")?
+            .query_row([], |row| row.get(0)).optional()?)
+    })?;
+    Ok(ordinal.unwrap_or(0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,6 +43,7 @@ pub struct Candidate {
     pub id: String,
     pub received_at: DateTime<Utc>,
     pub may_wake: bool,
+    pub skip_wait: bool,
 }
 
 /// Allocate no sequence on reads. A legacy row without an ordinal precedes
@@ -215,26 +209,18 @@ fn read_window(db: &Connection, session: &str) -> anyhow::Result<Option<Window>>
 }
 
 pub(crate) fn current_window(path: &Path, session: &str) -> anyhow::Result<Option<Window>> {
-    if !path.try_exists()? {
-        return Ok(None);
-    }
-    let db = super::read_connection(path)?;
-    if !super::table_exists(&db, "automatic_input_windows")? {
-        return Ok(None);
-    }
-    read_window(&db, session)
+    super::with_cached_reader(path, |db| {
+        if !super::table_exists(db, "automatic_input_windows")? {
+            return Ok(None);
+        }
+        read_window(db, session)
+    })
 }
 
 /// Called in the receiving lane after finding no eligible candidates.
 pub(crate) fn clear_window(path: &Path, session: &str) -> anyhow::Result<()> {
-    if !path.try_exists()? {
-        return Ok(());
-    }
-    let db = super::read_connection(path)?;
-    if super::table_exists(&db, "automatic_input_windows")? {
-        if let Some(window) = read_window(&db, session)? {
-            retire_window(path, session, window.id)?;
-        }
+    if let Some(window) = current_window(path, session)? {
+        retire_window(path, session, window.id)?;
     }
     Ok(())
 }
@@ -445,6 +431,7 @@ mod tests {
             id: id.into(),
             received_at,
             may_wake: source == Source::Result,
+            skip_wait: false,
         };
         let ranked = order(
             &path,
@@ -466,6 +453,7 @@ mod tests {
             .unwrap();
         drop(db);
         assert_eq!(watermark(&path).unwrap(), 3);
+        super::super::evict_cached_readers_for_test(&path);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -479,12 +467,14 @@ mod tests {
             id: "first".into(),
             received_at: base,
             may_wake: true,
+            skip_wait: false,
         };
         let later = Candidate {
             source: Source::Bus,
             id: "later".into(),
             received_at: base + chrono::Duration::seconds(80),
             may_wake: false,
+            skip_wait: false,
         };
         let initially = window(
             &path,

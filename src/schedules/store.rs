@@ -407,13 +407,65 @@ impl Store {
         zone: &T,
         limit: usize,
     ) -> anyhow::Result<Vec<Run>> {
+        self.plan_and_claim(now, zone, limit.clamp(1, 32), true)
+    }
+
+    pub(crate) fn plan_while_held<T: TimeZone>(&self, now: DateTime<Utc>, zone: &T) -> anyhow::Result<()> {
+        self.plan_and_claim(now, zone, 8, false).map(drop)
+    }
+
+    pub(crate) fn pending_occurrences(&self, after: i64) -> anyhow::Result<Vec<(i64, Run)>> {
+        let conn = self.connection()?;
+        let mut query = conn.prepare(
+            "SELECT seq,body FROM schedule_runs WHERE seq>?1
+                AND outcome IN ('pending','held','retrying','dispatching') ORDER BY seq LIMIT 32",
+        )?;
+        let rows = query.query_map([after], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (seq, body) = row?;
+            Ok((seq, serde_json::from_str(&body)?))
+        }).collect()
+    }
+
+    pub(crate) fn occurrence(&self, id: &str) -> anyhow::Result<Option<Run>> {
+        let conn = self.connection()?;
+        let body: Option<String> = conn.query_row(
+            "SELECT body FROM schedule_runs WHERE id=?1", [id], |row| row.get(0),
+        ).optional()?;
+        body.map(|body| Ok(serde_json::from_str(&body)?)).transpose()
+    }
+
+    pub(crate) fn lease_occurrence(&self, id: &str, now: DateTime<Utc>) -> anyhow::Result<Option<Run>> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let limit = limit.clamp(1, 32);
+        let body: Option<String> = tx.query_row(
+            "SELECT r.body FROM schedule_runs r JOIN schedules s ON s.id=r.schedule_id
+              WHERE r.id=?1 AND s.deleted_at IS NULL AND s.enabled=1 AND r.next_attempt<=?2
+                AND (r.outcome IN ('pending','held','retrying')
+                     OR (r.outcome='dispatching' AND r.lease_until<=?2))",
+            params![id, now.timestamp_millis()], |row| row.get(0),
+        ).optional()?;
+        let Some(body) = body else { return Ok(None) };
+        let mut run: Run = serde_json::from_str(&body)?;
+        lease_run(&tx, &mut run, now)?;
+        tx.commit()?;
+        Ok(Some(run))
+    }
+
+    fn plan_and_claim<T: TimeZone>(
+        &self,
+        now: DateTime<Utc>,
+        zone: &T,
+        limit: usize,
+        claim: bool,
+    ) -> anyhow::Result<Vec<Run>> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids = {
             let mut q=tx.prepare("SELECT id FROM schedules WHERE enabled=1 AND deleted_at IS NULL AND next_due<=?1 ORDER BY next_due,id LIMIT ?2")?;
+            let plan_limit = if claim { limit as i64 } else { -1 };
             let found = q
-                .query_map(params![now.timestamp_millis(), limit as i64], |r| {
+                .query_map(params![now.timestamp_millis(), plan_limit], |r| {
                     r.get::<_, String>(0)
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -492,6 +544,10 @@ impl Store {
                 )?;
             }
         }
+        if !claim {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
         let mut leased = Vec::new();
         {
             let mut q=tx.prepare("SELECT body FROM schedule_runs WHERE next_attempt<=?1 AND (outcome IN('pending','held','retrying') OR (outcome='dispatching' AND lease_until<=?1)) ORDER BY seq LIMIT ?2")?;
@@ -499,20 +555,12 @@ impl Store {
                 r.get::<_, String>(0)
             })?;
             for raw in rows {
-                let mut run: Run = serde_json::from_str(&raw?)?;
-                run.outcome = "dispatching".into();
-                run.started_at.get_or_insert(now);
-                run.attempts = run.attempts.saturating_add(1);
-                run.lease_token = Some(uuid::Uuid::new_v4().to_string());
+                let run: Run = serde_json::from_str(&raw?)?;
                 leased.push(run);
             }
         }
-        for run in &leased {
-            save_run(
-                &tx,
-                run,
-                Some((now + Duration::minutes(5)).timestamp_millis()),
-            )?;
+        for run in &mut leased {
+            lease_run(&tx, run, now)?;
         }
         tx.commit()?;
         Ok(leased)
@@ -844,6 +892,14 @@ fn read_run(conn: &Connection, seq: u64) -> anyhow::Result<Run> {
     )?;
     Ok(serde_json::from_str(&body)?)
 }
+
+fn lease_run(tx: &Transaction<'_>, run: &mut Run, now: DateTime<Utc>) -> anyhow::Result<()> {
+    run.outcome = "dispatching".into();
+    run.started_at.get_or_insert(now);
+    run.attempts = run.attempts.saturating_add(1);
+    run.lease_token = Some(uuid::Uuid::new_v4().to_string());
+    save_run(tx, run, Some((now + Duration::minutes(5)).timestamp_millis()))
+}
 fn save_run(tx: &Transaction<'_>, run: &Run, lease: Option<i64>) -> anyhow::Result<()> {
     tx.execute(
         "UPDATE schedule_runs SET outcome=?1,next_attempt=?2,lease_until=?3,body=?4 WHERE seq=?5",
@@ -861,12 +917,28 @@ fn save_schedule(tx: &Transaction<'_>, row: &Schedule) -> anyhow::Result<()> {
     tx.execute("UPDATE schedules SET revision=?1,target=?2,enabled=?3,next_due=?4,deleted_at=?5,body=?6 WHERE id=?7",params![signed(row.revision)?,row.target_session_id,row.enabled,row.next_run_at.map(|n|n.timestamp_millis()),row.deleted_at.map(|n|n.timestamp_millis()),serde_json::to_string(row)?,row.id])?;
     Ok(())
 }
+// Keep the revision observed under the writer transaction. A second read
+// could race another edit or run after the caller lost access.
+#[derive(Debug)]
+pub(crate) struct RevisionMismatch(pub u64);
+
+impl std::fmt::Display for RevisionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("schedule revision mismatch")
+    }
+}
+
+pub(crate) fn revision_mismatch(current: u64) -> anyhow::Error {
+    anyhow::Error::new(Error::Conflict("schedule revision mismatch".into()))
+        .context(RevisionMismatch(current))
+}
+
 fn check_revision(row: &Schedule, expected: u64) -> anyhow::Result<()> {
     if row.deleted_at.is_some() {
         return Err(Error::NotFound.into());
     }
     if row.revision != expected {
-        return Err(Error::Conflict("schedule revision mismatch".into()).into());
+        return Err(revision_mismatch(row.revision));
     }
     Ok(())
 }

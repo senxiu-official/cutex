@@ -15,6 +15,11 @@ impl Fixture {
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
+
+    fn select_instance(&self) -> impl Drop + use<> {
+        use crate::config::instance::{scoped_test_selection, Selection};
+        scoped_test_selection(Selection::Custom(self.0.join("instance")))
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -237,6 +242,7 @@ fn assistant_templates_record_local_dst_slots_once_and_keep_the_confirmed_revisi
 #[test]
 fn crud_is_cas_guarded_and_action_replays_survive_restart() {
     let root = Fixture::new();
+    let _instance = root.select_instance();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
     let row = create(&store, "create", now);
@@ -307,19 +313,28 @@ fn crud_is_cas_guarded_and_action_replays_survive_restart() {
 #[test]
 fn missed_runs_catch_up_once_without_a_backlog_after_restart() {
     let root = Fixture::new();
+    let _instance = root.select_instance();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
     let row = create(&store, "catch-up", now);
     let after = now + chrono::Duration::days(30);
-    let claimed = store.claim(after, &Utc, 8).unwrap();
-    assert_eq!(claimed.len(), 1);
-    assert_eq!(claimed[0].scheduled_at, now + chrono::Duration::hours(1));
+    store.plan_while_held(after, &Utc).unwrap();
+    let planned = store.get(&row.id).unwrap().last_run.unwrap();
+    assert_eq!((planned.outcome.as_str(), planned.attempts), ("pending", 0));
+    assert!(planned.started_at.is_none());
+    drop(store);
+    let store = Store::open(&root.0).unwrap();
+    assert!(store.lease_occurrence("not-the-held-run", after).unwrap().is_none());
+    let claimed = store.lease_occurrence(&planned.id, after).unwrap().unwrap();
+    assert!(store.lease_occurrence(&planned.id, after).unwrap().is_none());
+    assert_eq!(claimed.id, planned.id);
+    assert_eq!(claimed.scheduled_at, now + chrono::Duration::hours(1));
     assert!(store.get(&row.id).unwrap().next_run_at.unwrap() > after);
     drop(store);
     let store = Store::open(&root.0).unwrap();
     assert_eq!(store.recover_dispatching(after).unwrap(), 1);
     let retry = store.claim(after, &Utc, 8).unwrap();
-    assert_eq!(retry[0].id, claimed[0].id);
+    assert_eq!(retry[0].id, claimed.id);
     store
         .finish(
             &retry[0],
@@ -375,6 +390,7 @@ impl Runtime for Fake {
 #[test]
 fn offline_target_is_woken_before_normal_message_handoff() {
     let root = Fixture::new();
+    let _instance = root.select_instance();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
     let row = create(&store, "offline", now);
@@ -389,6 +405,7 @@ fn offline_target_is_woken_before_normal_message_handoff() {
 #[test]
 fn paused_target_is_held_and_missed_slots_coalesce_then_resume_once() {
     let root = Fixture::new();
+    let _instance = root.select_instance();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
     let row = create(&store, "pause", now);
@@ -421,6 +438,7 @@ fn paused_target_is_held_and_missed_slots_coalesce_then_resume_once() {
 #[test]
 fn pause_racing_online_never_delivers_and_a_lost_handoff_receipt_reuses_occurrence() {
     let root = Fixture::new();
+    let _instance = root.select_instance();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
     let row = create(&store, "race", now);
@@ -462,6 +480,11 @@ fn pause_racing_online_never_delivers_and_a_lost_handoff_receipt_reuses_occurren
 }
 #[test]
 fn disable_cancels_unreserved_runs_and_reserved_run_lease_is_cas_guarded() {
+    if crate::test_support::test_runs_in_private_home(
+        "schedules::tests::disable_cancels_unreserved_runs_and_reserved_run_lease_is_cas_guarded",
+    ) {
+        return;
+    }
     let root = Fixture::new();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
@@ -492,6 +515,7 @@ fn disable_cancels_unreserved_runs_and_reserved_run_lease_is_cas_guarded() {
 #[test]
 fn lists_are_bounded_and_agent_scope_cannot_read_another_target() {
     let root = Fixture::new();
+    let _instance = root.select_instance();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
     for i in 0..5 {
@@ -533,6 +557,7 @@ fn owner_only_routes_and_schema_match_real_resources() {
         Some(crate::management::v2::access::Class::OwnerOnly)
     );
     let root = Fixture::new();
+    let _instance = root.select_instance();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
     let row = create(&store, "schema", now);
@@ -563,6 +588,7 @@ fn schema_version_and_kernel_lock_prevent_parallel_workers() {
 #[test]
 fn retargeted_agent_list_never_discloses_the_previous_targets_audit_message() {
     let root = Fixture::new();
+    let _instance = root.select_instance();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
     let row = create(&store, "retarget", now);
@@ -617,6 +643,7 @@ fn retargeted_agent_list_never_discloses_the_previous_targets_audit_message() {
 #[test]
 fn concurrent_claims_share_one_durable_occurrence() {
     let root = Fixture::new();
+    let _instance = root.select_instance();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
     let row = create(&store, "concurrent", now);
@@ -656,6 +683,7 @@ fn missing_or_archived_target_is_audited_without_online_or_handoff() {
         }
     }
     let root = Fixture::new();
+    let _instance = root.select_instance();
     let store = Store::open(&root.0).unwrap();
     let now = at("2026-01-01T00:00:00Z");
     let row = create(&store, "archived", now);
@@ -670,6 +698,7 @@ fn missing_or_archived_target_is_audited_without_online_or_handoff() {
 fn held_and_retrying_backoff_is_durable_and_caps_at_ten_minutes() {
     for outcome in ["held", "retrying"] {
         let root = Fixture::new();
+        let _instance = root.select_instance();
         let mut store = Store::open(&root.0).unwrap();
         let now = at("2026-01-01T00:00:00Z");
         let row = create(&store, outcome, now);

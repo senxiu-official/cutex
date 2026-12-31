@@ -10,6 +10,74 @@ use cutex::launch::stock::{StockBundle, VerifiedFile};
 
 pub(super) fn run(command: InstanceCommand) -> anyhow::Result<()> {
     match command {
+        #[cfg(target_os = "linux")]
+        InstanceCommand::RepairDevice {
+            apply,
+            confirm_stopped,
+        } => {
+            anyhow::ensure!(
+                apply.is_none() || confirm_stopped,
+                "confirm all writers are stopped"
+            );
+            let plan = cutex::upgrade::identity::repair_device(apply.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            if apply.is_none() {
+                eprintln!(
+                    "Preview only. Review both roots and stop all writers before running\n  tethys-une-core instance repair-device --apply {} --confirm-stopped",
+                    plan.confirmation
+                );
+            } else {
+                eprintln!("Verified the registered Linux roots.");
+            }
+            Ok(())
+        }
+        InstanceCommand::ForgetMissing {
+            data_dir,
+            apply,
+            confirm_stopped,
+        } => {
+            anyhow::ensure!(
+                apply.is_none() || confirm_stopped,
+                "confirm all writers are stopped"
+            );
+            let plan = cutex::upgrade::identity::forget_missing(&data_dir, apply.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            if apply.is_none() {
+                eprintln!(
+                    "Preview only. Verify the missing directory and any link to remove. Stop all writers, then repeat with --apply {} --confirm-stopped",
+                    plan.confirmation
+                );
+            } else {
+                eprintln!("Cleared the retained registration. You can install again.");
+            }
+            Ok(())
+        }
+        InstanceCommand::Repair {
+            data_dir,
+            instance_id,
+            apply,
+            confirm_stopped,
+        } => {
+            anyhow::ensure!(
+                apply.is_none() || confirm_stopped,
+                "confirm all writers are stopped"
+            );
+            let plan = cutex::upgrade::identity::repair_default(
+                &data_dir,
+                &instance_id,
+                apply.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            if apply.is_none() {
+                eprintln!(
+                    "Preview only. Stop all writers, then repeat with --apply {} --confirm-stopped",
+                    plan.confirmation
+                );
+            } else {
+                eprintln!("Instance repair verified.");
+            }
+            Ok(())
+        }
         InstanceCommand::Init {
             name,
             management_port,
@@ -32,7 +100,7 @@ pub(super) fn run(command: InstanceCommand) -> anyhow::Result<()> {
 fn require_custom_home() -> anyhow::Result<PathBuf> {
     instance::custom_home()?.with_context(|| {
         format!(
-            "set {}=<absolute dir> to select an independent instance (the default ~/.cutex is not one)",
+            "set TETHYS_UNE_HOME or {} to an absolute directory separate from the default data directory",
             instance::HOME_ENV
         )
     })
@@ -44,11 +112,20 @@ fn init(options: InitOptions) -> anyhow::Result<()> {
     // existing one; then the guard must pass.
     cutex::management::client_tokens::ensure_private_dir(&home)?;
     instance::verify_private_home(&home)?;
+    // The generic startup path cannot write here before require_custom_home
+    // and the private-directory check. Preserve the same first-use decision.
+    cutex::config::fresh_agent_permissions::run_on_startup("cli", false)?;
     let (_, had_section) = cutex::config::store::update_codez_config(|config| {
         let had_section = config.instance.is_some();
         *config = instance::init_config(config.clone(), &options)?;
         Ok(had_section)
     })?;
+    // The config transaction has released its writer before the durable
+    // identity is published. A retry after interruption reuses the same ID.
+    cutex::config::identity::ensure_instance_id(
+        &cutex::config::paths::home_dir().context("cannot resolve OS user home")?,
+        &home,
+    )?;
     println!(
         "{} instance {:?} at {}",
         if had_section { "checked" } else { "initialized" },
@@ -84,7 +161,7 @@ fn show(json: bool) -> anyhow::Result<()> {
     match (&custom, &config.instance) {
         (None, _) => println!("default instance"),
         (Some(_), Some(section)) => println!("instance {} (isolated)", section.name),
-        (Some(_), None) => println!("uninitialized instance: run `cutex instance init`"),
+        (Some(_), None) => println!("uninitialized instance: run `tethys-une-core instance init`"),
     }
     println!("home:            {}", home.display());
     println!("config:          {}", config_path.display());

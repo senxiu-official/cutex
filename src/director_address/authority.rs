@@ -88,14 +88,21 @@ impl Cache {
     }
 }
 pub(super) fn get(project: &str) -> Result<(String, String, u64), AskError> {
+    let projection = all()?;
+    let (director, epoch) = projection
+        .get(project)
+        .ok_or_else(|| AskError::new("director_not_found", "Project has no active Director"))?;
+    Ok((project.into(), director.clone(), *epoch))
+}
+
+pub(crate) fn all() -> Result<Arc<Projection>, AskError> {
     if let Some(projection)=FENCED.with(|slot|slot.borrow().clone()) {
-        return projection.get(project).map(|(director,epoch)|(project.into(),director.clone(),*epoch))
-            .ok_or_else(||AskError::new("director_not_found","Project has no active Director"));
+        return Ok(projection);
     }
     let path = crate::config::paths::runtime_dir()
         .map_err(store::unavailable)?
         .join("agent-management/v1");
-    let projection = CACHE.get_or_init(Default::default).load(&path, || {
+    CACHE.get_or_init(Default::default).load(&path, || {
         let snapshot =
             crate::memory::load_agent_management_directory().map_err(store::unavailable)?;
         Ok(snapshot
@@ -112,11 +119,7 @@ pub(super) fn get(project: &str) -> Result<(String, String, u64), AskError> {
                 )
             })
             .collect())
-    })?;
-    let (director, epoch) = projection
-        .get(project)
-        .ok_or_else(|| AskError::new("director_not_found", "Project has no active Director"))?;
-    Ok((project.into(), director.clone(), *epoch))
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -172,8 +175,16 @@ mod tests {
     }
     #[test]
     fn unchanged_authority_reads_once_and_shares_its_small_projection() {
+        // The cache is local, but this test's real roster stamp still uses
+        // the process's SQLite reader and default-instance discovery.
+        if crate::test_support::test_runs_in_private_home(
+            "director_address::authority::tests::unchanged_authority_reads_once_and_shares_its_small_projection",
+        ) {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("authority-projection-{}", uuid::Uuid::new_v4()));
         let path = commit_roster(&root, "v1");
+        assert!(roster_stamp(&path).is_some(), "fixture must have a verified roster stamp");
         let cache = Cache::default();
         let calls = std::cell::Cell::new(0);
         let mut first = None;

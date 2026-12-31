@@ -64,9 +64,7 @@ pub fn reserve_agent_bus_message_id(
             already_enqueued: false,
         });
     };
-    let mut state = state
-        .lock()
-        .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
+    let mut state = AgentBusState::roster(state, Some(target_id))?;
     prune_recent_agent_sends(&mut state, now);
     if let Some(record) = state.recent_sends.get(&dedupe_key) {
         return Ok(AgentBusSendIdReservation {
@@ -98,9 +96,7 @@ pub fn ack_agent_messages(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    let mut state = state
-        .lock()
-        .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
+    let mut state = AgentBusState::roster(state, Some(agent_id))?;
     let Some(queue) = state.messages.get_mut(agent_id) else {
         return Ok(0);
     };
@@ -133,9 +129,7 @@ pub struct QueuedAgentBusMessage {
 pub fn queued_agent_messages(
     state: &Arc<Mutex<AgentBusState>>,
 ) -> anyhow::Result<Vec<QueuedAgentBusMessage>> {
-    let state = state
-        .lock()
-        .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
+    let state = AgentBusState::roster(state, None)?;
     let mut queued = state
         .messages
         .iter()
@@ -213,15 +207,8 @@ pub fn poll_agent_messages(
     ack_mode: bool,
     now: u64,
 ) -> anyhow::Result<(String, Vec<AgentBusMessage>)> {
-    let mut state = state
-        .lock()
-        .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
-    let agent_name = if let Some(agent) = state.agents.get_mut(agent_id) {
-        agent.last_seen_epoch_secs = now;
-        agent.name.clone()
-    } else {
-        agent_id.to_string()
-    };
+    let mut state = AgentBusState::roster(state, Some(agent_id))?;
+    let agent_name = touch_polling_agent(&mut state, agent_id, now);
     let messages = if ack_mode {
         state
             .messages
@@ -232,10 +219,19 @@ pub fn poll_agent_messages(
         state
             .messages
             .remove(agent_id)
-            .map(|queue| queue.into_iter().collect::<Vec<_>>())
+            .map(super::store::AgentBusInbox::into_messages)
             .unwrap_or_default()
     };
     Ok((agent_name, messages))
+}
+
+pub(super) fn touch_polling_agent(state: &mut AgentBusState, agent_id: &str, now: u64) -> String {
+    if let Some(agent) = state.agents.get_mut(agent_id) {
+        agent.last_seen_epoch_secs = now;
+        agent.name.clone()
+    } else {
+        agent_id.to_string()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,9 +379,7 @@ pub fn enqueue_agent_bus_message_once_with_id(
         external_action_id.as_deref(),
         external_message_id.as_deref(),
     );
-    let mut state = state
-        .lock()
-        .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
+    let mut state = AgentBusState::roster(state, Some(target_id))?;
     prune_recent_agent_sends(&mut state, now);
     if let Some(record) = dedupe_key
         .as_ref()

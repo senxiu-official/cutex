@@ -1,7 +1,7 @@
 //! Atomic owner-input result reservation. Native IO belongs to the caller.
 use super::model::*;
 use super::returns::{
-    event_submission, fit_returns, remove_event_lease, return_item, waiting, OWNER_NOTE_PREFIX,
+    event_submission, recipient_packet, remove_event_lease, return_item, waiting, OWNER_NOTE_PREFIX,
 };
 use super::scheduler::Submission;
 use super::store::{AskState, AskStore};
@@ -73,6 +73,8 @@ fn open(state: &AskState, session: &str) -> bool {
 
 fn eligible(state: &AskState, delivery: &DeliveryRecord, session: &str) -> bool {
     !delivery.passive
+        // Keep revocable prompts on the results lane with its final check.
+        && !super::continuation::stall::is_stall(delivery)
         && delivery.owner_input_id.is_none()
         && delivery.event_id.is_none()
         && super::delivery::actionable(state, delivery)
@@ -98,14 +100,14 @@ pub fn reserve_owner_results(
     settings: DocumentSettings,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<OwnerResultBundle>> {
-    reserve_owner_results_filtered(store, session, owner_input_id, generation, receiver_limit, settings, now, false)
+    reserve_owner_results_filtered(store, session, owner_input_id, generation, receiver_limit, settings, now, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn reserve_owner_results_filtered(
     store: &AskStore, session: &str, owner_input_id: &str, generation: u64,
     receiver_limit: ReceiverLimit, settings: DocumentSettings, now: DateTime<Utc>,
-    ordered_start: bool,
+    ordered_start: bool, delegation_source_v1: bool,
 ) -> anyhow::Result<Option<OwnerResultBundle>> {
     let eligible_for_owner = |state: &AskState, delivery: &DeliveryRecord| {
         eligible(state, delivery, session)
@@ -115,6 +117,20 @@ pub fn reserve_owner_results_filtered(
         !owner_input_id.is_empty(),
         "owner input id must not be empty"
     );
+    // Only rule out an empty lane. Keep the full source checks below for
+    // existing reservations and for any potential new owner submission.
+    {
+        let preview = store.owner_reservations(owner_input_id, true)?;
+        if !preview.deliveries.values().any(|delivery| {
+            delivery.owner_input_id.as_deref() == Some(owner_input_id)
+                || (delivery.state == DeliveryState::Pending && !delivery.passive
+                    && !delivery.owner_hold && delivery.event_id.is_none()
+                    && delivery.owner_input_id.is_none()
+                    && super::delivery::is_for(&preview, delivery, session))
+        }) {
+            return Ok(None);
+        }
+    }
     let state = store.shared()?;
     if let Some(event) = reserved_event(&state, session, owner_input_id) {
         return bundle(store, &state, event).map(Some);
@@ -144,11 +160,13 @@ pub fn reserve_owner_results_filtered(
     }
     let message_id = new_id(OWNER_NOTE_PREFIX);
     let items: Vec<_> = pairs.iter().map(|(_, item)| item.clone()).collect();
-    let fitted = fit_returns(
-        &items,
+    let deliveries: Vec<_> = pairs.iter().map(|(id, _)| &state.deliveries[id]).collect();
+    let fitted = recipient_packet(
+        session, &state, &deliveries, &items,
         &receiver_limit.budget(settings.margin_percent),
         &message_id,
         settings.preview_bytes as usize,
+        delegation_source_v1,
     );
     // Reserve exactly what the fitter rendered. Deferred items keep FIFO;
     // individually unfit items also remain pending, never passive or lost.
@@ -183,7 +201,7 @@ pub fn reserve_owner_results_filtered(
         None,
         now,
     )?;
-    let reserved = super::pause_admission::with_state_or(store, None, |state, _| {
+    let reserved = super::pause_admission::try_result_reservation(store, |state| {
         if let Some(event) = reserved_event(state, session, owner_input_id) {
             return Some(event.clone());
         }
@@ -213,6 +231,7 @@ pub fn reserve_owner_results_filtered(
                 .owner_input_id = Some(owner_input_id.into());
         }
         let event = state.events.get_mut(&event_id).expect("reserved event");
+        event.delegation_source_v1 = delegation_source_v1;
         event.event_artifact = Some(artifact);
         event.view = Some(view);
         let event = event.clone();
@@ -393,6 +412,43 @@ mod tests {
     }
 
     #[test]
+    fn owner_preflight_history_budget_keeps_an_empty_lane_keyed() {
+        let (store, dir) = temp_store("empty-owner-preflight");
+        super::super::overview_cost::seed(&store);
+        store.clear_test_snapshot();
+        let ((), bytes) = super::super::overview_cost::measure(|| {
+            assert!(!store.owner_delivery_reserved(REQUESTER, "owner").unwrap());
+            assert!(!store.session_delivery_paused(REQUESTER).unwrap());
+            assert!(store.session_admission_lease(REQUESTER).unwrap().is_none());
+            assert!(reserve(&store, "owner", Utc::now()).is_none());
+            assert!(!store.queue_repository().unwrap().needs_admission_poll().unwrap());
+        });
+        println!("owner preflight + poll miss={bytes}");
+        assert!(bytes > 0 && bytes < 1024*1024);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn late_lease_writer_keeps_owner_results_pending_until_retry() {
+        let (store, dir) = temp_store("late-owner-lease");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
+        let now = Utc::now();
+        let id = pending(&store, "owner-answer", now);
+        let attempt = || super::reserve_owner_results(
+            &store, REQUESTER, "owner-1", 1, ReceiverLimit::Off, DocumentSettings::default(), now,
+        );
+        assert!(store.with_late_lease_writer(false, attempt).is_none());
+        let state = store.shared().unwrap();
+        assert!(state.events.is_empty() && state.next_step_leases.is_empty());
+        assert!(state.deliveries[&id].owner_input_id.is_none());
+        let bundle = attempt().unwrap().unwrap();
+        assert_eq!(bundle.input_ids, [id]);
+        assert_eq!(attempt().unwrap().unwrap(), bundle);
+        assert_eq!(store.shared().unwrap().events.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn owner_steer_captures_a_just_arrived_answer_without_waiting_for_busy_deadline() {
         let (store, dir) = temp_store("owner-carry-just-ready-answer");
         let now = Utc::now();
@@ -425,6 +481,7 @@ mod tests {
         for persisted in [true, false] {
             let (world, world_dir) = world("owner-carry-lost-generation");
             let (store, dir) = temp_store("owner-carry-lost-generation");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
             let now = Utc::now();
             let ids = [pending(&store, "lost-one", now), pending(&store, "lost-two", now)];
@@ -491,6 +548,7 @@ mod tests {
             for change_delivery in [false, true] {
                 let (world, world_dir) = world("owner-carry-cas");
                 let (store, dir) = temp_store("owner-carry-cas");
+                let _instance = crate::asks::store::tests::private_authority(&dir);
                 let now = Utc::now();
                 let id = pending(&store, "cas-answer", now);
                 let bundle = reserve(&store, "owner-cas", now).unwrap();
@@ -529,6 +587,7 @@ mod tests {
     fn stale_blocked_notice_owner_carry_and_resume_both_commit_orders() {
         for reserve_first in [false, true] {
             let (store, dir) = temp_store("stale-notice-owner-carry-race");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let now = Utc::now();
             let (ask, notice) = store.with_state(|state| {
                 let (ask, _) = state.create_ask(new_ask("blocked", "blocked"), now).unwrap();
@@ -565,6 +624,7 @@ mod tests {
     #[test]
     fn fixed_selection_duplicate_owner_and_proven_refusal_release() {
         let (store, dir) = temp_store("owner-carry-fixed");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let now = Utc::now();
         let first = pending(&store, "first", now);
         let held = pending(&store, "held", now);
@@ -659,6 +719,7 @@ mod tests {
         for stopped in [false, true] {
             let (world, world_dir) = world("owner-carry-paused-unsent");
             let (store, dir) = temp_store("owner-carry-paused-unsent");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
             let now = Utc::now();
             let ready = pending(&store, "paused-ready", now);
@@ -706,6 +767,7 @@ mod tests {
         for stopped in [false, true] {
             let (world, world_dir) = world("owner-carry-paused-receipt");
             let (store, dir) = temp_store("owner-carry-paused-receipt");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
             let now = Utc::now();
             let ready = pending(&store, "paused-receipt", now);
@@ -1043,6 +1105,7 @@ mod tests {
     #[test]
     fn partial_receiver_budget_reserves_only_rendered_results() {
         let (store, dir) = temp_store("owner-carry-partial-budget");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let now = Utc::now();
         let first = pending(&store, "partial-first", now);
         let second = pending(&store, "partial-second", now + chrono::Duration::seconds(1));
@@ -1060,11 +1123,12 @@ mod tests {
         let before = store.snapshot().unwrap();
         let item = return_item(&store, &before, &before.deliveries[&first]).unwrap();
         let settings = DocumentSettings::default();
-        let single = fit_returns(
+        let single = crate::asks::returns::fit_returns(
             &[item],
             &ReceiverLimit::Off.budget(settings.margin_percent),
             "sizing-only",
             settings.preview_bytes as usize,
+            false,
         );
         let limit = ReceiverLimit::RawText((single.text.len() + 256) as u64);
         let bundle = reserve_owner_results(
@@ -1162,6 +1226,7 @@ mod tests {
     #[test]
     fn owner_batch_caps_source_ids_and_only_marks_accepted_as_carried() {
         let (store, dir) = temp_store("owner-carry-cap");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let now = Utc::now();
         let mut ids = Vec::new();
         for n in 0..66 {

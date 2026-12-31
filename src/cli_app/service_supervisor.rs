@@ -1,39 +1,70 @@
 //! Windows managed installs: the `cutex service run` supervisor (started by
-//! the `\Cutex\cutex-supervisor` task `cutex service install` registers)
+//! the single logon task recorded by `cutex service install`)
 //! owns the Agent Bus and the Management API as one unit. Start brings
 //! both up (starting the task first when no supervisor runs); Stop and
 //! Restart act on both, Management first.
 use super::{Action, Service};
 use cutex::upgrade::layout::Layout;
-use cutex::upgrade::service::{ServiceControl, ServiceNames, SupervisorControl};
+use cutex::upgrade::service::{RealExec, ServiceNames};
+use anyhow::ensure;
 use cutex::upgrade::supervisor::{self, ChildStatus};
 use std::time::Duration;
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(super) fn run(layout: &Layout, service: Service, action: Action, timeout: Duration) -> anyhow::Result<String> {
+    run_with(layout, service, action, timeout, |name, start| {
+        if start {
+            supervisor::task::start(layout, name, &RealExec)?;
+        } else {
+            let task = supervisor::task::verify(layout, name, &RealExec)?;
+            ensure!(task.enabled, "supervisor task is disabled for maintenance");
+            supervisor::task::verify_live(layout)?;
+        }
+        Ok(())
+    })
+}
+
+fn run_with(
+    layout: &Layout, service: Service, action: Action, timeout: Duration,
+    check: impl Fn(&str, bool) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
     let record = layout.read_install()?;
-    let control = SupervisorControl { layout, timeout, task_name: ServiceNames::of(&record).task_name };
-    match action {
-        Action::Status => {}
-        Action::Start => control.start_all()?,
-        Action::Stop => {
-            if supervisor::running(layout) {
-                control.stop_all()?;
+    ensure!(record.os == "windows" && record.service_manager == cutex::upgrade::service_manager::SUPERVISOR,
+        "installation has a different service manager");
+    let name = ServiceNames::checked(&record)?.task_name;
+    // Human Stop leaves the supervisor in place. Only the upgrade runner
+    // disables the task and exits the supervisor before replacing bin.
+    let request = |desired| -> anyhow::Result<()> {
+        check(&name, false)?;
+        let seq = supervisor::request(layout, desired, "human service")?;
+        let status = supervisor::wait_ack(layout, seq, timeout)?;
+        ensure!(status.desired == desired, "unexpected supervisor acknowledgement");
+        Ok(())
+    };
+    if matches!(action, Action::Stop | Action::Restart) {
+        if supervisor::running_checked(layout)? {
+            request(supervisor::Desired::Stopped)?;
+        } else {
+            supervisor::task::require_children_stopped(layout)?;
+        }
+    }
+    if matches!(action, Action::Start | Action::Restart) {
+        if !supervisor::running_checked(layout)? {
+            check(&name, true)?;
+            let deadline = std::time::Instant::now() + timeout;
+            while !supervisor::running_checked(layout)? {
+                ensure!(std::time::Instant::now() < deadline, "supervisor did not start");
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
-        Action::Restart => {
-            if supervisor::running(layout) {
-                control.stop_all()?;
-            }
-            control.start_all()?;
-        }
+        request(supervisor::Desired::Running)?;
     }
     summarize(layout, service, action)
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn summarize(layout: &Layout, service: Service, action: Action) -> anyhow::Result<String> {
-    let running = supervisor::running(layout);
+    let running = supervisor::running_checked(layout)?;
     let status = supervisor::read_status(layout);
     let child = status.as_ref().map(|status| match service {
         Service::Bus => &status.bus,
@@ -47,7 +78,7 @@ fn summarize(layout: &Layout, service: Service, action: Action) -> anyhow::Resul
         _ => "stopped".into(),
     };
     let mut text = format!(
-        "{} · cutex supervisor ({})\nState: {state} · Supervisor: {}",
+        "{} · TethysUNE Core supervisor ({})\nState: {state} · Supervisor: {}",
         service.name(),
         layout.base.display(),
         if running { "running" } else { "not running" }
@@ -76,11 +107,9 @@ fn summarize(layout: &Layout, service: Service, action: Action) -> anyhow::Resul
     Ok(text)
 }
 
-/// The managed install the CLI belongs to: `CUTEX_INSTALL_BASE` / the
-/// running executable's layout, else the platform default base when it holds
-/// an `install.json`.
+/// A platform default on disk is insufficient to bind a hand-deployed CLI.
 pub(super) fn managed_layout() -> Option<Layout> {
-    Layout::detect().or_else(|| Layout::default_layout().filter(Layout::is_managed))
+    Layout::detect()
 }
 
 #[cfg(test)]
@@ -106,6 +135,31 @@ mod tests {
         Layout::at(dir)
     }
 
+    fn run(layout: &Layout, service: Service, action: Action, timeout: Duration) -> anyhow::Result<String> {
+        run_with(layout, service, action, timeout, |name,start| {
+            assert_eq!(name, r"\Cutex-test\cutex-supervisor");
+            assert!(!start, "the fixture holds the supervisor lock");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rejects_foreign_names_and_refuses_replaced_registration_before_control() {
+        let layout = layout();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = fake_supervisor(&layout, stop.clone());
+        let err = run_with(&layout, Service::Bus, Action::Restart, Duration::ZERO, |_,_| anyhow::bail!("changed")).unwrap_err();
+        assert!(err.to_string().contains("changed"));
+        let mut record = layout.read_install().unwrap();
+        record.task_name = Some(r"\Other\cutex-supervisor".into());
+        layout.write_install(&record).unwrap();
+        assert!(run(&layout, Service::Bus, Action::Stop, Duration::ZERO).is_err());
+        stop.store(true, Ordering::SeqCst);
+        assert!(handle.join().unwrap().is_empty());
+        assert!(!supervisor::control_path(&layout).exists());
+        std::fs::remove_dir_all(&layout.base).unwrap();
+    }
+
     fn child(state: &str, pid: Option<u32>) -> ChildStatus {
         ChildStatus { state: state.into(), pid, ..Default::default() }
     }
@@ -127,7 +181,7 @@ mod tests {
             bus,
             management,
         };
-        std::fs::write(supervisor::status_path(layout), serde_json::to_vec(&status).unwrap()).unwrap();
+        cutex::config::atomic::write_private_pretty_json_atomic(&supervisor::status_path(layout), &status, "test").unwrap();
     }
 
     /// A stand-in supervisor: holds the lock and acknowledges control requests.
@@ -170,6 +224,25 @@ mod tests {
         write_status(&layout, Desired::Running, 0);
         let text = run(&layout, Service::Management, Action::Status, Duration::from_secs(5)).unwrap();
         assert!(text.contains("State: unsupervised"), "{text}");
+        std::fs::remove_dir_all(&layout.base).unwrap();
+    }
+
+    #[test]
+    fn stopping_with_an_old_child_receipt_does_not_control_the_reused_pid() {
+        let layout = layout();
+        write_status(&layout, Desired::Running, 0);
+        let mut status = supervisor::read_status(&layout).unwrap();
+        status.bus.pid = Some(std::process::id());
+        status.management.pid = None;
+        let save = |status: &Status| {
+            cutex::config::atomic::write_private_pretty_json_atomic(&supervisor::status_path(&layout), status, "test").unwrap();
+        };
+        save(&status);
+        assert!(run(&layout, Service::Bus, Action::Stop, Duration::ZERO).is_err());
+        status.bus.process_started_at = Some("2000-01-01T00:00:00Z".into());
+        save(&status);
+        run(&layout, Service::Bus, Action::Stop, Duration::ZERO).unwrap();
+        assert!(!supervisor::control_path(&layout).exists());
         std::fs::remove_dir_all(&layout.base).unwrap();
     }
 

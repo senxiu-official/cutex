@@ -64,6 +64,16 @@ pub struct GateInputs {
 }
 
 impl GateInputs {
+    pub(crate) fn include_assistant_project(&mut self, project: &str) {
+        if let Some(reach) = self.requester.as_mut().and_then(|party| party.caps.reach.as_mut()) {
+            let domain = format!("project:{project}");
+            if !reach.contains(&domain) {
+                reach.push(domain);
+                reach.sort();
+            }
+        }
+    }
+
     /// Load both parties from the session store, the boundary and the
     /// agent-security config.
     pub fn load(requester: Option<&str>, target: &str) -> Result<Self, AskError> {

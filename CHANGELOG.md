@@ -1,3 +1,151 @@
+## 0.3.0 "Everflow"
+
+### Added
+
+- In the desktop's built-in browser, agents can answer page dialogs, read long pages in parts, edit fields, locate page elements, and upload or download files for their current task, when the desktop version supports these actions.
+  桌面版本支持时，智能体可以在桌面内置浏览器中应答网页对话框、分段读取长页面、编辑输入框、定位页面元素，并为当前任务上传或下载文件。
+- In a delegation, an agent can ask to be woken when a process exits, a file changes, an HTTP service on this host that it is allowed to check responds, or a command it starts finishes, and host settings limit how many such commands run at once and for how long.
+  在委托中，智能体可以设定在进程退出、文件变化、本机上获准检查的 HTTP 服务响应或其启动的命令结束时被唤醒；主机设置可限制此类命令的同时运行数量和最长运行时间。
+- Project memory keeps a version history, so the owner can compare, undo or permanently forget a change, and reverting an agent can also restore the memory topics it changed.
+  项目记忆保留版本历史，主人可以对比、撤销或永久遗忘某次修改；回退智能体时也可以一并恢复它改动过的记忆条目。
+- From an account, the owner can archive its agents in one batch and undo that, preview what deleting the account will cancel, revoke or release, and delete the account together with its archived agents.
+  主人可以在账号中一次归档其下的智能体并可撤销，预览删除账号时将取消、撤回或释放的内容，并将账号与其已归档的智能体一并删除。
+- A Claude agent can move to another Claude subscription account after a completed turn, and Codex accounts that reach the same service can be grouped so that an agent switches to another endpoint in its group after the owner confirms what is carried over.
+  Claude 智能体可在一轮结束后切换到另一个 Claude 订阅账号；连接同一服务的 Codex 账号可以分组，主人确认要带过去的对话内容后，智能体即可切换到组内的其他接口。
+- When forking an agent, the owner can choose its model and reasoning effort and how often the fork is reminded of its source, and can dismiss or restore that reminder later.
+  分叉智能体时，主人可以选择模型和推理强度，并设定提醒分叉来源的频率；之后也可关闭或恢复这一提醒。
+- Runtime cleanup shows which agents or earlier upgrades keep a version and can discard those undo records, a runtime installed from Getting started can be uninstalled there, archived agents can be included in a runtime upgrade on request, and Getting started sets up Google Antigravity step by step.
+  运行时清理会说明哪些智能体或之前的升级保留着某个版本，并可放弃这些撤销记录；从「开始使用」安装的运行时可在原处卸载；运行时升级可按需包含已归档的智能体；「开始使用」可分步检测并配置 Google Antigravity。
+- After an ordinary session is deleted, cutex removes its Native directory once nothing references it and no generated images or history remain, and storage cleanup can preview Native caches and backups of old reverts by category before removing them.
+  删除普通会话后，若其 Native 目录不再被引用且没有剩余的生成图片或历史，cutex 会自动回收该目录；存储清理还可按类别预览 Native 缓存和较早回退的备份，确认后再删除。
+- Personal assistants receive authorized messages from agents and from assistants on your paired hosts, an offline assistant is started to read them, and a pairing between two of your own hosts can be upgraded in place with consent on both hosts or have its own-host settings reverted.
+  个人助理可以接收来自智能体和配对主机上其他个人助理的已授权消息，离线的个人助理会被启动来读取；两台自有主机之间的配对可在双方同意后原地升级，也可撤销已应用的自有主机设置。
+- For desktops too old to upgrade the backend themselves, a bootstrap installer for Windows x64 and Linux x64 (systemd user services) installs cutex 0.3.0 on a host without cutex data (the backend only, not the Codex runtime or the desktop) or upgrades a managed install on the release channel; it is signed with minisign, not with a Windows code signature, so verify its `.minisig` before running it and expect a SmartScreen prompt on Windows.
+  为桌面版本太旧、无法在应用内升级后端的用户新增引导安装器（Windows x64、使用 systemd 用户服务的 Linux x64）：在还没有 cutex 数据的主机上安装 cutex 0.3.0（只装后端，不装 Codex 运行时和桌面），或升级 release 通道上的托管安装；它使用 minisign 签名，没有 Windows 代码签名，运行前请先验证 `.minisig`，Windows 上会出现 SmartScreen 提示。
+- When an API key is added, the host can check it before it is saved and show the provider's balance when the provider reports one; a custom gateway is checked only at a public HTTPS address it reaches without a proxy.
+  添加 API key 时，主机可在保存前验证密钥，服务商提供余额时一并显示；自定义网关只在无需代理即可访问的公开 HTTPS 地址上验证。
+
+- The backend is now called TethysUNE Core. After installation, `tethys-une-core` runs the same installation as `cutex` (existing `cutex` commands and scripts keep working without a warning), and an optional short command `tethys1` is added when that name is free. Fresh installs use the data directory `~/.tethys-une` (Windows `%USERPROFILE%\.tethys-une`) and `TETHYS_UNE_HOME`; upgrades keep `~/.cutex`, `CUTEX_HOME`, the existing services and the scheduled task. The program files, release asset names and MCP keys keep their `cutex` names in 0.3.0.
+  后端更名为 TethysUNE Core。安装后，`tethys-une-core` 与 `cutex` 运行同一套安装（原有的 `cutex` 命令和脚本继续可用，不提示弃用）；名字未被占用时还会加一个可选的短命令 `tethys1`。全新安装使用数据目录 `~/.tethys-une`（Windows 为 `%USERPROFILE%\.tethys-une`）和 `TETHYS_UNE_HOME`；升级则保留 `~/.cutex`、`CUTEX_HOME`、原有服务和计划任务。0.3.0 的程序文件、发布资产名和 MCP 键仍沿用 `cutex`。
+- An opt-in quota guard for Claude subscription agents pauses an agent at its next tool call when its account reaches the agent's threshold (default 98%) of the 5-hour window, and resumes it after that window resets; weekly windows never trip it. While the agent is paused, a light request every 50 minutes keeps its prompt cache warm (on by default once the guard is on), and its running subagents stop at their next tool call. With the Claude runtime in this release set, the guard reads the 5-hour window while a guarded agent is in a turn, and otherwise from the stored usage reading.
+  新增可选的额度守卫，适用于 Claude 订阅账号的智能体：账号用量达到该智能体设定的 5 小时窗口阈值（默认 98%）时，智能体会在下一次工具调用时暂停，等这个窗口重置后再恢复；周窗口不会触发。暂停期间每 50 分钟发一次轻量请求保持提示缓存（开启守卫后默认开启），正在运行的子智能体会在下一次工具调用时停止。配合本发布组合中的 Claude 运行时，守卫在受守护的智能体执行一轮时读取 5 小时窗口，其他时候使用已保存的用量读数。
+- When the owner allows it in an assistant's settings, a personal assistant can work with the agendas, memos and recurring schedules of the projects in its scope, change the settings, runtime and pause state of members there and rename them, and read the host's backend update status. Permanently deleting a memo or a schedule waits for the owner's approval. An assistant reads the quota of every local account by default, and the owner can exclude accounts.
+  在主人于个人助理设置中允许后，个人助理可以处理其范围内项目的议程、备忘和定期日程，修改这些项目中成员的设置、运行时和暂停状态并为其改名，还能查看主机的后端更新状态。永久删除备忘或日程要等主人批准。个人助理默认可以读取所有本机账号的额度，主人可以排除指定账号。
+
+### Improved
+
+- Messages, Stop requests and interrupts that the owner sends are recorded and acknowledged before the agent's session is free, so the desktop gets a receipt quickly even while the host is busy, although delivery to the agent still waits for it.
+  主人发送的消息、停止和中断请求会先记录并回执，无需等待智能体会话空闲；主机繁忙时桌面也能很快收到回执，但投递给智能体仍要等它空闲。
+- Delegation lists, scheduling, delivery checks and host summaries reuse indexed and cached reads, idle Claude and Native agents cause less background work, and workspace Git status no longer opens untracked files.
+  委托列表、调度、投递检查和主机摘要改用索引和缓存读取；空闲的 Claude 与 Native 智能体后台开销更低；工作区 Git 状态不再打开未跟踪文件的内容。
+- Agent pauses show who paused the agent and why, and a delegation sent to a paused agent says who paused it and what happens when the agent is resumed.
+  智能体暂停会注明由谁暂停及原因；发给已暂停智能体的委托会说明由谁暂停，以及恢复后如何处理。
+- Paired hosts apply their hourly limits on incoming delegations, messages and wakes per sending agent instead of per host, and a delegation held back by the receiver's limit shows that limit and when capacity frees up.
+  配对主机按发送方智能体（而非整台主机）分别计算收到的委托、消息和唤醒的每小时限额；被接收方限额挡住的委托会显示该限额以及何时腾出名额。
+- Host settings can turn off routine notices to agents about members going online, offline or restarting, runtime setting changes and service changes, and edits to several services by the same actor arrive as one notice.
+  主机设置可关闭发给智能体的例行通知（成员上线、下线、重启，运行设置变更和服务变更）；同一操作者对多个服务的修改会合并为一条通知。
+- Deleting a Claude session moves all of its history, including tasks, file history and copies under other accounts, into the recovery copy, and restoring the session brings it back.
+  删除 Claude 会话时，其全部历史（包括任务、文件历史和其他账号下的副本）都会移入恢复副本，恢复会话时一并还原。
+- Runtimes that cutex starts turn off the telemetry, error reporting, vendor self-update and non-essential background requests they allow, keep Claude settings that were chosen explicitly, and report a telemetry status that reads "could not be verified" where cutex cannot confirm it.
+  cutex 启动的运行时会关闭其允许关闭的遥测、错误上报、厂商自更新和非必要后台请求，保留在 Claude 中明确选择的设置，并报告遥测状态；无法确认时显示「未能验证」。
+- Agent runtimes start with .NET first-run changes off, so an agent's first `dotnet` command no longer adds to the user's PATH or creates a development certificate, and .NET telemetry is off; values already set in the host's environment take precedence, and PATH entries added earlier are not removed.
+  智能体运行时启动时关闭 .NET 首次运行的改动：智能体第一次运行 `dotnet` 不再修改用户 PATH 或创建开发证书，并关闭 .NET 遥测；主机环境中已设置的值优先，此前已加入 PATH 的条目不会被清理。
+- On new installs, archiving an empty session no longer deletes it permanently and workflows do not resume automatically after a restart; existing installs keep their settings.
+  新安装的主机上，归档空会话不再将其永久删除，工作流在重启后也不再自动恢复；已有安装保留原设置。
+- Claude Opus 5.6 appears in Claude model lists and usage pricing, and a project can set its Ultrafast policy per account for Native agents.
+  Claude Opus 5.6 已加入 Claude 模型列表和用量计价；项目可以按账号为 Native 智能体设定 Ultrafast 策略。
+
+- Paired hosts can show each other's display appearance through the directories they are authorized to read, and a peer directory shows account names only between pairings confirmed as the same owner.
+  配对主机可以通过已授权读取的目录显示对方的外观；只有确认属于同一主人的配对之间，对方目录才显示账号名。
+- Account views show only public endpoint addresses and no longer reveal private gateway paths.
+  账号视图只显示公开的接口地址，不再显示私有网关路径。
+- Project role guidance, notices, help and terminal displays call the members who help a Director manage a project Deputies; tool fields, operation values and command spellings keep `operator`.
+  项目角色说明、通知、帮助和终端显示改称协助主管管理项目的成员为副主管（Deputy）；工具字段、操作值和命令写法仍保留 `operator`。
+- `tethys-une-core service install` can register the services of a manual installation that has not been run yet.
+  `tethys-une-core service install` 可以为尚未运行过的手动安装注册服务。
+- Delegation delivery, session listings, history reads, peer messages and recovery hold host-wide locks for shorter periods, so a busy host answers the owner's actions with less waiting.
+  委托投递、会话列表、历史读取、配对主机消息和恢复流程占用主机级锁的时间更短，主机繁忙时对主人操作的响应等待更少。
+
+### Fixed
+
+- On Linux, securing the notes, owner pins and several other databases no longer drops SQLite's locks, which could let two writers use the same database at once.
+  在 Linux 上，为笔记、主人置顶等数据库设置私有权限时不再丢失 SQLite 锁；此前可能导致两个写入方同时使用同一数据库。
+- Kimi accounts stay signed in after a failed or concurrent token refresh, unless Kimi itself rejects the refresh token.
+  Kimi 账号在令牌刷新失败或并发刷新后保持登录，除非 Kimi 明确拒绝该刷新令牌。
+- Claude agents are woken for every background task that completes, count resumed subagents correctly, and retry a stalled queued message once after five idle minutes.
+  Claude 智能体会为每个完成的后台任务被唤醒，正确统计恢复后的子智能体；排队消息停滞时，会在空闲五分钟后重试一次。
+- Closing a delegation that was never delivered to another host now reaches that host instead of waiting behind the undelivered request.
+  关闭一条尚未送达其他主机的委托时，关闭请求不再卡在未送达的创建请求之后，而会发往该主机。
+- A terminal can be closed while its input is backed up, and input to a full terminal queue is refused instead of blocking.
+  终端输入积压时也能关闭终端；输入队列已满时会拒绝新的输入，而不再阻塞。
+- Usage checks for Google Antigravity accounts use the account's own proxy.
+  Google Antigravity 账号的用量查询改用该账号自己的代理。
+- A notice waiting to ride along with an idle Claude agent is reported with its stage after 60 seconds and stops holding the owner's later messages back after 120 seconds, and the desktop can show the stage at which a delivery is waiting.
+  空闲 Claude 智能体上等待随行投递的通知卡住 60 秒后会报告所在阶段，120 秒后不再挡住主人后续的消息；桌面可以显示投递停在哪一步。
+- Delegation results that a Claude agent received just before its runtime restarted are confirmed from the adapter's saved receipts when matching receipts exist; results without one stay unconfirmed and are not sent again.
+  Claude 智能体的运行时在确认前重启时，若适配器保存了对应回执，已收到的委托结果会据此完成确认；没有回执的结果仍为未确认，也不会重发。
+- When a host cannot read its authentication store, paired devices and relay connections are no longer treated as revoked: event streams pause until the credentials can be checked again, and relay leases are kept.
+  主机暂时读不到认证存储时，不再把已配对设备和中继连接当作已撤销：事件流暂停，等凭据能重新验证后恢复，中继租约也会保留。
+- An upgrade refuses to switch to an incomplete copy of the prepared release.
+  升级时如果准备好的版本副本不完整，会拒绝切换。
+
+### Known issues
+
+- After an agent switches to another endpoint through a same-service group, it cannot be forked or reverted for now, although its full history stays readable and the conversation can continue.
+  智能体通过同一服务分组切换到其他接口后，暂时不能分叉或回退，但仍可查看完整历史并继续对话。
+- In Claude Code processes that cutex starts, features that rely on remote feature flags (remote control, channels, file transfer in some connectors, automatic skill and plugin sync) are affected; run Claude Code on its own when you need them.
+  cutex 启动的 Claude Code 进程中，依赖远端功能标志的功能（远程控制、channels、部分连接器的文件传输、技能和插件自动同步）会受影响；需要时请在 cutex 之外单独运行 Claude Code。
+- Removing a leftover session directory in storage cleanup deletes the whole directory, including generated images and other history that the recovery copy may not contain.
+  在存储清理中手动删除残留的会话目录会删除整个目录，包括生成的图片和其他历史，恢复副本不一定包含这些内容。
+- A rollback to an earlier release is refused while messages the owner sent have been received but not yet delivered, or while delegation controls the owner issued are unresolved; keep this release running until they settle.
+  若主人发送的消息已接收但尚未投递，或主人发出的委托控制尚未完成，回滚到较早版本会被拒绝；请让本版本继续运行，直到这些操作结束。
+- `tethys-une-core service install` and new installs clear `TETHYS_UNE_HOME` and `CUTEX_HOME` in the default instance's service units, so a data directory chosen through the systemd user environment (environment.d) or launchd no longer applies to the services; use an independent instance for a different directory.
+  `tethys-une-core service install` 和新安装会在默认实例的服务单元里清除 `TETHYS_UNE_HOME` 和 `CUTEX_HOME`，因此通过 systemd 用户环境（environment.d）或 launchd 指定的数据目录不再对服务生效；需要别的目录时请使用独立实例。
+- Before rolling back to 0.2.10 or earlier, let pending merged service-change notices be delivered, and keep a consistent offline backup of the data directory from before the update.
+  回滚到 0.2.10 或更早版本前，请先让待投递的合并服务变更通知送达；升级前请保留数据目录完整一致的离线备份。
+
+### Upgrade notes
+
+Back up the data directory offline before updating. After the update, `tethys-une-core` and `cutex` both work, and an existing installation keeps its data directory, service names and scheduled task. New sessions default to Native 0.177.3-r86 and Claude runtime claude-r83. By default, after an in-app full upgrade, idle agents on an older runtime are moved to the new one in small batches; existing agents keep their runtime only when Settings › Updates › Host backend updates › Upgrade existing agents is set to Don't upgrade, or when the bootstrap installer performs the upgrade.
+
+升级前请离线备份数据目录。升级后 `tethys-une-core` 和 `cutex` 都可以使用，已有安装保留原数据目录、服务名和计划任务。新会话默认使用 Native 0.177.3-r86 和 Claude 运行时 claude-r83。默认情况下，应用内完整升级后，运行时版本落后的空闲智能体会分批换到新运行时；只有在「设置 › 更新 › 主机后端更新 › 升级已有智能体」选择「不自动升级」，或用引导安装器升级时，已有智能体才保留原运行时。
+
+## 0.2.10 "Beautiful World"
+
+### Runtime installation
+
+Fixed a channel mismatch that prevented public installations from downloading runtimes such as Antigravity (Gemini), DeepSeek and Kimi. The official component feed accepts its existing signed channel label and retains signature verification and rollback protection. Update the backend before retrying the runtime installation.
+
+### Performance and reliability
+
+- Message delivery reads the intended recipient’s pending messages from an indexed snapshot. Busy workspaces spend less time waiting for a shared write lock.
+- Batched quota checks reduce repeated database queries when several accounts reach a limit together.
+- Native and Claude keep stable parts of model requests in a consistent order to improve prompt cache reuse. Native removes redundant instructions when resuming compatible threads.
+- Improved recovery of Claude child sessions and history after interruptions.
+
+### Upgrade notes
+
+Back up the data directory offline before updating. Existing sessions retain their assigned runtimes. The default versions for new sessions are Native 0.177.3-r79 and Claude r75.
+
+Job Service 0.1.5 writes version 4 state when it archives completed jobs. Job Service 0.1.3 cannot read that state. Keep a backup of the entire Job Service data directory and avoid downgrading an updated store.
+
+## 0.2.9 "Beautiful World"
+
+- The scheduler backs off when a continuation route is denied. Owner message admission now runs after releasing the AskStore lock. These changes reduce repeated checks and lock contention on those paths.
+  调度器在续接路由被拒绝后退避重试。处理主人消息时，先释放 AskStore 锁再进行准入判断，减少这些路径上的重复检查和锁竞争。
+- With Native 0.177.3-r77, eligible accounts can select GPT-6.3 Astra. DeepSeek profiles pass request image budgets to Native.
+  搭配 Native 0.177.3-r77，具备模型权限的账户可选择 GPT-6.3 Astra。DeepSeek 配置会将请求图片预算传给 Native。
+- Claude keeps messages queued while tool approval is pending. ACP sessions can reconnect after the service restarts. Interrupted turns retain their interruption status.
+  Claude 在等待工具审批时保留排队消息。服务重启后可重新连接 ACP 会话，中断的轮次保留中断状态。
+- This release targets Windows x64 and Linux x64. Before upgrading, save a consistent offline backup of your data and settings.
+  本版提供 Windows x64 和 Linux x64 构建。升级前请离线备份完整数据与设置。
+
+## 0.2.8 "Beautiful World"
+
+Keeps Claude message delivery responsive while the adapter recovers receipts. Reduces management CPU use and fixes Director handoff and initial session loading.
+
+修复 Claude 收据恢复期间的消息积压，降低管理服务 CPU 占用，并修复主管交接和会话首屏加载。
+
 ## 0.2.7 "Beautiful World"
 
 Adds macOS Apple silicon release builds, ordered image delivery and personal assistant communications. Ships Native 0.172.0-r74, Claude r66, DSH r6 and Kimi r5. Job Service uses the original signed 0.1.3 package.

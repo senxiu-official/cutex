@@ -28,13 +28,14 @@
 //! the record; that is the install's trust boundary.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::layout::{Layout, CUTEX_EXE, FACADE_EXE};
+use super::layout::Layout;
 use super::manifest::{self, ReleaseManifest};
 use super::minisign::PublicKey;
+use super::program_pair::ProgramPair;
 use super::stage::{upgrade_error, MANIFEST_FILE, SIGNATURE_SUFFIX};
 
 pub const RECORD_SCHEMA: &str = "cutex/release-files/v1";
@@ -65,13 +66,19 @@ pub fn record_path(layout: &Layout, release: &str) -> PathBuf {
 
 /// Hash `cutex` and `cutex-mcp` of `releases/<release>/` as they are now.
 pub fn file_hashes(layout: &Layout, release: &str) -> anyhow::Result<BTreeMap<String, String>> {
-    file_hashes_in(&layout.release_dir(release))
+    file_hashes_in_for_release(&layout.release_dir(release), release)
 }
 
-/// Hash `cutex` and `cutex-mcp` in `dir` (a release dir or an unpacked archive).
-pub fn file_hashes_in(dir: &std::path::Path) -> anyhow::Result<BTreeMap<String, String>> {
+/// The legacy 0.3.0 bootstrap input contract.
+pub fn file_hashes_in(dir: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    file_hashes_in_for_release(dir, "0.3.0")
+}
+
+pub fn file_hashes_in_for_release(dir: &Path, release: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let pair = ProgramPair::for_release(release)?;
+    pair.verify(dir)?;
     let mut files = BTreeMap::new();
-    for name in [CUTEX_EXE, FACADE_EXE] {
+    for name in pair.names() {
         files.insert(name.to_string(), manifest::file_sha256_hex(&dir.join(name))?);
     }
     Ok(files)
@@ -116,15 +123,16 @@ fn unverified(release: &str, why: impl std::fmt::Display) -> anyhow::Error {
 /// stager (or `service install`) recorded and, for a staged release, the
 /// record is bound to the signed manifest (module docs).
 pub fn verify_executable(layout: &Layout, keys: &[PublicKey], release: &str) -> anyhow::Result<()> {
+    verify_executable_path(layout, keys, release).map(drop)
+}
+
+/// Return the executable selected by the same release and pair that were verified.
+pub fn verify_executable_path(layout: &Layout, keys: &[PublicKey], release: &str) -> anyhow::Result<PathBuf> {
     let Some(record) = read(layout, release) else {
         return Err(unverified(release, "no release file record (stage it again with `cutex upgrade stage`)"));
     };
-    let exe = layout.release_executable(release);
-    let actual = manifest::file_sha256_hex(&exe).map_err(|e| unverified(release, format!("{e:#}")))?;
-    if record.files.get(CUTEX_EXE) != Some(&actual) {
-        return Err(unverified(release, format!("{} does not match the hash recorded when it was staged", exe.display())));
-    }
     let dir = layout.release_dir(release);
+    super::program_pair::require_directory(&dir).map_err(|e| unverified(release, e))?;
     let manifest_bytes = match std::fs::read(dir.join(MANIFEST_FILE)) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -135,6 +143,7 @@ pub fn verify_executable(layout: &Layout, keys: &[PublicKey], release: &str) -> 
         (Some(bytes), Some(expected)) if manifest::sha256_hex(bytes) == *expected => {}
         _ => return Err(unverified(release, "manifest.json does not match the release file record")),
     }
+    let pair = ProgramPair::for_release(release).map_err(|e| unverified(release, e))?;
     if record.source == SOURCE_STAGE {
         let Some(bytes) = &manifest_bytes else {
             return Err(unverified(release, "a staged release without manifest.json"));
@@ -143,17 +152,30 @@ pub fn verify_executable(layout: &Layout, keys: &[PublicKey], release: &str) -> 
             .map_err(|e| unverified(release, format!("read manifest signature: {e}")))?;
         super::minisign::verify_text(keys, bytes, &signature).map_err(|e| unverified(release, format!("manifest signature: {e:#}")))?;
         let parsed = ReleaseManifest::parse(bytes).map_err(|e| unverified(release, format!("{e:#}")))?;
+        if parsed.cutex.release != release {
+            return Err(unverified(release, "the signed manifest is for another release"));
+        }
+        let channel = crate::build_info::normalize_channel(&parsed.channel)
+            .ok_or_else(|| unverified(release, "the signed manifest has an unknown channel"))?;
+        parsed.validate(channel).map_err(|e| unverified(release, format!("{e:#}")))?;
         let artifact = parsed.cutex_artifact().map_err(|e| unverified(release, format!("{e:#}")))?;
         if record.artifact_sha256.as_deref() != Some(artifact.sha256.as_str()) {
             return Err(unverified(release, "the recorded archive is not the one the signed manifest names"));
         }
+    } else if record.source != SOURCE_SERVICE_INSTALL || pair.is_renamed() {
+        return Err(unverified(release, "no trusted program layout for this release file record"));
     }
-    Ok(())
+    let actual = file_hashes(layout, release).map_err(|e| unverified(release, format!("{e:#}")))?;
+    if record.files != actual {
+        return Err(unverified(release, "program pair does not match the recorded hashes"));
+    }
+    Ok(dir.join(pair.main_name()))
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::upgrade::layout::FACADE_EXE;
     use crate::upgrade::stage::fixtures::installed_layout;
 
     fn code(error: anyhow::Error) -> &'static str {

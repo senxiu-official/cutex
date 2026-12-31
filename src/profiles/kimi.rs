@@ -68,10 +68,10 @@ pub fn component_status() -> (Status, Option<&'static str>) {
 /// Debug builds inside a private test home only: test overrides never work in a
 /// release build or against the real home.
 pub(crate) fn test_override(name: &str) -> Option<String> {
-    if !cfg!(debug_assertions) || std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none() {
+    if !cfg!(debug_assertions) || crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none() {
         return None;
     }
-    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+    crate::config::env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
 pub const TEST_CLI_ENV: &str = "CUTEX_KIMI_TEST_CLI";

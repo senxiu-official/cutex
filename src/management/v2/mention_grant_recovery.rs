@@ -232,6 +232,11 @@ fn confirmed_outcome(
         }
         _ => return None,
     }
+    // Restore only references from the event that proved this exact private
+    // dispatch. A new lookup could bind a later attempt or a changed file.
+    if let Some(refs) = params.get("attachmentRefs").filter(|refs| refs.is_array()) {
+        result["attachmentRefs"] = refs.clone();
+    }
     Some(result)
 }
 
@@ -292,6 +297,11 @@ mod tests {
 
     #[test]
     fn mention_grants_restart_before_invocation_with_staged_roots() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::mention_grant_recovery::tests::mention_grants_restart_before_invocation_with_staged_roots",
+        ) {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("mention-staged-{}", uuid::Uuid::new_v4()));
         let host = crate::peers::pair::host();
         let events = EventRepository::open(&dir, &host).unwrap();
@@ -348,7 +358,8 @@ mod tests {
         grants::migrate(&mut db).unwrap();
         let host = crate::peers::pair::host();
         let recipient = json!({"hostId":host,"sessionId":"s"});
-        let input = json!([{"type":"text","text":"read this"}]);
+        let input = json!([{"type":"text","text":"read this"},
+            {"type":"localImage","path":"session/image.gif","width":2,"height":3}]);
         let canonical = json!({"recipient":recipient,"params":{"clientUserMessageId":"m","input":input},
             "mentionGrants":{"version":1,"items":[{"intent":{"recipient":recipient,"chipId":"chip",
                 "rights":["see"],"duration":"7d","resource":{"kind":"agent","agent":{"hostId":host,"sessionId":"target"}}}}]}});
@@ -356,12 +367,14 @@ mod tests {
             crate::management::v2::native_requests::canonical_request_sha256(&canonical).unwrap();
         let payload = json!({"canonical":canonical,"dispatchId":"reserved","checkpoint":events.checkpoint().unwrap()});
         grants::delivery::reserve(&mut db, "s", "m", &digest, &payload).unwrap();
+        let refs = json!([{"inputIndex":1,"ref":"cutex:attachment/11111111-1111-4111-8111-111111111111",
+            "mime":"image/gif","size":34}]);
         let append = |dispatch: &str, body: Value| {
             events.append(PendingEvent{
             cutex_session_id:"s".into(),host_id:"host".into(),source:EventSource::Cutex,schema:None,native:None,
             correlation:EventCorrelation{management_request_id:Some(dispatch.into()),client_user_message_id:Some("m".into()),..Default::default()},
             cutex:Some(CutexMessage{method:"cutex/userInput/submitted".into(),params:json!({"managementRequestId":dispatch,
-                "clientUserMessageId":"m","input":body,"origin":{"kind":"other","clientId":"desktop"},
+                "clientUserMessageId":"m","input":body,"attachmentRefs":refs,"origin":{"kind":"other","clientId":"desktop"},
                 "appServerAccepted":true,"disposition":"started","nativeRequestId":1,"nativeMethod":"turn/start",
                 "turnId":"turn","submittedAt":chrono::Utc::now().to_rfc3339()})})
         }).unwrap()
@@ -369,11 +382,16 @@ mod tests {
         append("different", input.clone());
         append("reserved", json!([{"type":"text","text":"other input"}]));
         assert!(recover(&mut db, &events, "s", "m").unwrap().is_none());
+        let mut changed = input.clone();
+        changed[1]["width"] = json!(42);
+        append("reserved", changed);
+        assert!(recover(&mut db, &events, "s", "m").unwrap().is_none());
         append("reserved", input);
         drop(events);
         let reopened = EventRepository::open(&dir, "host").unwrap();
         let result = recover(&mut db, &reopened, "s", "m").unwrap().unwrap();
         assert_eq!(result["mentionGrantReceipt"]["state"], "accepted");
+        assert_eq!(result["attachmentRefs"], refs);
         assert_eq!(
             result["mentionGrantReceipt"]["grantIds"]
                 .as_array()

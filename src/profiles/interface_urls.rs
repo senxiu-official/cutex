@@ -171,6 +171,10 @@ pub fn same_address(left: &str, right: &str) -> bool {
     let (Ok(left), Ok(right)) = (url::Url::parse(left.trim()), url::Url::parse(right.trim())) else {
         return false;
     };
+    same_endpoint(&left, &right)
+}
+
+fn same_endpoint(left: &url::Url, right: &url::Url) -> bool {
     left.scheme() == right.scheme()
         && left.host_str().map(|host| host.trim_end_matches('.').to_ascii_lowercase())
             == right.host_str().map(|host| host.trim_end_matches('.').to_ascii_lowercase())
@@ -214,6 +218,77 @@ pub fn normalize_base_url(text: &str) -> Result<String, String> {
         return Err("must not carry a query or fragment".into());
     }
     Ok(text.to_string())
+}
+
+const HIDDEN_PATH: &str = "/...";
+
+// Display only. This must never grant a relay official status or authorize a request.
+fn known_display_endpoint(url: &url::Url) -> bool {
+    static KNOWN: std::sync::OnceLock<Vec<url::Url>> = std::sync::OnceLock::new();
+    let endpoints = KNOWN.get_or_init(|| {
+        // Include login and compatibility endpoints without a creation preset.
+        let extra = [
+            crate::launch::chatgpt_auth_file::ENDPOINT,
+            ANTHROPIC_BASE_URL,
+            DEEPSEEK_ANTHROPIC_BASE_URL,
+            "https://api.z.ai/api/paas/v4",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        ];
+        let presets = super::providers::API_KEY_PRESETS.iter()
+            .flat_map(|p| [p.base_url, p.anthropic_base_url()]).flatten();
+        extra.into_iter().chain(presets).filter_map(|s| url::Url::parse(s).ok()).collect()
+    });
+    if endpoints.iter().any(|known| same_endpoint(url, known)) {
+        return true;
+    }
+    // Azure uses one resource label rather than a single public hostname.
+    url.scheme() == "https" && url.port().is_none()
+        && url.path().trim_end_matches('/') == "/openai"
+        && url.host_str().and_then(|host| host.trim_end_matches('.').strip_suffix(".openai.azure.com"))
+            .is_some_and(|name| !name.is_empty() && name.len() <= 63
+                && !name.starts_with('-') && !name.ends_with('-')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// A relay path can contain a credential of any length. Display only fixed
+/// API routes and serialize the parsed URL, never the unparsed input (which
+/// can contain credentials even in path segments normalized away by URL).
+pub(crate) fn public_base_url(text: &str) -> Option<String> {
+    let mut url = url::Url::parse(text).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    if !known_display_endpoint(&url) && !matches!(url.path().strip_suffix('/').unwrap_or(url.path()),
+        "" | "/v1" | "/v2" | "/anthropic" | "/api/anthropic" | "/api/v1"
+        | "/coding" | "/coding/v1" | "/api/coding/paas/v4")
+    {
+        url.set_path(HIDDEN_PATH);
+    }
+    if url.path() == "/" && !text.ends_with('/') {
+        return Some(url.origin().ascii_serialization());
+    }
+    Some(url.into())
+}
+
+pub(crate) fn has_hidden_path(text: &str) -> bool {
+    url::Url::parse(text.trim()).is_ok_and(|url| url.path().trim_end_matches('/') == HIDDEN_PATH)
+}
+
+/// Editors may post the whole form. Compare against the current private
+/// value under its write lock, and never store a stale display placeholder.
+pub(crate) fn display_echo(current: Option<&str>, proposed: &str) -> anyhow::Result<bool> {
+    let proposed = proposed.trim();
+    if current.is_some_and(|raw| raw != proposed && public_base_url(raw).as_deref() == Some(proposed)) {
+        return Ok(true);
+    }
+    anyhow::ensure!(!has_hidden_path(proposed), "enter the complete gateway URL");
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -378,7 +453,7 @@ pub fn interface_row(provider: Option<&str>, kind: InterfaceKind, address: &Addr
     let url = address.url();
     json!({
         "kind": kind.as_str(),
-        "baseUrl": url,
+        "baseUrl": url.and_then(public_base_url),
         "baseUrlDefault": kind.has_address().then(|| default_base_url(provider, kind, url)).flatten(),
         "official": match address {
             Address::None => true,
@@ -445,6 +520,9 @@ pub fn apply_patch(
             }
             Some(url) => {
                 let url = normalize_base_url(url).map_err(|message| anyhow::anyhow!("interfaceBaseUrls.{key}: {message}"))?;
+                if display_echo(account.interface_base_urls.get(key).map(String::as_str), &url)? {
+                    continue;
+                }
                 anyhow::ensure!(
                     runtime_reads_relay(kind) || is_official(provider.as_deref(), kind, Some(&url)),
                     "interfaceBaseUrls.{key}: {RELAY_RUNTIME_UNAVAILABLE}: the runtime for this interface reads only the \

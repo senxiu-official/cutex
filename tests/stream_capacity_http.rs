@@ -106,7 +106,9 @@ fn context() -> ManagementRequestContext {
                     runtime_workspace_roots: None,
                     instruction_sources: None,
                     resume_snapshot_observed_at: None,
+                    work: Default::default(),
                     event_method_counts: Default::default(),
+                    same_service_context_v1: false,
                     initialized_user_agent: None,
                     last_event_at: None,
                     last_error: None,
@@ -127,7 +129,7 @@ fn context() -> ManagementRequestContext {
         handle_user_input: |_| unreachable!(),
         flush_user_input_queue: |_, _, _| unreachable!(),
         steer_user_input_queue: |_, _, _| unreachable!(),
-        interrupt_active_turn: |_, _, _| unreachable!(),
+        interrupt_active_turn: |_, _, _, _| unreachable!(),
         load_bootstrap_state: |_, _, _| {
             Ok(json!({"userInputQueue":[], "pendingServerRequests":[], "agentBusMessages":[]}))
         },

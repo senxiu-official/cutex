@@ -78,12 +78,28 @@ fn process_executable(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
+// A read-only inventory of candidate paths. Never use a basename as
+// evidence of ownership, or to select a process for a runtime operation.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn core_candidate(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    ["cutex", cutex::cli::CORE_COMMAND].iter().any(|expected| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(&format!("{expected}.exe"))
+        } else {
+            name == *expected
+        }
+    })
+}
+
 fn running_cutex_executables() -> Vec<serde_json::Value> {
     let mut result = Vec::new();
     #[cfg(target_os = "macos")]
     for pid in cutex::platform::macos_proc::all_pids().unwrap_or_default() {
         if let Some(executable) = process_executable(pid) {
-            if executable.file_name().is_some_and(|name| name == "cutex") {
+            if core_candidate(&executable) {
                 result.push(json!({"pid":pid,"executable":executable}));
             }
         }
@@ -99,7 +115,7 @@ fn running_cutex_executables() -> Vec<serde_json::Value> {
                 continue;
             };
             if let Some(executable) = process_executable(pid) {
-                if executable.file_name().is_some_and(|name| name == "cutex") {
+                if core_candidate(&executable) {
                     result.push(json!({"pid":pid,"executable":executable}));
                 }
             }
@@ -111,6 +127,18 @@ fn running_cutex_executables() -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod occurrence_recovery_selection_tests {
     use super::*;
+    #[test]
+    fn core_candidate_recognizes_only_the_two_exact_program_names() {
+        let dir = std::path::Path::new("旧 安装/tethys-une-core");
+        for name in ["cutex", "tethys-une-core"] {
+            assert!(core_candidate(&dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))));
+        }
+        let stale = format!("{}-old", cutex::cli::CORE_COMMAND);
+        for name in ["cutex-mcp", "cutex-bootstrap", stale.as_str(), "cutex (deleted)", "other"] {
+            assert!(!core_candidate(&dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))));
+        }
+    }
+
     #[test]
     fn occurrence_exact_finding_selection_cannot_expand_to_new_or_other_session_findings() {
         let report=json!({"findings":[{"id":"health-exact"},{"id":"health-new-unrelated"}]});

@@ -368,8 +368,8 @@ pub(crate) fn run(store: &Store, caller: &VerifiedCaller, request: &Request) -> 
     let details = card_details(&intent);
     let label = match &request.operation {
         Operation::ReplaceDirector { .. } => "Replace project Director",
-        Operation::GrantOperator { .. } => "Grant Agent Operator",
-        Operation::RevokeOperator { .. } => "Revoke Agent Operator",
+        Operation::GrantOperator { .. } => "Grant Deputy access",
+        Operation::RevokeOperator { .. } => "Revoke Deputy access",
     };
     let card = ApprovalRequest {
         kind: KIND,
@@ -609,7 +609,7 @@ mod tests {
             requester_cutex_session_id: plan.caller_session_id.as_str().into(),
             requester_name: None,
             project_id: Some("p".into()),
-            summary: "Grant an Agent Operator".into(),
+            summary: "Grant a Deputy".into(),
             request_sha256: crate::approvals::request_digest(&details),
             details,
         };

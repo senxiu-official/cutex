@@ -1,4 +1,5 @@
 //! Native-only application boundary. No durable identity, roster or activation.
+use cutex::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
@@ -12,6 +13,13 @@ pub(super) struct NativeLaunch {
     pub native_home: PathBuf,
     pub profile: Option<String>,
     pub model: Option<String>,
+}
+
+/// Root overrides must precede the subcommand of the multitool CLI. Owner
+/// interactive launches use their own arguments and do not call this helper.
+fn managed_endpoint_args(standalone: bool) -> Vec<String> {
+    let transport = if standalone { ["--listen", "stdio://"] } else { ["app-server", "--stdio"] };
+    cutex::launch::native_features::privacy_args().chain(transport).map(String::from).collect()
 }
 
 impl NativeLaunch {
@@ -107,12 +115,12 @@ impl NativeLaunch {
     }
 
     pub(super) fn endpoint(&self) -> anyhow::Result<OwnedStdioEndpoint> {
-        self.endpoint_bounded(None)
+        self.endpoint_bounded(None, None)
     }
 
     /// `endpoint` whose replies may be up to `max_message_bytes` (history
     /// readers: one native turn can be tens of MB).
-    pub(super) fn endpoint_bounded(&self, max_message_bytes: Option<usize>) -> anyhow::Result<OwnedStdioEndpoint> {
+    pub(super) fn endpoint_bounded(&self, max_message_bytes: Option<usize>, initialize_timeout: Option<std::time::Duration>) -> anyhow::Result<OwnedStdioEndpoint> {
         let _runtime_reference = cutex::runtime::reference_guard::acquire_shared()?;
         let command = if let Some(deployment) =
             cutex::launch::local_deployment::LocalDeployment::selected()?
@@ -122,19 +130,23 @@ impl NativeLaunch {
             bundle.executable.validate()?;
             isolated_command(
                 &LaunchCommand::new(bundle.executable.path.to_string_lossy().into_owned())
-                    .args(["--listen", "stdio://"]),
+                    .args(managed_endpoint_args(true)),
                 &self.cwd,
                 &self.native_home,
             )
         } else {
-            self.command(&["app-server".into(), "--stdio".into()])?
+            self.command(&managed_endpoint_args(false))?
         };
         let mut options = StdioAppServerOptions::new(command.get_program(), self.native_home.clone());
         if let Some(max) = max_message_bytes {
             options.max_message_bytes = max;
         }
         let mut endpoint = OwnedStdioEndpoint::spawn_command(options, command)?;
-        let initialized = endpoint.request("initialize", json!({"clientInfo": {"name":"cutex_native_workflow", "version":env!("CARGO_PKG_VERSION")}, "capabilities":{"experimentalApi":true}}))?;
+        let params = json!({"clientInfo": {"name":"cutex_native_workflow", "version":env!("CARGO_PKG_VERSION")}, "capabilities":{"experimentalApi":true}});
+        let initialized = match initialize_timeout {
+            Some(timeout) => endpoint.request_with_timeout("initialize", params, timeout),
+            None => endpoint.request("initialize", params),
+        }?;
         anyhow::ensure!(
             initialized.get("codexHome").and_then(Value::as_str)
                 .and_then(|home| std::path::Path::new(home).canonicalize().ok())
@@ -179,7 +191,7 @@ impl NativeLaunch {
                 return Ok(id);
             }
             anyhow::ensure!(std::time::Instant::now() < deadline, "native identity {id} persistence unknown; inspect native history, do not create again");
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(25)));
         }
     }
 }
@@ -214,7 +226,7 @@ fn isolated_command(launch: &LaunchCommand, cwd: &Path, native_home: &Path) -> C
         // Instance selection (keeps a nested `cutex` in this instance).
         "CUTEX_HOME",
     ] {
-        if let Some(value) = std::env::var_os(key) {
+        if let Some(value) = cutex::config::env::var_os(key) {
             command.env(key, value);
         }
     }
@@ -238,12 +250,24 @@ fn isolated_command(launch: &LaunchCommand, cwd: &Path, native_home: &Path) -> C
         }
     }
     command.env("CODEX_HOME", native_home);
+    // Tool shells inherit this: no .NET first run writing to the owner's user PATH (child_defaults).
+    command.envs(cutex::launch::child_defaults::agent_child_env_defaults());
     command
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_private_reader_transports_have_root_privacy_overrides() {
+        for (standalone, transport) in [(true, ["--listen", "stdio://"]), (false, ["app-server", "--stdio"])] {
+            let args = managed_endpoint_args(standalone);
+            let privacy: Vec<_> = cutex::launch::native_features::privacy_args().collect();
+            assert_eq!(&args[..privacy.len()], privacy.as_slice());
+            assert_eq!(&args[privacy.len()..], transport.as_slice());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn native_failure_keeps_exit_status_and_stderr() {
@@ -324,6 +348,9 @@ mod tests {
             .env("CUTEX_AGENT_ID", "parent")
             .env("CUTEX_MANAGEMENT_TOKEN", "secret")
             .env("CUTEX_TASK_ID", "task")
+            .env("TETHYS_UNE_AGENT_ID", "parent")
+            .env("TETHYS_UNE_MANAGEMENT_TOKEN", "secret")
+            .env("TETHYS_UNE_TASK_ID", "task")
             .env("CODEX_NOTIFY_URL", "notify")
             .env("CODEX_AUTH_FILE", "/explicit/auth");
         let command = isolated_command(&launch, Path::new("/tmp"), Path::new("/tmp/native"));
@@ -338,9 +365,12 @@ mod tests {
             .collect::<std::collections::BTreeMap<_, _>>();
         assert!(!env
             .keys()
-            .any(|key| key.starts_with("CUTEX_") || key.contains("NOTIFY")));
+            .any(|key| cutex::config::env::is_product_key(key) || key.contains("NOTIFY")));
         assert_eq!(env["CODEX_AUTH_FILE"].as_deref(), Some("/explicit/auth"));
         assert_eq!(env["CODEX_HOME"].as_deref(), Some("/tmp/native"));
+        for (key, value) in cutex::launch::child_defaults::agent_child_env_defaults() {
+            assert_eq!(env[&key].as_deref(), Some(value.as_str()), "{key}");
+        }
     }
 
     #[test]

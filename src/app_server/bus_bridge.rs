@@ -1,5 +1,6 @@
 //! Agent-bus polling and native inter-agent submission for one app-server runtime.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -51,6 +52,8 @@ const INTER_AGENT_STATUS_SCHEMA: &str = "cutex/inter-agent-delivery-status/v1";
 
 #[path = "bus_bridge_external.rs"]
 mod external;
+#[cfg(test)]
+pub(crate) use external::{checked_delivery_roster, envelope as test_external_envelope, external_receipt_guard};
 #[path = "bus_bridge_frozen_recipient.rs"]
 mod frozen_recipient;
 pub use frozen_recipient::durable_inter_agent_params;
@@ -65,7 +68,7 @@ pub fn job_notice_plan_for(
     messages: &[AgentBusMessage],
     session: &str,
 ) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
-    let plan = external::job_notice_plan(
+    let plan = crate::agent_bus::job_completion::job_notice_plan(
         messages,
         crate::platform::now_epoch_secs(),
         external::awaiting_delegations(session),
@@ -172,6 +175,16 @@ pub fn quarantine_terminal_external_input(
     error: &anyhow::Error,
 ) -> anyhow::Result<bool> {
     external::quarantine_terminal(owner, message, error)
+}
+
+pub fn validate_project_request_wake(message: &AgentBusMessage, owner: &str) -> anyhow::Result<()> {
+    if crate::member_requests::is_director_wake(message) {
+        crate::agent_bus::alarms::authenticate_queued_message(
+            message.external_message_id.as_deref().context("project request notice identity missing")?,
+            owner, &message.content,
+        ).map_err(external::project_request_wake_error)?;
+    }
+    Ok(())
 }
 
 /// A runtime's pure envelope decoder rejected an unfrozen projection before
@@ -391,9 +404,8 @@ const REGISTER_RETRY_DELAYS: [Duration; 3] =
 const REGISTER_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
 /// Registers the runtime, trying again (1, 2, 4 s) while the bus is
-/// unreachable or overloaded (`agent_bus_unavailable`: 10060 timeouts, the
-/// in-flight limit's 503). Registration is idempotent for the same runtime
-/// endpoint. Any other failure returns at once.
+/// unavailable or the exact registration is deferred with `registration_busy`.
+/// Registration is idempotent for the same runtime endpoint.
 pub(crate) fn register_with_retry(
     bus: &dyn RuntimeAgentBus,
     registration: &AgentBusRegisterRequest,
@@ -413,11 +425,17 @@ fn register_with_retry_using(
     loop {
         match bus.register(registration) {
             Ok(()) => return Ok(()),
-            Err(error) if crate::agent_bus::client::agent_bus_unavailable(&error) => {
+            Err(error) if crate::agent_bus::client::agent_registration_busy(&error)
+                || crate::agent_bus::client::agent_bus_unavailable(&error) => {
                 let Some(delay) = delays.next().filter(|_| started.elapsed() < budget) else {
                     return Err(error);
                 };
-                eprintln!("\x1b[33mwarning:\x1b[0m agent bus unavailable while registering runtime {}; retrying in {delay:?}: {error:#}", registration.id);
+                if let Some(deadline) = super::startup::registration_deadline() {
+                    if *delay >= super::startup::remaining(deadline, "Agent Bus registration retry")? {
+                        return Err(error);
+                    }
+                }
+                eprintln!("\x1b[33mwarning:\x1b[0m Agent Bus registration for runtime {} deferred; retrying in {delay:?}: {error:#}", registration.id);
                 sleep(*delay);
             }
             Err(error) => return Err(error),
@@ -740,7 +758,7 @@ impl AppServerAgentBusBridge {
         let heartbeat_panicked = self
             .heartbeat_worker
             .take()
-            .is_some_and(|worker| worker.join().is_err());
+            .is_some_and(|worker| checked_operation!(ThreadWait, worker.join()).is_err());
         if self.worker.is_some() {
             // Removing the volatile registration wakes an in-flight long poll,
             // allowing the worker to observe the stop signal immediately.
@@ -753,7 +771,7 @@ impl AppServerAgentBusBridge {
         let worker_panicked = if let Some(worker) = self.worker.take() {
             #[cfg(feature = "stock-launch-test-hook")]
             super::private_restart_phase("bridge.worker_join.begin");
-            let panicked = worker.join().is_err();
+            let panicked = checked_operation!(ThreadWait, worker.join()).is_err();
             #[cfg(feature = "stock-launch-test-hook")]
             super::private_restart_phase("bridge.worker_join.end");
             panicked
@@ -810,6 +828,25 @@ fn run_registration_worker(
     }
 }
 
+// External input can have hints to drain and presentations to recover even
+// when the bus returns no messages. Legacy delivery has neither side effect.
+fn idle_legacy_poll(empty: bool, generation: Option<u64>, fake_external: bool) -> bool {
+    empty && generation.is_none() && !fake_external
+}
+
+// Every connected client must drain hints, even on a message-free poll.
+// Neither a nonempty batch nor a failed recovery probe may skip dispatch.
+fn idle_poll(
+    empty: bool,
+    generation: Option<u64>,
+    fake_external: bool,
+    connected: bool,
+    presentations_idle: impl FnOnce() -> bool,
+) -> bool {
+    idle_legacy_poll(empty, generation, fake_external)
+        || (empty && generation.is_some() && !connected && presentations_idle())
+}
+
 fn run_bridge_worker(
     bus: Arc<dyn RuntimeAgentBus>,
     submitter: Arc<dyn InterAgentMessageSubmitter>,
@@ -827,7 +864,7 @@ fn run_bridge_worker(
     .to_string();
     let mut pending_poll_backoff = PendingPollBackoff::default();
     let mut external_client = None;
-    let mut presentation_schedule = Default::default();
+    let mut presentation_schedule = crate::management::v2::agent_bus_state::PresentationSchedule::default();
     loop {
         if !runtime_alive.load(Ordering::Acquire) {
             mark_error(&status, "app-server runtime disconnected".to_string());
@@ -858,8 +895,58 @@ fn run_bridge_worker(
         }
         let poll_started = Instant::now();
         match bus.poll(&options.registration.id) {
-            Ok(messages) => {
+            Ok(mut messages) => {
                 mark_poll(&status);
+                // ACKs have already run. The only work allowed before the
+                // maintenance lease is a read-only negative lookup.
+                if idle_poll(
+                    messages.is_empty(),
+                    options.external_input_generation,
+                    test_fake_external_input(),
+                    external_client.is_some(),
+                    || presentation_schedule.confirmed_idle(Utc::now().timestamp()),
+                ) {
+                    pending_poll_backoff = PendingPollBackoff::default();
+                    let remaining = options.poll_interval.saturating_sub(poll_started.elapsed());
+                    if stop_requested(&stop_rx, remaining) { break; }
+                    continue;
+                }
+                let dispatch = (|| -> anyhow::Result<_> {
+                    if let Some(permit) = crate::maintenance::reserve_background_dispatch()? {
+                        return Ok(Some((permit, true)));
+                    }
+                    // Bus polling can span an admission change. Validate the
+                    // sole claimed message again under a lease before sending.
+                    let mut allowed = None;
+                    for message in messages.drain(..) {
+                        if let Some(permit) = crate::agent_bus::maintenance_delivery::reserve_current_message(
+                            &message, &options.cutex_session_id, &options.registration.id, &options.thread_id,
+                        )? {
+                            allowed = Some((message, permit));
+                            break;
+                        }
+                    }
+                    Ok(allowed.map(|(message, permit)| {
+                        messages.push(message);
+                        (permit, false)
+                    }))
+                })();
+                let (dispatch, ordinary_dispatch) = match dispatch {
+                    Ok(Some(dispatch)) => dispatch,
+                    Ok(None) => {
+                        if stop_requested(&stop_rx, options.poll_interval) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        mark_error(&status, error.to_string());
+                        if stop_requested(&stop_rx, options.retry_interval) {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let delivery = if let Some(generation) = options.external_input_generation {
                     external::deliver(
                         bus.as_ref(),
@@ -888,7 +975,7 @@ fn run_bridge_worker(
                 // Input delivery and ACK have already run. Display failures do
                 // not alter their result; recovery also runs on an empty poll,
                 // where it searches only after a store change or a due attempt.
-                if let Some(generation) = options.external_input_generation {
+                if let Some(generation) = options.external_input_generation.filter(|_| ordinary_dispatch) {
                     if let Err(error) = external::deliver_presentations(
                         &options,
                         generation,
@@ -897,6 +984,7 @@ fn run_bridge_worker(
                         mark_error(&status, format!("presentation recovery: {error}"));
                     }
                 }
+                drop(dispatch);
                 let outcome = match delivery {
                     Ok(outcome) => outcome,
                     Err(error) => {
@@ -1060,6 +1148,10 @@ fn deliver_polled_messages_with(
             outcome.made_progress = true;
             continue;
         }
+        // The native path durably freezes passive service notes before sending.
+        if crate::artifacts::version_notices::is_notice(&message) {
+            continue;
+        }
         match durable_inter_agent_params(agent_bus_message_repository()?,thread_id, recipient_label, cutex_session_id, &message) {
             Ok(params) => {
                 let computed = inter_agent_semantic_sha256(&params);
@@ -1102,9 +1194,36 @@ fn deliver_polled_messages_with(
                     continue;
                 }
                 let mut params = params;
+                if message.sender_kind.is_alarm_system() && agent_bus_message_repository()?.snapshot_by_message_id(&message.id)?.is_some() {
+                    let external_id = message.external_message_id.as_deref().context("alarm identity missing")?;
+                    let alarm = match crate::agent_bus::alarms::authenticate_queued_message(external_id, cutex_session_id, &message.content) {
+                        Ok(alarm) => alarm,
+                        Err(error) if error.is::<crate::agent_bus::alarms::InvalidAlarmProvenance>()
+                            || error.is::<crate::member_requests::director_notice::Superseded>() => {
+                            if quarantine_or_audit_live_message(
+                                cutex_session_id, &message.id,
+                                serde_json::json!({"code":"alarm_provenance_invalid","message":error.to_string()}),
+                                Utc::now(),
+                            )? {
+                                let acked = bus.ack(runtime_agent_id, &[message.id])?;
+                                mark_acknowledged(status, acked, pending_acks.len());
+                                outcome.made_progress = true;
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            outcome.retained_pending = true;
+                            continue;
+                        }
+                    };
+                    params.content = crate::agent_bus::alarms::model_text(&alarm, cutex_session_id);
+                    let projected_digest = inter_agent_semantic_sha256(&params);
+                    prepared.push((message, params, projected_digest));
+                    continue;
+                }
                 if let Some(meta) = agent_bus_message_repository()?.message_meta(&message.id)?
                     .filter(|meta| !meta.facts.owner_image_refs.is_empty()) {
-                    crate::management::v2::owner_images::append_unavailable_images(&mut params.content, &meta.facts.owner_image_refs);
+                    crate::management::v2::owner_images::append_transport_fallback(&mut params.content, &meta);
                     if params.delivery_mode == crate::agent_bus::delivery::AgentDeliveryMode::Soon {
                         params.delivery_mode = crate::agent_bus::delivery::AgentDeliveryMode::AfterTurn;
                     }
@@ -1112,6 +1231,16 @@ fn deliver_polled_messages_with(
                     prepared.push((message, params, projected_digest));
                 } else {
                     prepared.push((message, params, digest));
+                }
+            }
+            Err(error) if crate::agent_bus::operation_notices::is_notice(&message) => {
+                if crate::agent_bus::operation_notices::is_ineligible(&error)
+                    && agent_bus_message_repository()?.cancel_unfrozen_operation_notice(&message.id, "authority_changed")? {
+                    let acked = bus.ack(runtime_agent_id, &[message.id])?;
+                    mark_acknowledged(status, acked, pending_acks.len());
+                    outcome.made_progress = true;
+                } else {
+                    outcome.retained_pending = true;
                 }
             }
             Err(error) => {
@@ -1156,8 +1285,10 @@ fn deliver_polled_messages_with(
                     continue;
                 }
             }
-            let input_lock = crate::management::v2::user_input::session_input_lock(cutex_session_id)?;
-            let _input_guard = match input_lock.try_lock() {
+            let operation_notice = crate::agent_bus::operation_notices::is_notice(message);
+            let input_lock = (!operation_notice)
+                .then(|| crate::management::v2::user_input::session_input_lock(cutex_session_id)).transpose()?;
+            let _input_guard = match input_lock.as_ref().map(|lane| lane.try_lock()).transpose() {
                 Ok(reservation) => reservation,
                 Err(crate::management::v2::session_coordination::ReservationError::WouldBlock) => {
                     // Keep the durable inbox pending. The bridge's next poll
@@ -1202,6 +1333,7 @@ fn deliver_polled_messages_with(
                     .and_then(|canonical| crate::agent_bus::contact_delivery::admit(&canonical, meta.as_ref()))
             } else { Ok(()) };
             let authorization = authorization.and_then(|()| {
+                validate_project_request_wake(message, cutex_session_id)?;
                 if let Some(meta) = meta.as_ref().filter(|meta| !meta.facts.owner_image_refs.is_empty()) {
                     crate::management::v2::owner_images::authorized_images(
                         message.from_cutex_session_id.as_deref().unwrap_or_default(),
@@ -1209,6 +1341,20 @@ fn deliver_polled_messages_with(
                 }
                 Ok(())
             });
+            if operation_notice {
+                if let Err(error) = crate::agent_bus::operation_notices::model_text(message) {
+                    if crate::agent_bus::operation_notices::is_ineligible(&error)
+                        && repository.cancel_unfrozen_operation_notice(&message.id, "authority_changed")? {
+                        malformed.insert(message.id.clone());
+                        let acked = bus.ack(runtime_agent_id, &[message.id.clone()])?;
+                        mark_acknowledged(status, acked, pending_acks.len());
+                        outcome.made_progress = true;
+                    } else {
+                        outcome.retained_pending = true;
+                    }
+                    continue;
+                }
+            }
             if let Err(error) = authorization {
                 if quarantine_terminal_external_input(cutex_session_id, message, &error)? {
                     malformed.insert(message.id.clone());
@@ -1497,6 +1643,16 @@ pub fn inter_agent_params(
     if message.sender_kind.is_alarm_system() {
         return alarm_inter_agent_params(thread_id, recipient_cutex_session_id, message);
     }
+    if crate::agent_bus::quota_notice::is_notice(message) {
+        use crate::agent_bus::quota_notice::{model_text, SOURCE};
+        return Ok(ThreadInterAgentMessageParams {
+            thread_id: thread_id.into(), message_id: model_visible_message_id(&message.id),
+            author: agent_path_for_bus_label(SOURCE), author_metadata: Some(system_participant(SOURCE)),
+            recipient: "/root".into(), recipient_metadata, other_recipients: Vec::new(),
+            content: model_text(message, recipient_cutex_session_id)?.into(),
+            delivery_mode: message.delivery_mode.clone(),
+        });
+    }
     if crate::services::change_notice::is_notice(message) {
         use crate::services::change_notice::{model_text, SOURCE};
         return Ok(ThreadInterAgentMessageParams {
@@ -1505,6 +1661,22 @@ pub fn inter_agent_params(
             recipient: "/root".into(), recipient_metadata, other_recipients: Vec::new(),
             content: model_text(message)?, delivery_mode: message.delivery_mode.clone(),
         });
+    }
+    if crate::management::v2::incoming_review::is_replay(message) {
+        use crate::management::v2::incoming_review::{replay_model_text, REPLAY_SOURCE};
+        return Ok(ThreadInterAgentMessageParams {
+            thread_id: thread_id.into(), message_id: model_visible_message_id(&message.id),
+            author: agent_path_for_bus_label(REPLAY_SOURCE), author_metadata: Some(system_participant(REPLAY_SOURCE)),
+            recipient: "/root".into(), recipient_metadata, other_recipients: Vec::new(),
+            content: replay_model_text(message)?, delivery_mode: message.delivery_mode.clone(),
+        });
+    }
+    if crate::agent_bus::operation_notices::is_notice(message) {
+        let text = crate::agent_bus::operation_notices::model_text(message)?;
+        let mut params = operation_notice_params(&message.id, text);
+        params.thread_id = thread_id.into();
+        params.recipient_metadata = recipient_metadata;
+        return Ok(params);
     }
     if crate::agent_bus::rename_notice::is_notice(message) {
         let content=crate::agent_bus::rename_notice::model_text(message)?;
@@ -1814,6 +1986,36 @@ pub fn model_visible_message_id(agent_bus_message_id: &str) -> String {
     )
 }
 
+pub(crate) fn artifact_notice_digest(message: &crate::agent_bus::model::AgentBusMessage) -> String {
+    let source = crate::artifacts::version_notices::SOURCE;
+    inter_agent_semantic_sha256(&ThreadInterAgentMessageParams {
+        thread_id: String::new(),
+        message_id: model_visible_message_id(&message.id),
+        author: agent_path_for_bus_label(source),
+        author_metadata: Some(system_participant(source)),
+        recipient: "/root".into(),
+        recipient_metadata: None,
+        other_recipients: Vec::new(),
+        content: message.content.clone(),
+        delivery_mode: message.delivery_mode.clone(),
+    })
+}
+
+pub(crate) fn operation_notice_params(id: &str, rendered_text: String) -> ThreadInterAgentMessageParams {
+    use crate::agent_bus::operation_notices::SOURCE;
+    ThreadInterAgentMessageParams {
+        thread_id: String::new(),
+        message_id: model_visible_message_id(id),
+        author: agent_path_for_bus_label(SOURCE),
+        author_metadata: Some(system_participant(SOURCE)),
+        recipient: "/root".into(),
+        recipient_metadata: None,
+        other_recipients: Vec::new(),
+        content: rendered_text,
+        delivery_mode: crate::agent_bus::delivery::AgentDeliveryMode::Passive,
+    }
+}
+
 pub fn inter_agent_semantic_sha256(params: &ThreadInterAgentMessageParams) -> String {
     fn field(hasher: &mut Sha256, bytes: &[u8]) {
         hasher.update((bytes.len() as u64).to_be_bytes());
@@ -1861,7 +2063,7 @@ fn agent_path_for_bus_label(label: &str) -> String {
 }
 
 fn stop_requested(stop_rx: &mpsc::Receiver<()>, timeout: Duration) -> bool {
-    match stop_rx.recv_timeout(timeout) {
+    match checked_operation!(ThreadWait, stop_rx.recv_timeout(timeout)) {
         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
         Err(mpsc::RecvTimeoutError::Timeout) => false,
     }
@@ -1922,29 +2124,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Condvar;
 
-    // The bridge calls process-global repositories and admission hooks. Each
-    // test gets a separate process and home, including its worker threads.
-    pub(super) fn test_runs_in_private_home(name: &str) -> bool {
-        const CHILD: &str = "CUTEX_BUS_TEST_CHILD";
-        if std::env::var(CHILD).ok().as_deref() == Some(name) { return false; }
-        let parent = std::env::var_os("CUTEX_TEST_PRIVATE_HOME").map(std::path::PathBuf::from)
-            .expect("bridge tests require the private test home");
-        let root = parent.join(format!("bus-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join(".cutex-test-private-home"), b"bus isolated test\n").unwrap();
-        let listing = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--list"]).output().unwrap();
-        assert!(listing.status.success()
-            && String::from_utf8_lossy(&listing.stdout).lines().any(|line| line == format!("{name}: test")),
-            "isolated bridge test was not found: {name}");
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("HOME", &root).env("CUTEX_TEST_PRIVATE_HOME", &root).env(CHILD, name)
-            .status().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-        assert!(status.success(), "isolated bridge test failed: {name}");
-        true
-    }
+    pub(super) use crate::test_support::test_runs_in_private_home;
 
     #[test]
     fn isolated_private_home_exercises_real_a4_repository_boundary() {
@@ -2870,6 +3050,16 @@ mod tests {
     #[test]
     fn conflict_is_durably_quarantined_while_unrelated_a4_progresses() {
         if test_runs_in_private_home("app_server::bus_bridge::tests::conflict_is_durably_quarantined_while_unrelated_a4_progresses") { return; }
+        undesired_message_is_isolated(false);
+    }
+
+    #[test]
+    fn operation_notice_ineligible_is_withdrawn_while_codex_a4_progresses() {
+        if test_runs_in_private_home("app_server::bus_bridge::tests::operation_notice_ineligible_is_withdrawn_while_codex_a4_progresses") { return; }
+        undesired_message_is_isolated(true);
+    }
+
+    fn undesired_message_is_isolated(stale_notice: bool) {
         let prefix = uuid::Uuid::new_v4();
         let conflict_id = format!("{prefix}-message-1");
         let valid_id = format!("{prefix}-message-2");
@@ -2881,22 +3071,36 @@ mod tests {
         valid.id = valid_id.clone();
         valid.from_cutex_session_id = Some("cutex.source".to_string());
         valid.to_cutex_session_id = Some("cutex.thread-1".to_string());
-        let params = inter_agent_params("thread-1", "agent", "cutex.thread-1", &conflict).unwrap();
+        let digest = if stale_notice {
+            use crate::agent_bus::operation_notices::{self, CONTROL, SOURCE};
+            operation_notices::drain(agent_bus_message_repository().unwrap()).unwrap();
+            conflict.from = SOURCE.into();
+            conflict.from_cutex_session_id = None;
+            conflict.control_type = Some(CONTROL.into());
+            conflict.control_payload = Some(serde_json::json!({"batchId":"withdrawn"}));
+            conflict.external_message_id = Some(conflict_id.clone());
+            conflict.delivery_mode = AgentDeliveryMode::Passive;
+            conflict.trigger_turn = false;
+            "0".repeat(64)
+        } else {
+            let params = inter_agent_params("thread-1", "agent", "cutex.thread-1", &conflict).unwrap();
+            inter_agent_semantic_sha256(&params)
+        };
         agent_bus_message_repository()
             .unwrap()
             .record_queued(
                 crate::management::v2::agent_bus_state::AgentBusQueuedMessage {
                     owner_cutex_session_id: "cutex.thread-1".to_string(),
                     message_id: conflict_id.clone(),
-                    from_cutex_session_id: Some("cutex.source".to_string()),
+                    from_cutex_session_id: conflict.from_cutex_session_id.clone(),
                     to_cutex_session_id: "cutex.thread-1".to_string(),
                     from_runtime_agent_id: Some("runtime-source".to_string()),
                     to_runtime_agent_id: Some("runtime-1".to_string()),
-                    delivery_mode: "after_turn".to_string(),
+                    delivery_mode: conflict.delivery_mode.event_label().into(),
                     content: conflict.content.clone(),
                     queued_at: Utc::now(),
                     canonical_envelope: conflict.clone(),
-                    semantic_sha256: inter_agent_semantic_sha256(&params),
+                    semantic_sha256: digest,
                 },
             )
             .unwrap();
@@ -2953,8 +3157,13 @@ mod tests {
             .iter()
             .find(|record| record["messageId"] == conflict_id)
             .expect("conflicting durable record remains observable");
-        assert_eq!(quarantined["state"], "quarantined");
-        assert_eq!(quarantined["error"]["code"], "native_semantic_conflict");
+        if stale_notice {
+            assert_eq!(quarantined["state"], "failed");
+            assert_eq!(quarantined["error"]["code"], "operation_notice_ineligible");
+        } else {
+            assert_eq!(quarantined["state"], "quarantined");
+            assert_eq!(quarantined["error"]["code"], "native_semantic_conflict");
+        }
         let delivered = snapshot
             .iter()
             .find(|record| record["messageId"] == valid_id)
@@ -3293,6 +3502,26 @@ mod tests {
     }
 
     #[test]
+    fn empty_external_poll_skips_only_when_no_hint_or_recovery_is_possible() {
+        assert!(idle_poll(true, Some(1), false, false, || true));
+        assert!(!idle_poll(true, Some(1), false, false, || false));
+        let unexpected = || panic!("must not probe before dispatching this poll");
+        assert!(!idle_poll(true, Some(1), false, true, unexpected));
+        assert!(!idle_poll(false, Some(1), false, false, unexpected));
+        assert!(!idle_poll(true, None, true, false, unexpected));
+        assert!(idle_poll(true, None, false, false, unexpected));
+    }
+
+    #[test]
+    fn only_empty_legacy_polls_can_skip_dispatch() {
+        assert!(idle_legacy_poll(true, None, false));
+        assert!(!idle_legacy_poll(false, None, false));
+        assert!(!idle_legacy_poll(true, Some(0), false));
+        assert!(!idle_legacy_poll(true, Some(1), false));
+        assert!(!idle_legacy_poll(true, None, true));
+    }
+
+    #[test]
     fn pending_poll_backoff_is_bounded_deterministic_and_progress_resets_it() {
         if test_runs_in_private_home("app_server::bus_bridge::tests::pending_poll_backoff_is_bounded_deterministic_and_progress_resets_it") { return; }
         let pending = DeliverySweepOutcome {
@@ -3590,7 +3819,9 @@ mod tests {
         let mut options = test_options();
         options.poll_interval = Duration::from_millis(10);
         options.retry_interval = Duration::from_millis(10);
-        options.registration_refresh_interval = Duration::from_secs(1);
+        // Exercise initial delivery without a periodic refresh interleaving the four events.
+        // The neighboring refresh tests exercise re-registration separately.
+        options.registration_refresh_interval = Duration::from_secs(60);
 
         let bridge = AppServerAgentBusBridge::spawn(bus, submitter, options)
             .expect("start agent-bus bridge");
@@ -4201,6 +4432,35 @@ mod register_retry_tests {
         let result = register_with_retry_using(&bus, &registration(), &REGISTER_RETRY_DELAYS, budget, |d| slept.lock().unwrap().push(d));
         let tries = *bus.1.lock().unwrap();
         (result, tries, slept.into_inner().unwrap())
+    }
+
+    fn registration_conflict(code: &'static str) -> anyhow::Error {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = crate::http::server::read_simple_http_request(&mut stream).unwrap();
+            assert_eq!(request.path, "/api/agents/register");
+            crate::http::server::write_json_response(&mut stream, 409, "Conflict",
+                &serde_json::json!({"ok":false,"error":{"code":code,"message":"private fixture conflict"}}))
+                .unwrap();
+        });
+        let client = AgentBusHttpClient::new(format!("http://{address}"), None);
+        let error = client.register(&registration()).unwrap_err();
+        server.join().unwrap();
+        error
+    }
+
+    #[test]
+    fn member_settlement_retries_only_the_typed_registration_busy_conflict() {
+        let (result, tries, slept) = run(vec![Err(registration_conflict("registration_busy"))], REGISTER_RETRY_BUDGET);
+        assert!(result.is_ok());
+        assert_eq!(tries, 2);
+        assert_eq!(slept, [Duration::from_secs(1)]);
+        let (result, tries, slept) = run(vec![Err(registration_conflict("occurrence_conflict"))], REGISTER_RETRY_BUDGET);
+        assert!(result.is_err());
+        assert_eq!(tries, 1);
+        assert!(slept.is_empty());
     }
 
     /// 2026-11-04 EVA: four agent_create calls lost their start to one 10060

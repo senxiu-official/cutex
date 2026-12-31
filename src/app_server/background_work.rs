@@ -2,6 +2,7 @@
 //! Notification and snapshot mutations run on the same transport actor, in wire
 //! order. In particular an exit after a list response cannot be overwritten by
 //! that response, even when the durable event consumer is backlogged.
+use crate::platform::lock_accounting::checked_operation;
 use super::client::{AppServerEvent, AppServerHandle};
 use super::manager::{
     AppServerManagedRuntimeStatus, AppServerRuntimeEventContext, AppServerRuntimeEventSink,
@@ -12,6 +13,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+
+mod claude;
+pub use claude::{BackgroundInventoryState, ClaudeInventoryEvidence, claude_inventory, claude_inventory_active_tasks, claude_inventory_state};
+pub(crate) use claude::claude_inventory_resource;
 
 pub const METHOD: &str = "cutex/session/backgroundWork/changed";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,12 +29,18 @@ pub struct BackgroundWork {
     pub shells: usize,
     pub terminals: usize,
     pub complete: bool,
+    #[serde(skip)]
+    pub inventory: Option<ClaudeInventoryEvidence>,
 }
 
 #[derive(Debug, Default)]
 struct Inventory {
-    tasks: HashMap<String, bool>, // true = subagent, false = shell
-    ended_tasks: VecDeque<String>,
+    tasks: HashMap<String, ActiveTask>,
+    all_active: HashMap<String, Option<String>>,
+    claude_connection: Option<uuid::Uuid>,
+    claude_read: BackgroundInventoryState,
+    claude_fault: Option<BackgroundInventoryState>,
+    ended_tasks: VecDeque<(String, Option<String>)>,
     task_fence_overflow: bool,
     terminals: HashMap<String, HashSet<String>>, // thread -> item identities
     revision: u64,
@@ -39,9 +50,16 @@ struct Inventory {
     requested: HashSet<String>,
     complete: bool,
 }
+
+#[derive(Debug)]
+struct ActiveTask {
+    subagent: bool,
+    call_id: Option<String>,
+}
+
 impl Inventory {
     pub fn summary(&self) -> BackgroundWork {
-        let subagents = self.tasks.values().filter(|v| **v).count();
+        let subagents = self.tasks.values().filter(|task| task.subagent).count();
         let shells = self.tasks.len() - subagents;
         let terminals = self.terminals.values().map(HashSet::len).sum::<usize>();
         BackgroundWork {
@@ -49,7 +67,9 @@ impl Inventory {
             subagents,
             shells,
             terminals,
+            inventory: self.claude_evidence(),
             complete: self.complete
+                && self.claude_fault.is_none()
                 && !self.task_fence_overflow
                 && self.requested.is_empty()
                 && self.seeds.is_empty(),
@@ -64,29 +84,48 @@ impl Inventory {
             return;
         };
         let background = task.get("background").and_then(Value::as_bool) == Some(true);
-        let active = matches!(
-            task.get("status").and_then(Value::as_str),
-            Some("running" | "pending")
-        );
-        if !active {
-            if (self.tasks.remove(id).is_some() || background)
-                && !self.ended_tasks.iter().any(|t| t == id)
-            {
+        let kind = task.get("taskType").and_then(Value::as_str).unwrap_or("");
+        let shell = matches!(kind, "local_bash" | "local_shell" | "bash");
+        // Claude keeps taskId on SendMessage and reports the new call as toolUseId.
+        let call_id = task
+            .get("toolUseId")
+            .and_then(Value::as_str)
+            .filter(|call| !call.is_empty() && matches!(kind, "local_agent" | "agent" | "subagent"));
+        let current_call = self.tasks.get(id).and_then(|task| task.call_id.as_deref());
+        if matches!((current_call, call_id), (Some(current), Some(incoming)) if current != incoming) {
+            return;
+        }
+        let call_id = call_id.or(current_call);
+        let status = task.get("status").and_then(Value::as_str);
+        if !matches!(status, Some("running" | "pending")) {
+            // Lost tasks and legacy frames without a call identity still fence the task ID.
+            let ended_call = call_id.filter(|_| status != Some("lost")).map(str::to_owned);
+            let fence = (id.into(), ended_call);
+            if (self.tasks.remove(id).is_some() || background) && !self.ended_tasks.contains(&fence) {
                 if self.ended_tasks.len() == RECENT_TASKS {
                     self.ended_tasks.pop_front();
                     self.task_fence_overflow = true;
                 }
-                self.ended_tasks.push_back(id.into());
+                self.ended_tasks.push_back(fence);
             }
             return;
         }
-        let kind = task.get("taskType").and_then(Value::as_str).unwrap_or("");
-        let shell = matches!(kind, "local_bash" | "local_shell" | "bash");
+        if self.ended_tasks.iter().any(|(task_id, ended_call)| {
+            task_id == id
+                && (ended_call.is_none() || call_id.is_none() || ended_call.as_deref() == call_id)
+        }) {
+            return;
+        }
         if background
             && !(shell && task.get("ownedBySubagent").and_then(Value::as_bool) == Some(true))
-            && !self.ended_tasks.iter().any(|t| t == id)
         {
-            self.tasks.insert(id.into(), !shell);
+            self.tasks.insert(
+                id.into(),
+                ActiveTask {
+                    subagent: !shell,
+                    call_id: call_id.map(str::to_owned),
+                },
+            );
         } else {
             self.tasks.remove(id);
         }
@@ -131,8 +170,7 @@ fn affects_inventory(context: &AppServerRuntimeEventContext, event: &AppServerEv
     let Some(p) = &n.params else { return false };
     if context.runtime_backend.starts_with("claude") {
         return n.method == "claude/task/updated"
-            && p.get("threadId").and_then(Value::as_str) == Some(&context.thread_id)
-            && p.get("task").is_some();
+            && p.get("threadId").and_then(Value::as_str) == Some(&context.thread_id);
     }
     if !matches!(
         n.method.as_str(),
@@ -157,7 +195,9 @@ fn mutate(
     f: impl FnOnce(&mut Inventory),
 ) {
     let mut status = observation.status.lock().unwrap_or_else(|e| e.into_inner());
-    if !status.connected {
+    if !status.connected || status.runtime_generation != context.runtime_generation
+        || status.thread_id != context.thread_id || status.cutex_session_id != context.cutex_session_id
+    {
         return;
     }
     let mut inventory = observation
@@ -201,7 +241,10 @@ fn attach_observation(
     }
     let status = Arc::new(ConnectionState {
         status,
-        inventory: Mutex::new(Inventory::default()),
+        inventory: Mutex::new(Inventory {
+            claude_connection: claude.then(uuid::Uuid::new_v4),
+            ..Default::default()
+        }),
     });
     mutate(&status, &context, &sink, |_| {});
     let (tx, rx) = mpsc::channel::<String>();
@@ -236,16 +279,15 @@ fn attach_observation(
                 if p.get("threadId").and_then(Value::as_str) == Some(root)
                     && n.method == "claude/task/updated"
                 {
-                    if let Some(task) = p.get("task") {
-                        let i = &mut *s;
-                        i.revision += 1;
-                        if i.seeds.contains_key(root) {
-                            if let Some(id) = task.get("taskId").and_then(Value::as_str) {
-                                i.task_revisions.insert(id.into(), i.revision);
-                            }
+                    let task = &p["task"];
+                    let i = &mut *s;
+                    i.revision += 1;
+                    if i.seeds.contains_key(root) {
+                        if let Some(id) = task.get("taskId").and_then(Value::as_str) {
+                            i.task_revisions.insert(id.into(), i.revision);
                         }
-                        i.task(task);
                     }
+                    i.observe_claude_task(task);
                 }
                 return;
             }
@@ -326,7 +368,7 @@ fn attach_observation(
                 }
                 mutate(&status, &context, &sink, |s| s.complete = ok);
             }
-            while let Ok(thread) = rx.recv() {
+            while let Ok(thread) = checked_operation!(ThreadWait, rx.recv()) {
                 if !status
                     .status
                     .lock()
@@ -410,6 +452,9 @@ fn seed(
         }
         if !success {
             i.complete = false;
+            if claude && i.claude_read == BackgroundInventoryState::Unread {
+                i.claude_read = BackgroundInventoryState::ReadError;
+            }
         }
     });
     success
@@ -450,30 +495,11 @@ fn seed_pages(
                     }
                     let RpcResponseOutcome::Result(v) = &r.outcome else {
                         s.complete = false;
+                        if claude { s.claude_read = BackgroundInventoryState::ReadError; }
                         return;
                     };
                     if claude {
-                        let Some(tasks) = v.get("tasks").and_then(Value::as_array) else {
-                            s.complete = false;
-                            return;
-                        };
-                        let i = &mut *s;
-                        i.tasks
-                            .retain(|id, _| i.task_revisions.get(id).is_some_and(|r| *r > mark));
-                        for task in tasks {
-                            if task
-                                .get("taskId")
-                                .and_then(Value::as_str)
-                                .is_some_and(|id| {
-                                    i.task_revisions.get(id).is_some_and(|r| *r > mark)
-                                })
-                            {
-                                continue;
-                            }
-                            i.task(task);
-                        }
-                        i.complete =
-                            v.get("completeInventory").and_then(Value::as_bool) == Some(true);
+                        s.apply_claude_snapshot(v, &thread, mark);
                     } else if let Some(rows) = v.get("data").and_then(Value::as_array) {
                         let inventory = &mut *s;
                         let ids: Vec<_> = rows
@@ -533,6 +559,109 @@ mod tests {
     use tungstenite::Message;
 
     #[test]
+    fn claude_inventory_validates_every_entry_and_does_not_disclose_task_data() {
+        use BackgroundInventoryState::*;
+        let list = |rows: Value| json!({"source":"observedSdkLifecycle","completeInventory":false,"tasks":rows});
+        let active = json!({"taskId":"private-task","taskType":"local_bash","status":"running",
+            "command":"secret command","background":true,"ownedBySubagent":true});
+        let terminal = json!({"taskId":"private-done","taskType":"local_agent","status":"completed"});
+        assert_eq!(claude_inventory(&list(json!([]))), (Incomplete,Some(0)));
+        assert_eq!(claude_inventory(&list(json!([active,terminal]))), (Incomplete,Some(1)));
+        assert_eq!(claude_inventory(&json!({"tasks":[terminal],"completeInventory":true})),(Complete,Some(0)));
+        for malformed in [Value::Null, json!({"tasks":[]}),json!({"tasks":{},"completeInventory":false}),
+            json!({"tasks":[],"completeInventory":"false"}),list(json!([{}])),list(json!([active,active])),
+            list(json!([{"taskId":"a","status":"running","taskType":"bogus"}])),
+            list(json!([{"taskId":"a","taskType":"local_agent","status":"completed","background":0}])),
+            list(json!([{"taskId":"a","taskType":"local_agent","status":"other"}])),
+            json!({"tasks":[],"completeInventory":true,"nextCursor":"next"})] {
+            assert_eq!(claude_inventory(&malformed),(Invalid,None),"{malformed}");
+        }
+        for state in ["unknown","lost"] {
+            let row = json!({"taskId":"a","taskType":"local_agent","status":state});
+            assert_eq!(claude_inventory(&list(json!([active,row]))),(Unknown,None));
+        }
+        let mut inventory = Inventory { claude_connection:Some(uuid::Uuid::new_v4()),..Default::default() };
+        inventory.apply_claude_snapshot(&list(json!([active])), "root", 0);
+        let work = inventory.summary();
+        assert!(!work.running, "nested shells are excluded from the legacy own-work count");
+        let view = work.inventory.unwrap().resource(1,"root");
+        assert_eq!(view["activeTasks"],1);
+        assert!(!view.to_string().contains("private-task"));
+        assert!(!view.to_string().contains("secret command"));
+        inventory.apply_claude_snapshot(&list(json!([])), "root", 0);
+        assert_eq!(inventory.summary().inventory.unwrap().resource(1,"root")["activeTasks"],1);
+    }
+
+    #[test]
+    fn claude_inventory_never_reuses_a_generation_or_connection_as_read_proof() {
+        use BackgroundInventoryState::*;
+        let c = context("claude_subscription");
+        let id = &c.cutex_session_id;
+        let old = status(&c);
+        let replacement = status(&c);
+        let make = |status| Arc::new(ConnectionState { status, inventory:Mutex::new(Inventory {
+            claude_connection:Some(uuid::Uuid::new_v4()),..Default::default()
+        })});
+        let a=make(old.clone());
+        let b=make(replacement.clone());
+        let sink:Arc<dyn AppServerRuntimeEventSink> = Arc::new(Sink::default());
+        let view=|s:&Status|claude_inventory_resource(Some(&s.lock().unwrap()),id,"root",1);
+        mutate(&a,&c,&sink,|_|{});
+        mutate(&b,&c,&sink,|_|{});
+        assert_ne!(view(&old)["connectionId"],view(&replacement)["connectionId"]);
+        let reply=json!({"completeInventory":false,"tasks":[]});
+        mutate(&a,&c,&sink,|i|i.apply_claude_snapshot(&reply,"root",0));
+        assert_eq!(view(&old)["state"],"incomplete");
+        assert_eq!(view(&old)["activeTasks"],0);
+        assert_eq!(view(&replacement)["state"],"unread");
+        assert!(view(&replacement)["activeTasks"].is_null());
+        mutate(&b,&c,&sink,|i|i.apply_claude_snapshot(&reply,"root",0));
+        {
+            let s=replacement.lock().unwrap();
+            assert_eq!(s.background_inventory_state(id,"root",1),Incomplete);
+            assert_eq!(s.background_inventory_active_tasks(id,"root",1),Some(0));
+            for (who,thread,generation) in [("other","root",1),(id.as_str(),"other",1),(id.as_str(),"root",2)] {
+                assert_eq!(s.background_inventory_state(who,thread,generation),Stale);
+                assert!(s.background_inventory_active_tasks(who,thread,generation).is_none());
+                assert!(s.background_inventory_connection_id(who,thread,generation).is_none());
+            }
+        }
+        mutate(&b,&c,&sink,|i|i.observe_claude_task(&json!({"taskId":"x","taskType":"local_agent","status":"pending"})));
+        assert_eq!(view(&replacement)["activeTasks"],1);
+        mutate(&b,&c,&sink,|i|i.observe_claude_task(&json!({"taskId":"x","taskType":"local_agent","status":"unknown"})));
+        assert_eq!(view(&replacement)["state"],"unknown");
+        assert!(view(&replacement)["activeTasks"].is_null());
+        mutate(&b,&c,&sink,|i|i.observe_claude_task(&json!({})));
+        assert_eq!(view(&replacement)["state"],"invalid");
+        replacement.lock().unwrap().connected=false;
+        assert_eq!(view(&replacement)["state"],"disconnected");
+        assert!(view(&replacement)["connectionId"].is_null());
+        assert!(view(&replacement)["activeTasks"].is_null());
+    }
+
+    #[test]
+    fn claude_snapshot_preserves_newer_updates_and_defers_proof_until_read_completion() {
+        let mut i=Inventory {claude_connection:Some(uuid::Uuid::new_v4()),..Default::default()};
+        i.seeds.insert("root".into(),1);
+        let active=json!({"taskId":"a","taskType":"local_agent","background":true,"status":"running"});
+        i.task_revisions.insert("a".into(),2);
+        i.observe_claude_task(&active);
+        let done=json!({"taskId":"a","taskType":"local_agent","status":"completed"});
+        i.apply_claude_snapshot(&json!({"tasks":[done],"completeInventory":true}),"root",1);
+        let view=|i:&Inventory| i.summary().inventory.unwrap().resource(1,"root");
+        assert_eq!(view(&i)["state"],"unread");
+        assert!(view(&i)["activeTasks"].is_null());
+        i.seeds.clear();
+        assert_eq!(view(&i)["state"],"complete");
+        assert_eq!(view(&i)["activeTasks"],1);
+        i.observe_claude_task(&done);
+        assert_eq!(view(&i)["activeTasks"],0);
+        i.apply_claude_snapshot(&json!({"threadId":"child","tasks":[],"completeInventory":true}),"root",1);
+        assert_eq!(view(&i)["state"],"stale");
+        assert!(view(&i)["activeTasks"].is_null());
+    }
+
+    #[test]
     fn text_output_and_noncommand_items_never_enter_inventory_mutation() {
         for backend in ["host", "claude_subscription"] {
             let c = context(backend);
@@ -574,7 +703,8 @@ mod tests {
                 subagents: 1,
                 shells: 1,
                 terminals: 0,
-                complete: false
+                complete: false,
+                inventory: None,
             }
         );
         for state in ["lost", "running", "pending"] {
@@ -591,6 +721,38 @@ mod tests {
         ] {
             i.task(&json!({"taskId":"own","status":state}));
             assert!(!i.summary().running);
+        }
+    }
+
+    #[test]
+    fn claude_reopens_a_completed_subagent_on_a_new_resume_call() {
+        let mut inventory = Inventory::default();
+        let task = |status: &str, call: &str| {
+            json!({
+                "taskId": "agent", "taskType": "local_agent", "background": true,
+                "status": status, "toolUseId": call,
+            })
+        };
+        for (status, call, count) in [
+            ("running", "spawn", 1),
+            ("completed", "spawn", 0),
+            ("running", "spawn", 0),
+            ("running", "", 0),
+            ("running", "resume", 1),
+            ("running", "resume", 1),
+            ("completed", "spawn", 1),
+            ("running", "spawn", 1),
+            ("completed", "resume", 0),
+            ("completed", "resume", 0),
+            ("running", "resume", 0),
+            ("running", "resume-again", 1),
+            ("lost", "resume-again", 0),
+            ("running", "after-lost", 0),
+        ] {
+            inventory.task(&task(status, call));
+            let work = inventory.summary();
+            assert_eq!(work.subagents, count, "{status} {call}");
+            assert_eq!(work.running, count > 0, "{status} {call}");
         }
     }
 
@@ -669,7 +831,9 @@ mod tests {
             runtime_workspace_roots: None,
             instruction_sources: None,
             resume_snapshot_observed_at: None,
+            work: Default::default(),
             event_method_counts: Default::default(),
+            same_service_context_v1: false,
             initialized_user_agent: None,
             last_event_at: None,
             last_error: None,
@@ -710,6 +874,7 @@ mod tests {
             thread_id: "root".into(),
             runtime_generation: 1,
             runtime_backend: backend.into(),
+            claude_account_id: None,
             full_text_item_terminal: false,
             launched_profile: None,
             launched_profile_id: None,
@@ -1008,6 +1173,7 @@ mod tests {
         let work = s.lock().unwrap().background_work.clone().unwrap();
         assert!(work.running);
         assert!(!work.complete);
+        assert_eq!(work.inventory.unwrap().state, BackgroundInventoryState::ReadError);
         done_tx.send(()).unwrap();
         drop(client);
         peer.join().unwrap();

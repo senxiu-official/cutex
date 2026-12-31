@@ -131,9 +131,10 @@ pub fn results_view_with_stop_answer<'a>(
                     "target": {"id": id, "name": name}, "questionId": question_id, "preview": first})
             }
             // r290 P7
-            ReturnItem::State { ask_id, title, state, failure,notice,decided_by, .. } => {
+            ReturnItem::State { ask_id, title, state, stall, failure,notice,decided_by, .. } => {
                 let mut row=json!({"kind": "state", "askId": ask_id, "title": title,
                     "target": {"id": id, "name": name}, "state": state, "handlerFailure":failure});
+                if let Some(note)=stall {row["detail"]=json!(note);}
                 if let Some(notice)=notice {row["notice"]=json!(notice);}
                 if let Some(actor)=decided_by {row["decidedBy"]=json!(actor);}
                 row
@@ -198,7 +199,7 @@ mod tests {
                 review: true, flags: vec![], error: None },
             ReturnItem::Question { ask_id: "ask-1".into(), title: "T".into(), target: "Helper".into(),
                 question_id: "q-1".into(), questions: json!([{"question": "Which file?"}]) },
-            ReturnItem::State { ask_id: "ask-2".into(), title: "U".into(), target: "Helper".into(), state: "busy".into(), failure: None,notice:None,decided_by:None },
+            ReturnItem::State { ask_id: "ask-2".into(), title: "U".into(), target: "Helper".into(), state: "busy".into(), stall: None, failure: None,notice:None,decided_by:None },
         ];
         let view = results_view(&items, &|_| None, &|_| Some("done".into()));
         let rows = view["data"]["items"].as_array().unwrap();
@@ -210,7 +211,7 @@ mod tests {
         assert!(view["data"].get("omitted").is_none());
         // Too many items: the tail is omitted and counted.
         let many: Vec<ReturnItem> = (0..200)
-            .map(|n| ReturnItem::State { ask_id: format!("ask-{n}"), title: "x".repeat(100), target: "H".into(), state: "held".into(), failure: None,notice:None,decided_by:None })
+            .map(|n| ReturnItem::State { ask_id: format!("ask-{n}"), title: "x".repeat(100), target: "H".into(), state: "held".into(), stall: None, failure: None,notice:None,decided_by:None })
             .collect();
         let view = results_view(&many, &|_| None, &|_| None);
         assert!(view["data"]["omitted"].as_u64().unwrap() > 0);
@@ -224,9 +225,10 @@ mod tests {
     #[test]
     fn admitted_ask_carries_a_fixed_view_and_summary_fields() {
         use crate::asks::scheduler::tests::{world, FakeRuntime};
-        use crate::asks::store::tests::{temp_store, REQUESTER, TARGET};
+        use crate::asks::store::tests::{private_authority, temp_store, REQUESTER, TARGET};
         let (world, dir) = world("views");
         let (store, store_dir) = temp_store("views");
+        let _instance = private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = chrono::Utc::now();
         let ask_id = store.with_state(|state| state.create_ask(new_ask("a", "Review the parser"), now).unwrap().0.ask_id).unwrap();
@@ -302,9 +304,10 @@ mod tests {
     #[test]
     fn pre_r208_store_loads_and_rebuilds_without_views() {
         use crate::asks::scheduler::tests::{world, FakeRuntime};
-        use crate::asks::store::tests::{temp_store, TARGET, REQUESTER};
+        use crate::asks::store::tests::{private_authority, temp_store, REQUESTER, TARGET};
         let (world, dir) = world("views-upgrade");
         let (store, store_dir) = temp_store("views-upgrade");
+        let _instance = private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = chrono::Utc::now();
         let ask_id = store.with_state(|state| state.create_ask(new_ask("a", "Old ask"), now).unwrap().0.ask_id).unwrap();

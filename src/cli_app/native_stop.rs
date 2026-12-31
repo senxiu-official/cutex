@@ -1,4 +1,5 @@
 //! Stop the proven native occurrence, independently of next-launch settings.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{Context, ensure};
 use cutex::platform::process::ProcessTerminateOutcome;
 use cutex::session::model::CutexSessionRecord;
@@ -9,6 +10,7 @@ mod intent_tests {
 
     #[test]
     fn automatic_stop_cleanup_does_not_record_requested_success() {
+        let _home = crate::cli_app::test_home::IsolatedTestHome::new("stop-intent").unwrap();
         let id = format!("cutex.stop-auto-{}", uuid::Uuid::new_v4());
         let mut record = CutexSessionRecord::new(id.clone(), None,
             cutex::platform::host::current_host_name(), ".".into(), None).unwrap();
@@ -30,22 +32,31 @@ pub(super) fn stop_and_commit(
     record: &CutexSessionRecord,
     force: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
+    stop_and_commit_with_scope_policy(record, force, force)
+}
+
+pub(super) fn stop_and_commit_with_scope_policy(
+    record: &CutexSessionRecord,
+    force: bool,
+    force_scope: bool,
+) -> anyhow::Result<ProcessTerminateOutcome> {
     let lane = cutex::management::v2::user_input::session_input_lock(&record.cutex_session_id)?;
     // r273 (051 §2): a lifecycle entry that registered the host fence does
     // not wait for this lane under it (the "host lock, then session lock"
     // order); the stop re-reads and compares the occurrence under the lane.
     if cutex::agent_management::host_fence_registered() && !lane.held_by_current_thread() {
         return cutex::agent_management::outside_host_fence("native stop", || {
-            stop_and_commit_under_lane(&lane, record, force)
+            stop_and_commit_under_lane(&lane, record, force, force_scope)
         })?;
     }
-    stop_and_commit_under_lane(&lane, record, force)
+    stop_and_commit_under_lane(&lane, record, force, force_scope)
 }
 
 fn stop_and_commit_under_lane(
     lane: &cutex::management::v2::session_coordination::OperationLane,
     record: &CutexSessionRecord,
     force: bool,
+    force_scope: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
     let _operation = lane.reserve()?;
     let current = cutex::session::store::load_cutex_session_store()?;
@@ -54,7 +65,7 @@ fn stop_and_commit_under_lane(
     ensure!(current.runtime_generation == record.runtime_generation
         && current.app_server_runtime == record.app_server_runtime,
         "native owner changed before stop; owner unchanged");
-    let outcome = stop_processes(record, force)?;
+    let outcome = stop_processes_inner(record, force, force_scope)?;
     if outcome.stopped {
         let _ = super::app_server_runtime::disconnect_runtime(&record.cutex_session_id);
         cutex::agent_management::commit_stock_runtime_stop(
@@ -73,13 +84,16 @@ pub(super) fn stop_processes(
 ) -> anyhow::Result<ProcessTerminateOutcome> {
     // This primitive also serves crash recovery and failed-launch cleanup.
     // Only the explicit lifecycle entry may record requested-stop evidence.
-    stop_processes_inner(record, force)
+    stop_processes_inner(record, force, force)
 }
 
 fn stop_processes_inner(
     record: &CutexSessionRecord,
     force: bool,
+    force_scope: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = force_scope;
     ensure!(
         cutex::runtime::lifecycle::cutex_session_host_is_local(
             &record.host_id,
@@ -98,6 +112,9 @@ fn stop_processes_inner(
             detail: "already_offline".into(),
         });
     };
+    cutex::platform::lock_accounting::check_slow_operation(
+        cutex::platform::lock_accounting::SlowOperation::RuntimeStop,
+    );
     // An occurrence recorded before this boot cannot be running. Its PIDs and
     // a captured stop scope (pid + birth ticks restart at boot) may now match
     // unrelated processes: never signal anything for it.
@@ -113,7 +130,7 @@ fn stop_processes_inner(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        stop_linux(record, binding, force)
+        stop_linux(record, binding, force, force_scope)
     }
     #[cfg(windows)]
     {
@@ -259,49 +276,80 @@ fn load_scope(
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn live_scope(scope: &mut StopScope, snapshot: &[Member]) -> Vec<Member> {
-    // Birth ticks, not current PID alone, carry ownership across reparenting and
-    // setsid(). Only a currently proven member can authorize session expansion.
-    let mut live = snapshot
-        .iter()
-        .filter(|m| {
-            scope
-                .members
-                .iter()
-                .any(|old| old.pid == m.pid && old.ticks == m.ticks)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    loop {
-        let added = snapshot
-            .iter()
-            .filter(|m| {
-                !live.iter().any(|v| v.pid == m.pid)
-                    && live.iter().any(|owner| {
-                        m.parent == owner.pid
-                            || m.session == owner.session
-                            || m.group == owner.group
-                    })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if added.is_empty() {
-            break;
-        }
-        live.extend(added);
-    }
-    for m in &live {
-        if !scope
-            .members
-            .iter()
-            .any(|old| old.pid == m.pid && old.ticks == m.ticks)
-        {
-            scope.members.push(m.clone());
-        }
-    }
-    live.into_iter()
-        .filter(|m| !matches!(m.state.as_str(), "Z" | "X"))
-        .collect()
+    expand_family(&mut scope.members, snapshot, || {})
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn expand_family(captured: &mut Vec<Member>, snapshot: &[Member], mut visited: impl FnMut()) -> Vec<Member> {
+    use std::collections::{HashMap, HashSet};
+
+    #[derive(Hash, PartialEq, Eq)]
+    enum Link { Parent(u32), Group(u32), Session(u32) }
+    use Link::*;
+
+    let known: HashSet<_> = captured.iter().map(|m| (m.pid, m.ticks)).collect();
+    let mut edges: HashMap<Link, Vec<usize>> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut queue = Vec::new();
+    for (i, m) in snapshot.iter().enumerate() {
+        // A numeric PID alone cannot establish ownership after reuse.
+        if known.contains(&(m.pid, m.ticks)) {
+            queue.push(i);
+            seen.insert(m.pid);
+        } else {
+            for link in [Parent(m.parent), Group(m.group), Session(m.session)] {
+                edges.entry(link).or_default().push(i);
+            }
+        }
+    }
+    // Keep the original breadth-first signal order, including snapshot
+    // order within a generation. Consume each adjacency list at most once.
+    let seeds = queue.len();
+    let mut first = 0;
+    while first < queue.len() {
+        let end = queue.len();
+        for pos in first..end {
+            let m = &snapshot[queue[pos]];
+            for link in [Parent(m.pid), Group(m.group), Session(m.session)] {
+                if let Some(indices) = edges.remove(&link) {
+                    for index in indices {
+                        visited();
+                        if seen.insert(snapshot[index].pid) {
+                            queue.push(index);
+                        }
+                    }
+                }
+            }
+        }
+        queue[end..].sort_unstable();
+        first = end;
+    }
+    // A zombie may still anchor a live child but is never signaled itself.
+    captured.extend(queue[seeds..].iter().map(|&i| snapshot[i].clone()));
+    queue.into_iter().map(|i| &snapshot[i])
+        .filter(|m| !matches!(m.state.as_str(), "Z" | "X"))
+        .cloned().collect()
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+pub(super) struct NativeStopScopeBusy;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl std::fmt::Display for NativeStopScopeBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[native_stop_scope_busy] Another operation holds the native stop lock. Please retry stop shortly.")
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn scope_lock_error(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        anyhow::Error::new(error).context(NativeStopScopeBusy)
+    } else {
+        error.into()
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn scope_lock(
     binding: &cutex::session::model::CutexAppServerRuntimeBinding,
@@ -323,7 +371,8 @@ fn scope_lock(
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(dir.join("stop-scope.lock"))?;
-    fs2::FileExt::lock_exclusive(&lock)?;
+    // Recovery and explicit stops both retain the binding on contention.
+    fs2::FileExt::try_lock_exclusive(&lock).map_err(scope_lock_error)?;
     Ok(lock)
 }
 /// macOS has no pidfd: re-read the identity, then signal the PID. The window
@@ -386,7 +435,10 @@ fn stop_linux(
     record: &CutexSessionRecord,
     binding: &cutex::session::model::CutexAppServerRuntimeBinding,
     force: bool,
+    force_scope: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = force_scope;
     let pid = binding.pid;
     ensure!(
         pid > 1 && pid <= i32::MAX as u32,
@@ -399,7 +451,7 @@ fn stop_linux(
     };
     #[cfg(target_os = "linux")]
     if let Some(scope) = super::stock_lifecycle::stock_runtime_scope(record, binding) {
-        return stop_systemd_publication(binding, &scope, force);
+        return stop_systemd_publication(binding, &scope, force, force_scope);
     }
     let mut scope = load_scope(record, binding)?;
     let expected = chrono::DateTime::parse_from_rfc3339(&binding.started_at)?;
@@ -457,6 +509,7 @@ fn stop_systemd_publication(
     binding: &cutex::session::model::CutexAppServerRuntimeBinding,
     scope: &cutex::runtime::process_scope::LinuxRuntimeScope,
     force: bool,
+    force_scope: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
     // The receipt is durable before the gate opens. If the creator died in
     // that interval, the exact child can still be outside the recorded scope.
@@ -484,11 +537,11 @@ fn stop_systemd_publication(
                 if std::time::Instant::now() >= deadline {
                     return Ok(ProcessTerminateOutcome { stopped: false, forced, detail: "stock_scope_gate_stop_timeout".into() });
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50)));
             }
         }
     }
-    let outcome = scope.terminate(force)?;
+    let outcome = scope.terminate(force_scope)?;
     Ok(ProcessTerminateOutcome { stopped: outcome.stopped, forced: forced || outcome.forced, detail: outcome.detail })
 }
 
@@ -509,6 +562,11 @@ fn refresh_and_persist_scope(
     Ok(live)
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn next_scope_pause(unchanged: u32, remaining: std::time::Duration) -> std::time::Duration {
+    std::time::Duration::from_millis((20u64 << unchanged.min(3)).min(100)).min(remaining)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn stop_captured_scope(
     scope: &mut StopScope,
     force: bool,
@@ -523,7 +581,9 @@ fn stop_captured_scope(
             forced = true;
         }
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
+        let mut unchanged = 0;
+        let mut previous = None;
+        while std::time::Instant::now() < until {
             // Persist the captured family before signaling; retries retain
             // detached descendants after their parent exits.
             let live = refresh_and_persist_scope(scope, &mut persisted)?;
@@ -537,10 +597,13 @@ fn stop_captured_scope(
             for m in &live {
                 signal_exact(m, signal)?;
             }
-            if std::time::Instant::now() >= until {
-                break;
+            let current = (scope.members.len(), live.len());
+            unchanged = if previous == Some(current) { unchanged + 1 } else { 0 };
+            previous = Some(current);
+            let pause = next_scope_pause(unchanged, until.saturating_duration_since(std::time::Instant::now()));
+            if !pause.is_zero() {
+                checked_operation!(RetrySleep, std::thread::sleep(pause));
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
     Ok(ProcessTerminateOutcome {
@@ -615,6 +678,125 @@ mod tests {
             }
         }
     }
+    fn synthetic(pid: u32, parent: u32) -> Member {
+        Member { pid, parent, session: pid, group: pid, ticks: pid as u64, state: "S".into() }
+    }
+
+    #[test]
+    fn indexed_scope_handles_deep_chains_and_reuse_with_bounded_visits() {
+        for count in [100, 10_000] {
+            let mut snapshot: Vec<_> = (2..=count + 1).rev().map(|pid| synthetic(pid, pid - 1)).collect();
+            let mut captured = vec![synthetic(2, 1)];
+            let mut visits = 0;
+            let live = expand_family(&mut captured, &snapshot, || visits += 1);
+            assert_eq!(captured, live);
+            assert!(live.iter().eq(snapshot.iter().rev()));
+            assert!(visits <= 3 * snapshot.len());
+            // A detached descendant is still proven by its own birth ticks.
+            let mut detached = synthetic(count + 1, 1);
+            assert_eq!(expand_family(&mut captured, &[detached.clone()], || {}), [detached.clone()]);
+            detached.ticks += 1;
+            snapshot.clear();
+            snapshot.extend([detached, synthetic(count + 2, count + 1)]);
+            assert!(expand_family(&mut captured, &snapshot, || {}).is_empty());
+        }
+    }
+
+    #[test]
+    fn indexed_scope_preserves_original_closure_and_zombie_anchors() {
+        let mut root = synthetic(20, 1);
+        root.state = "Z".into();
+        let mut snapshot = vec![root.clone()];
+        for i in 21..120 {
+            let mut m = synthetic(i, if i % 7 == 0 { i - 1 } else { 1 });
+            if i % 3 == 0 { m.group = i - 1; }
+            if i % 5 == 0 { m.session = i - 1; }
+            snapshot.push(m);
+        }
+        snapshot.reverse();
+        let mut expected = vec![root.clone()];
+        loop {
+            let added: Vec<_> = snapshot.iter().filter(|m| {
+                !expected.iter().any(|v| v.pid == m.pid) && expected.iter().any(|v|
+                    m.parent == v.pid || m.session == v.session || m.group == v.group)
+            }).cloned().collect();
+            if added.is_empty() { break; }
+            expected.extend(added);
+        }
+        let mut captured = vec![root];
+        let live = expand_family(&mut captured, &snapshot, || {});
+        assert_eq!(captured, expected);
+        assert_eq!(live, &expected[1..]);
+        assert!(!live.is_empty());
+    }
+
+    #[test]
+    fn indexed_scope_backoff_respects_the_signal_deadline() {
+        use std::time::Duration;
+        let mut left = Duration::from_secs(2);
+        let mut scans = 0;
+        while !left.is_zero() {
+            left -= next_scope_pause(scans, left);
+            scans += 1;
+        }
+        assert_eq!(scans, 22);
+        assert_eq!(next_scope_pause(0, Duration::from_secs(1)), Duration::from_millis(20));
+    }
+
+    #[test]
+    fn indexed_scope_busy_lock_defers_without_disturbing_the_owner() {
+        let home = crate::cli_app::test_home::IsolatedTestHome::new("scope-lock").unwrap();
+        let binding = serde_json::from_value(serde_json::json!({
+            "transport":"unix_socket","endpoint":"unix:///missing","pid":42,
+            "runtime_dir": home.root(), "diagnostic_journal_path":"/missing/log",
+            "schema_version":"test","schema_sha256":"0".repeat(64),"started_at":"2000-01-01T00:00:00Z"
+        })).unwrap();
+        let guard = scope_lock(&binding).unwrap();
+        let busy = scope_lock(&binding).unwrap_err();
+        assert!(busy.is::<NativeStopScopeBusy>());
+        assert!(busy.to_string().contains("native_stop_scope_busy"));
+        assert_eq!(busy.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+        drop(guard);
+        assert!(scope_lock(&binding).is_ok());
+
+        let io = scope_lock_error(std::io::Error::from_raw_os_error(libc::ENOLCK));
+        assert!(!io.is::<NativeStopScopeBusy>());
+        assert_eq!(io.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(libc::ENOLCK));
+        assert!(!io.to_string().contains("retry stop"));
+    }
+
+    #[test]
+    fn rv_rp07_lock_held_by_another_process_is_not_waited_on() {
+        let home = crate::cli_app::test_home::IsolatedTestHome::new("rv-rp07-xproc").unwrap();
+        let c = child("import time\nprint('ready',flush=True)\ntime.sleep(60)");
+        let (record, mut captured) = scope(&c, home.root());
+        #[cfg(target_os = "linux")]
+        assert!(!captured.binding.linux_scope);
+        let owner = &captured.members[0];
+        assert_eq!((owner.group, owner.session), (c.0.id(), c.0.id()));
+        {
+            let _lock = scope_lock(&captured.binding).unwrap();
+            refresh_and_persist_scope(&mut captured, &mut None).unwrap();
+        }
+        assert_eq!(captured.members.len(), 1);
+        let lock_path = home.root().join("stop-scope.lock");
+        let code = format!(
+            "import fcntl,time\nf=open({},'r+')\nfcntl.flock(f,fcntl.LOCK_EX)\nprint('ready',flush=True)\ntime.sleep(60)",
+            serde_json::to_string(&lock_path).unwrap()
+        );
+        let holder = child(&code);
+        let started = std::time::Instant::now();
+        let error = stop_linux(&record, &captured.binding, true, true).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(error.is::<NativeStopScopeBusy>(), "{error:#}");
+        assert!(cutex::platform::process::process_is_running(c.0.id()));
+        let target = member(c.0.id()).unwrap().unwrap();
+        assert!(!matches!(target.state.as_str(), "Z" | "X"));
+        assert_eq!(target.ticks, captured.members[0].ticks);
+        drop(holder);
+        assert!(stop_linux(&record, &captured.binding, true, true).unwrap().stopped);
+    }
+
     #[test]
     fn native_stop_captures_detached_children_and_retries_after_parent_exits() {
         let home = crate::cli_app::test_home::IsolatedTestHome::new("stop-family").unwrap();
@@ -638,7 +820,7 @@ mod tests {
                 & 0o777,
             0o600
         );
-        let final_result = stop_linux(&record, &captured.binding, true).unwrap();
+        let final_result = stop_linux(&record, &captured.binding, true, true).unwrap();
         assert!(final_result.stopped && final_result.forced);
         verify_stopped(&record).unwrap();
         assert!(live_scope(&mut restored, &process_snapshot().unwrap()).is_empty());
@@ -654,7 +836,7 @@ mod tests {
         assert_eq!(guard.0.len(), 2);
         c.0.kill().unwrap();
         c.0.wait().unwrap();
-        assert!(stop_linux(&record, &captured.binding, true).is_err());
+        assert!(stop_linux(&record, &captured.binding, true, true).is_err());
         assert_eq!(members(c.0.id()).unwrap().len(), 1);
     }
     #[test]
@@ -665,7 +847,7 @@ mod tests {
         c.0.kill().unwrap();
         c.0.wait().unwrap();
         assert!(
-            stop_linux(&record, &captured.binding, false)
+            stop_linux(&record, &captured.binding, false, false)
                 .unwrap()
                 .stopped
         );
@@ -698,7 +880,7 @@ mod tests {
         .unwrap();
         let binding:cutex::session::model::CutexAppServerRuntimeBinding=serde_json::from_value(serde_json::json!({"transport":"unix_socket","endpoint":"unix:///missing","pid":c.0.id(),"runtime_dir":"/missing","diagnostic_journal_path":"/missing/log","schema_version":"test","schema_sha256":"0".repeat(64),"started_at":"2000-01-01T00:00:00Z"})).unwrap();
         record.app_server_runtime = Some(binding.clone());
-        let result = stop_linux(&record, &binding, true).unwrap();
+        let result = stop_linux(&record, &binding, true, true).unwrap();
         assert!(result.stopped);
         assert_eq!(result.detail, "stale_native_pid_reused_preserved");
         assert!(cutex::platform::process::process_is_running(c.0.id()));
@@ -730,6 +912,10 @@ mod tests {
 /// Kernel observation after stop; never emits a signal.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn verify_stopped(record: &CutexSessionRecord) -> anyhow::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    cutex::platform::lock_accounting::check_slow_operation(
+        cutex::platform::lock_accounting::SlowOperation::RuntimeVerify,
+    );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(binding) = &record.app_server_runtime {
         #[cfg(target_os = "linux")]

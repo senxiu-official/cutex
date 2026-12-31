@@ -7,13 +7,22 @@
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const PNG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-pub(super) fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     dimensions_in(bytes, bytes.len())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_IMAGE_HEADER: std::cell::RefCell<Option<Box<dyn Fn(&std::path::Path)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Bounded local header inspection, without decoding pixels or consuming special files.
 /// History callers must first validate the stored-attachment directory boundary.
 pub(super) fn from_path(path: &std::path::Path) -> Option<(u32, u32)> {
+    #[cfg(test)]
+    BEFORE_IMAGE_HEADER.with(|hook| {
+        if let Some(observe) = hook.borrow().as_ref() { observe(path); }
+    });
     use std::io::Read;
     if !std::fs::metadata(path).ok()?.is_file() { return None; }
     let mut options = std::fs::OpenOptions::new();

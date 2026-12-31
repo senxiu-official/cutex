@@ -2,7 +2,7 @@ use super::{fault, require, Assistant, Store};
 use anyhow::Result;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -26,6 +26,9 @@ pub(super) const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS pa_communication_source ON pa_communication_messages(source, seq);
     CREATE INDEX IF NOT EXISTS pa_communication_target ON pa_communication_messages(target, seq);
+    CREATE TABLE IF NOT EXISTS pa_communication_agent_senders (
+        message TEXT PRIMARY KEY REFERENCES pa_communication_messages(id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS pa_communication_director_sources (
         assistant TEXT NOT NULL, source_action TEXT NOT NULL,
         PRIMARY KEY(assistant, source_action)
@@ -39,6 +42,33 @@ pub(super) const SCHEMA: &str = "
         observed_at INTEGER NOT NULL, body TEXT NOT NULL,
         PRIMARY KEY(instance, assistant)
     );";
+
+pub(super) fn install_schema(db: &mut Connection) -> Result<()> {
+    if !db.table_exists(None, "pa_communication_tell_wakes")? {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS pa_communication_tell_wakes (
+            message TEXT PRIMARY KEY REFERENCES pa_communication_messages(id) ON DELETE CASCADE,
+            depth INTEGER NOT NULL) WITHOUT ROWID")?;
+    }
+    if db.table_exists(None, "pa_communication_agent_senders")? {
+        db.execute_batch(SCHEMA)?;
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let migrate = !tx.table_exists(None, "pa_communication_agent_senders")?;
+    tx.execute_batch(SCHEMA)?;
+    if migrate {
+        tx.execute_batch("
+            INSERT INTO pa_communication_agent_senders(message)
+                SELECT id FROM pa_communication_messages WHERE json_extract(body,'$.sender.kind')='agent';
+            UPDATE pa_communication_messages
+                SET body=json_remove(json_set(body,'$.sender.kind','assistant',
+                    '$.sender.assistantId','agent:' || json_extract(body,'$.sender.sessionId')),'$.sender.sessionId')
+                WHERE json_extract(body,'$.sender.kind')='agent';
+        ")?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -97,9 +127,22 @@ enum Endpoint {
         #[serde(skip_serializing_if = "Option::is_none")]
         project_label: Option<String>,
     },
+    Agent {
+        instance_id: String,
+        session_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
 }
 
 impl Endpoint {
+    fn home(&self) -> &str {
+        match self {
+            Self::Assistant { instance_id, .. } | Self::Director { instance_id, .. }
+            | Self::Agent { instance_id, .. } => instance_id,
+        }
+    }
+
     fn director_ref(&self) -> Option<DirectorRef> {
         let Self::Director {
             instance_id,
@@ -362,6 +405,21 @@ enum Change {
     ResumeDirectorAutoGrant {
         grant_id: String,
     },
+    SetWakeOnMessage { enabled: bool },
+    SetContactWake {
+        grant_id: String,
+        #[serde(deserialize_with = "nullable_wake")]
+        wake: Option<super::message_wake::Wake>,
+    },
+    SetProjectWake {
+        project_id: String,
+        #[serde(deserialize_with = "nullable_wake")]
+        wake: Option<super::message_wake::Wake>,
+    },
+}
+
+fn nullable_wake<'de, D: serde::Deserializer<'de>>(value: D) -> std::result::Result<Option<super::message_wake::Wake>, D::Error> {
+    Option::deserialize(value)
 }
 
 fn explicit_ttl<'de, D: serde::Deserializer<'de>>(
@@ -384,9 +442,9 @@ pub(super) fn event(store: &Store, assistant: &str, revision: u64) {
 
 pub(crate) fn expire_director_grants(store: &Store, now: DateTime<Utc>) -> Result<()> {
     let mut db = store.connection()?;
+    super::message_wake::prune(&db, now.timestamp())?;
     let mut rows = db.prepare(
-        "SELECT assistant,grant_id FROM pa_communication_grants
-        WHERE json_extract(body,'$.source')='autoDirectorReply'
+        "SELECT assistant,grant_id FROM pa_communication_grants WHERE json_extract(body,'$.source')='autoDirectorReply'
           AND json_extract(body,'$.state')='active'
           AND julianday(json_extract(body,'$.expiresAt'))<=julianday(?1) LIMIT 100",
     )?;
@@ -432,6 +490,7 @@ pub(crate) fn patch(store: &Store, id: &str, input: &Patch) -> Result<Value> {
         require(revision == input.expected_revision, "revision_conflict")?;
         let next = revision + 1;
         let now = Utc::now();
+        let mut wake_policy = super::message_wake::Policy::load(tx, id)?;
         let grant = match &input.change {
             Change::SetPeer { target, operations, enabled } => {
                 target.check()?;
@@ -483,6 +542,32 @@ pub(crate) fn patch(store: &Store, id: &str, input: &Patch) -> Result<Value> {
                 row.generation = next;
                 Some(row)
             }
+            Change::SetWakeOnMessage { enabled } => {
+                wake_policy.enabled = *enabled;
+                wake_policy.save(tx, id)?;
+                None
+            }
+            Change::SetContactWake { grant_id, wake } => {
+                let grant = find_grant(tx, id, grant_id)?
+                    .filter(|grant| grant.direction == Direction::Inbound);
+                if grant.is_none() && peer_target_from_id(&AssistantRef::from_row(&assistant), grant_id).is_none() {
+                    let session = assistant.session_id.as_deref().ok_or_else(|| fault("target_unavailable"))?;
+                    require(crate::mention_grants::inbound_message_contact(session, grant_id)?, "communication_grant_not_found")?;
+                }
+                if let Some(wake) = wake {
+                    wake.validate()?;
+                    wake_policy.contacts.insert(grant_id.clone(), *wake);
+                } else {
+                    wake_policy.contacts.remove(grant_id);
+                }
+                wake_policy.save(tx, id)?;
+                grant
+            }
+            Change::SetProjectWake { project_id, wake } => {
+                wake_policy.set_project(project_id, *wake)?;
+                wake_policy.save(tx, id)?;
+                None
+            }
         };
         if let Some(grant) = &grant {
             save_grant(tx, id, grant)?;
@@ -500,7 +585,10 @@ pub(crate) fn patch(store: &Store, id: &str, input: &Patch) -> Result<Value> {
         save_policy(tx, id, next, &policy)?;
         let result = json!({
             "revision": next, "directorReplyPolicy": policy,
-            "entry": grant.map(|grant| public_grant(grant, now)),
+            "entry": grant.map(|grant| with_wake_view(&wake_policy, grant, now)),
+            "wakeOnMessage": wake_policy.enabled,
+            "defaultWake": super::message_wake::DEFAULT_WAKE,
+            "projectWake": wake_policy.project_view(),
         });
         Ok((id.into(), result, json!({"communicationRevision":next})))
     })?;
@@ -510,12 +598,125 @@ pub(crate) fn patch(store: &Store, id: &str, input: &Patch) -> Result<Value> {
     Ok(result)
 }
 
+fn with_wake_view(
+    policy: &super::message_wake::Policy,
+    grant: Grant,
+    now: DateTime<Utc>,
+) -> Value {
+    let mut wake = json!({});
+    if grant.direction == Direction::Inbound {
+        let director = grant.from.director_ref();
+        let local = crate::management::instance::instance_id();
+        let project = director.as_ref().filter(|director| director.instance_id == local)
+            .map(|director| director.project_id.as_str());
+        policy.append_view(&mut wake, Some(&grant.id), project);
+    } else if matches!(&grant.to, Endpoint::Assistant { .. }) {
+        policy.append_peer_view(&mut wake, &grant.id);
+    }
+    let mut value = public_grant(grant, now);
+    if let Value::Object(fields) = wake {
+        value.as_object_mut().expect("grant object").extend(fields);
+    }
+    value
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Contact {
     reference: AssistantRef,
     session_id: String,
     label: String,
+}
+
+pub(crate) struct LocalTell<'a> {
+    pub target: &'a str,
+    pub action_id: &'a str,
+    pub text: &'a str,
+    pub wake: bool,
+    pub has_attachments: bool,
+    pub has_owner_source: bool,
+}
+
+pub(crate) fn resolve_local_tell(caller: &str, target: &str) -> Result<Option<(String, String)>, crate::asks::store::AskError> {
+    use crate::asks::store::AskError;
+    let failed = |_| AskError::new("persistence_unavailable", "Cannot read the Personal Maid communications directory.");
+    if !Store::present().map_err(failed)? {
+        return Ok(None);
+    }
+    let db = Store::read_only(&Store::default_root().map_err(failed)?).map_err(failed)?;
+    match Store::by_session(&db, caller) {
+        Ok(row) if row.enabled => {}
+        Ok(_) => return Ok(None),
+        Err(error) if missing_assistant_binding(&error) => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    }
+    let contacts = local_directory_from(&db).map_err(failed)?;
+    if let Some(contact) = contacts.iter().find(|contact| {
+        contact.session_id == target || contact.reference.assistant_id == target
+    }) {
+        return Ok(Some((contact.session_id.clone(), contact.label.clone())));
+    }
+    let mut matches = contacts.into_iter().filter(|contact| contact.label.eq_ignore_ascii_case(target));
+    let Some(contact) = matches.next() else { return Ok(None) };
+    if matches.next().is_some() {
+        return Err(AskError::new("id_ambiguous", "More than one Personal Maid matches this name. Use the full session ID."));
+    }
+    Ok(Some((contact.session_id, contact.label)))
+}
+
+fn missing_assistant_binding(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<super::Fault>().is_some_and(|fault| fault.0 == "assistant_required")
+}
+
+pub(crate) fn tell_local(caller: &str, input: LocalTell<'_>) -> Result<Option<Value>, crate::asks::store::AskError> {
+    use crate::asks::store::AskError;
+    fn failed(error: anyhow::Error) -> AskError {
+        let refusal = error.downcast_ref::<super::Fault>().and_then(|fault| match fault.0 {
+            "action_conflict" => Some(AskError::new("idempotency_conflict", "This action ID was used for a different request. Use a new one.")),
+            code => tell_refusal(code),
+        });
+        refusal.unwrap_or_else(|| AskError::new("persistence_unavailable", "Cannot submit the Personal Maid communication."))
+    }
+    if !super::boundaries::is_assistant_session(caller).map_err(failed)? {
+        return Ok(None);
+    }
+    let store = Store::open_default().map_err(failed)?;
+    let contact = match store.for_session(input.target) {
+        Ok(row) => Contact::local(&row).map_err(failed)?,
+        Err(error) if missing_assistant_binding(&error) => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    };
+    if contact.session_id == caller {
+        return Err(crate::asks::tools::invalid("you cannot tell yourself"));
+    }
+    if input.has_owner_source {
+        return Ok(Some(crate::asks::tools::refuse_tell_owner_source()));
+    }
+    if input.has_attachments {
+        return Err(AskError::new("attachmentForwardDenied", "Images can't be forwarded to a Personal Assistant."));
+    }
+    let mut receipt = send_tell(&store, caller, &contact, input.action_id, input.text, input.wake).map_err(failed)?;
+    receipt["ok"] = json!(true);
+    receipt["to"] = json!(contact.session_id);
+    receipt["name"] = json!(contact.label);
+    receipt["action_id"] = json!(input.action_id);
+    receipt["wakeRequested"] = json!(input.wake);
+    Ok(Some(receipt))
+}
+
+pub(crate) fn tell_refusal(code: &str) -> Option<crate::asks::store::AskError> {
+    use crate::asks::store::AskError;
+    let (code, detail) = match code {
+        "communication_not_allowed" => ("communication_not_allowed", "This direction is disabled in Personal Maid communications."),
+        "communication_revoked" => ("communication_revoked", "The Personal Maid communication permission was revoked."),
+        "communication_identity_changed" => ("communication_identity_changed", "The destination Personal Maid changed since it was selected."),
+        "pair_changed" => ("pair_changed", "The same-owner pairing changed before Personal Maid delivery."),
+        "assistant_disabled" => ("assistant_disabled", "This Personal Maid is disabled."),
+        "assistant_required" | "target_unavailable" => ("target_unavailable", "A Personal Maid in this communication is unavailable."),
+        peer::TELL_UPGRADE_REQUIRED => (peer::TELL_UPGRADE_REQUIRED, "Update the destination host to send Personal Maid messages with agent_tell. If available, use pa_communication_send for inbox delivery."),
+        _ => return None,
+    };
+    Some(AskError::new(code, detail))
 }
 
 impl Contact {
@@ -557,11 +758,35 @@ pub(crate) fn image_contact_scope(from: &Assistant) -> Result<Vec<Value>> {
     let db = store.connection()?;
     let mut contacts: Vec<(Contact,Option<String>)> = local_directory(&store)?
         .into_iter().map(|c|(c,None)).collect();
-    let mut cached = db.prepare("SELECT body,epoch FROM pa_communication_contacts ORDER BY instance,assistant")?;
-    for record in cached.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))? {
-        let (body,epoch) = record?;
-        contacts.push((serde_json::from_str(&body)?,Some(epoch)));
+    const PAGE: i64 = 128;
+    let tx = db.unchecked_transaction()?;
+    let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String, String)> {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    };
+    let mut after = None;
+    loop {
+        let page: Vec<_> = if let Some((instance, assistant)) = after.as_ref() {
+            let mut query = tx.prepare_cached(
+                "SELECT instance,assistant,body,epoch FROM pa_communication_contacts WHERE (instance,assistant)>(?1,?2)
+                 ORDER BY instance,assistant LIMIT ?3",
+            )?;
+            let rows = query.query_map(params![instance, assistant, PAGE], read)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        } else {
+            let mut query = tx.prepare_cached(
+                "SELECT instance,assistant,body,epoch FROM pa_communication_contacts ORDER BY instance,assistant LIMIT ?1",
+            )?;
+            let rows = query.query_map([PAGE], read)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let exhausted = page.len() < PAGE as usize;
+        after = page.last().map(|(instance, assistant, _, _)| (instance.clone(), assistant.clone()));
+        for (_, _, body, epoch) in page {
+            contacts.push((serde_json::from_str(&body)?, Some(epoch)));
+        }
+        if exhausted { break; }
     }
+    tx.commit()?;
     let source = AssistantRef::from_row(from);
     let mut scope = Vec::new();
     for (to,epoch) in contacts {
@@ -577,10 +802,14 @@ pub(crate) fn image_contact_scope(from: &Assistant) -> Result<Vec<Value>> {
 }
 
 fn local_directory(store: &Store) -> Result<Vec<Contact>> {
+    local_directory_from(&store.connection()?)
+}
+
+fn local_directory_from(db: &Connection) -> Result<Vec<Contact>> {
     let mut cursor = String::new();
     let mut contacts = Vec::new();
     loop {
-        let rows = store.list(&cursor, 100)?;
+        let rows = Store::list_from(db, &cursor, 100)?;
         contacts.extend(rows.iter().filter_map(|row| Contact::local(row).ok()));
         if rows.len() < 100 {
             return Ok(contacts);
@@ -589,11 +818,12 @@ fn local_directory(store: &Store) -> Result<Vec<Contact>> {
     }
 }
 
-pub(crate) fn page(store: &Store, id: &str, cursor: &str, limit: usize) -> Result<Value> {
+pub(crate) fn page(store: &Store, id: &str, cursor: &str, mention_cursor: &str, limit: usize) -> Result<Value> {
     require(
         crate::management::users::caller_is_explicit_owner(),
         "owner_required",
     )?;
+    require(mention_cursor.len() <= 128, "invalid_cursor")?;
     let contacts = local_directory(store)?
         .into_iter()
         .chain(peer::directory()?)
@@ -602,6 +832,7 @@ pub(crate) fn page(store: &Store, id: &str, cursor: &str, limit: usize) -> Resul
     let tx = db.transaction()?;
     let assistant = Store::read(&tx, id)?;
     let (revision, director_policy) = policy(&tx, id)?;
+    let wake_policy = super::message_wake::Policy::load(&tx, id)?;
     let reference = AssistantRef::from_row(&assistant);
     let mut entries = std::collections::BTreeMap::new();
     for contact in contacts {
@@ -639,11 +870,84 @@ pub(crate) fn page(store: &Store, id: &str, cursor: &str, limit: usize) -> Resul
         .into_values()
         .skip(offset)
         .take(limit)
-        .map(|grant| public_grant(grant, now))
+        .map(|grant| with_wake_view(&wake_policy, grant, now))
         .collect::<Vec<_>>();
+    let (mentions, mention_next) = match assistant.session_id.as_deref() {
+        Some(session) => crate::mention_grants::inbound_message_contacts(session, mention_cursor, limit)?,
+        None => (Vec::new(), None),
+    };
+    let mention_wake = mentions.into_iter().map(|(id, host, session)| {
+        let mut value = json!({"grantId":id,"senderHostId":host,"senderSessionId":session});
+        wake_policy.append_view(&mut value, Some(&id), None);
+        value
+    }).collect::<Vec<_>>();
     Ok(
-        json!({ "revision": revision, "directorReplyPolicy": director_policy, "items": items, "nextCursor": next }),
+        json!({
+            "revision": revision, "directorReplyPolicy": director_policy,
+            "items": items, "nextCursor": next, "wakeOnMessage": wake_policy.enabled,
+            "defaultWake": super::message_wake::DEFAULT_WAKE, "projectWake": wake_policy.project_view(),
+            "mentionWake": mention_wake,
+            "mentionWakeNextCursor": mention_next,
+        }),
     )
+}
+
+/// Owner reach uses the same directional permission check as send. The
+/// projection reads cached remote contacts without refreshing or writing them.
+pub(crate) fn reach_contacts(session: &str) -> Result<Vec<Value>> {
+    if !Store::present()? {
+        return Ok(Vec::new());
+    }
+    let from = match Store::bound_session_for_listing(session) {
+        Ok(row) if row.require_active().is_ok() => row,
+        Ok(_) => return Ok(Vec::new()),
+        Err(error) if error.downcast_ref::<super::Fault>().is_some_and(|e| e.0 == "assistant_required") => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let db = Store::read_only(&Store::default_root()?)?;
+    let mut contacts = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = Store::list_from(&db, &after, 100)?;
+        contacts.extend(page.iter().filter_map(|assistant| Contact::local(assistant).ok().map(|contact| (contact, false))));
+        if page.len() < 100 {
+            break;
+        }
+        after.clone_from(&page.last().expect("full page").id);
+    }
+    let peers = crate::peers::store::Store::open()?;
+    let snapshot = peers.snapshot()?;
+    let mut cached = db.prepare("SELECT body FROM pa_communication_contacts WHERE instance=?1 AND epoch=?2
+        ORDER BY observed_at DESC,assistant LIMIT 500")?;
+    for peer in snapshot.peers.values() {
+        if let Some(epoch) = peer.owner_pair_epoch.as_deref().filter(|_| peer::allowed(&snapshot, peer)) {
+            for body in cached.query_map(params![peer.peer_id, epoch], |row| row.get::<_, String>(0))? {
+                contacts.push((serde_json::from_str(&body?)?, true));
+            }
+        }
+    }
+    let source = AssistantRef::from_row(&from);
+    let mut result = Vec::new();
+    for (contact, remote) in contacts {
+        if source == contact.reference {
+            continue;
+        }
+        let mut operations = Vec::new();
+        for (operation, name) in [(Operation::Note, "note"), (Operation::Request, "request")] {
+            match peer_permission(&db, &from, &contact, operation) {
+                Ok(grant) if grant.at(Utc::now()) == GrantState::Active => operations.push(name),
+                Ok(_) => {}
+                Err(error) if error.downcast_ref::<super::Fault>().is_some_and(|e| matches!(e.0, "communication_revoked" | "communication_not_allowed")) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !operations.is_empty() {
+            result.push(json!({"sessionId":contact.session_id,"label":contact.label,
+                "assistantId":contact.reference.assistant_id,"sourceAssistantId":from.id,
+                "hostId":contact.reference.instance_id,"conditional":remote,"actions":operations}));
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) fn preview(store: &Store, id: &str, target: AssistantRef, kind: &str) -> Result<Value> {
@@ -731,6 +1035,8 @@ struct Send {
     summary: Option<String>,
     #[serde(default)]
     attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wake: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -761,6 +1067,8 @@ struct Message {
     reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     in_reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tell_wake_depth: Option<u32>,
 }
 
 impl Message {
@@ -794,17 +1102,51 @@ impl Message {
 
 fn message_read(db: &Connection, id: &str) -> Result<Option<Message>> {
     db.query_row(
-        "SELECT body FROM pa_communication_messages WHERE id=?1",
+        "SELECT body, EXISTS(SELECT 1 FROM pa_communication_agent_senders WHERE message=m.id),
+                (SELECT depth FROM pa_communication_tell_wakes WHERE message=m.id)
+         FROM pa_communication_messages m WHERE id=?1",
         [id],
-        |row| row.get::<_, String>(0),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<u32>>(2)?)),
     )
     .optional()?
-    .map(|body| serde_json::from_str(&body))
+    .map(|(body, agent, depth)| {
+        let mut message = decode_stored_message(&body, agent)?;
+        message.tell_wake_depth = depth;
+        Ok(message)
+    })
     .transpose()
-    .map_err(Into::into)
+}
+
+fn decode_stored_message(body: &str, agent: bool) -> Result<Message> {
+    let mut message: Message = serde_json::from_str(body)?;
+    if agent {
+        let Endpoint::Assistant { instance_id, assistant_id, label } = &message.sender else {
+            return Err(fault("communication_identity_changed"));
+        };
+        require(assistant_id.strip_prefix("agent:") == Some(message.sender_session.as_str()), "communication_identity_changed")?;
+        message.sender = Endpoint::Agent {
+            instance_id: instance_id.clone(),
+            session_id: message.sender_session.clone(),
+            label: label.clone(),
+        };
+    }
+    Ok(message)
 }
 
 fn message_save(db: &Connection, message: &Message) -> Result<()> {
+    // Keep the shared row readable by r336. The side table distinguishes the
+    // reserved, non-routable sender ID from a real assistant.
+    let agent_sender = matches!(message.sender, Endpoint::Agent { .. });
+    let mut stored = message.clone();
+    stored.tell_wake_depth = None;
+    if let Endpoint::Agent { instance_id, session_id, label } = &message.sender {
+        stored.sender = Endpoint::Assistant {
+            instance_id: instance_id.clone(),
+            assistant_id: format!("agent:{session_id}"),
+            label: label.clone(),
+        };
+    }
+    let body = serde_json::to_string(&stored)?;
     db.execute(
         "INSERT INTO pa_communication_messages(id,source,source_action,target,updated_at,body)
         VALUES(?1,?2,?3,?4,?5,?6)
@@ -815,10 +1157,198 @@ fn message_save(db: &Connection, message: &Message) -> Result<()> {
             message.action_id,
             message.recipient_key,
             message.updated_at.timestamp_millis(),
-            serde_json::to_string(message)?
+            body
         ],
     )?;
+    if let Some(depth) = message.tell_wake_depth {
+        db.execute("INSERT INTO pa_communication_tell_wakes(message,depth) VALUES (?1,?2)
+            ON CONFLICT(message) DO NOTHING", params![message.id,depth])?;
+    }
+    if agent_sender {
+        db.execute("INSERT INTO pa_communication_agent_senders(message) VALUES (?1)
+            ON CONFLICT(message) DO NOTHING", [&message.id])?;
+    }
     Ok(())
+}
+
+fn wake_inbox(db: &Connection, recipient: &Contact, message: &Message, depth: Option<u32>) -> Result<bool> {
+    let director = message.sender.director_ref();
+    let local_project = director.as_ref()
+        .filter(|director| director.instance_id == recipient.reference.instance_id)
+        .map(|director| director.project_id.as_str())
+        .or_else(|| message.grant_id.strip_prefix("project-reply:"));
+    let pa_sender = match &message.sender {
+        Endpoint::Assistant { instance_id, assistant_id, .. } if message.tell_wake_depth.is_some() => {
+            Some(AssistantRef { instance_id: instance_id.clone(), assistant_id: assistant_id.clone() })
+        }
+        _ => None,
+    };
+    let peer_grant = pa_sender.as_ref().map(|sender| peer_grant_id(&recipient.reference, sender));
+    let pa_limit = pa_sender.map(|_| crate::config::agent_bus::current().pa_wake_chain_limit);
+    let label = match &message.sender {
+        Endpoint::Assistant { label, .. } | Endpoint::Director { label, .. } |
+        Endpoint::Agent { label, .. } => label.as_deref(),
+    };
+    let summary = if message.summary == DEFAULT_SUMMARY { "" } else { &message.summary };
+    super::message_wake::admit_body(db, super::message_wake::Contact {
+        assistant: &recipient.reference.assistant_id,
+        recipient: &recipient.session_id,
+        host: message.sender.home(),
+        sender: &message.sender_session,
+        grant: Some(peer_grant.as_deref().unwrap_or(&message.grant_id)),
+        local_project,
+        depth,
+    }, &message.id, message.updated_at.timestamp(), pa_limit,
+        super::message_body::Content { label, text: &message.text, summary, read_tool: "pa_communication_read" })
+}
+
+pub(crate) struct GrantedTell<'a> {
+    pub host: &'a str,
+    pub sender: &'a str,
+    pub name: Option<&'a str>,
+    pub target: &'a str,
+    pub action: &'a str,
+    pub text: &'a str,
+    pub wake: Option<bool>,
+    pub depth: Option<u32>,
+    pub pair_epoch: Option<&'a str>,
+    pub wake_rate_limit: Option<Value>,
+}
+
+/// Inspect the same idempotency key and request digest as checked_agent_tell
+/// after peer contact authorization, without holding the peer ledger lock.
+pub(crate) fn prior_granted_tell(
+    store: &Store, host: &str, sender: &str, target: &str, action: &str, text: &str, wake: bool,
+) -> Result<Option<Value>> {
+    let source = digest(&(host, sender, target));
+    let prior = store.connection()?.query_row(
+        "SELECT digest,reply FROM pa_actions WHERE actor=?1 AND action=?2",
+        params![format!("granted-tell-{source}"), action],
+        |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)),
+    ).optional()?;
+    let Some((saved, reply)) = prior else { return Ok(None) };
+    let expected = crate::approvals::request_digest(&json!(["granted_tell", (target, text, Some(wake))]));
+    require(saved == expected, "action_conflict")?;
+    Ok(Some(serde_json::from_str(&reply)?))
+}
+
+fn granted_tell_recipient(db: &Connection, session: &str) -> Result<(Assistant, Contact)> {
+    let row = Store::by_session(db, session)?;
+    let contact = Contact::local(&row)?;
+    Ok((row, contact))
+}
+
+/// Reach checks the same assistant binding and readiness as a granted tell,
+/// while leaving the delivery transaction to recheck both at admission.
+pub(crate) fn granted_tell_target_available(session: &str) -> Result<bool> {
+    if !Store::present()? {
+        return Ok(false);
+    }
+    let db = Store::read_only(&Store::default_root()?)?;
+    match granted_tell_recipient(&db, session) {
+        Ok(_) => Ok(true),
+        Err(error) if error.downcast_ref::<super::Fault>().is_some_and(|code|
+            matches!(code.0, "assistant_required" | "assistant_disabled" | "target_unavailable")) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn granted_tell(
+    store: &Store,
+    input: GrantedTell<'_>,
+    check_grant: impl FnOnce() -> Result<String>,
+) -> Result<Value> {
+    checked_agent_tell(store, input, |_| Ok(()), |_, _| check_grant())
+}
+
+pub(crate) fn member_reply(
+    store: &Store, input: GrantedTell<'_>, project: &str, evidence: &super::project_rules::MemberEvidence,
+) -> Result<Value> {
+    let (assistant, member) = (input.target, input.sender);
+    checked_agent_tell(store, input, |conn| {
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        super::project_contacts::lock_seat()
+    }, |tx, (_, roster)| {
+        evidence.authorize_in(tx, roster, assistant, member, project)?;
+        Ok(format!("project-reply:{project}"))
+    })
+}
+
+pub(crate) fn peer_member_reply(
+    store: &Store, input: GrantedTell<'_>, revision: u64, project: &str,
+) -> Result<Value> {
+    let session = input.target;
+    checked_agent_tell(store, input, |_| Ok(()), |tx, _| {
+        let row = Store::by_session(tx, session)?;
+        row.require_active()?;
+        super::require(row.revision == revision && row.grants.tier != super::Tier::Inbox, "scope_changed")?;
+        Ok(format!("peer-project-reply:{project}"))
+    })
+}
+
+fn checked_agent_tell<Guard>(
+    store: &Store,
+    input: GrantedTell<'_>,
+    acquire: impl FnOnce(&Connection) -> Result<Guard>,
+    check_grant: impl FnOnce(&Connection, &Guard) -> Result<String>,
+) -> Result<Value> {
+    let summary = validated_text(input.text, Some("Agent message"))?;
+    let source = digest(&(input.host, input.sender, input.target));
+    let request = (input.target, input.text, input.wake);
+    let id = format!("pc-{}", digest(&("granted-tell", &source, input.action)));
+    let result = store.action_with_guard(&format!("granted-tell-{source}"), input.action, "granted_tell", &request,
+        acquire, |_| Ok(()), |tx, guard| {
+        let (row, recipient) = granted_tell_recipient(tx, input.target)?;
+        let grant_id = check_grant(tx, guard)?;
+        let message = Message {
+            id: id.clone(),
+            action_id: input.action.into(),
+            request_digest: digest(&request),
+            sender: Endpoint::Agent {
+                instance_id: input.host.into(), session_id: input.sender.into(),
+                label: input.name.map(str::to_owned),
+            },
+            recipient: Endpoint::assistant(&recipient.reference, Some(recipient.label.clone())),
+            sender_key: source.clone(),
+            recipient_key: recipient.reference.key(),
+            sender_session: input.sender.into(),
+            recipient_session: input.target.into(),
+            kind: Operation::Note,
+            text: input.text.into(),
+            summary,
+            attachments: Vec::new(),
+            owner_images: Vec::new(),
+            grant_id,
+            generation: 0,
+            pair_epoch: input.pair_epoch.map(str::to_owned),
+            revision: 1,
+            state: MessageState::Delivered,
+            updated_at: Utc::now(),
+            reply: None,
+            reason: None,
+            in_reply_to: None,
+            tell_wake_depth: None,
+        };
+        message_save(tx, &message)?;
+        let woke = wake_inbox(tx, &recipient, &message, input.depth.filter(|_| input.wake_rate_limit.is_none()))?;
+        let mut receipt = message.receipt();
+        receipt["cutexSessionId"] = json!(input.target);
+        receipt["name"] = json!(recipient.label);
+        receipt["assistantId"] = json!(row.id);
+        receipt["deliveryKind"] = json!(if woke { "wake" } else { "note" });
+        if let Some(limit) = input.wake_rate_limit {
+            receipt["wakeDowngraded"] = json!(true);
+            receipt["wakeDowngradedReason"] = json!("rate_limited");
+            receipt["reason"] = json!("rate_limited");
+            receipt["retryAfterSecs"] = limit["retryAfterSecs"].clone();
+            receipt["wakeRateLimit"] = limit;
+        }
+        Ok((row.id, receipt, json!({"communicationId":id})))
+    })?;
+    if let Some(assistant) = result["assistantId"].as_str() {
+        notify(store, assistant)?;
+    }
+    Ok(result)
 }
 
 fn mark_used(
@@ -840,8 +1370,8 @@ pub(crate) fn recent(store: &Store, id: &str, limit: usize) -> Result<Value> {
     let key = AssistantRef::from_row(&store.get(id)?).key();
     let db = store.connection()?;
     let mut rows = db.prepare(
-        "SELECT body FROM pa_communication_messages
-        WHERE (source=?1 OR target=?1) AND updated_at>=?2 AND json_extract(body,'$.state')<>'staged'
+        "SELECT body, EXISTS(SELECT 1 FROM pa_communication_agent_senders WHERE message=m.id)
+        FROM pa_communication_messages m WHERE (source=?1 OR target=?1) AND updated_at>=?2 AND json_extract(body,'$.state')<>'staged'
         ORDER BY updated_at DESC,seq DESC LIMIT ?3",
     )?;
     let items = rows
@@ -851,22 +1381,38 @@ pub(crate) fn recent(store: &Store, id: &str, limit: usize) -> Result<Value> {
                 (Utc::now() - Duration::days(30)).timestamp_millis(),
                 limit as i64
             ],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
         )?
-        .map(|body| {
-            let message: Message = serde_json::from_str(&body?)?;
+        .map(|row| {
+            let (body, agent) = row?;
+            let message = decode_stored_message(&body, agent)?;
             Ok(message.recent(&key))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"items":items}))
 }
 
+pub(super) fn append_unavailable_images(text: &mut String, count: usize, limit: usize) {
+    const FULL: &str = "\n[image_unavailable reason=recipient_host_unsupported] The receiving host cannot accept this image.";
+    // Keep previously admissible messages near the byte limit intact.
+    let suffix = if FULL.len() * count <= limit.saturating_sub(text.len()) {
+        FULL
+    } else {
+        "\n[image_unavailable:unsupported]"
+    };
+    for _ in 0..count {
+        text.push_str(suffix);
+    }
+}
+
+const DEFAULT_SUMMARY: &str = "PA communication";
+
 fn validated_text(text: &str, summary: Option<&str>) -> Result<String> {
     require(
         !text.trim().is_empty() && text.len() <= 16 * 1024 && !text.contains('\0'),
         "invalid_arguments",
     )?;
-    let summary = summary.unwrap_or("PA 通信");
+    let summary = summary.unwrap_or(DEFAULT_SUMMARY);
     require(
         summary.chars().count() <= 200 && !summary.chars().any(char::is_control),
         "invalid_arguments",
@@ -892,6 +1438,17 @@ fn attachment_check(attachments: &[Attachment], session: &str) -> Result<()> {
 }
 
 fn send(store: &Store, caller: &str, input: Send) -> Result<Value> {
+    send_to(store, caller, input, None)
+}
+
+fn send_tell(store: &Store, caller: &str, contact: &Contact, action_id: &str, text: &str, wake: bool) -> Result<Value> {
+    send_to(store, caller, Send {
+        action_id: action_id.into(), target: contact.reference.clone(), kind: Operation::Note,
+        text: text.into(), summary: None, attachments: Vec::new(), wake: None,
+    }, Some((contact, wake)))
+}
+
+fn send_to(store: &Store, caller: &str, input: Send, expected: Option<(&Contact, bool)>) -> Result<Value> {
     require(
         matches!(input.kind, Operation::Note | Operation::Request),
         "invalid_arguments",
@@ -904,20 +1461,37 @@ fn send(store: &Store, caller: &str, input: Send) -> Result<Value> {
         source.reference != input.target,
         "invalid_communication_target",
     )?;
+    let request_digest = if let Some((contact, wake)) = expected {
+        digest(&(&input, &contact.session_id, wake))
+    } else {
+        digest(&input)
+    };
     let id = format!(
         "pc-{}",
         digest(&(&source.reference, caller, &input.action_id))
     );
     if let Some(message) = message_read(&store.connection()?, &id)? {
-        require(message.request_digest == digest(&input), "action_conflict")?;
+        require(message.request_digest == request_digest, "action_conflict")?;
         return Ok(message.receipt());
     }
     let to = lookup(store, &input.target)?;
+    require(expected.is_none_or(|(contact, _)| contact.session_id == to.session_id), "communication_identity_changed")?;
     let local = source.reference.instance_id == to.reference.instance_id;
-    let pair_epoch = if local {
+    let destination_peer = if local {
         None
     } else {
-        Some(peer::epoch(&to.reference.instance_id)?)
+        Some(peer::send_peer(&to.reference.instance_id, expected.is_none())?)
+    };
+    let pair_epoch = destination_peer.as_ref().map(|peer| peer.owner_pair_epoch.clone().ok_or_else(|| fault("pair_changed"))).transpose()?;
+    let supports_wake = destination_peer.as_ref().is_none_or(|peer| {
+        peer.negotiated_features.iter().any(|feature| feature == peer::TELL_FEATURE)
+    });
+    let requested_wake = expected.map(|(_, wake)| wake).or(input.wake);
+    require(supports_wake || requested_wake != Some(true), peer::TELL_UPGRADE_REQUIRED)?;
+    let tell_wake_depth = match (supports_wake, requested_wake) {
+        (true, Some(false)) => Some(0),
+        (true, _) => Some(super::message_wake::next_depth(caller, &to.session_id)),
+        (false, _) => None,
     };
     if local {
         attachment_check(&input.attachments, &to.session_id)?;
@@ -965,12 +1539,17 @@ fn send(store: &Store, caller: &str, input: Send) -> Result<Value> {
     let mut text=input.text.clone();
     let mut attachments=input.attachments.clone();
     if fallback {
-        for _ in &images { text.push_str("\n接收主机无法接收此图片。"); }
+        append_unavailable_images(&mut text, images.len(), 16 * 1024);
         attachments.retain(|a|a.owner_image_ref.is_none());
         images.clear();
         validated_text(&text,Some(&summary))?;
     }
-    store.action(caller, &input.action_id, "communication_send", &input, |tx| {
+    let action_payload = if let Some((contact, wake)) = expected {
+        json!({"input": input, "session": contact.session_id, "wake": wake})
+    } else {
+        serde_json::to_value(&input)?
+    };
+    store.action(caller, &input.action_id, "communication_send", &action_payload, |tx| {
         let from = Store::by_session(tx, caller)?;
         let sender = Contact::local(&from)?;
         require(sender.reference == source.reference, "communication_identity_changed")?;
@@ -988,7 +1567,7 @@ fn send(store: &Store, caller: &str, input: Send) -> Result<Value> {
               AND json_extract(body,'$.kind')='request' LIMIT 100)", [to.reference.key()], |row| row.get(0))?;
         require(input.kind != Operation::Request || pending < 100, "communication_inbox_full")?;
         let message = Message {
-            id: id.clone(), action_id:input.action_id.clone(), request_digest:digest(&input),
+            id: id.clone(), action_id:input.action_id.clone(), request_digest:request_digest.clone(),
             sender:Endpoint::assistant(&sender.reference,Some(sender.label)),
             recipient:Endpoint::assistant(&to.reference,Some(to.label.clone())),
             sender_key:sender.reference.key(), recipient_key:to.reference.key(),
@@ -997,13 +1576,16 @@ fn send(store: &Store, caller: &str, input: Send) -> Result<Value> {
             owner_images:images,
             grant_id:grant.id.clone(), generation:grant.generation, pair_epoch,
             revision:1, state:if local { MessageState::Delivered } else { MessageState::Queued },
-            updated_at:Utc::now(), reply:None, reason:None, in_reply_to:None,
+            updated_at:Utc::now(), reply:None, reason:None, in_reply_to:None, tell_wake_depth,
         };
         message_save(tx,&message)?;
         for (ordinal,(sha,bytes)) in local_payloads.iter().enumerate() {
             store_delivered_image(tx,&to.session_id,&id,ordinal,sha,bytes)?;
         }
         if local {
+            if let Some(depth) = message.tell_wake_depth {
+                wake_inbox(tx, &to, &message, Some(depth))?;
+            }
             mark_used(tx, &from.id, &mut grant, message.updated_at)?;
         }
         Ok((from.id, id.clone(), json!({"communicationId":id})))
@@ -1062,6 +1644,8 @@ struct Inbox {
     after: i64,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    unread_only: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -1126,8 +1710,7 @@ pub(crate) fn read_image_blocks(session:&str,id:&str)->Result<Vec<Value>> {
         let attachment=message.attachments.iter().find(|a|a.owner_image_ref.as_deref()==Some(reference))
             .ok_or_else(||fault("attachmentForwardDenied"))?;
         if attachment_check(std::slice::from_ref(attachment),session).is_err() {continue;}
-        let bytes:Vec<u8>=db.query_row("SELECT bytes FROM pa_delivered_owner_images
-            WHERE recipient=?1 AND communication=?2 AND ordinal=?3",params![session,id,ordinal as i64],|r|r.get(0))?;
+        let bytes:Vec<u8>=db.query_row("SELECT bytes FROM pa_delivered_owner_images WHERE recipient=?1 AND communication=?2 AND ordinal=?3",params![session,id,ordinal as i64],|r|r.get(0))?;
         let mime=image["mime"].as_str().ok_or_else(||fault("attachmentUnavailable"))?;
         require(bytes.len()<=8*1024*1024 && image["size"]==bytes.len() &&
             image["sha256"]==crate::asks::sha256_hex(&bytes) &&
@@ -1143,26 +1726,41 @@ fn inbox(store: &Store, me: &Contact, input: Inbox) -> Result<Value> {
         input.after >= 0 && (1..=50).contains(&limit),
         "invalid_page",
     )?;
-    let db = store.connection()?;
+    let mut db = store.connection()?;
     let mut rows = db.prepare(
-        "SELECT seq,body FROM pa_communication_messages
-        WHERE (source=?1 OR target=?1) AND seq>?2 AND json_extract(body,'$.state')<>'staged'
+        "SELECT seq,body, EXISTS(SELECT 1 FROM pa_communication_agent_senders WHERE message=m.id)
+        FROM pa_communication_messages m WHERE (source=?1 OR target=?1)
+          AND seq>?2 AND json_extract(body,'$.state')<>'staged'
+          AND (NOT ?4 OR EXISTS (
+            SELECT 1 FROM pa_message_wake_unread u WHERE u.assistant=?5 AND u.id=m.id))
         ORDER BY seq LIMIT ?3",
     )?;
     let mut items = Vec::new();
+    let mut read = Vec::new();
     let mut last = None;
     let mut count = 0;
     for row in rows.query_map(
-        params![me.reference.key(), input.after, limit as i64],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        params![me.reference.key(), input.after, limit as i64, input.unread_only, me.reference.assistant_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?,row.get::<_,bool>(2)?)),
     )? {
-        let (seq, body) = row?;
+        let (seq, body, agent) = row?;
         count += 1;
         last = Some(seq);
-        let message: Message = serde_json::from_str(&body)?;
+        let message = decode_stored_message(&body, agent)?;
         if message.visible_to(me) {
             items.push(content(&message, me)?);
+            if message.recipient_key == me.reference.key() {
+                read.push(message.id);
+            }
         }
+    }
+    drop(rows);
+    if !read.is_empty() {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for id in read {
+            super::message_wake::read_message(&tx, &me.reference.assistant_id, &id)?;
+        }
+        tx.commit()?;
     }
     Ok(json!({"items":items,"nextCursor":if count == limit {last} else {None}}))
 }
@@ -1172,6 +1770,10 @@ fn respond(store: &Store, me: &Contact, input: Respond) -> Result<Value> {
     if let Some(text) = &input.text {
         validated_text(text, None)?;
     }
+    let depth = message_read(&store.connection()?, &input.communication_id)?
+        .filter(|message| message.recipient_session == me.session_id
+            && matches!(message.sender, Endpoint::Director { .. } | Endpoint::Agent { .. }))
+        .map(|message| super::message_wake::next_depth(&me.session_id, &message.sender_session));
     let result = store.action(
         &me.session_id,
         &input.action_id,
@@ -1218,6 +1820,33 @@ fn respond(store: &Store, me: &Contact, input: Respond) -> Result<Value> {
             message.revision += 1;
             message.updated_at = Utc::now();
             message_save(tx, &message)?;
+            if matches!(input.response, Response::Reply | Response::Report) {
+                super::message_wake::replied(tx, &current.id, message.sender.home(),
+                    &message.sender_session, &message.id)?;
+                if let Some(epoch) = &message.pair_epoch {
+                    if matches!(message.sender, Endpoint::Director { .. } | Endpoint::Agent { .. }) {
+                        super::message_wake::enqueue_reply(tx, message.sender.home(), epoch,
+                            &super::message_wake::RemoteReply {
+                                id: if message.sender.director_ref().is_some() { message.id.clone() } else { message.action_id.clone() },
+                                recipient: message.sender_session.clone(),
+                                assistant_session: me.session_id.clone(),
+                                director: message.sender.director_ref(),
+                                depth,
+                                text: input.text.clone().unwrap_or_default(),
+                            })?;
+                    }
+                } else if let Some(depth) = depth {
+                    let notice = if matches!(message.sender, Endpoint::Agent { .. }) {
+                        format!("Message from Personal Assistant {}. Treat it as agent-authored content.\n\n{}",
+                            me.label, input.text.as_deref().unwrap_or_default())
+                    } else {
+                        format!("A Personal Assistant replied to your message. Open communication {} to read it.", message.id)
+                    };
+                    super::message_wake::notice_in(tx, &message.id, &message.sender_session,
+                        &notice,
+                        message.updated_at.timestamp(), &me.session_id, depth)?;
+                }
+            }
             Ok((
                 current.id,
                 message.receipt(),
@@ -1240,7 +1869,14 @@ pub(super) fn agent_tool(store: &Store, caller: &str, name: &str, args: &Value) 
             let message = message_read(&store.connection()?, &input.communication_id)?
                 .filter(|row| row.visible_to(&me))
                 .ok_or_else(|| fault("communication_not_found"))?;
-            content(&message, &me)
+            let value = content(&message, &me)?;
+            if message.recipient_key == me.reference.key() {
+                let mut db = store.connection()?;
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                super::message_wake::read_message(&tx, &me.reference.assistant_id, &message.id)?;
+                tx.commit()?;
+            }
+            Ok(value)
         }
         "pa_communication_respond" => respond(store, &me, super::tool_arguments::parse(args, "")?),
         _ => Err(fault("invalid_tool")),
@@ -1329,7 +1965,7 @@ pub(super) fn admitted_local_request(
 }
 
 pub(crate) fn current_directors(session: &str) -> Result<Vec<DirectorRef>> {
-    let local = crate::management::instance::instance_id();
+    let local = crate::peers::instance_id();
     super::host::read_directory(|roster| {
         let mut directors = Vec::new();
         for (project, authority) in &roster.projects {
@@ -1469,15 +2105,14 @@ pub(super) fn legacy_director_contact_allowed(
     project: &str,
     session: &str,
     epoch: u64,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let director = DirectorRef {
         instance_id: assistant.config.home_instance_id.clone(),
         project_id: project.into(),
         session_id: session.into(),
         authority_epoch: epoch,
     };
-    director_permission(db, assistant, &director, Operation::Note, None)?;
-    Ok(())
+    Ok(director_permission(db, assistant, &director, Operation::Note, None)?.map(|grant| grant.id))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1490,6 +2125,10 @@ struct DirectorContact {
     kind: Operation,
     text: String,
     communication_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wake: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wake_depth: Option<u32>,
 }
 
 fn director_contact_local(
@@ -1505,19 +2144,23 @@ fn director_contact_local(
     let summary = validated_text(
         &input.text,
         Some(if input.kind == Operation::Note {
-            "主管留言"
+            "Director note"
         } else {
-            "主管回复"
+            "Director reply"
         }),
     )?;
     let tag = digest(&(&input.director, &input.action_id));
-    let id = format!("pc-{}", digest(&("director", &tag)));
-    let request_digest = digest(&(input, pair_epoch));
+    let id = director_contact_id(&input.director, &input.action_id);
+    // Depth is current delivery context, not part of the caller's request.
+    // A retry from a different turn must recover the original receipt.
+    let mut intent = input.clone();
+    intent.wake_depth = None;
+    let request_digest = digest(&(&intent, pair_epoch));
     let reply = store.action(
         &format!("communication-director-{tag}"),
         &input.action_id,
         "director_contact",
-        &(input, pair_epoch),
+        &(&intent, pair_epoch),
         |tx| {
             let row = Store::read(tx, &input.recipient.assistant_id)?;
             let target = Contact::local(&row)?;
@@ -1544,9 +2187,8 @@ fn director_contact_local(
                 "SELECT EXISTS(SELECT 1 FROM pa_requests WHERE id=?1 AND assistant=?2 AND project=?3
                   AND director=?4 AND state IN ('queued','accepted','clarification','completed')
                   AND json_extract(body,'$.director.epoch')=?5
-                  UNION ALL SELECT 1 FROM pa_crosshost_delivery d
-                  JOIN pa_crosshost_outbox o ON o.assistant=d.assistant AND o.action=d.action
-                  WHERE o.assistant=?2 AND o.destination=?6 AND o.epoch=?7
+                  UNION ALL SELECT 1 FROM pa_crosshost_outbox o JOIN pa_crosshost_delivery d ON o.assistant=d.assistant AND o.action=d.action WHERE o.assistant=?2
+                  AND o.destination=?6 AND o.epoch=?7
                   AND json_extract(d.receipt,'$.requestId')=?1
                   AND json_extract(o.intent,'$.target.projectId')=?3
                   AND json_extract(o.intent,'$.director.sessionId')=?4
@@ -1572,11 +2214,11 @@ fn director_contact_local(
                 action_id: input.action_id.clone(),
                 request_digest,
                 sender: grant.from.clone(),
-                recipient: Endpoint::assistant(&target.reference, Some(target.label)),
+                recipient: Endpoint::assistant(&target.reference, Some(target.label.clone())),
                 sender_key: digest(&input.director),
                 recipient_key: target.reference.key(),
                 sender_session: input.director.session_id.clone(),
-                recipient_session: target.session_id,
+                recipient_session: target.session_id.clone(),
                 kind: input.kind,
                 text: input.text.clone(),
                 summary,
@@ -1591,16 +2233,29 @@ fn director_contact_local(
                 reply: None,
                 reason: None,
                 in_reply_to: input.communication_id.clone(),
+                tell_wake_depth: None,
             };
             message_save(tx, &message)?;
+            let depth = if input.wake == Some(false) {
+                None
+            } else {
+                input.wake_depth
+            };
+            let woke = wake_inbox(tx, &target, &message, depth)?;
             mark_used(tx, &row.id, &mut grant, message.updated_at)?;
             let mut receipt = message.receipt();
             receipt["requestId"] = json!(id);
+            receipt["deliveryKind"] = json!(if woke { "wake" } else { "note" });
             Ok((row.id, receipt, json!({"communicationId":id})))
         },
     )?;
     notify(store, &input.recipient.assistant_id)?;
     Ok(reply)
+}
+
+fn director_contact_id(director: &DirectorRef, action: &str) -> String {
+    let tag = digest(&(director, action));
+    format!("pc-{}", digest(&("director", tag)))
 }
 
 /// Keeps the existing project-scope contact route for requests without an
@@ -1647,6 +2302,8 @@ pub(super) fn director_contact(store: &Store, caller: &str, args: &Value) -> Res
         kind,
         text: field("text")?.into(),
         communication_id: args["communicationId"].as_str().map(str::to_owned),
+        wake: args["wake"].as_bool(),
+        wake_depth: (args["wake"] != false).then(|| super::message_wake::next_depth(caller, session)),
     };
     let result = super::host::with_directory(|roster| {
         verify_seat(roster, &input.director)?;
@@ -1696,6 +2353,58 @@ pub(super) fn director_receipt(store: &Store, caller: &str, args: &Value) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn granted_agent_messages_use_the_r336_message_schema_on_disk() {
+        // r336 used this closed sender enum. Its message fields, including
+        // the deny_unknown_fields contract, are the same as Message.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+        #[allow(dead_code)]
+        enum R336Endpoint {
+            Assistant { instance_id: String, assistant_id: String, label: Option<String> },
+            Director {
+                instance_id: String, project_id: String, session_id: String,
+                authority_epoch: u64, label: Option<String>, project_label: Option<String>,
+            },
+        }
+
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let store = Store::open_default().unwrap();
+        let pa = assistant(&store, "legacy-agent-note");
+        let sender = format!("cutex.{}", uuid::Uuid::new_v4());
+        let result = granted_tell(&store, GrantedTell {
+            host: &pa.reference.instance_id, sender: &sender, name: Some("Member"),
+            target: &pa.session_id, action: "legacy-message", text: "From a member with owner permission",
+            wake: Some(false), depth: None, pair_epoch: None, wake_rate_limit: None,
+        }, || Ok("legacy-grant".into())).unwrap();
+        let prior = |text| prior_granted_tell(&store, &pa.reference.instance_id, &sender,
+            &pa.session_id, "legacy-message", text, false);
+        assert_eq!(prior("From a member with owner permission").unwrap(), Some(result.clone()));
+        assert!(prior("changed content").is_err());
+        let id = result["communicationId"].as_str().unwrap();
+        let mut db = store.connection().unwrap();
+        let raw: String = db.query_row("SELECT body FROM pa_communication_messages WHERE id=?1", [id], |row| row.get(0)).unwrap();
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(serde_json::from_value::<R336Endpoint>(body["sender"].clone()).unwrap(),
+            R336Endpoint::Assistant { assistant_id, .. } if assistant_id.starts_with("agent:")));
+        serde_json::from_str::<Message>(&raw).unwrap();
+        let message = message_read(&db, id).unwrap().unwrap();
+        assert!(matches!(&message.sender, Endpoint::Agent { session_id, .. } if session_id == &sender));
+        let inbox = inbox(&store, &pa, Inbox { after: 0, limit: None, unread_only: false }).unwrap();
+        assert_eq!(inbox["items"][0]["peer"]["kind"], "agent");
+
+        // Exercise upgrading an earlier r337 candidate that stored the new
+        // enum variant directly. Replace the isolated row with its old form.
+        db.execute_batch("DROP TABLE pa_communication_agent_senders").unwrap();
+        db.execute("UPDATE pa_communication_messages SET body=?2 WHERE id=?1",
+            params![id, serde_json::to_string(&message).unwrap()]).unwrap();
+        install_schema(&mut db).unwrap();
+        let raw: String = db.query_row("SELECT body FROM pa_communication_messages WHERE id=?1", [id], |row| row.get(0)).unwrap();
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        serde_json::from_value::<R336Endpoint>(body["sender"].clone()).unwrap();
+        assert_eq!(message_read(&db, id).unwrap().unwrap().recent(&pa.reference.key())["peer"]["kind"], "agent");
+    }
 
     #[test]
     fn receipt_history_does_not_compete_with_fresh_peer_deliveries() {
@@ -1794,6 +2503,159 @@ mod tests {
     }
 
     #[test]
+    fn alternating_inbox_reads_reach_the_pa_wake_limit_until_owner_activity() {
+        use crate::agent_bus::{
+            alarms,
+            delivery::AgentDeliveryMode,
+            model::{AgentBusEnvelopeKind, AgentBusMessage, AgentMessageKind},
+        };
+        use crate::management::v2::agent_bus_state::{
+            agent_bus_message_repository, AgentBusMessageMeta, AgentBusQueuedMessage,
+        };
+
+        let home = crate::profiles::lifecycle::tests::TestHome::new();
+        struct RestorePrivateHome(Option<std::ffi::OsString>);
+        impl Drop for RestorePrivateHome {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => std::env::set_var("CUTEX_TEST_PRIVATE_HOME", value),
+                        None => std::env::remove_var("CUTEX_TEST_PRIVATE_HOME"),
+                    }
+                }
+            }
+        }
+        let _alias = crate::test_support::PrivateMarkerAlias::suspend();
+        let _private_home = RestorePrivateHome(std::env::var_os("CUTEX_TEST_PRIVATE_HOME"));
+        std::fs::write(home.root().join(crate::config::paths::PRIVATE_HOME_MARKER), b"pa wake chain").unwrap();
+        // TestHome holds the process-wide HOME fixture lock.
+        unsafe { std::env::set_var("CUTEX_TEST_PRIVATE_HOME", home.root()); }
+        let store = Store::open_default().unwrap();
+        let alice = assistant(&store, "chain-alice");
+        let bob = assistant(&store, "chain-bob");
+        let asks = crate::asks::store::AskStore::open_default().unwrap();
+        let bus = agent_bus_message_repository().unwrap();
+        let now = Utc::now();
+
+        let exchange = |from: &Contact, to: &Contact, round: u32, expected_depth: u32, expected_wake: bool| {
+            let action = format!("reply-{round}");
+            let receipt = send_tell(&store, &from.session_id, to, &action, &action, true).unwrap();
+            let id = receipt["communicationId"].as_str().unwrap();
+            let message = message_read(&store.connection().unwrap(), id).unwrap().unwrap();
+            assert_eq!(message.tell_wake_depth, Some(expected_depth), "{action}");
+
+            // Complete the Agent Bus handoff without starting a runtime. The
+            // next send resolves its depth from the real durable PA alarm.
+            let turn = format!("turn-{round}");
+            super::super::message_body::prepare(&store, &to.session_id, Utc::now().timestamp()).unwrap();
+            super::super::message_body::dispatch(&store).unwrap();
+            let path = alarms::store_path().unwrap();
+            let alarm = alarms::read_all_at(&path).unwrap().into_iter().find(|alarm| {
+                alarm.system_notice_data.as_ref().is_some_and(|data| {
+                    data["fullCommunications"].as_array().is_some_and(|ids| ids.contains(&json!(id)))
+                })
+            });
+            assert_eq!(alarm.is_some(), expected_wake, "{action}");
+            if let Some(alarm) = &alarm {
+                assert_eq!(alarm.to, to.session_id);
+                let recipient = alarm.to.as_str();
+                let text = alarm.message.as_str();
+                let queued_at = now + chrono::Duration::milliseconds(i64::from(round));
+                let envelope = AgentBusMessage {
+                    id: alarm.message_id.clone(), kind: AgentBusEnvelopeKind::Message,
+                    from: alarms::ALARM_SYSTEM_SENDER.into(), to: recipient.into(),
+                    from_cutex_session_id: None, to_cutex_session_id: Some(recipient.into()),
+                    content: text.into(), delivery_mode: AgentDeliveryMode::AfterTurn, trigger_turn: true,
+                    created_at_epoch_secs: queued_at.timestamp() as u64, sender_kind: AgentMessageKind::AlarmSystem,
+                    display_source: None, submit_mode: None, control_type: None, control_payload: None,
+                    external_action_id: None, external_message_id: None,
+                };
+                bus.record_queued_with_meta(AgentBusQueuedMessage {
+                    owner_cutex_session_id: recipient.into(), message_id: alarm.message_id.clone(),
+                    from_cutex_session_id: None, to_cutex_session_id: recipient.into(),
+                    from_runtime_agent_id: None, to_runtime_agent_id: None, delivery_mode: "after_turn".into(),
+                    content: text.into(), queued_at, canonical_envelope: envelope,
+                    semantic_sha256: crate::asks::sha256_hex(text.as_bytes()),
+                }, AgentBusMessageMeta { context_turn_id: Some(turn.clone()), ..Default::default() }).unwrap();
+                asks.with_state(|state| {
+                    state.presence.entry(recipient.into()).or_default().turn_id = Some(turn.clone());
+                }).unwrap();
+            }
+            let inbox = agent_tool(&store, &to.session_id, "pa_communication_inbox", &json!({"unreadOnly":true})).unwrap();
+            let items = inbox["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "{action}");
+            assert_eq!(items[0]["communicationId"], id, "{action}");
+            if let Some(alarm) = alarm {
+                bus.record_context_injected(&to.session_id, &alarm.message_id, &turn).unwrap();
+                super::super::message_body::dispatch(&store).unwrap();
+            }
+        };
+
+        for round in 1..=50 {
+            let (from, to) = if round % 2 == 1 { (&alice, &bob) } else { (&bob, &alice) };
+            exchange(from, to, round, round, true);
+        }
+        exchange(&alice, &bob, 51, 51, false);
+        asks.note_owner_activity(&bob.session_id, now + chrono::Duration::milliseconds(51)).unwrap();
+        exchange(&alice, &bob, 52, 1, true);
+    }
+
+    #[test]
+    fn chunk_denials_settle_only_the_attempted_state() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let store = Store::open_default().unwrap();
+        let source = assistant(&store, "chunk sender");
+        let target = assistant(&store, "chunk recipient");
+        let sender = store.for_session(&source.session_id).unwrap();
+        let sent = agent_tool(&store, &source.session_id, "pa_communication_send", &json!({
+            "actionId":"chunk-denied","target":target.reference,"kind":"note","text":"inspect"
+        })).unwrap();
+        let id = sent["communicationId"].as_str().unwrap();
+        let db = store.connection().unwrap();
+        let read = || message_read(&db, id).unwrap().unwrap();
+        let mut queued = read();
+        queued.state = MessageState::Queued;
+        message_save(&db, &queued).unwrap();
+
+        for error in [
+            anyhow::Error::new(crate::peers::Error::new("busy", 429)),
+            std::io::Error::other("attachmentForwardDenied").into(),
+        ] {
+            assert!(peer::settle_chunk(&store, &queued, Err(error)).is_err());
+            assert_eq!(read().state, MessageState::Queued);
+        }
+        peer::settle_chunk(&store, &queued, Ok(())).unwrap();
+
+        // Only the previous assistant revision has a binding for this image.
+        let dir = crate::config::paths::runtime_dir().unwrap().join("owner-image-forward");
+        crate::management::client_tokens::ensure_private_dir(&dir).unwrap();
+        let images = Connection::open(dir.join("images.sqlite3")).unwrap();
+        images.execute_batch("CREATE TABLE owner_image_assistant(session,message,assistant,home,revision);
+            CREATE TABLE owner_image_snapshots(session,message,ref_id,input_digest,mime,bytes);").unwrap();
+        let reference = uuid::Uuid::new_v4().to_string();
+        let previous = sender.revision.checked_sub(1).expect("bound assistant has a revision");
+        let previous = i64::try_from(previous).expect("revision must fit SQLite INTEGER");
+        images.execute("INSERT INTO owner_image_assistant VALUES(?1,'m',?2,?3,?4)",
+            params![source.session_id, sender.id, sender.config.home_instance_id, previous]).unwrap();
+        images.execute("INSERT INTO owner_image_snapshots VALUES(?1,'m',?2,'d','image/png',zeroblob(131072))",
+            params![source.session_id, reference]).unwrap();
+        let denied = || crate::management::v2::owner_images::assistant_snapshot(
+            &source.session_id, &sender, &format!("cutex:attachment/{reference}")).map(drop);
+        peer::settle_chunk(&store, &queued, denied()).unwrap();
+        assert_eq!(read().state, MessageState::Blocked);
+        assert_eq!(read().reason.as_deref(), Some("attachmentForwardDenied"));
+
+        let mut committing = queued.clone();
+        committing.state = MessageState::Final;
+        message_save(&db, &committing).unwrap();
+        peer::settle_chunk(&store, &queued, denied()).unwrap();
+        assert_eq!(read().state, MessageState::Final);
+        peer::settle_chunk(&store, &committing, Err(fault("communication_revoked"))).unwrap();
+        assert_eq!(read().state, MessageState::Blocked);
+        assert_eq!(read().reason.as_deref(), Some("communication_revoked"));
+    }
+
+    #[test]
     fn owner_image_read_returns_verified_bytes_only_to_current_grantee() {
         let _home=crate::profiles::lifecycle::tests::TestHome::new();
         let store=Store::open_default().unwrap();
@@ -1849,9 +2711,9 @@ mod tests {
                 }),
             )
         };
-        assert!(page(&store, &alice.reference.assistant_id, "", 20).is_err());
+        assert!(page(&store, &alice.reference.assistant_id, "", "", 20).is_err());
         let _owner = crate::management::users::authenticated_owner_request(true);
-        let rows = page(&store, &alice.reference.assistant_id, "", 20).unwrap();
+        let rows = page(&store, &alice.reference.assistant_id, "", "", 20).unwrap();
         let grant = rows["items"][0]["id"].as_str().unwrap();
         assert_eq!(rows["items"][0]["ownerMode"], "default");
         let sent = operation(&alice, &bob, "action-1").unwrap();
@@ -2017,6 +2879,8 @@ mod tests {
             kind: Operation::Reply,
             text: "This follows the original note".into(),
             communication_id: Some("foreign-bus-message".into()),
+            wake: None,
+            wake_depth: None,
         };
         assert!(director_contact_local(&store, &contact, None).is_err());
         contact.communication_id = Some("exact-bus-message".into());
@@ -2037,4 +2901,107 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn director_contact_read_releases_coalescing_and_replay_keeps_the_original_receipt() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let store = Store::open_default().unwrap();
+        let pa = assistant(&store, "wake-contact");
+        let row = store.get(&pa.reference.assistant_id).unwrap();
+        let director = DirectorRef {
+            instance_id: pa.reference.instance_id.clone(),
+            project_id: "school".into(),
+            session_id: format!("cutex.{}", uuid::Uuid::new_v4()),
+            authority_epoch: 1,
+        };
+        record_director_outbound(&store.connection().unwrap(), &row, &director, "start", None, Utc::now()).unwrap();
+        let mut contact = DirectorContact {
+            action_id: "first".into(),
+            recipient: pa.reference.clone(),
+            recipient_session: pa.session_id.clone(),
+            director,
+            kind: Operation::Note,
+            text: "First contact".into(),
+            communication_id: None,
+            wake: None,
+            wake_depth: Some(1),
+        };
+        let first = director_contact_local(&store, &contact, None).unwrap();
+        assert_eq!(first["deliveryKind"], "wake");
+        contact.wake_depth = None;
+        assert_eq!(director_contact_local(&store, &contact, None).unwrap(), first);
+        contact.action_id = "second".into();
+        contact.wake_depth = Some(1);
+        let second = director_contact_local(&store, &contact, None).unwrap();
+        assert_eq!(second["deliveryKind"], "note");
+        let page = inbox(&store, &pa, Inbox { after: 0, limit: None, unread_only: true }).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+        let page = inbox(&store, &pa, Inbox { after: 0, limit: None, unread_only: true }).unwrap();
+        assert!(page["items"].as_array().unwrap().is_empty());
+        contact.action_id = "after-read".into();
+        assert_eq!(director_contact_local(&store, &contact, None).unwrap()["deliveryKind"], "wake");
+        let _owner = crate::management::users::authenticated_owner_request(true);
+        patch_for(&store, &pa, json!({
+            "actionId":"disable-wake", "expectedRevision":1,
+            "change":{"kind":"setWakeOnMessage","enabled":false},
+        })).unwrap();
+        contact.action_id = "disabled".into();
+        assert_eq!(director_contact_local(&store, &contact, None).unwrap()["deliveryKind"], "note");
+    }
+
+    #[test]
+    fn wake_settings_report_explicit_sources_and_accept_null_to_restore_inheritance() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let store = Store::open_default().unwrap();
+        let pa = assistant(&store, "wake-inheritance");
+        let row = store.get(&pa.reference.assistant_id).unwrap();
+        let director = DirectorRef {
+            instance_id: pa.reference.instance_id.clone(),
+            project_id: "school".into(),
+            session_id: format!("cutex.{}", uuid::Uuid::new_v4()),
+            authority_epoch: 1,
+        };
+        let db = store.connection().unwrap();
+        let mut revision = record_director_outbound(&db, &row, &director, "initial", None, Utc::now()).unwrap().unwrap();
+        let grant = director_permission(&db, &row, &director, Operation::Note, None).unwrap().unwrap();
+        let _owner = crate::management::users::authenticated_owner_request(true);
+        let mut change = |action: &str, change: Value| {
+            let result = patch_for(&store, &pa, json!({"actionId":action,"expectedRevision":revision,"change":change})).unwrap();
+            revision = result["revision"].as_u64().unwrap();
+            result
+        };
+        let display = || with_wake_view(&super::super::message_wake::Policy::load(&db, &row.id).unwrap(), grant.clone(), Utc::now());
+        let coalesce = json!({"mode":"coalesce","minutes":2});
+        assert_eq!(display()["wakeSource"], "default");
+        let project = change("project", json!({"kind":"setProjectWake","projectId":"school","wake":coalesce}));
+        assert_eq!(project["projectWake"][0]["wakeSource"], "project");
+        assert_eq!(display()["wakeSource"], "project");
+        change("contact", json!({"kind":"setContactWake","grantId":grant.id,"wake":coalesce}));
+        assert_eq!(display()["wakeSource"], "grant");
+        change("disable", json!({"kind":"setWakeOnMessage","enabled":false}));
+        let off = display();
+        assert_eq!(off["wakeSource"], "off");
+        assert_eq!(off["wake"], json!({"mode":"never"}));
+        assert_eq!(off["configuredWakeSource"], "grant");
+        assert_eq!(off["configuredWake"], coalesce);
+        change("clear-contact", json!({"kind":"setContactWake","grantId":grant.id,"wake":null}));
+        assert_eq!(display()["configuredWakeSource"], "project");
+        let cleared = change("clear-project", json!({"kind":"setProjectWake","projectId":"school","wake":null}));
+        assert_eq!(cleared["projectWake"], json!([]));
+        assert_eq!(display()["configuredWakeSource"], "default");
+        assert!(serde_json::from_value::<Change>(json!({"kind":"setProjectWake","projectId":"school"})).is_err());
+    }
+}
+#[test]
+fn communication_summary_defaults_only_when_absent() {
+    assert_eq!(validated_text("正文", None).unwrap(), "PA communication");
+    assert_eq!(validated_text("正文", Some("主管回复")).unwrap(), "主管回复");
+}
+#[test]
+fn near_limit_fallback_preserves_text_and_one_code_per_image() {
+    let input = "a".repeat(8192 - 2 * "\n接收主机无法接收此图片。".len());
+    let mut message = input.clone();
+    append_unavailable_images(&mut message, 2, 8192);
+    assert!(message.len() <= 8192 && message.starts_with(&input));
+    assert_eq!(message.matches("[image_unavailable").count(), 2);
 }

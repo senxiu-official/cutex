@@ -149,7 +149,7 @@ impl DshOptions {
             "DSH apiKeyEnv must be an environment variable name"
         );
         let env = self.api_key_env.to_ascii_uppercase();
-        ensure!(!["CUTEX_", "DSH_CUTEX_", "NODE_", "LD_", "DYLD_"].iter().any(|prefix| env.starts_with(prefix)) && !RESERVED_ENV.contains(&env.as_str()),
+        ensure!(!crate::config::env::is_product_key(&env) && !["DSH_CUTEX_", "NODE_", "LD_", "DYLD_"].iter().any(|prefix| env.starts_with(prefix)) && !RESERVED_ENV.contains(&env.as_str()),
             "DSH apiKeyEnv must name an owner-defined key variable, not a reserved environment variable");
         Ok(())
     }
@@ -303,6 +303,8 @@ mod tests {
             "A\nB",
             "CUTEX_BUS_TOKEN",
             "cutex_root_token",
+            "TETHYS_UNE_BUS_TOKEN",
+            "Tethys_Une_Desktop_TOKEN",
             "PATH",
             "Home",
             "USERPROFILE",

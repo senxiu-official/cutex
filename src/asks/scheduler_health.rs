@@ -8,7 +8,7 @@ const HOUSEKEEPING_STALL_THRESHOLD: Duration = Duration::from_secs(15 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const FAILURE_THRESHOLD: u32 = 3;
 
-pub static SCHEDULER: Worker = Worker::new("cutex-asks");
+pub static SCHEDULER: Worker = Worker::new("delegation");
 pub static ADMISSION: Worker = Worker::new("cutex-admission");
 
 #[derive(Clone, Copy)]
@@ -28,6 +28,7 @@ struct Status {
     restarts: u32,
     tick_failures: u32,
     presence_failures: u32,
+    presence: PresenceProgress,
     panicking_sessions: BTreeSet<String>,
 }
 
@@ -42,6 +43,7 @@ impl Status {
             restarts: 0,
             tick_failures: 0,
             presence_failures: 0,
+            presence: PresenceProgress::new(now),
             panicking_sessions: BTreeSet::new(),
         }
     }
@@ -64,6 +66,49 @@ impl Status {
             _ if self.presence_failures >= FAILURE_THRESHOLD => Some("presenceRefreshFailed"),
             _ => None,
         }
+    }
+}
+
+struct PresenceProgress {
+    started: Instant,
+    success: Option<Instant>,
+    max_gap: Duration,
+    applied: u64,
+    deferred: u64,
+    errors: u64,
+    consecutive: u64,
+    max_consecutive: u64,
+}
+
+impl PresenceProgress {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            success: None,
+            max_gap: Duration::ZERO,
+            applied: 0,
+            deferred: 0,
+            errors: 0,
+            consecutive: 0,
+            max_consecutive: 0,
+        }
+    }
+
+    fn gap(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.success.unwrap_or(self.started))
+    }
+
+    fn snapshot(&self, now: Instant) -> serde_json::Value {
+        serde_json::json!({
+            "attempts": self.applied + self.deferred + self.errors,
+            "applied": self.applied,
+            "deferred": self.deferred,
+            "errors": self.errors,
+            "consecutiveDeferred": self.consecutive,
+            "maxConsecutiveDeferred": self.max_consecutive,
+            "lastSuccessAgeMs": self.success.map(|_| self.gap(now).as_millis()),
+            "maxSuccessGapMs": self.max_gap.max(self.gap(now)).as_millis(),
+        })
     }
 }
 
@@ -186,11 +231,37 @@ impl Worker {
 
     pub fn presence_finished(&self, ok: bool) {
         if let Some(status) = self.status().as_mut() {
+            let progress = &mut status.presence;
+            progress.consecutive = 0;
             status.presence_failures = if ok {
+                let now = Instant::now();
+                progress.max_gap = progress.max_gap.max(progress.gap(now));
+                progress.success = Some(now);
+                progress.applied += 1;
                 0
             } else {
+                progress.errors += 1;
                 status.presence_failures.saturating_add(1)
             };
+        }
+    }
+
+    /// Deferral is neither a completed refresh nor proof of recovery.
+    pub fn presence_deferred(&self) {
+        if let Some(status) = self.status().as_mut() {
+            let progress = &mut status.presence;
+            progress.deferred += 1;
+            progress.consecutive += 1;
+            progress.max_consecutive = progress.max_consecutive.max(progress.consecutive);
+        }
+    }
+
+    pub(crate) fn presence_snapshot(&self) -> serde_json::Value {
+        let status = self.status();
+        let now = Instant::now();
+        match status.as_ref() {
+            Some(status) => status.presence.snapshot(now),
+            None => PresenceProgress::new(now).snapshot(now),
         }
     }
 
@@ -277,6 +348,36 @@ mod tests {
         );
         assert_eq!(attempts.get(), 3);
         assert_eq!(worker.finding(), None);
+    }
+
+    #[test]
+    fn scheduler_health_distinguishes_presence_deferrals_from_failures_and_success() {
+        let worker = Worker::new("test");
+        assert!(worker.claim());
+        worker.presence_deferred();
+        worker.presence_deferred();
+        let initial = worker.presence_snapshot();
+        assert!(initial["lastSuccessAgeMs"].is_null());
+        assert_eq!(initial["consecutiveDeferred"], 2);
+        assert_eq!(initial["errors"], 0);
+        for _ in 0..FAILURE_THRESHOLD {
+            worker.presence_finished(false);
+        }
+        worker.presence_deferred();
+        assert_eq!(worker.finding().unwrap().0, "presenceRefreshFailed");
+        worker.presence_finished(true);
+        assert_eq!(worker.finding(), None);
+        let status = worker.status();
+        let progress = &status.as_ref().unwrap().presence;
+        let later = progress.snapshot(progress.success.unwrap() + Duration::from_secs(17));
+        assert_eq!(later["lastSuccessAgeMs"], 17000);
+        assert!(later["maxSuccessGapMs"].as_u64().unwrap() >= 17000);
+        assert_eq!(later["attempts"], 7);
+        assert_eq!(later["maxConsecutiveDeferred"], 2);
+        assert_eq!(later["consecutiveDeferred"], 0);
+        assert_eq!(later["applied"], 1);
+        assert_eq!(later["deferred"], 3);
+        assert_eq!(later["errors"], 3);
     }
 
     #[test]

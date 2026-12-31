@@ -1,5 +1,6 @@
 //! Per-`cutex_session` app-server endpoint layout and persisted runtime binding.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::io;
 use std::io::Write;
@@ -26,6 +27,83 @@ use super::journal::APP_SERVER_EXPERIMENTAL_SCHEMA_SHA256;
 use super::journal::APP_SERVER_SCHEMA_VERSION;
 
 pub const CUTEX_APP_SERVER_AUTH_TOKEN_ENV_VAR: &str = "CUTEX_APP_SERVER_AUTH_TOKEN";
+pub const ACP_ROLLBACK_MARKER: &str = "acp-daemon-rollback-token";
+
+/// r329 needs a readable token path to clean a dead binding. The marker
+/// satisfies its layout reader without disclosing a valid credential.
+pub fn is_acp_daemon_binding(binding: &CutexAppServerRuntimeBinding) -> bool {
+    binding.transport == CutexAppServerTransport::LoopbackWebSocket
+        && binding.auth_token_path.as_deref().is_none_or(|path| {
+            Path::new(path).file_name().is_some_and(|name| name == ACP_ROLLBACK_MARKER)
+        })
+}
+
+struct AcpDaemonTransport {
+    session_id: String,
+    pid: u32,
+    token: String,
+    _lease: AcpDaemonLease,
+}
+
+#[cfg(windows)]
+pub(crate) type AcpDaemonLease = fs::File;
+#[cfg(not(windows))]
+pub(crate) type AcpDaemonLease = io::PipeWriter;
+
+#[path = "acp_transports.rs"]
+mod acp_transports;
+
+static ACP_DAEMON_TRANSPORTS: acp_transports::Registry = acp_transports::Registry::new();
+
+pub fn begin_acp_daemon_shutdown() {
+    ACP_DAEMON_TRANSPORTS.begin_shutdown();
+}
+
+pub fn acp_daemon_stopping() -> bool {
+    ACP_DAEMON_TRANSPORTS.stopping()
+}
+
+pub(crate) fn register_acp_daemon_transport(
+    session_id: &str,
+    binding: &CutexAppServerRuntimeBinding,
+    token: String,
+    lease: AcpDaemonLease,
+    commit_binding: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    ACP_DAEMON_TRANSPORTS.register(
+        &binding.endpoint,
+        AcpDaemonTransport {
+            session_id: session_id.to_owned(),
+            pid: binding.pid,
+            token,
+            _lease: lease,
+        },
+        commit_binding,
+    )
+}
+
+/// Published sessions only. Shutdown must also account for pending commits.
+pub fn owned_acp_daemon_sessions() -> anyhow::Result<std::collections::BTreeSet<String>> {
+    ACP_DAEMON_TRANSPORTS.sessions()
+}
+
+/// After closing registration, drain ready sessions and then recheck the
+/// sessions that had admitted but unfinished commits at the snapshot.
+pub fn for_each_acp_shutdown_session(cleanup: impl FnMut(String)) -> anyhow::Result<()> {
+    ACP_DAEMON_TRANSPORTS.shutdown_sessions(cleanup)
+}
+
+pub fn forget_acp_daemon_transport(endpoint: &str, pid: u32) {
+    ACP_DAEMON_TRANSPORTS.forget(endpoint, pid);
+}
+
+pub fn owns_acp_daemon_transport(binding: &CutexAppServerRuntimeBinding) -> bool {
+    is_acp_daemon_binding(binding) && ACP_DAEMON_TRANSPORTS.owns(binding)
+}
+
+pub fn require_unclaimed_acp_transport(binding: &CutexAppServerRuntimeBinding) -> anyhow::Result<()> {
+    ACP_DAEMON_TRANSPORTS.require_unclaimed(binding)
+}
 
 const APP_SERVER_RUNTIME_DIR_NAME: &str = "app-server";
 const APP_SERVER_JOURNAL_DIR_NAME: &str = "app-server-journal";
@@ -65,13 +143,19 @@ impl AppServerRuntimeLayout {
         let launch_key = Uuid::new_v4().simple().to_string();
         let launch_key = &launch_key[..8];
         let endpoint_key = fnv1a_hex(cutex_session_id);
-        let runtime_dir = runtime_root
-            .join(APP_SERVER_RUNTIME_DIR_NAME)
-            .join(if compact {
-                Uuid::new_v4().simple().to_string()[..12].to_string()
-            } else {
-                format!("{}-{launch_key}", &endpoint_key[..10])
-            });
+        let parent = runtime_root.join(APP_SERVER_RUNTIME_DIR_NAME);
+        let ordinary = parent.join(format!("{}-{launch_key}", &endpoint_key[..10]));
+        // Longer instance roots can exhaust the Unix socket budget. Keep the
+        // same private parent and reuse the stock layout only when necessary.
+        #[cfg(unix)]
+        let compact = compact
+            || ordinary.join("app.sock").as_os_str().as_encoded_bytes().len()
+                > MAX_UNIX_SOCKET_PATH_BYTES;
+        let runtime_dir = if compact {
+            parent.join(&Uuid::new_v4().simple().to_string()[..12])
+        } else {
+            ordinary
+        };
         create_private_dir(&runtime_dir)?;
         let journal_dir = runtime_root.join(APP_SERVER_JOURNAL_DIR_NAME);
         create_private_dir(&journal_dir)?;
@@ -172,14 +256,7 @@ impl AppServerRuntimeLayout {
                     metadata.file_type().is_socket()
                 })
                 .unwrap_or(false),
-            AppServerEndpoint::LoopbackWebSocket { url, .. } => loopback_websocket_addr(url)
-                .is_some_and(|address| {
-                    std::net::TcpStream::connect_timeout(
-                        &address,
-                        std::time::Duration::from_millis(100),
-                    )
-                    .is_ok()
-                }),
+            AppServerEndpoint::LoopbackWebSocket { url, .. } => loopback_listener_is_reachable(url),
         }
     }
 
@@ -212,7 +289,11 @@ impl AppServerRuntimeLayout {
     }
 
     pub fn apply_remote_tui_auth(&self, launch: LaunchCommand) -> LaunchCommand {
-        let launch = launch.env_remove(CUTEX_APP_SERVER_AUTH_TOKEN_ENV_VAR);
+        // A launch plan can already contain explicit overrides. Clear those
+        // as well as inherited values before setting the CLI's wire key.
+        let launch = crate::config::env::names(CUTEX_APP_SERVER_AUTH_TOKEN_ENV_VAR)
+            .into_iter()
+            .fold(launch, |plan, key| plan.env_unset(key));
         match self.auth_token.as_ref() {
             Some(token) => launch.env(CUTEX_APP_SERVER_AUTH_TOKEN_ENV_VAR, token.clone()),
             None => launch,
@@ -406,6 +487,16 @@ fn loopback_websocket_addr(url: &str) -> Option<std::net::SocketAddr> {
         .find(|address| address.ip().is_loopback())
 }
 
+/// A liveness probe uses TCP only. It never reconstructs or sends credentials
+/// for a prior daemon's ACP occurrence.
+pub fn loopback_listener_is_reachable(url: &str) -> bool {
+    loopback_websocket_addr(url).is_some_and(|address| {
+        checked_operation!(Http, std::net::TcpStream::connect_timeout(
+            &address, std::time::Duration::from_millis(100),
+        )).is_ok()
+    })
+}
+
 #[cfg(any(windows, test))]
 fn loopback_websocket_listen_url(port: u16) -> String {
     format!("ws://127.0.0.1:{port}")
@@ -417,10 +508,35 @@ pub fn endpoint_from_runtime_binding(
     endpoint_from_runtime_binding_under(binding, &runtime_dir()?)
 }
 
+#[cfg(windows)]
+fn physical_binding(
+    binding: &CutexAppServerRuntimeBinding,
+    root: &crate::config::paths::windows::ManagedRoot,
+) -> anyhow::Result<CutexAppServerRuntimeBinding> {
+    let resolve = |path: &str| -> anyhow::Result<String> {
+        Ok(root.resolve(Path::new(path))?.display().to_string())
+    };
+    let mut result = binding.clone();
+    result.runtime_dir = resolve(&binding.runtime_dir)?;
+    result.auth_token_path = binding.auth_token_path.as_deref().map(resolve).transpose()?;
+    if let Some(path) = binding.endpoint.strip_prefix("unix://") {
+        result.endpoint = format!("unix://{}", resolve(path)?);
+    }
+    Ok(result)
+}
+
 fn endpoint_from_runtime_binding_under(
     binding: &CutexAppServerRuntimeBinding,
     runtime_root: &Path,
 ) -> anyhow::Result<AppServerEndpoint> {
+    #[cfg(windows)]
+    let root = crate::config::paths::windows::ManagedRoot::open(runtime_root)?;
+    #[cfg(windows)]
+    let (binding, runtime_root) = (&physical_binding(binding, &root)?, root.path());
+    #[cfg(windows)]
+    let _runtime = crate::config::paths::windows::hold_below(
+        Some(runtime_root), Path::new(&binding.runtime_dir),
+    )?.context("runtime directory unavailable")?;
     validate_runtime_binding_paths_under(binding, runtime_root)?;
     match binding.transport {
         CutexAppServerTransport::UnixSocket => {
@@ -438,6 +554,12 @@ fn endpoint_from_runtime_binding_under(
             anyhow::bail!("Unix app-server binding cannot be used on this platform");
         }
         CutexAppServerTransport::LoopbackWebSocket => {
+            if is_acp_daemon_binding(binding) {
+                return Ok(AppServerEndpoint::LoopbackWebSocket {
+                    url: binding.endpoint.clone(),
+                    bearer_token: Some(ACP_DAEMON_TRANSPORTS.token(binding)?),
+                });
+            }
             let token_path = binding
                 .auth_token_path
                 .as_deref()
@@ -464,15 +586,50 @@ fn cleanup_runtime_binding_files_under(
     binding: &CutexAppServerRuntimeBinding,
     runtime_root: &Path,
 ) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if !runtime_root.try_exists()? {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let root = crate::config::paths::windows::ManagedRoot::open(runtime_root)?;
+    #[cfg(windows)]
+    let (binding, runtime_root) = (&physical_binding(binding, &root)?, root.path());
     validate_runtime_binding_paths_under(binding, runtime_root)?;
     let runtime_path = PathBuf::from(&binding.runtime_dir);
-    if let Some(token_path) = binding.auth_token_path.as_deref() {
-        remove_file_if_present(Path::new(token_path))?;
+    #[cfg(windows)]
+    let Some(_parents) = crate::config::paths::windows::hold_below(
+        Some(runtime_root), runtime_path.parent().context("missing runtime parent")?,
+    )? else {
+        return Ok(());
+    };
+    #[cfg(windows)]
+    let runtime_id;
+    {
+        #[cfg(windows)]
+        let Some(runtime) = crate::config::paths::windows::hold_below(Some(runtime_root), &runtime_path)? else {
+            return Ok(());
+        };
+        #[cfg(windows)]
+        {
+            validate_runtime_binding_paths_under(binding, runtime_root)?;
+            runtime_id = crate::platform::private_fs::identity(runtime.last().context("missing runtime leaf")?)?;
+        }
+        for file in [binding.auth_token_path.as_deref(), binding.endpoint.strip_prefix("unix://")]
+            .into_iter()
+            .flatten()
+        {
+            let file = Path::new(file);
+            // Only use the pinned directory after the parent identity check.
+            #[cfg(windows)]
+            let file = &runtime_path.join(file.file_name().context("missing runtime file name")?);
+            remove_file_if_present(file)?;
+        }
     }
-    if let Some(socket_path) = binding.endpoint.strip_prefix("unix://") {
-        remove_file_if_present(Path::new(socket_path))?;
-    }
-    match fs::remove_dir(&runtime_path) {
+    #[cfg(windows)]
+    let removed = crate::platform::private_fs::remove_same_empty_directory(&runtime_path, runtime_id);
+    #[cfg(not(windows))]
+    let removed = fs::remove_dir(&runtime_path);
+    match removed {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| {
@@ -490,23 +647,34 @@ fn validate_runtime_binding_paths_under(
 ) -> anyhow::Result<()> {
     let runtime_path = PathBuf::from(&binding.runtime_dir);
     let expected_root = runtime_root.join(APP_SERVER_RUNTIME_DIR_NAME);
-    if !runtime_path.starts_with(&expected_root) || runtime_path == expected_root {
+    if !runtime_child_under(runtime_root, &runtime_path, &expected_root)? {
         anyhow::bail!(
             "app-server runtime directory is outside the managed root: {}",
             runtime_path.display()
         );
     }
     if let Some(token_path) = binding.auth_token_path.as_deref() {
-        ensure_path_is_within(Path::new(token_path), &runtime_path, "token")?;
+        ensure_path_is_within(runtime_root, Path::new(token_path), &runtime_path, "token")?;
     }
     if let Some(socket_path) = binding.endpoint.strip_prefix("unix://") {
-        ensure_path_is_within(Path::new(socket_path), &runtime_path, "socket")?;
+        ensure_path_is_within(runtime_root, Path::new(socket_path), &runtime_path, "socket")?;
     }
     Ok(())
 }
 
-fn ensure_path_is_within(path: &Path, parent: &Path, label: &str) -> anyhow::Result<()> {
-    if !path.starts_with(parent) || path == parent {
+fn runtime_child_under(_root: &Path, path: &Path, parent: &Path) -> anyhow::Result<bool> {
+    #[cfg(windows)]
+    return crate::config::paths::windows::child_of_under(Some(_root), path, parent);
+    #[cfg(not(windows))]
+    Ok(path.starts_with(parent)
+        && path != parent
+        && !path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir))
+}
+
+fn ensure_path_is_within(root: &Path, path: &Path, parent: &Path, label: &str) -> anyhow::Result<()> {
+    if !runtime_child_under(root, path, parent)? {
         anyhow::bail!(
             "app-server {label} path is outside its runtime directory: {}",
             path.display()
@@ -576,6 +744,10 @@ fn remove_file_if_present(path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "acp_transport_tests.rs"]
+mod acp_transport_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde::Deserialize;
@@ -585,6 +757,33 @@ mod tests {
     enum CompatibleThreadStartSource {
         Startup,
         Clear,
+    }
+
+    #[test]
+    fn remote_tui_auth_replaces_staged_and_inherited_aliases() {
+        let [current, old] = crate::config::env::names(CUTEX_APP_SERVER_AUTH_TOKEN_ENV_VAR);
+        for token in [None, Some("fresh")] {
+            let layout = AppServerRuntimeLayout {
+                runtime_dir: PathBuf::new(),
+                endpoint: AppServerEndpoint::LoopbackWebSocket {
+                    url: String::new(),
+                    bearer_token: None,
+                },
+                listen_url: String::new(),
+                auth_token_path: None,
+                auth_token: token.map(str::to_owned),
+                diagnostic_journal_path: PathBuf::new(),
+            };
+            let launch = LaunchCommand::new("unused")
+                .env(&current, "stale")
+                .env(&old, "stale")
+                .env("KEEP", "other");
+            let cmd = layout.apply_remote_tui_auth(launch).to_command();
+            let vars = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(vars[std::ffi::OsStr::new(&current)], None);
+            assert_eq!(vars[std::ffi::OsStr::new(&old)], token.map(std::ffi::OsStr::new));
+            assert_eq!(vars[std::ffi::OsStr::new("KEEP")], Some(std::ffi::OsStr::new("other")));
+        }
     }
 
     #[cfg(windows)]
@@ -656,6 +855,143 @@ mod tests {
         cleanup_runtime_binding_files_under(&binding, &root).expect("cleanup runtime layout");
         assert!(!layout.runtime_dir.exists());
         fs::remove_dir_all(root).expect("remove test root");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_layout_shortens_only_over_budget_and_preserves_the_private_root() {
+        let base = short_test_root("us");
+        let sample = base.join(APP_SERVER_RUNTIME_DIR_NAME).join("0123456789-01234567/app.sock");
+        let bytes = sample.as_os_str().as_encoded_bytes().len();
+        for extra in [0, 5, 14, 15] {
+            // A platform-provided temporary parent may itself be long.
+            let padding = (MAX_UNIX_SOCKET_PATH_BYTES + extra)
+                .saturating_sub(bytes + 1 + "界".len());
+            let root = base.join(format!("界{}", "a".repeat(padding)));
+            let ordinary_bytes = bytes + 1 + "界".len() + padding;
+            let result = AppServerRuntimeLayout::prepare_under(&root, "long-home");
+            if ordinary_bytes > MAX_UNIX_SOCKET_PATH_BYTES + 14 {
+                assert!(result.unwrap_err().to_string().contains("too long"));
+                continue;
+            }
+            let layout = result.unwrap();
+            let binding = layout.binding(123, "2026-07-10T00:00:00Z".to_string());
+            let socket = Path::new(binding.endpoint.strip_prefix("unix://").unwrap());
+            assert_eq!(socket.file_name().unwrap(), if ordinary_bytes <= MAX_UNIX_SOCKET_PATH_BYTES { "app.sock" } else { "s" });
+            assert!(socket.starts_with(root.join(APP_SERVER_RUNTIME_DIR_NAME)));
+            let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+            assert_eq!(endpoint_from_runtime_binding_under(&binding, &root).unwrap(), layout.endpoint());
+            drop(listener);
+            cleanup_runtime_binding_files_under(&binding, &root).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runtime_paths_accept_mixed_spellings_but_not_redirects() -> anyhow::Result<()> {
+        use crate::config::paths::windows::child_of as runtime_child;
+        let root = short_test_root("binding");
+        let parent = root.join(APP_SERVER_RUNTIME_DIR_NAME);
+        let runtime = parent.join("session");
+        fs::create_dir_all(&runtime)?;
+        let verbatim = runtime.canonicalize()?;
+        let ordinary = crate::config::paths::windows::external_directory(verbatim.clone())?;
+        assert!(runtime_child(&verbatim, ordinary.parent().unwrap())?);
+        assert!(runtime_child(&ordinary.join("token"), &verbatim)?);
+        assert!(crate::config::paths::same_managed_directory(
+            &verbatim, &ordinary
+        )?);
+        assert!(!runtime_child(&parent, &parent)?);
+        assert!(!runtime_child(
+            &root.join("app-server-other").join("session"),
+            &parent
+        )?);
+        assert!(runtime_child(&ordinary.join("../other"), &parent).is_err());
+        let outside = root.join("other");
+        fs::create_dir(&outside)?;
+        let redirected = parent.join("redirected");
+        crate::platform::shared_assets::link_directory(&outside, &redirected)?;
+        assert!(runtime_child(&redirected, &parent).is_err());
+        assert!(runtime_child(&redirected.join("token"), &outside).is_err());
+        fs::remove_dir(&redirected)?;
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_accepts_a_configured_root_alias_but_not_an_internal_junction() -> anyhow::Result<()> {
+        let root = short_test_root("root-alias");
+        let real = root.join("real");
+        let alias = root.join("alias");
+        fs::create_dir_all(&real)?;
+        crate::platform::shared_assets::link_directory(&real, &alias)?;
+        let runtime = alias.join("instance/runtime");
+        let layout = AppServerRuntimeLayout::prepare_under(&runtime, "session")?;
+        let mut binding = layout.binding(123, String::new());
+        let marker = layout.auth_token_path.as_ref().unwrap();
+        binding.auth_token_path = Some(marker.canonicalize()?.display().to_string());
+        let parent = runtime.join(APP_SERVER_RUNTIME_DIR_NAME);
+        let moved = runtime.join("moved");
+        fs::rename(&parent, &moved)?;
+        crate::platform::shared_assets::link_directory(&moved.canonicalize()?, &parent)?;
+        assert!(cleanup_runtime_binding_files_under(&binding, &runtime).is_err());
+        assert!(marker.is_file());
+        fs::remove_dir(&parent)?;
+        fs::rename(&moved, &parent)?;
+        {
+            let held = crate::config::paths::windows::ManagedRoot::open(&runtime)?;
+            assert!(fs::rename(&alias, root.join("changed")).is_err());
+            let physical = held.resolve(&layout.runtime_dir)?;
+            let _chain = crate::config::paths::windows::hold_below(Some(held.path()), &physical)?
+                .expect("runtime exists");
+            assert!(fs::rename(&physical, parent.join("replaced")).is_err());
+        }
+        let replacement = parent.join("replacement");
+        fs::create_dir(&replacement)?;
+        let original_id = crate::platform::private_fs::identity(
+            &crate::platform::private_fs::hold_direct_directory(&layout.runtime_dir)?,
+        )?;
+        assert!(crate::platform::private_fs::remove_same_empty_directory(&replacement, original_id).is_err());
+        assert!(replacement.is_dir());
+        cleanup_runtime_binding_files_under(&binding, &runtime)?;
+        assert!(!layout.runtime_dir.exists());
+        cleanup_runtime_binding_files_under(&binding, &runtime)?;
+        fs::remove_dir(&alias)?;
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_rejects_an_ancestor_junction_even_with_the_same_parent_identity() -> anyhow::Result<()> {
+        let root = short_test_root("ancestor");
+        let real = root.join("real");
+        let alias = root.join("alias");
+        let runtime = real.join("runtime");
+        let layout = AppServerRuntimeLayout::prepare_under(&runtime, "session")?;
+        let mut binding = layout.binding(123, String::new());
+        {
+            let held = crate::config::paths::windows::hold_directory_chain(&layout.runtime_dir)?
+                .expect("managed runtime exists");
+            assert!(fs::rename(&real, root.join("moved")).is_err());
+            drop(held);
+        }
+        let token = layout.runtime_dir.join("private-test-file");
+        fs::write(&token, b"keep")?;
+        crate::platform::shared_assets::link_directory(&real, &alias)?;
+        let redirected = alias.join(layout.runtime_dir.strip_prefix(&real)?);
+        assert!(crate::config::identity::same_root(&redirected, &layout.runtime_dir)?);
+        binding.auth_token_path = Some(redirected.join("private-test-file").display().to_string());
+        assert!(cleanup_runtime_binding_files_under(&binding, &runtime).is_err());
+        assert_eq!(fs::read(&token)?, b"keep");
+        binding.runtime_dir = redirected.display().to_string();
+        assert!(cleanup_runtime_binding_files_under(&binding, &runtime).is_err());
+        assert_eq!(fs::read(&token)?, b"keep");
+        assert!(crate::config::paths::same_managed_directory(&redirected, &layout.runtime_dir).is_err());
+        fs::remove_dir(&alias)?;
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[cfg(unix)]

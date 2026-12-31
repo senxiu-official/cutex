@@ -68,7 +68,7 @@ fn control_latencies(address: std::net::SocketAddr) -> Value {
 #[test]
 #[ignore = "explicit management latency experiment; run alone with a marked private HOME"]
 fn one_stalled_session_management_latency() {
-    let home = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
+    let home = std::path::PathBuf::from(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
     assert!(home.join(".cutex-test-private-home").is_file());
     assert_eq!(std::env::var_os("HOME").unwrap(), home.as_os_str());
     let mut sessions = crate::session::store::load_cutex_session_store().unwrap();
@@ -130,6 +130,6 @@ fn one_stalled_session_management_latency() {
         "sameSessionMediaWhileStalled":same_session_media,
         "recoveredHistoryStatus":recovered.lines().next(),"stalledSessionRequests":2,"fakeRuntime":"CatalogEndpoint blocks metadata read; no external process or live daemon"});
     println!("{report}");
-    if let Some(path) = std::env::var_os("CUTEX_CONCURRENCY_REPORT") { std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap(); }
+    if let Some(path) = crate::config::env::var_os("CUTEX_CONCURRENCY_REPORT") { std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap(); }
     assert!(healthy.starts_with("HTTP/1.1 200"), "unrelated session must retain capacity: {healthy}");
 }

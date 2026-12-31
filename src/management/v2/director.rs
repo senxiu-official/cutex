@@ -99,7 +99,7 @@ fn execute(request: &SimpleHttpRequest) -> Result<Value, AskError> {
         ("GET", ["scopes", "candidates"]) => {
             let asks = crate::asks::store::AskStore::open_default()
                 .map_err(da_error)?
-                .history_snapshot()
+                .overview_headers(None, false)
                 .map_err(da_error)?;
             let old: std::collections::BTreeSet<_> = extension
                 .transitions
@@ -108,7 +108,7 @@ fn execute(request: &SimpleHttpRequest) -> Result<Value, AskError> {
                 .filter_map(|c| c.old_director.as_ref().map(|id| id.as_str()))
                 .collect();
             Ok(
-                json!({"items":asks.asks.values().filter(|a|a.remote.is_none() && a.peer_inbound.is_none() && match ownership.asks.get(&a.ask_id){Some(o)=>o.project_id==*project && (o.owner_hold || director.as_deref()!=Some(o.controller.as_str())),None=>a.project_id.as_deref()==Some(project) || a.requester.session().is_some_and(|id|old.contains(id))})
+                json!({"items":asks.iter().filter(|a|!a.peer && match ownership.asks.get(&a.ask_id){Some(o)=>o.project_id==*project && (o.owner_hold || director.as_deref()!=Some(o.controller.as_str())),None=>a.project_id.as_deref()==Some(project) || a.requester.session().is_some_and(|id|old.contains(id))})
                 .map(|a|json!({"askId":a.ask_id,"title":a.title,"requester":a.requester,"targetSession":a.target_cutex_session_id,"projectHint":a.project_id,"provenanceKnown":ownership.asks.contains_key(&a.ask_id)})).collect::<Vec<_>>() }),
             )
         }

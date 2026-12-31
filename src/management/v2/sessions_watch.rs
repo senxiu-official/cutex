@@ -19,6 +19,7 @@
 //! `changed`; a change of the host's selected Claude runtime
 //! (`runtime/claude/deployment.json`) adds `claudeRuntimeChanged: true`.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -122,6 +123,7 @@ pub(super) struct ClaudeStamps {
     pub(super) pending: BTreeMap<String, Stamp>,
 }
 
+#[cfg(test)]
 pub(super) fn claude_stamps(store: &CutexSessionStore) -> ClaudeStamps {
     ClaudeStamps {
         selected: crate::runtime::claude::deployment_path().ok().and_then(|path| stamp(&path)),
@@ -147,7 +149,9 @@ struct Watch {
     claude: ClaudeStamps,
     cursor: Option<crate::store::ChangeCursor>,
     /// Only active Claude rows are needed for pending-repin file observations.
-    claude_rows: CutexSessionStore,
+    pending_paths: BTreeMap<String, std::path::PathBuf>,
+    pending_marker: Stamp,
+    ticks_since_sweep: u8,
 }
 
 /// One watcher step on the current session store snapshot, project store
@@ -264,13 +268,43 @@ fn forget_confirmed_inactive(session: &str) {
 }
 
 fn watch_row(watch: &mut Watch, record: &Arc<CutexSessionRecord>) {
-    if record.is_active() && record.claude_session.is_some() {
-        watch
-            .claude_rows
-            .sessions
-            .insert_shared(record.cutex_session_id.clone(), Arc::clone(record));
+    let id = &record.cutex_session_id;
+    if let Some(session) = record.claude_session.as_ref().filter(|_| record.is_active()) {
+        let path = session.state_dir.join(crate::runtime::claude_pin::PENDING_FILE);
+        if watch.pending_paths.get(id) != Some(&path) {
+            watch.pending_paths.insert(id.clone(), path);
+            watch.ticks_since_sweep = SWEEP_TICKS;
+        }
     } else {
-        watch.claude_rows.sessions.remove(&record.cutex_session_id);
+        watch.pending_paths.remove(id);
+        watch.claude.pending.remove(id);
+    }
+}
+
+// Check the marker before the files so a concurrent writer can trigger
+// another pass. Older writers, direct edits and missed timestamps converge
+// within ten successful polls even when the session cursor never advances.
+const SWEEP_TICKS: u8 = 10;
+
+fn refresh_pending(
+    watch: &mut Watch,
+    changes: &mut Changes,
+    marker: Stamp,
+    mut read: impl FnMut(&Path) -> Stamp,
+) {
+    watch.ticks_since_sweep += 1;
+    if watch.primed && marker == watch.pending_marker && watch.ticks_since_sweep < SWEEP_TICKS {
+        return;
+    }
+    watch.pending_marker = marker;
+    watch.ticks_since_sweep = 0;
+    for (id, path) in &watch.pending_paths {
+        let now = read(path);
+        let old = watch.claude.pending.entry(id.clone()).or_insert(now);
+        if watch.primed && *old != now && !changes.added.contains(id) {
+            changes.changed.push(id.clone());
+        }
+        *old = now;
     }
 }
 
@@ -317,7 +351,8 @@ fn keyed_step(watch: &mut Watch, projects: Option<crate::agent_management::Roste
                     if watch.sessions.remove(&change.key).is_some() {
                         changes.removed.push(change.key.clone());
                     }
-                    watch.claude_rows.sessions.remove(&change.key);
+                    watch.pending_paths.remove(&change.key);
+                    watch.claude.pending.remove(&change.key);
                 }
             }
             watch.cursor = Some(cursor);
@@ -325,7 +360,8 @@ fn keyed_step(watch: &mut Watch, projects: Option<crate::agent_management::Roste
         _ => {
             let mut sessions = BTreeMap::new();
             let mut head = None;
-            watch.claude_rows = CutexSessionStore::default();
+            watch.pending_paths.clear();
+            watch.ticks_since_sweep = SWEEP_TICKS;
             for retired in [false, true] {
                 let mut cursor = None;
                 loop {
@@ -354,28 +390,24 @@ fn keyed_step(watch: &mut Watch, projects: Option<crate::agent_management::Roste
             if watch.primed {
                 changes = diff(&watch.sessions, &sessions);
             }
+            watch.claude.pending.retain(|id, _| watch.pending_paths.contains_key(id));
             watch.sessions = sessions;
             watch.cursor = head;
         }
     }
-    let claude = claude_stamps(&watch.claude_rows);
+    let selected = crate::runtime::claude::deployment_path().ok().and_then(|path| stamp(&path));
     if watch.primed {
         changes.projects_changed = projects != watch.projects;
-        changes.claude_runtime_changed = claude.selected != watch.claude.selected;
-        for (id, now) in &claude.pending {
-            if watch
-                .claude
-                .pending
-                .get(id)
-                .is_some_and(|before| before != now)
-                && !changes.added.contains(id)
-            {
-                changes.changed.push(id.clone());
-            }
-        }
+        changes.claude_runtime_changed = selected != watch.claude.selected;
     }
+    let marker = if watch.pending_paths.is_empty() {
+        None
+    } else {
+        crate::runtime::claude_pin::pending_marker().ok().and_then(|path| stamp(&path))
+    };
+    refresh_pending(watch, &mut changes, marker, stamp);
     watch.projects = projects;
-    watch.claude = claude;
+    watch.claude.selected = selected;
     watch.primed = true;
     changes.added.sort();
     changes.added.dedup();
@@ -402,7 +434,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                     failing = true;
                 }
             }
-            std::thread::sleep(WATCH_INTERVAL);
+            checked_operation!(RetrySleep, std::thread::sleep(WATCH_INTERVAL));
         }
     })?;
     Ok(())
@@ -411,6 +443,35 @@ pub fn start_watcher() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_sweeps_follow_cross_process_changes_and_bound_idle_reads() {
+        for count in [0, 8, 500] {
+            let mut watch = Watch::default();
+            watch.pending_paths = (0..count).map(|i| (i.to_string(), i.to_string().into())).collect();
+            let mut changes = Changes::default();
+            refresh_pending(&mut watch, &mut changes, None, |_| None);
+            watch.primed = true;
+            let mut reads = 0;
+            for _ in 0..60 {
+                refresh_pending(&mut watch, &mut changes, None, |_| { reads += 1; None });
+            }
+            assert_eq!(reads, 6 * count);
+            assert!(changes.is_empty());
+            if count == 0 { continue; }
+            let present = Some((SystemTime::UNIX_EPOCH, 42));
+            refresh_pending(&mut watch, &mut changes, present, |p| (p == Path::new("0")).then_some(present).flatten());
+            assert_eq!(changes.changed, ["0"]);
+            changes.changed.clear();
+            refresh_pending(&mut watch, &mut changes, None, |_| None);
+            assert_eq!(changes.changed, ["0"]);
+            changes.changed.clear();
+            for _ in 0..SWEEP_TICKS {
+                refresh_pending(&mut watch, &mut changes, None, |p| if p == Path::new("1") { present } else { None });
+            }
+            assert_eq!(changes.changed, ["1"]);
+        }
+    }
 
     #[test]
     fn incomplete_change_page_does_not_evict_an_active_or_unknown_session() {
@@ -425,6 +486,11 @@ mod tests {
 
     #[test]
     fn session_beyond_the_watch_page_keeps_its_lineage_until_durable_deletion() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::sessions_watch::tests::session_beyond_the_watch_page_keeps_its_lineage_until_durable_deletion",
+        ) {
+            return;
+        }
         let id = format!("cutex.page-tail-{}", uuid::Uuid::new_v4());
         let path = crate::session::store::cutex_sessions_path().unwrap();
         crate::session::store::with_locked_session_rows(&path, |rows| {
@@ -585,6 +651,11 @@ mod tests {
     /// the resulting store write into a live host event.
     #[test]
     fn a_session_created_by_another_process_reaches_live_subscribers() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::sessions_watch::tests::a_session_created_by_another_process_reaches_live_subscribers",
+        ) {
+            return;
+        }
         use super::super::model::{CutexMessage, EventCorrelation, EventSource, PendingEvent};
         use super::super::repository::{management_v2_repository, EventRepository, ReplayQuery};
 

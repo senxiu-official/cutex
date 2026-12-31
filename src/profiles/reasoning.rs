@@ -184,8 +184,13 @@ pub(crate) fn resolve_claude(
     let levels = levels.map(Vec::as_slice).or_else(|| {
         (builtin.is_some() || owner.is_some() || profile_value.is_some()).then(|| reference.as_deref()).flatten()
     });
-    let resolution = resolve(configured, owner.map(String::as_str), profile_value, builtin, levels)
+    let mut resolution = resolve(configured, owner.map(String::as_str), profile_value, builtin, levels)
         .map_err(anyhow::Error::msg)?;
+    if resolution.source == EffortSource::ClaudeCodeDefault
+        && matches!(target_or_fixed, "claude-opus-5-6" | "claude-opus-5-6[1m]")
+    {
+        resolution.source_version = Some("2.1.354".into());
+    }
     Ok(SessionEffort {
         requested_model: requested_model.to_owned(),
         resolved_model: target.map(str::to_owned),
@@ -207,7 +212,7 @@ pub fn claude_builtin_default(model: &str) -> Option<(&'static str, EffortSource
     // Versioned IDs only. Aliases require a concrete SDK handshake target.
     let id = model.strip_suffix("[1m]").unwrap_or(model);
     let level = match id {
-        "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-fable-5-2" => "medium",
+        "claude-opus-5-6" | "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-fable-5-2" => "medium",
         "claude-opus-4-7" => "xhigh",
         "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-6" | "claude-sonnet-5"
         | "claude-sonnet-4-6" | "claude-fable-5-1" | "claude-fable-5" => "high",

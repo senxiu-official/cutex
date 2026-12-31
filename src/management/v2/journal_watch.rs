@@ -1,14 +1,15 @@
 //! Forward events committed by another daemon process to Management's live SSE
 //! subscribers. The journal, not the process that happened to append, is truth.
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     path::Path,
     time::{Duration, SystemTime},
 };
 
 const INTERVAL: Duration = Duration::from_millis(100);
-type Stamp = Vec<Option<(SystemTime, u64)>>;
+pub(super) type Stamp = Vec<Option<(SystemTime, u64)>>;
 
-fn stamp(root: &Path) -> Stamp {
+pub(super) fn stamp(root: &Path) -> Stamp {
     ["events.jsonl", "stream-state.json"]
         .iter()
         .map(|name| {
@@ -34,7 +35,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                             eprintln!("shared journal watcher open: {error:#}");
                         }
                         opening_failed = true;
-                        std::thread::sleep(Duration::from_secs(1));
+                        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
                     }
                 }
             };
@@ -60,7 +61,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                 } else {
                     previous = None;
                 }
-                std::thread::sleep(INTERVAL);
+                checked_operation!(RetrySleep, std::thread::sleep(INTERVAL));
             }
         })?;
     Ok(())
@@ -143,16 +144,18 @@ mod tests {
                 process.env(name, value);
             }
         }
-        let home = std::env::var_os("CUTEX_TEST_PRIVATE_HOME")
+        let home = crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME")
             .expect("tests require a marked private home");
         let temp = std::env::temp_dir();
         process
             .env("HOME", &home)
-            .env("CUTEX_TEST_PRIVATE_HOME", &home)
+            .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME").env("CUTEX_TEST_PRIVATE_HOME", &home)
+            .env_remove("TETHYS_UNE_TEST_FORBID_REAL_HOME")
             .env("CUTEX_TEST_FORBID_REAL_HOME", "1")
             .env("TEMP", &temp)
             .env("TMP", &temp)
             .env("TMPDIR", &temp)
+            .env_remove("TETHYS_UNE_TEST_JOURNAL_WRITER_ROOT")
             .env("CUTEX_TEST_JOURNAL_WRITER_ROOT", &root)
             .args([
                 "--exact",
@@ -196,7 +199,7 @@ mod tests {
     #[ignore = "private journal writer subprocess fixture"]
     fn shared_journal_writer_process() {
         let root = std::path::PathBuf::from(
-            std::env::var_os("CUTEX_TEST_JOURNAL_WRITER_ROOT").expect("fixture root"),
+            crate::config::env::var_os("CUTEX_TEST_JOURNAL_WRITER_ROOT").expect("fixture root"),
         );
         assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
         assert!(root

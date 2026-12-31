@@ -20,7 +20,7 @@ struct Tui {
 #[cfg(test)]
 fn read(path: &Path) -> anyhow::Result<Preferences> {
     match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).context("Invalid saved Cutex status line preferences"),
+        Ok(text) => toml::from_str(&text).context("Invalid saved TethysUNE Core status line preferences"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Preferences::default()),
         Err(error) => Err(error.into()),
     }
@@ -51,7 +51,9 @@ fn apply_saved(mut launch: LaunchCommand, defaults: Option<&Vec<String>>, path: 
     if let Some(colors) = saved.tui.status_line_use_colors {
         launch = super::stock_lifecycle::option(launch, "tui.status_line_use_colors", colors)?;
     }
-    let launch = launch.env("CUTEX_STATUS_LINE_CONFIG", path.to_string_lossy());
+    let launch = launch
+        .env_unset("TETHYS_UNE_STATUS_LINE_CONFIG")
+        .env("CUTEX_STATUS_LINE_CONFIG", path.to_string_lossy());
     Ok(apply_native_version_environment(launch))
 }
 
@@ -60,9 +62,9 @@ fn apply_native_version_environment(launch: LaunchCommand) -> LaunchCommand {
         .and_then(|path| cutex::launch::version_registry::load(&path))
     {
         Ok(Some(registry)) => {
-            launch.env("CUTEX_LATEST_CLI_VERSION", registry.latest_cli.version)
+            launch.env_unset("TETHYS_UNE_LATEST_CLI_VERSION").env("CUTEX_LATEST_CLI_VERSION", registry.latest_cli.version)
         }
-        Ok(None) | Err(_) => launch.env_remove("CUTEX_LATEST_CLI_VERSION"),
+        Ok(None) | Err(_) => launch.env_unset("TETHYS_UNE_LATEST_CLI_VERSION").env_unset("CUTEX_LATEST_CLI_VERSION"),
     }
 }
 

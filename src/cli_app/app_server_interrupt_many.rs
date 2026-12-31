@@ -399,7 +399,7 @@ fn run_many_mode(
     if !ops.supports_owner_batch(session, request.expected_runtime_generation) {
         return Err(unsupported());
     }
-    ops.batch_admission(session, &ids)?;
+    ops.interrupt_admission(session, &ids)?;
     let delivery = ops.delivery(session);
     let live = ops
         .live(session)
@@ -798,7 +798,7 @@ fn run_many_mode(
                 since: Utc::now().to_rfc3339(),
             };
             let reservation = ops.reserve(session, &record.input_id, prior.as_ref(), sending);
-            if matches!(reservation, Ok(Reservation::Busy)) {
+            if matches!(reservation, Ok(Reservation::Busy | Reservation::Paused)) {
                 defer_known(
                     ops,
                     session,
@@ -895,6 +895,14 @@ fn run_many_mode(
                     outcome(true, Some(carrier_id), read, submitted),
                     Some(execution),
                 ))
+            }
+            Err(error) if unsent_gate_refusal(&error) => {
+                // No batch request left the process. Keep all unread IDs in
+                // the same held group and let the worker resume in order.
+                defer_known(ops, session, &now.thread_id, &unread, "host_busy", true, None)?;
+                let mut result = outcome(false, Some(carrier_id), read, vec![]);
+                result.outcome = Outcome::Held { turn_id: Some(turn.clone()) };
+                Ok((result, Some(super::super::super::owner_admission::held_execution())))
             }
             Err(error) if !error.outcome_unknown && not_submitted_reason(&error).is_some() => {
                 let reason = not_submitted_reason(&error).expect("guard checked marker");

@@ -9,6 +9,14 @@ use super::tool_arguments::{invalid, parse, parse_body, project_request, Argumen
 
 pub const PATH: &str = "/api/mcp/v1/personal-assistants";
 pub const ASSISTANT: &[&str] = &[
+    "pa_member_runtime",
+    "pa_member_pause",
+    "pa_member_settings",
+    "pa_member_rename",
+    "pa_project_agenda",
+    "pa_memos",
+    "pa_schedules",
+    "pa_upgrade_status",
     "pa_contact_inbox", "pa_contact_reply",
     "pa_communication_send", "pa_communication_inbox", "pa_communication_read", "pa_communication_respond",
     "pa_owner_instruction_read",
@@ -65,12 +73,12 @@ struct Spec {
     optional: &'static [&'static str],
 }
 const SPECS: &[Spec] = &[
-    Spec {name:"director_contact_assistant",description:"Send a quiet note or reply to a Personal Assistant who has granted a current Director reply right. For a remote assistant use its exact sessionId and assistantHomeInstanceId. For a reply link the original communicationId. Existing local project contact also permits a request. Retry with the same actionId.",required:&["projectId","sessionId","actionId","kind","text"],optional:&["assistantHomeInstanceId","communicationId"]},
+    Spec {name:"director_contact_assistant",description:"Send a note or reply to a Personal Assistant who has granted a current Director reply right. The recipient's contact settings determine whether to wake it. Pass wake=false for a quiet message. For a remote assistant use its exact sessionId and assistantHomeInstanceId. For a reply link the original communicationId. Existing local project contact also permits a request. Retry with the same actionId.",required:&["projectId","sessionId","actionId","kind","text"],optional:&["assistantHomeInstanceId","communicationId","wake"]},
     Spec {name:"director_contact_receipt",description:"Read the receipt or reply for a request you sent to a Personal Assistant. Include assistantHomeInstanceId for a remote assistant.",required:&["requestId"],optional:&["assistantHomeInstanceId"]},
     Spec {name:"pa_contact_inbox",description:"Read asynchronous requests and notes from project Directors when convenient. These are Director messages. Apply your current project and operation grants before acting.",required:&[],optional:&["after","limit"]},
     Spec {name:"pa_contact_reply",description:"Save your final reply for the Director who sent this request or note. Repeating the same reply is safe.",required:&["requestId","text"],optional:&[]},
-    Spec {name:"pa_communication_send",description:"Send a quiet note or async request to another Personal Assistant. Use a stable actionId. Read the receipt later. Files require individual recipient grants.",required:&["actionId","target","kind","text"],optional:&["summary","attachments"]},
-    Spec {name:"pa_communication_inbox",description:"Read Personal Assistant communications when convenient. They are attributed to their senders.",required:&[],optional:&["after","limit"]},
+    Spec {name:"pa_communication_send",description:"Send a note or async request to another Personal Assistant. The recipient's wake settings apply. Use wake=false for inbox-only delivery. Older destination hosts support quiet delivery. Use a stable actionId and read the receipt later. Files require individual recipient grants.",required:&["actionId","target","kind","text"],optional:&["summary","attachments","wake"]},
+    Spec {name:"pa_communication_inbox",description:"Read communications attributed to their senders. Use unreadOnly=true to read pending contact messages after a wake. Follow nextCursor to read additional pages.",required:&[],optional:&["after","limit","unreadOnly"]},
     Spec {name:"pa_communication_read",description:"Read a communication and its latest receipt.",required:&["communicationId"],optional:&[]},
     Spec {name:"pa_communication_respond",description:"Accept or decline a request, reply to a note, or report on an accepted request. This is a reply on the existing thread.",required:&["actionId","communicationId","expectedRevision","response"],optional:&["text"]},
     Spec {
@@ -79,8 +87,8 @@ const SPECS: &[Spec] = &[
         required: &["actionId", "projectRef", "change"],
         optional: &[],
     },
-    Spec {name:"pa_project_manage",description:"Execute a local project administration action under your current owner-authored ProjectAdmin grant and effective scope. The operation schema lists the fields for every kind. For createProject choose a new projectRef.projectId, set expectedProjectRevision and expectedAuthorityEpoch to 0 and use your current expectedAssistantRevision. Helpers use the existing project workspace and ordinary launch policy; creation and restoration leave them offline. Exact retries use the same actionId and arguments. Use pa_project_roles for Director or Operator changes. Workspace grants and permanent removal remain owner actions.",required:&["actionId","expectedAssistantRevision","projectRef","expectedProjectRevision","expectedAuthorityEpoch","operation"],optional:&[]},
-    Spec {name:super::project_admin::roles::NAME,description:"Request a Director replacement through the existing handoff, or grant or revoke Agent Operator (deputy) for an exact project member. You need ProjectAdmin or Operational authority and a writable project scope. Get current revisions and full session IDs from pa_project_read. The owner normally approves the exact action; a per-assistant owner setting can approve these requests automatically. Use the same actionId and arguments to read the action status.",required:&["actionId","expectedAssistantRevision","projectRef","expectedProjectRevision","expectedAuthorityEpoch","operation"],optional:&[]},
+    Spec {name:"pa_project_manage",description:"Execute a local project administration action under your current owner-authored ProjectAdmin grant and effective scope. The operation schema lists the fields for every kind. For createProject choose a new projectRef.projectId, set expectedProjectRevision and expectedAuthorityEpoch to 0 and use your current expectedAssistantRevision. Helpers use the existing project workspace and ordinary launch policy; creation and restoration leave them offline. Exact retries use the same actionId and arguments. Use pa_project_roles for Director or Deputy changes. Workspace grants and permanent removal remain owner actions.",required:&["actionId","expectedAssistantRevision","projectRef","expectedProjectRevision","expectedAuthorityEpoch","operation"],optional:&[]},
+    Spec {name:super::project_admin::roles::NAME,description:"Request a Director replacement through the existing handoff, or grant or revoke Deputy access for an exact project member. In the protocol, operator = Deputy. Keep grantOperator, revokeOperator, operatorSessionId and the predecessor value operator unchanged. You need ProjectAdmin or Operational authority and a writable project scope. Get current revisions and full session IDs from pa_project_read. The owner normally approves the exact action; a per-assistant owner setting can approve these requests automatically. Use the same actionId and arguments to read the action status.",required:&["actionId","expectedAssistantRevision","projectRef","expectedProjectRevision","expectedAuthorityEpoch","operation"],optional:&[]},
     Spec {name:"pa_project_action_status",description:"Read your own project-administration receipt by actionId. This never starts or resumes an action; notFound leaves the prior outcome unknown.",required:&["actionId"],optional:&[]},
     Spec {
         name: super::standalone::SEARCH,
@@ -103,16 +111,16 @@ const SPECS: &[Spec] = &[
         required: &["actionId", "expectedAssistantRevision", "operation", "targets"], optional: &[],
     },
     Spec { name: super::profile_access::READ,
-        description: "Read cached quota windows and forecasts for one owner-granted exact Profile ID.",
+        description: "Read cached quota windows and forecasts for one exact provider account ID in your quota scope (pa_self lists it; by default every local account the owner has not excluded).",
         required: &["profileId"], optional: &[] },
     Spec { name: super::profile_access::SUGGEST,
-        description: "Suggest a compatible owner-granted Profile with more fresh quota. Does not switch any session.",
+        description: "Suggest a compatible account in your quota scope with more fresh quota. Does not switch any session.",
         required: &["profileId"], optional: &[] },
     Spec { name: super::profile_access::CREDITS,
-        description: "List available reset credits for an owner-granted Profile's current account. This is read-only.",
+        description: "List available reset credits for an account in your quota scope. This is read-only.",
         required: &["profileId"], optional: &[] },
     Spec { name: super::profile_access::RESET,
-        description: "Ask the owner to approve consuming one specific credit for a granted Profile. Only owner approval executes it. Repeat the same ID and arguments for the receipt.",
+        description: "Ask the owner to approve consuming one specific credit for an account in your quota scope. Only owner approval executes it. Repeat the same ID and arguments for the receipt.",
         required: &["actionId", "profileId", "creditId"], optional: &[] },
     Spec {name:"pa_brief_read",description:"Read your brief schedule, latest summary and the pending scheduled run identity.",required:&[],optional:&[]},
     Spec {name:"pa_brief_write",description:"Save the current scheduled brief with source references. Use the runId from the scheduler or pa_brief_read. This does not authorize project actions.",required:&["actionId","runId","text","sources"],optional:&[]},
@@ -132,7 +140,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "pa_project_read",
-        description: "Read an authorized project by ID or resolve an exact project display name or current Director name via query. Multiple matches return project_ambiguous with candidates. Partial results include candidates and unavailableHosts; retry before choosing a unique match.",
+        description: "Read an authorized project by ID or resolve an exact project display name or current Director name via query. In operatorGrantRevision and operatorSessionIds, operator = Deputy. Multiple matches return project_ambiguous with candidates. Partial results include candidates and unavailableHosts; retry before choosing a unique match.",
         required: &[],
         optional: &["projectRef","projectId","query"],
     },
@@ -239,8 +247,8 @@ fn project_operation_schema() -> Value {
     let nullable_text = json!({"type":["string","null"]});
     let director = object(json!({"name":nullable_text,"profile":nullable_text,"model":nullable_text,"reasoning":nullable_text}), &[]);
     let setup = object(
-        json!({"workspace":workspace,"director":director,"firstTask":text}),
-        &["workspace","firstTask"],
+        json!({"workspace":workspace,"director":director,"firstTask":text,"noDirector":{"type":"boolean"}}),
+        &["workspace"],
     );
     let helper = object(
         json!({"name":text,"cwd":text,"profile":text,"runtime_backend":text,"model":text,"reasoning":text,
@@ -255,9 +263,9 @@ fn project_operation_schema() -> Value {
     let helper_target_required = &["cutexSessionId","expectedSessionRevision","expectedRuntimeGeneration"];
     json!({
         "type":"object",
-        "description":"Use snake_case display_name and badge_label in presentation. In createProject, setup is optional. Use workspace.kind new with directoryName under the allowed project root, or existing with an absolute path. Supply firstTask with setup. Set setup.director.name to choose a formal name. The default uses the project display name (or project ID if empty) followed by Director. Conflicting names get a numeric suffix. Director profile, model and reasoning are also optional overrides.",
+        "description":"Use snake_case display_name and badge_label in presentation. For createProject, provide setup with a workspace. A Director is created by default and firstTask is optional. If the owner requests a project without a Director, set setup.noDirector to true and omit director and firstTask. Use workspace.kind new with directoryName under the allowed project root, or existing with an absolute path. Set setup.director.name to choose a formal name. The default uses the project display name (or project ID if empty) followed by Director. Conflicting names get a numeric suffix. The Director's `profile` field names a provider account. The account, model and reasoning are optional overrides.",
         "oneOf":[
-            variant("createProject",json!({"presentation":presentation,"setup":{"anyOf":[setup,{"type":"null"}]}}),&["presentation"]),
+            variant("createProject",json!({"presentation":presentation,"setup":setup}),&["presentation","setup"]),
             variant("presentation",json!({"expectedPresentationRevision":rev,"presentation":presentation}),&["expectedPresentationRevision","presentation"]),
             variant("archive",json!({}),&[]),
             variant("restore",json!({}),&[]),
@@ -312,8 +320,12 @@ mod argument_tests {
         request["operation"]["presentation"]["color"] = json!("#d4ae00");
         assert!(validator.is_valid(&request));
         assert!(project_request(&request).is_ok());
-        request["operation"].as_object_mut().unwrap().remove("setup");
+        request["operation"]["setup"] = json!({"workspace":{"kind":"new","directoryName":"research"},"noDirector":true});
+        request["projectRef"]["instanceId"] = json!(crate::management::instance::instance_id());
         assert!(validator.is_valid(&request));
+        assert!(project_request(&request).unwrap().validate().is_ok());
+        request["operation"].as_object_mut().unwrap().remove("setup");
+        assert!(!validator.is_valid(&request));
         assert!(project_request(&request).is_ok());
     }
 
@@ -344,9 +356,9 @@ mod argument_tests {
     fn project_manage_refuses_missing_nested_fields_with_the_serde_path() {
         let mut request = create_project_example();
         request["operation"]["setup"]["director"]["model"] = json!("synthetic-value-marker");
-        request["operation"]["setup"].as_object_mut().unwrap().remove("firstTask");
+        request["operation"]["setup"].as_object_mut().unwrap().remove("workspace");
         assert_detail(project_request(&request).unwrap_err(),
-            "operation.setup.firstTask: missing field", "synthetic-value-marker");
+            "operation.setup.workspace: missing field", "synthetic-value-marker");
     }
 
     #[test]
@@ -397,6 +409,7 @@ fn field(key: &str) -> Value {
         "after" | "remoteAfter" | "expectedRevision" | "expectedAssistantRevision" | "expectedProjectRevision" | "expectedAuthorityEpoch" | "expectedRuntimeGeneration" => json!({"type":"integer","minimum":0,"maximum":crate::role_revision::MAX_JSON_SAFE_INTEGER}),
         "operation" => project_operation_schema(),
         "limit" => json!({"type":"integer","minimum":1,"maximum":100}),
+        "wake" | "unreadOnly" => json!({"type":"boolean"}),
         "response" => {
             json!({"type":"string","enum":["accept","clarify","decline","progress","report"]})
         }
@@ -443,13 +456,23 @@ pub fn definitions() -> Vec<Value> {
                         "expectedRuntimeGeneration":field("expectedRuntimeGeneration")}
                 }});
             }
-        } else if spec.name == "pa_project_read" {
-            schema["anyOf"]=json!([{"required":["projectRef"]},{"required":["projectId"]},{"required":["query"]}]);
-        } else if spec.optional.contains(&"projectRef") {
-            schema["anyOf"]=json!([{"required":["projectRef"]},{"required":["projectId"]}]);
         }
-        json!({"name":spec.name,"description":spec.description,"inputSchema":schema})
-    }).chain(super::conversation_tools::definitions()).chain([super::project_activity::definition()]).collect()
+        let routing = if spec.name == "pa_project_read" {
+            " Provide exactly one of projectRef, projectId, or query."
+        } else if spec.optional.contains(&"projectRef") {
+            " Provide exactly one of projectRef or projectId."
+        } else {
+            ""
+        };
+        json!({"name":spec.name,"description":format!("{}{routing}", spec.description),"inputSchema":schema})
+    }).chain(super::conversation_tools::definitions()).chain([super::project_activity::definition()])
+        .chain(super::parun::definitions())
+        .chain(super::paset::definitions())
+        .chain(super::paagenda::definitions())
+        .chain(super::pamemo::definitions())
+        .chain(super::pasched::definitions())
+        .chain(super::paup::definitions())
+        .collect()
 }
 fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args[key].as_str().ok_or_else(|| invalid(key, "invalid type"))
@@ -532,8 +555,22 @@ struct Call {
 }
 
 pub(crate) fn error_response(error: &anyhow::Error) -> (u16, Value) {
+    if let Some(response) = super::paagenda::error_response(error) {
+        return response;
+    }
+    if let Some(response) = super::pamemo::error_response(error) {
+        return response;
+    }
+    if let Some((status, code)) = super::communications::peer::display_error(error) {
+        return (status, json!({"error":{"code":code,"message":code}}));
+    }
     let (status, code) = super::error_status(error);
-    let mut body = json!({"error":{"code":code,"message":super::error_message(code)}});
+    let mut body = json!({"error":{"code":code,"message":super::agent_error_message(code)}});
+    if let ("revision_conflict", Some(revision)) =
+        (code, error.downcast_ref::<crate::schedules::store::RevisionMismatch>())
+    {
+        body["error"]["details"] = json!({"currentRevision":revision.0});
+    }
     if let ("invalid_arguments", Some(detail)) = (code, error.downcast_ref::<ArgumentDetail>()) {
         body["error"]["detail"] = json!(detail.0);
     }
@@ -543,6 +580,7 @@ pub(crate) fn error_response(error: &anyhow::Error) -> (u16, Value) {
 pub fn call_body(caller: &str, body: &[u8]) -> Result<Value> {
     require(body.len() <= 64 * 1024, "body_too_large")?;
     let request: Call = parse_body(body)?;
+    require(!parity_tool(&request.tool), "current_agent_required")?;
     call(
         &Store::open_default()?,
         caller,
@@ -558,8 +596,9 @@ pub(crate) fn call_body_current(
     generation: u64,
     thread: &str,
     body: &[u8],
-    load_status: fn(&str) -> Result<Option<crate::app_server::manager::AppServerManagedRuntimeStatus>>,
+    load_status: fn(&str) -> Result<Option<super::runtime_policy::RuntimeObservation>>,
     load_activity: super::project_activity::Loader,
+    management_context: fn() -> crate::management::server::ManagementRequestContext,
     project_director_planner: super::project_admin::ProjectDirectorPlanner,
     standalone_archive: super::standalone::ArchiveExecutor,
     director_runtime: impl FnOnce(super::director_runtime::Authorization) -> Result<Value>,
@@ -567,6 +606,30 @@ pub(crate) fn call_body_current(
 ) -> Result<Value> {
     require(body.len() <= 64 * 1024, "body_too_large")?;
     let request: Call = parse_body(body)?;
+    // Only this entry point has a live Agent Bus invocation. Never infer
+    // PA authority from an agent name or a session supplied as a tool argument.
+    let name = request.tool.as_str();
+    if parity_tool(name) || name == "pa_agenda_read" {
+        let caller = super::project_admin::VerifiedCaller::verify(invocation.clone(), generation, thread)?;
+        let store = Store::open_default()?;
+        let args = &request.arguments;
+        require(args.is_object(), "invalid_arguments")?;
+        return match name {
+            "pa_member_runtime" => super::parun::call_runtime(&store, &caller, args, director_runtime),
+            "pa_member_pause" => super::parun::call(&store, &caller, name, args),
+            "pa_member_settings" => super::paset::settings_with_context(&store, &caller, args, management_context()),
+            "pa_member_rename" => super::paset::call(&store, &caller, name, args),
+            "pa_project_agenda" => super::paagenda::call(&store, &caller, name, args),
+            "pa_memos" => super::pamemo::call(&store, &caller, name, args),
+            "pa_schedules" => super::pasched::call(&store, &caller, name, args),
+            "pa_upgrade_status" => super::paup::call(&store, &caller, name, args),
+            "pa_agenda_read" => {
+                super::paagenda::require_day_read(&store, &caller)?;
+                call(&store, caller.session_id().as_str(), name, args)
+            }
+            _ => Err(fault("unknown_tool")),
+        };
+    }
     if matches!(request.tool.as_str(), "pa_request_prepare" | "pa_request_revise") {
         if let Some(value) = request.arguments.get("projectRef") {
             let target: ProjectRef = serde_json::from_value(value.clone()).map_err(|_|fault("invalid_project_ref"))?;
@@ -618,7 +681,7 @@ pub(crate) fn call_body_current(
             Err(error) => {
                 let (_, code) = super::error_status(&error);
                 result["directorRuntime"] = json!({"status":"blocked","code":code,
-                    "detail":super::error_message(code)});
+                    "detail":super::agent_error_message(code)});
             }
         }
         return Ok(result);
@@ -691,8 +754,28 @@ fn director_item(row: inbox::DirectorInboxItem) -> Result<Value> {
     Ok(item)
 }
 
+const PARITY_TOOLS: &[&str] = &[
+    "pa_member_runtime",
+    "pa_member_pause",
+    "pa_member_settings",
+    "pa_member_rename",
+    "pa_project_agenda",
+    "pa_memos",
+    "pa_schedules",
+    "pa_upgrade_status",
+];
+
+fn parity_tool(name: &str) -> bool {
+    PARITY_TOOLS.contains(&name)
+}
+
 pub fn call(store: &Store, caller: &str, name: &str, args: &Value) -> Result<Value> {
-    require(!super::conversation_tools::NAMES.contains(&name), "current_agent_required")?;
+    // DirectorRequest currently carries no authenticated local delegation ref.
+    // An arbitrary sourceRef on a PA message cannot authorize a binding.
+    if name=="director_request_respond" && (args.get("agenda").is_some() || args.get("expectedBindingRevision").is_some()) {
+        return Err(fault("agenda_link_unverified"));
+    }
+    require(!parity_tool(name) && !super::conversation_tools::NAMES.contains(&name), "current_agent_required")?;
     require(!matches!(name, "pa_project_manage" | "pa_project_action_status" | super::director_runtime::NAME
         | super::project_admin::roles::NAME
         | super::standalone::SEARCH | super::standalone::PREVIEW | super::standalone::ARCHIVE | super::standalone::BATCH
@@ -717,7 +800,7 @@ pub fn call(store: &Store, caller: &str, name: &str, args: &Value) -> Result<Val
             "after" | "remoteAfter" | "limit" | "expectedRevision" => value.is_u64(),
             "projectRef" | "payload" | "verification" | "target" => value.is_object(),
             "attachments" => value.is_array(),
-            "needsOwner" | "startDirector" => value.is_boolean(),
+            "needsOwner" | "startDirector" | "wake" | "unreadOnly" => value.is_boolean(),
             "sources" => value.as_array().is_some_and(|a|a.iter().all(Value::is_string)),
             _ => value.is_string(),
         };
@@ -815,6 +898,9 @@ pub fn call(store: &Store, caller: &str, name: &str, args: &Value) -> Result<Val
     }
     let row = store.for_session(caller)?;
     row.require_active()?;
+    if name == "pa_agenda_read" {
+        row.parity.require("agendaRead")?;
+    }
     match name {
         "pa_communication_send" | "pa_communication_inbox" | "pa_communication_read" | "pa_communication_respond" =>
             super::communications::agent_tool(store,caller,name,args),
@@ -825,6 +911,7 @@ pub fn call(store: &Store, caller: &str, name: &str, args: &Value) -> Result<Val
             let mut result = json!(row);
             result["capabilities"] = capabilities();
             result["scopeRules"] = super::phase1::scope_view(&row);
+            result["profileAccessScope"] = super::profile_access::scope_view(&row);
             result["projectRules"] = super::project_rules::view_in(&store.connection()?, &row)?;
             let record = crate::session::store::shared_session_row(caller)?;
             result["ownerSettings"]=json!(super::owner_settings::read(store)?);
@@ -875,7 +962,7 @@ pub fn call(store: &Store, caller: &str, name: &str, args: &Value) -> Result<Val
             };
             let reference = scoped_project(&row, args)?;
             let mut result =
-                host::with_directory(|dir| host::directory_project_view(dir, &reference.project_id))?;
+                host::read_directory(|dir| host::directory_project_view(dir, &reference.project_id))?;
             result["projectRef"] = json!(reference);
             result["role"]=json!(super::phase1::role(&row,&reference.project_id));
             Ok(result)
@@ -998,5 +1085,45 @@ pub fn call(store: &Store, caller: &str, name: &str, args: &Value) -> Result<Val
             crate::agent_bus::alarms::cancel(Some(caller), string(args, "alarmId")?)
         }),
         _ => Err(fault("unknown_tool")),
+    }
+}
+
+#[cfg(test)]
+mod parity_dispatch_tests {
+    use super::*;
+    use crate::agent_bus::tool_policy::{audience, Audience};
+
+    #[test]
+    fn deputy269_descriptions_explain_stable_pa_role_fields() {
+        let tools = definitions();
+        for name in ["pa_project_read", "pa_project_roles"] {
+            let spec = tools.iter().find(|t| t["name"] == name).unwrap();
+            assert!(spec["description"].as_str().unwrap().contains("operator = Deputy"));
+        }
+    }
+
+    #[test]
+    fn parity_tools_are_unique_and_pa_only() {
+        let tools = definitions();
+        for &name in PARITY_TOOLS {
+            assert!(is_tool(name));
+            assert_eq!(audience(name), Some(Audience::PersonalAssistant));
+            assert!(!DIRECTOR.contains(&name));
+            assert_eq!(ASSISTANT.iter().filter(|&&n| n == name).count(), 1);
+            let mut matching = tools.iter().filter(|spec| spec["name"] == name);
+            let spec = matching.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(matching.next().is_none(), "duplicate definition for {name}");
+            assert_eq!(spec["inputSchema"]["type"], "object", "{name}");
+            assert!(!spec["description"].as_str().unwrap().trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn parity_tools_cannot_use_session_only_entry_point() {
+        for &name in PARITY_TOOLS {
+            let body = json!({"tool":name,"arguments":{}}).to_string();
+            let error = call_body("unverified-session", body.as_bytes()).unwrap_err();
+            assert_eq!(super::super::error_status(&error), (403, "current_agent_required"));
+        }
     }
 }

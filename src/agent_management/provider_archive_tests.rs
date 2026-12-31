@@ -1,5 +1,10 @@
 #[test]
 fn r264_legacy_half_closed_predecessor_is_not_revived_or_permanently_finished() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::r264_legacy_half_closed_predecessor_is_not_revived_or_permanently_finished",
+    ) {
+        return;
+    }
     let root = root("legacy-half-close");
     let provider = AgentManagementProvider::open(&root)
         .unwrap()
@@ -100,7 +105,12 @@ impl AgentArchiveRuntime for ManagedArchiveRuntime<'_> {
 }
 
 #[test]
-fn r264_managed_archive_restore_scope_and_permanent_denial() {
+fn profile_collision_allows_managed_archive_and_restore() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::profile_collision_allows_managed_archive_and_restore",
+    ) {
+        return;
+    }
     let root = root("managed-archive");
     let provider = AgentManagementProvider::open(&root).unwrap();
     bind(&provider, "bind", "cutex.director", None);
@@ -111,6 +121,16 @@ fn r264_managed_archive_restore_scope_and_permanent_denial() {
         &lifecycle,
     )));
     let path = lifecycle.archive_session_store_path().unwrap();
+    crate::session::store::with_locked_session_rows(&path, |rows| {
+        rows.session_mut(agent.cutex_session_id.as_str()).unwrap().formal_agent_name = Some("worker".into());
+        rows.commit()?;
+        Ok(())
+    }).unwrap();
+    let mut profiles = crate::profiles::model::AccountsStore::default();
+    profiles.accounts.push(crate::profiles::lifecycle::base_account(
+        "Worker", crate::profiles::model::CliKind::Dsh, "dsh",
+    ));
+    crate::profiles::store::save_store(&profiles).unwrap();
     let mut runtime = ManagedArchiveRuntime(&lifecycle, agent.cutex_session_id.clone());
     let mut request = ManagedAgentArchiveRequest {
         action_id: action("soft-archive"),
@@ -173,6 +193,7 @@ fn r264_managed_archive_restore_scope_and_permanent_denial() {
     assert!(!crate::session::archive::record_has_runtime_claim(
         restored.result.as_ref().unwrap()
     ));
+    assert_eq!(restored.result.as_ref().unwrap().formal_agent_name.as_deref(), Some("worker"));
     assert_eq!(
         provider
             .execute_managed_archive(&invocation("cutex.director"), &request, &path, &mut runtime)
@@ -191,6 +212,11 @@ fn r264_managed_archive_restore_scope_and_permanent_denial() {
 
 #[test]
 fn r264_operator_restore_rechecks_grant_on_replay() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::r264_operator_restore_rechecks_grant_on_replay",
+    ) {
+        return;
+    }
     let root = root("operator-restore");
     let provider = AgentManagementProvider::open(&root).unwrap();
     bind(&provider, "bind", "cutex.director", None);

@@ -124,13 +124,13 @@ fn capacity_limits_hold_while_callers_wait() {
     let cache: SharedCache=Default::default();let runs=Arc::new(AtomicUsize::new(0));
     let mut releases=vec![];let mut starters=vec![];
     for i in 0..MAX_WORKERS {
-        let caller=format!("caller-{}",i/MAX_CALLER_WORKERS);let (tx,rx)=mpsc::channel::<()>();
+        let caller=format!("caller-{}",i/MAX_CALLER_CREATE_WORKERS);let (tx,rx)=mpsc::channel::<()>();
         let (c,count)=(cache.clone(),runs.clone());
         starters.push(std::thread::spawn(move||start_in(c,LONG,&caller,q(&format!("blocked-{i}")),"digest".into(),
             move||{count.fetch_add(1,Ordering::SeqCst);rx.recv().unwrap();Ok(json!({"ok":true}))})));
         releases.push(tx);
         until(||waiters(&cache)==i+1);
-        if i==1 {
+        if i+1==MAX_CALLER_CREATE_WORKERS {
             assert_eq!(start_in(cache.clone(),LONG,"caller-0",q("caller-excess"),"digest".into(),||panic!("over caller budget"))["retryAdmission"]["code"],"action_caller_capacity");
         }
     }
@@ -145,6 +145,21 @@ fn capacity_limits_hold_while_callers_wait() {
     for starter in starters {assert_eq!(starter.join().unwrap()["status"],"completed");}
     assert_eq!(waiters(&cache),0);
     assert_eq!(start_in(cache.clone(),LONG,"other",q("after"),"digest".into(),||Ok(json!({"ok":true})))["status"],"completed");
+}
+
+#[test]
+fn member_startup_capacity_reply_allows_only_an_exact_create_retry() {
+    let cache: SharedCache = Default::default();
+    let query = q("startup-busy");
+    let busy = start_in(cache.clone(), LONG, "caller", query.clone(), "digest".into(), || {
+        Ok(json!({"outcome":{"status":"no_write","code":"runtime_start_busy"}}))
+    });
+    assert_eq!(busy["status"], "failed");
+    assert_eq!(query_in(&cache, "caller", &query, || Ok(envelope(&query, "unknown", true, None))), busy);
+    let conflict = start_in(cache.clone(), LONG, "caller", query.clone(), "different".into(), || panic!("changed request"));
+    assert_eq!(conflict["result"]["code"], "idempotency_conflict");
+    let replay = start_in(cache, LONG, "caller", query, "digest".into(), || Ok(created()));
+    assert_eq!(replay["status"], "completed");
 }
 
 #[test]

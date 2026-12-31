@@ -188,7 +188,9 @@ pub fn private_scratch_root(
     .contains(&area_name);
     // Lexical, case-insensitive on Windows (same comparison as the roots).
     let same = |a: &str, b: &str| path_within(a, b) && path_within(b, a);
-    if !scratch_area || !is_allocated_scratch_name(name) || !same(area_home, home_text) {
+    if !(scratch_area && is_allocated_scratch_name(name) && same(area_home, home_text))
+        && !crate::management::v2::storage_directories::is_registered_workspace(home, path)
+    {
         return None;
     }
     let shared = store.sessions.values().any(|other| {

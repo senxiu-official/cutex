@@ -304,7 +304,7 @@ pub struct AgentBusUnregisterResponse {
     pub removed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentBusMessage {
     pub id: String,
@@ -427,6 +427,8 @@ pub struct AgentSenderFacts {
     /// True when the sending tool used a scoped mention grant for this tell.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mention_grant_contact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_project: Option<String>,
     /// The sender's capabilities are narrower than the recipient's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub narrower_capabilities: bool,
@@ -443,6 +445,9 @@ pub struct AgentSenderFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_turn_id: Option<String>,
 }
+
+pub(crate) const WAKE_DOWNGRADE_LOOP_GUARD: &str = "loop_guard";
+pub(crate) const WAKE_DOWNGRADE_RATE_LIMITED: &str = "rate_limited";
 
 impl AgentBusSendRequest {
     pub fn resolved_delivery_mode(&self) -> AgentDeliveryMode {
@@ -489,6 +494,10 @@ pub struct AgentBusSendOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentBusPollResponse {
     pub messages: Vec<AgentBusMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

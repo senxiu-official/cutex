@@ -13,10 +13,11 @@ pub const RENAME_FEATURE: &str = "formal-agent-name-rename-v1";
 pub const MAX_FORMAL_NAME_CHARS: usize = 128;
 
 pub fn scope_schema() -> serde_json::Value {
-    serde_json::json!({"oneOf":[
-        {"type":"object","properties":{"kind":{"type":"string","enum":["project"]},"projectId":{"type":"string"}},"required":["kind","projectId"],"additionalProperties":false},
-        {"type":"object","properties":{"kind":{"type":"string","enum":["unassigned"]}},"required":["kind"],"additionalProperties":false}
-    ],"description":"Exact name scope, with no fallback. Local bare names search your project first, then directly linked projects. Scope never grants access."})
+    serde_json::json!({"type":"object","properties":{
+        "kind":{"type":"string","enum":["project","unassigned"]},
+        "projectId":{"type":"string","description":"Required for kind project. Omit for kind unassigned."}
+    },"required":["kind"],"additionalProperties":false,
+    "description":"Exact name scope, with no fallback. Local bare names search your project first, then directly linked projects. Scope never grants access."})
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,14 +116,33 @@ pub struct NameResolutionRequest {
     pub scope: Option<NameScope>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum NameScope {
     Project {
         #[serde(rename = "projectId")]
         project_id: String,
     },
     Unassigned,
+}
+
+impl<'de> Deserialize<'de> for NameScope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+        enum Scope {
+            Project {
+                #[serde(rename = "projectId")]
+                project_id: String,
+            },
+            // A struct variant lets Serde reject unexpected routing fields.
+            Unassigned {},
+        }
+        Ok(match Scope::deserialize(deserializer)? {
+            Scope::Project { project_id } => Self::Project { project_id },
+            Scope::Unassigned {} => Self::Unassigned,
+        })
+    }
 }
 
 impl NameScope {
@@ -203,6 +223,98 @@ pub fn normalized_name(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+/// Comparisons with profile names also trim legacy stored spelling.
+pub(crate) fn profile_name_key(name: &str) -> String {
+    normalized_name(name.trim())
+}
+
+pub(crate) fn free_name(name: &str, max_chars: usize, occupied: impl IntoIterator<Item = String>) -> String {
+    let names: std::collections::HashSet<_> = occupied.into_iter()
+        .map(|name| profile_name_key(&name)).collect();
+    for number in 2.. {
+        let suffix = format!("-{number}");
+        let base: String = name.trim().chars().take(max_chars - suffix.len()).collect();
+        let suggestion = format!("{}{suffix}", base.trim_end());
+        if !names.contains(&profile_name_key(&suggestion)) {
+            return suggestion;
+        }
+    }
+    unreachable!()
+}
+
+/// Only for selecting a new formal name. Stored names keep their authority.
+pub(crate) fn check_profile_collision(
+    name: &str,
+    other_names: impl FnOnce() -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<()> {
+    check_profile_collision_with_limit(name, MAX_FORMAL_NAME_CHARS, other_names)
+}
+
+pub(crate) fn check_profile_collision_with_limit(
+    name: &str,
+    max_chars: usize,
+    other_names: impl FnOnce() -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<()> {
+    check_collision_with_wording(name, max_chars, other_names, "a profile")
+}
+
+pub(crate) fn check_account_collision(
+    name: &str,
+    other_names: impl FnOnce() -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<()> {
+    check_collision_with_wording(name, MAX_FORMAL_NAME_CHARS, other_names, "an account")
+}
+
+fn check_collision_with_wording(
+    name: &str,
+    max_chars: usize,
+    other_names: impl FnOnce() -> anyhow::Result<Vec<String>>,
+    account_label: &str,
+) -> anyhow::Result<()> {
+    let profiles = match crate::profiles::store::read_profile_names() {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            // Do not log parser input, which may include credentials.
+            eprintln!("agent name availability: profile names unavailable: {error}");
+            return Ok(());
+        }
+    };
+    if !profiles.iter().any(|profile| profile_name_key(profile) == profile_name_key(name)) {
+        return Ok(());
+    }
+    let suggestion = free_name(name, max_chars, profiles.into_iter().chain(other_names()?));
+    let mut error = NameError::new("name_is_profile",
+        format!("'{name}' is already {account_label} name on this host. Choose another agent name, such as '{suggestion}'."));
+    error.details = serde_json::json!({"suggestion": suggestion});
+    Err(error.into())
+}
+
+pub fn require_new_formal_name(name: &str) -> anyhow::Result<()> {
+    validate_new_name(name).map_err(|message| NameError::new("agent_name_invalid", message))?;
+    check_profile_collision(name, crate::session::store::formal_names)
+}
+
+fn identity_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let normalized: String = name.nfkc().flat_map(char::to_lowercase).collect();
+    unicode_security::skeleton(&normalized)
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '_' | '.' | '\u{200b}'..='\u{200f}' | '\u{feff}'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn reserved_identity(name: &str) -> bool {
+    static RESERVED: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| [
+        "owner", "the owner", "host owner", "主人", "主机主人", "主機主人", "system", "系统", "系統",
+        "director", "Claude Task", "cutex", "Cutex Alarm", "cutex-alarms", "cutex-asks", "cutex-delegations",
+        "cutex-agent-identity", "cutex-agent-bus", "cutex-agent-management", "cutex-peers", "cutex-memory",
+        "cutex-job-service", "cutex-task-service", "cutex-profile-quota", "Cutex Name Service",
+        "Cutex Operation Service", "Cutex Artifacts", "cutex-services", "Cutex incoming review",
+        "cutex-workflows", "cutex-approvals", "cutex-system", "cutex-service",
+    ].into_iter().map(identity_key).collect());
+    RESERVED.contains(&identity_key(name))
+}
+
 pub fn validate_new_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty()
         || name.trim() != name
@@ -211,7 +323,10 @@ pub fn validate_new_name(name: &str) -> Result<(), &'static str> {
     {
         return Err("name must be trimmed, non-empty, at most 128 characters and contain no control characters");
     }
-    if name.eq_ignore_ascii_case("director")
+    if reserved_identity(name) {
+        return Err("name is reserved for the owner, a system service or the Director");
+    }
+    if name.chars().any(|ch| matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         || name.contains('@')
         || name.get(..6).is_some_and(|prefix|prefix.eq_ignore_ascii_case("cutex."))
         || uuid::Uuid::parse_str(name).is_ok()
@@ -498,6 +613,19 @@ mod tests {
             Err(ResolutionFailure::Retired { .. })
         ));
     }
+    #[test]
+    fn owner_and_service_names_are_reserved_only_for_new_claims() {
+        for name in ["the owner", "ＴＨＥ　ＯＷＮＥＲ", "OwNeR", "O\u{200b}wner", "主 人", "оwnеr",
+            "cutex-peers", "Ｃｕｔｅｘ　Ａｌａｒｍ", "Сutex Alarm", "Claude   Task", "cutex-agent-identity",
+            "Cutex Operation Service", "cutex-profile-quota", "cutex-delegations", "系統", "system"] {
+            assert!(validate_new_name(name).is_err(), "{name}");
+        }
+        assert!(validate_new_name("cutex-Alice-3").is_ok());
+        assert!(validate_new_name("Team ＠ Home Director").is_ok());
+        let legacy = agent("legacy", "the owner", "project");
+        assert_eq!(resolve("the owner", None, &[legacy], &[], 1).unwrap().cutex_session_id, "legacy");
+    }
+
     #[test]
     fn validation_preserves_spelling_but_rejects_address_syntax() {
         for name in ["Alice", "中文名字", "A name", &"x".repeat(128)] {

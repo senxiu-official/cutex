@@ -3,6 +3,7 @@
   "$id": "urn:cutex:management-v2:services",
   "title": "Services",
   "anyOf": [
+    { "$ref": "#/$defs/touch" },
     {
       "$ref": "#/$defs/eligibleOwners"
     },
@@ -42,6 +43,18 @@
     }
   ],
   "$defs": {
+    "touch": {
+      "type": "object",
+      "required": ["slug", "lastUsedAt", "lastUseKind", "idleStopAt", "idleReclaimAt"],
+      "properties": {
+        "slug": { "type": "string" },
+        "lastUsedAt": { "type": "string", "format": "date-time" },
+        "lastUseKind": { "type": "string" },
+        "idleStopAt": { "type": ["string", "null"] },
+        "idleReclaimAt": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
     "changeReason": {
       "type": "string",
       "maxLength": 500,
@@ -267,7 +280,43 @@
         "stoppedIdle": { "type": "boolean" },
         "stoppedIdleAt": { "type": ["string", "null"] },
         "idleWakeFailedAt": { "type": ["string", "null"] },
+        "wakeFailureCode": { "type": "string" },
+        "lastUsedAt": { "type": "string", "format": "date-time" },
+        "lastUseKind": { "type": "string" },
+        "youMayManage": { "type": "boolean" },
+        "managementAccess": {
+          "type": "object",
+          "required": ["registrantCutexSessionId", "registrantMayManage", "ownerMayManage", "directorCutexSessionId", "personalAssistantIds"],
+          "properties": {
+            "registrantCutexSessionId": { "type": ["string", "null"] },
+            "registrantMayManage": { "type": "boolean" },
+            "ownerMayManage": { "type": "boolean" },
+            "directorCutexSessionId": { "type": ["string", "null"] },
+            "personalAssistantIds": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": false
+        },
         "idleStopAt": { "type": ["string", "null"] },
+        "process": {
+          "type": "object",
+          "properties": {
+            "rssBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Sum of resident bytes of the managed process and its live descendants."
+            },
+            "cpuPercent": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Recent CPU usage. 100 is one fully occupied logical core."
+            },
+            "sampledAt": { "type": "string", "format": "date-time" }
+          }
+        },
+        "idleBlockedReason": {
+          "type": "string",
+          "description": "Optional idle status reason. usage_ledger_unreadable means timed sleep and reclamation are deferred until the ledger can be verified."
+        },
         "idleTtlMinutes": {
           "type": [
             "integer",

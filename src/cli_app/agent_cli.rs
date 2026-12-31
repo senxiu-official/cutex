@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -187,7 +188,7 @@ fn cmd_agent_status() -> anyhow::Result<()> {
     if healthy {
         agent_bus_runtime::register_agent_bus_handoff(port);
     }
-    println!("\x1b[1m\x1b[36mcutex agent bus\x1b[0m");
+    println!("\x1b[1m\x1b[36mTethysUNE Core agent bus\x1b[0m");
     println!(
         "\x1b[2menabled\x1b[0m {}",
         bool_label(config.agent_bus_enabled)
@@ -221,7 +222,7 @@ fn cmd_agent_remote_up(
     show_ssh_fallback: bool,
     no_config: bool,
 ) -> anyhow::Result<()> {
-    cutex::config::instance::refuse_in_instance("`cutex agent remote-up` (Bridgeboard tunnel)")?;
+    cutex::config::instance::refuse_in_instance("`tethys-une-core agent remote-up` (Bridgeboard tunnel)")?;
     let host = host.trim();
     if host.is_empty() {
         anyhow::bail!("Remote host cannot be empty");
@@ -241,14 +242,14 @@ fn cmd_agent_remote_up(
 
     let fallback = raw_agent_bus_ssh_tunnel_command(host, local_port, remote_port);
     if command_exists_in_path("bridgeboard") {
-        let status = Command::new("bridgeboard")
+        let status = checked_operation!(ProcessStart, Command::new("bridgeboard")
             .arg("up")
             .arg("--peer")
             .arg(host)
             .arg("--local-port")
             .arg(local_port.to_string())
             .arg(&service_id)
-            .status()
+            .status())
             .with_context(|| {
                 format!(
                     "Failed to run bridgeboard up --peer {host} --local-port {local_port} {service_id}"
@@ -282,7 +283,7 @@ fn cmd_agent_remote_up(
             );
         }
         println!(
-            "\x1b[32mKept local cutex agent bus config\x1b[0m: port=\x1b[1m{}\x1b[0m token={}",
+            "\x1b[32mKept local TethysUNE Core agent bus config\x1b[0m: port=\x1b[1m{}\x1b[0m token={}",
             agent_bus_port(&config),
             if config
                 .agent_bus_token
@@ -321,7 +322,7 @@ fn raw_agent_bus_ssh_tunnel_command(host: &str, local_port: u16, remote_port: u1
 fn cmd_agent_list(group: Vec<String>, all_groups: bool) -> anyhow::Result<()> {
     let config = agent_bus_config::ensure_agent_bus_config(true, None)?;
     agent_bus_runtime::ensure_agent_bus_running(&config, true)?;
-    let current_agent_id = std::env::var(CUTEX_AGENT_ID_ENV_VAR)
+    let current_agent_id = cutex::config::env::var(CUTEX_AGENT_ID_ENV_VAR)
         .ok()
         .filter(|value| !value.trim().is_empty());
     let scoped_agent_id = (!all_groups).then(|| current_agent_id.clone()).flatten();
@@ -332,10 +333,10 @@ fn cmd_agent_list(group: Vec<String>, all_groups: bool) -> anyhow::Result<()> {
         agents.retain(|agent| groups_overlap(&agent.groups, &group_filter));
     }
     if agents.is_empty() {
-        println!("\x1b[2mNo cutex agents are registered.\x1b[0m");
+        println!("\x1b[2mNo TethysUNE Core agents are registered.\x1b[0m");
         return Ok(());
     }
-    println!("\x1b[1m\x1b[36mcutex agents\x1b[0m");
+    println!("\x1b[1m\x1b[36mTethysUNE Core agents\x1b[0m");
     if let Some(current_agent_id) = current_agent_id.as_deref() {
         if let Some(agent) = agents.iter().find(|agent| agent.id == current_agent_id) {
             println!(
@@ -439,7 +440,7 @@ fn cmd_agent_log(agent: Option<&str>, limit: usize, json: bool) -> anyhow::Resul
     let path = agent_bus_audit_log_path()?;
     if !path.exists() {
         println!(
-            "\x1b[2mNo cutex agent audit log exists yet: {}\x1b[0m",
+            "\x1b[2mNo TethysUNE Core agent audit log exists yet: {}\x1b[0m",
             path.display()
         );
         return Ok(());

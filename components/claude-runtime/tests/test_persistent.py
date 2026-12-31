@@ -42,6 +42,26 @@ async def until(predicate):
         while not predicate(): await asyncio.sleep(0.005)
 
 
+async def test_account_switch_close_leaves_running_background_tasks_alone(ph):
+    tid = await ph.thread()
+    status = await ph.call('claude/runtime/start', {'threadId': tid})
+    params = {'threadId': tid, 'nativeSessionId': status['sessionId'], 'runtimeId': ph.server.runtime_id}
+    owner = ph.engine.driver.owners[tid]
+    owner.tasks.rows['child'] = {'status': 'running'}
+    assert not (await ph.call('claude/accountSwitch/inspect', params))['idle']
+    assert (await ph.call('claude/accountSwitch/closeIdle', params, error=True))['code'] == -32009
+    assert owner.accepting and tid not in ph.engine.offline_threads
+    del owner.tasks.rows['child']
+    turn = await ph.turn(tid, 'a completed turn must not hold the switch')
+    await ph.drain()
+    assert owner.finishing_turn_id == turn
+    inspected = await ph.call('claude/accountSwitch/inspect', params)
+    assert inspected['idle']
+    assert (await ph.call('claude/accountSwitch/closeIdle', {**params, 'nativeSessionId': 'stale'}, error=True))['code'] == -32011
+    closed = await ph.call('claude/accountSwitch/closeIdle', params)
+    assert closed['scope'] == inspected['scope'] and closed['processExitConfirmed']
+
+
 async def test_online_is_connection_only_and_two_turns_keep_pid(ph):
     tid = await ph.thread()
     online = await ph.call('claude/runtime/start', {'threadId':tid})

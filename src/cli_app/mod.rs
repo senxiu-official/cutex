@@ -26,6 +26,7 @@ mod auth;
 mod human;
 mod claude_runtime;
 mod claude_quota_continue;
+mod quota_guard;
 mod model_overload_retry;
 mod claude_ingress;
 mod claude_structure;
@@ -48,6 +49,7 @@ mod instance_cli;
 mod management;
 mod management_archive;
 mod management_context;
+mod native_history_forward;
 mod pa_self;
 mod pa_self_profile;
 mod terminal_qr;
@@ -118,6 +120,7 @@ pub(crate) use app::run;
 pub(crate) fn json_process_error(error: &anyhow::Error) -> Option<serde_json::Value> {
     session_archive::json_process_error(error)
         .or_else(|| session_delete_cli::json_process_error(error))
+        .or_else(|| human_project::json_process_error(error))
 }
 
 mod light_new;
@@ -136,3 +139,6 @@ mod identity_styles;
 
 #[cfg(all(test, target_os = "linux"))]
 mod profiles_umask_tests;
+
+#[cfg(test)]
+mod fixture_env;

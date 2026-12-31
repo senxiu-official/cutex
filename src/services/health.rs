@@ -1,5 +1,6 @@
 //! Health states, the pure state computation and the TCP/HTTP probe.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::io::Read;
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -62,6 +63,17 @@ pub struct RuntimeSnapshot {
     /// Supervisor projection for other processes; they must not invent lifecycle clocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_stop_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_blocked_reason: Option<String>,
+    // Populated from memory or the separate resources.json cache.
+    #[serde(skip)]
+    pub(super) resources: Option<super::resources::ProcessResources>,
+    #[serde(default)]
+    pub record_created_at: Option<String>,
+    #[serde(default)]
+    pub active_connections: usize,
+    #[serde(default)]
+    pub leases: usize,
     #[serde(default)]
     pub last_traffic_at: Option<String>,
     pub health: ServiceHealth,
@@ -129,7 +141,7 @@ fn connect(port: u16) -> Option<TcpStream> {
         SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
     ]
     .iter()
-    .find_map(|address| TcpStream::connect_timeout(address, CONNECT_TIMEOUT).ok())
+    .find_map(|address| checked_operation!(Http, TcpStream::connect_timeout(address, CONNECT_TIMEOUT)).ok())
 }
 
 /// TCP connect to loopback; with a `path`, also `GET path` and require an
@@ -147,7 +159,7 @@ fn probe_inner(port: u16, path: Option<&str>, deadline: Option<std::time::Instan
     let remaining = || deadline.map_or(Some(HTTP_TIMEOUT), |at| at.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero()).map(|d| d.min(HTTP_TIMEOUT)));
     let connection = if let Some(deadline) = deadline {
         [SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))].iter().find_map(|address| {
-            deadline.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero()).and_then(|left| TcpStream::connect_timeout(address, left.min(CONNECT_TIMEOUT)).ok())
+            deadline.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero()).and_then(|left| checked_operation!(Http, TcpStream::connect_timeout(address, left.min(CONNECT_TIMEOUT))).ok())
         })
     } else { connect(port) };
     let Some(mut stream) = connection else {

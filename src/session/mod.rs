@@ -36,4 +36,7 @@ pub mod shared_rows;
 pub mod store;
 
 pub mod fork;
+pub(crate) mod same_service_switch;
+pub use same_service_switch::{materialize_native_same_service_boundary, same_service_switch_blocks_mutation, same_service_switch_blocks_stop, same_service_switch_recovery_pending, NATIVE_BOUNDARY_ENV};
+pub use same_service_switch::same_service_history_replay_error;
 pub mod fork_preview_size;

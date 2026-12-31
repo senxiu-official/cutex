@@ -1,6 +1,6 @@
 //! Exact-occurrence cleanup after a recorded systemd scope stop timeout.
-//! Callers hold Agent Management's cross-process mutation fence. This module
-//! also holds the normal session-store lock across absence proof and commit.
+//! Pin the original session before the physical proof. Never retain a host
+//! or session-store lock while querying processes, scopes, sockets or Bus.
 
 use std::path::Path;
 
@@ -9,7 +9,7 @@ use anyhow::{ensure, Context};
 use crate::agent_management::RuntimeOccurrenceFence;
 use crate::session::model::CutexSessionRecord;
 use crate::session::runtime_reconciliation::clear_runtime_fields;
-use crate::session::store::with_locked_session_rows;
+use crate::session::store::PreparedOffline;
 
 pub fn durable_offline_occurrence(record: &CutexSessionRecord) -> RuntimeOccurrenceFence {
     RuntimeOccurrenceFence {
@@ -212,6 +212,13 @@ mod tests {
             |_| panic!("foreign effect")
         )
         .is_err());
+        let mut missing_generation = expected.clone();
+        missing_generation.runtime_generation = 0;
+        let mut unversioned = store.sessions["cutex.hidden"].clone();
+        unversioned.runtime_generation = 0;
+        assert!(validate_occurrence(
+            &unversioned, "cutex.hidden", "private-host", &missing_generation,
+        ).is_err());
         let mut changed = expected.clone();
         changed.runtime_generation += 1;
         assert!(reconcile_offline_occurrence(
@@ -241,9 +248,37 @@ mod tests {
     }
 
     #[test]
+    fn offline_probe_releases_session_store_and_rejects_a_same_generation_change() {
+        let root = std::env::temp_dir().join(format!("cutex-stop-drift-{}", uuid::Uuid::new_v4()));
+        let path = root.join("sessions.json");
+        let id = "cutex.hidden";
+        let mut record = CutexSessionRecord::new(
+            id.into(), Some("native".into()), "private-host".into(),
+            root.to_string_lossy().into(), None,
+        ).unwrap();
+        record.registration_class = crate::agent_bus::model::AgentRegistrationClass::Persistent;
+        record.runtime_generation = 7;
+        record.runtime_pid = Some(123);
+        let expected = durable_offline_occurrence(&record);
+        let mut store = CutexSessionStore::default();
+        store.sessions.insert(id.into(), record);
+        save_cutex_session_store_to_path(&path, &store).unwrap();
+        let result = reconcile_offline_occurrence(&path, id, "private-host", &expected, |_| {
+            assert!(crate::session::store::try_with_session_store_lock(&path, || Ok(()))?.is_some());
+            store.sessions.get_mut(id).unwrap().pending_launch_id = Some("new-claim".into());
+            save_cutex_session_store_to_path(&path, &store)?;
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("changed during offline proof"));
+        let row = crate::session::store::shared_session_row_at(&path, id).unwrap().unwrap();
+        assert_eq!(row.runtime_pid, Some(123));
+        assert_eq!(row.pending_launch_id.as_deref(), Some("new-claim"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn reachable_socket_and_reused_pid_never_prove_absence() {
-        let root = std::env::temp_dir().join(format!("cutex-stop-socket-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::test_support::short_socket_test_directory();
         let socket = root.join("runtime.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let record = CutexSessionRecord::new(
@@ -274,42 +309,118 @@ mod tests {
     }
 }
 
-pub fn reconcile_offline_occurrence(
+#[cfg(test)]
+fn reconcile_offline_occurrence(
     path: &Path,
     id: &str,
     local_host: &str,
     expected: &RuntimeOccurrenceFence,
     prove_absent: impl FnOnce(&CutexSessionRecord) -> anyhow::Result<()>,
 ) -> anyhow::Result<RuntimeOccurrenceFence> {
-    with_locked_session_rows(path, |rows| {
-        let current = rows.session(id).context("offline target disappeared")?;
-        ensure!(
-            current.host_id == local_host && !current.is_retired(),
-            "offline target host or lifecycle changed"
-        );
-        ensure!(
-            current.registration_class
-                == crate::agent_bus::model::AgentRegistrationClass::Persistent,
-            "offline target is not a persistent managed Agent"
-        );
-        let actual = durable_offline_occurrence(current);
-        let already_cleared = actual.is_proven_absent()
-            && actual.runtime_generation == expected.runtime_generation
-            && actual.alden_session_name == expected.alden_session_name;
-        ensure!(
-            actual == *expected || already_cleared,
-            "offline runtime occurrence changed"
-        );
-        prove_absent(current)?;
-        if !already_cleared {
-            clear_runtime_fields(
-                rows.session_mut(id).context("offline target disappeared")?,
-                true,
-            );
-            rows.commit()?;
-        }
-        Ok(durable_offline_occurrence(
-            rows.session(id).context("offline target disappeared")?,
-        ))
-    })
+    reconcile_offline_occurrence_checked(path, id, local_host, expected, prove_absent, || Ok(()), |_| Ok(()))
 }
+
+fn validate_occurrence(
+    current: &CutexSessionRecord,
+    id: &str,
+    local_host: &str,
+    expected: &RuntimeOccurrenceFence,
+) -> anyhow::Result<bool> {
+    ensure!(expected.runtime_generation > 0, "offline occurrence generation is unavailable");
+    ensure!(
+        current.cutex_session_id == id && current.host_id == local_host && !current.is_retired(),
+        "offline target host or lifecycle changed"
+    );
+    ensure!(
+        current.registration_class == crate::agent_bus::model::AgentRegistrationClass::Persistent,
+        "offline target is not a persistent managed Agent"
+    );
+    let actual = durable_offline_occurrence(current);
+    let already_cleared = actual.is_proven_absent()
+        && actual.runtime_generation == expected.runtime_generation
+        && actual.alden_session_name == expected.alden_session_name;
+    ensure!(
+        actual == *expected || already_cleared,
+        "offline runtime occurrence changed"
+    );
+    Ok(already_cleared)
+}
+
+/// The caller has durably recorded the exact original occurrence. Re-check
+/// that action after the host fence is back and before acquiring SessionStore.
+/// A busy writer or any intervening target-row revision invalidates this proof.
+pub fn reconcile_offline_occurrence_checked<G>(
+    path: &Path,
+    id: &str,
+    local_host: &str,
+    expected: &RuntimeOccurrenceFence,
+    prove_absent: impl FnOnce(&CutexSessionRecord) -> anyhow::Result<()>,
+    revalidate: impl FnOnce() -> anyhow::Result<()>,
+    registration: impl FnOnce(&CutexSessionRecord) -> anyhow::Result<G>,
+) -> anyhow::Result<RuntimeOccurrenceFence> {
+    let (prepared, replacement) = prepare_offline_proof(path, id, local_host, expected, |current, cleared| {
+        prove_absent(current)?;
+        // Legacy provider-family recovery in clear_runtime_fields can load
+        // profiles. Prepare the replacement outside both locks as well.
+        let replacement = (!cleared).then(|| {
+            let mut updated = current.clone();
+            clear_runtime_fields(&mut updated, true);
+            updated
+        });
+        Ok(replacement)
+    }, revalidate)?;
+    let fence = durable_offline_occurrence(replacement.as_ref().unwrap_or(&prepared.current));
+    prepared.try_commit(replacement, registration)?;
+    Ok(fence)
+}
+
+/// The original stop already cleared this occurrence. Only publish its
+/// terminal receipt. A launch claim can change the row before registration
+/// without changing the generation, so the rename still needs both fences.
+pub fn finish_recovered_stop_checked<G>(
+    path: &Path,
+    id: &str,
+    local_host: &str,
+    expected: &RuntimeOccurrenceFence,
+    prove_absent: impl FnOnce(&CutexSessionRecord) -> anyhow::Result<()>,
+    revalidate: impl FnOnce() -> anyhow::Result<()>,
+    registration: impl FnOnce(&CutexSessionRecord) -> anyhow::Result<G>,
+) -> anyhow::Result<()> {
+    ensure!(expected.is_proven_absent(), "recovered stop requires proven absence");
+    let (prepared, receipt) = prepare_offline_proof(path, id, local_host, expected, |current, cleared| {
+        ensure!(cleared, "offline occurrence is not cleared");
+        let receipt = super::runtime_stop::RecoveredStop::prepare(id, expected.runtime_generation)?;
+        prove_absent(current)?;
+        Ok(receipt)
+    }, revalidate)?;
+    // Do not carry the receipt lock across host-fence reacquisition. No
+    // blocking lock acquisition follows this point. Keep the reservation in
+    // this frame so cleanup on rejection also runs outside the store locks.
+    let mut reserved = receipt.reserve()?;
+    prepared.try_commit(None, |fresh| reserved.publish_if(|| registration(fresh)))
+}
+
+fn prepare_offline_proof<T>(
+    path: &Path,
+    id: &str,
+    local_host: &str,
+    expected: &RuntimeOccurrenceFence,
+    prove: impl FnOnce(&CutexSessionRecord, bool) -> anyhow::Result<T>,
+    revalidate: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<(PreparedOffline, T)> {
+    use crate::agent_management::{host_fence_registered, outside_host_fence};
+    let fenced = host_fence_registered();
+    let proof = outside_host_fence("offline scope absence proof", || -> anyhow::Result<_> {
+        let prepared = PreparedOffline::read(path, id)?;
+        let current = &prepared.current;
+        let cleared = validate_occurrence(current, id, local_host, expected)?;
+        let value = prove(current, cleared)?;
+        Ok((prepared, value))
+    })??;
+    ensure!(!fenced || host_fence_registered(), "offline host fence was not reacquired");
+    revalidate()?;
+    Ok(proof)
+}
+
+#[cfg(all(test, unix))]
+mod recovered_stop_tests;

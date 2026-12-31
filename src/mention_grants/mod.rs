@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub(crate) mod agent;
+pub(crate) mod batch;
 pub(crate) mod delivery;
 pub(crate) mod peer;
 pub(crate) mod peer_child;
@@ -67,22 +68,72 @@ pub(crate) fn permits_contact(caller: &str, target: &str, right: Contact) -> boo
 }
 
 pub(crate) fn checked_contact(caller: &str, target: &str, right: Contact) -> Result<bool> {
+    Ok(local_contact_grant(caller, target, right)?.is_some())
+}
+
+pub(crate) fn local_contact_grant(caller: &str, target: &str, right: Contact) -> Result<Option<String>> {
     let path = crate::config::paths::runtime_dir()?.join("mention-grants/mention-grants-v1.sqlite3");
     match path.metadata() {
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(5))?;
     let host = crate::peers::pair::host();
-    eligible(
+    eligible_grant(
         &db,
         (&host, caller),
         (&host, "agent", target, 0),
         right as i64,
         chrono::Utc::now().timestamp_millis(),
     )
+}
+
+fn inbound_contact_db() -> Result<Option<Connection>> {
+    let path = crate::config::paths::runtime_dir()?.join("mention-grants/mention-grants-v1.sqlite3");
+    match path.metadata() {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    Ok(Some(db))
+}
+
+const INBOUND_MESSAGE_SCOPE: &str = "resource_host=?1 AND resource_id=?2
+        AND resource_kind='agent' AND version=0
+        AND parent_id IS NULL AND (rights & ?3)=?3
+        AND revoked_ms IS NULL AND (expires_ms IS NULL OR expires_ms>?4)";
+
+pub(crate) fn inbound_message_contact(target: &str, grant: &str) -> Result<bool> {
+    let Some(db) = inbound_contact_db()? else {
+        return Ok(false);
+    };
+    Ok(db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM effective_grants WHERE {INBOUND_MESSAGE_SCOPE} AND id=?5)"),
+        params![crate::peers::pair::host(), target, Contact::Message as i64, chrono::Utc::now().timestamp_millis(), grant],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn inbound_message_contacts(
+    target: &str, after: &str, limit: usize,
+) -> Result<(Vec<(String, String, String)>, Option<String>)> {
+    ensure!((1..=100).contains(&limit), "invalid page limit");
+    let Some(db) = inbound_contact_db()? else {
+        return Ok((Vec::new(), None));
+    };
+    let mut query = db.prepare(&format!("SELECT id,recipient_host,recipient_session FROM effective_grants WHERE {INBOUND_MESSAGE_SCOPE}
+        AND id>?5 ORDER BY id LIMIT ?6"))?;
+    let mut contacts: Vec<(String, String, String)> = query.query_map(
+        params![crate::peers::pair::host(), target, Contact::Message as i64, chrono::Utc::now().timestamp_millis(), after, (limit + 1) as i64],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = (contacts.len() > limit).then(|| contacts[limit - 1].0.clone());
+    contacts.truncate(limit);
+    Ok((contacts, next))
 }
 
 /// Grant-only reads require an explicit pinned version and a local owner
@@ -277,37 +328,42 @@ fn insert_roots(
             peer::activate_mirror(tx, message, intent)?;
             continue;
         }
-        let (host, kind, id, version) = match &intent.resource {
-            wire::Resource::Agent { agent } => (&agent.host_id, "agent", &agent.session_id, 0),
-            wire::Resource::Artifact {
-                host_id,
-                artifact_id,
-                version,
-            } => (host_id, "artifact", artifact_id, *version),
-        };
         ensure!(
-            host == &recipient.host_id && item.preparation_id.is_none(),
+            item.preparation_id.is_none(),
             "peer preparation required"
         );
-        tx.execute(
+        insert_local_root(tx, recipient, &intent.resource, intent.right_mask(), message, now_ms,
+            intent.duration.expiry_ms(now_ms)?)?;
+    }
+    Ok(())
+}
+
+fn insert_local_root(tx: &rusqlite::Transaction<'_>, recipient: &wire::Agent, resource: &wire::Resource,
+    rights: i64, origin: &str, now_ms: i64, expires_ms: Option<i64>) -> Result<String> {
+    let (host, kind, id, version) = match resource {
+        wire::Resource::Agent { agent } => (&agent.host_id, "agent", &agent.session_id, 0),
+        wire::Resource::Artifact { host_id, artifact_id, version } => (host_id, "artifact", artifact_id, *version),
+    };
+    ensure!(host == &recipient.host_id, "peer preparation required");
+    let grant_id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
             "INSERT INTO grants(id,issuer_host,recipient_host,recipient_session,resource_host,
                  resource_kind,resource_id,version,rights,message_id,created_ms,expires_ms)
                  VALUES (?1,?2,?2,?3,?2,?4,?5,?6,?7,?8,?9,?10)",
             params![
-                uuid::Uuid::new_v4().to_string(),
+                grant_id,
                 host,
                 recipient.session_id,
                 kind,
                 id,
                 version,
-                intent.right_mask(),
-                message,
+                rights,
+                origin,
                 now_ms,
-                intent.duration.expiry_ms(now_ms)?
+                expires_ms
             ],
         )?;
-    }
-    Ok(())
+    Ok(grant_id)
 }
 
 pub(crate) fn finalize_submission(
@@ -459,6 +515,10 @@ pub(crate) fn stage(
 
 /// Look up a current right for a single resource. Federation must additionally
 /// check the live peer and parent authority before admitting the operation.
+const LIVE_GRANT: &str = "g.revoked_ms IS NULL AND (g.expires_ms IS NULL OR g.expires_ms>:now)
+    AND (g.parent_id IS NULL OR EXISTS (SELECT 1 FROM effective_grants p WHERE p.id=g.parent_id
+        AND p.revoked_ms IS NULL AND (p.expires_ms IS NULL OR p.expires_ms>:now)))";
+
 pub(crate) fn eligible(
     db: &Connection,
     recipient: (&str, &str),
@@ -466,34 +526,57 @@ pub(crate) fn eligible(
     right: i64,
     now_ms: i64,
 ) -> Result<bool> {
+    Ok(eligible_grant(db, recipient, resource, right, now_ms)?.is_some())
+}
+
+fn eligible_grant(
+    db: &Connection,
+    recipient: (&str, &str),
+    resource: (&str, &str, &str, i64),
+    right: i64,
+    now_ms: i64,
+) -> Result<Option<String>> {
     ensure!(matches!(right, 1 | 2 | 4 | 8), "invalid right");
     let (host, kind, id, version) = resource;
     let hit = db
         .query_row(
-            "SELECT 1 FROM effective_grants g WHERE recipient_host=?1 AND recipient_session=?2
-         AND resource_host=?3 AND resource_kind=?4 AND resource_id=?5 AND version=?6
-         AND (rights & ?7)=?7 AND revoked_ms IS NULL AND (expires_ms IS NULL OR expires_ms>?8)
-         AND (parent_id IS NULL OR EXISTS (SELECT 1 FROM effective_grants p WHERE p.id=g.parent_id
-             AND p.revoked_ms IS NULL AND (p.expires_ms IS NULL OR p.expires_ms>?8))) LIMIT 1",
-            params![
-                recipient.0,
-                recipient.1,
-                host,
-                kind,
-                id,
-                version,
-                right,
-                now_ms
-            ],
-            |_| Ok(()),
+            &format!("SELECT g.id FROM effective_grants g WHERE recipient_host=:recipient_host AND recipient_session=:recipient_session
+                AND resource_host=:host AND resource_kind=:kind AND resource_id=:id AND version=:version
+                AND (rights & :right)=:right AND {LIVE_GRANT} ORDER BY g.id LIMIT 1"),
+            rusqlite::named_params! {
+                ":recipient_host": recipient.0, ":recipient_session": recipient.1, ":host": host,
+                ":kind": kind, ":id": id, ":version": version, ":right": right, ":now": now_ms,
+            },
+            |row| row.get(0),
         )
         .optional()?;
-    Ok(hit.is_some())
+    Ok(hit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbound_message_contacts_page_and_check_grants_past_the_first_page() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let db = open(&crate::config::paths::runtime_dir().unwrap().join("mention-grants")).unwrap();
+        let host = crate::peers::pair::host();
+        let insert = "INSERT INTO grants(id,issuer_host,recipient_host,recipient_session,resource_host,
+            resource_kind,resource_id,version,rights,message_id,created_ms)
+            VALUES (?1,?2,?2,?1,?2,'agent','pa',0,?3,?1,1)";
+        for (id, rights) in [("a", 3), ("b", 1), ("c", 3), ("d", 3)] {
+            db.execute(insert, params![id,host,rights]).unwrap();
+        }
+        let (page, cursor) = inbound_message_contacts("pa", "", 2).unwrap();
+        assert_eq!(page.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(cursor.as_deref(), Some("c"));
+        assert!(inbound_message_contact("pa", "d").unwrap());
+        assert!(!inbound_message_contact("pa", "b").unwrap());
+        let (last, next) = inbound_message_contacts("pa", cursor.as_deref().unwrap(), 2).unwrap();
+        assert_eq!(last[0].0, "d");
+        assert!(next.is_none());
+    }
 
     #[test]
     fn missing_remote_commit_rolls_back_every_root_and_the_dispatch_marker() {

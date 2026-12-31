@@ -35,6 +35,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   send({method:'session/update', params:{sessionId,update:{sessionUpdate:'tool_call',toolCallId:'tool-1',title:'fixture',rawInput:{},status:'in_progress'}}});
   send({id:'permission',method:'session/request_permission',params:{sessionId,toolCall:{toolCallId:'tool-1'},options:[{kind:'allow_once',optionId:'allow'},{kind:'reject_once',optionId:'reject'}]}});
  } else if (!m.method && m.id === 'permission') {
+  const allowed = m.result.outcome.optionId === 'allow';
+  send({method:'session/update',params:{sessionId,update:{sessionUpdate:'tool_call_update',toolCallId:'tool-1',status:allowed?'completed':'failed',content:[{type:'content',content:{type:'text',text:allowed?'done':'user denied'}}]}}});
   send({method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',messageId:'outcome',content:{type:'text',text:JSON.stringify(m.result)}}}});
   send({id:prompt,result:{stopReason:'end_turn'}});
  }
@@ -54,8 +56,8 @@ function config(t) {
   return { command: process.execPath, args: [fixture], cwd, database: join(cwd, 'history.sqlite'),
     env: { HOME: cwd, USERPROFILE: cwd }, readyFile: join(cwd, 'ready.json'), token };
 }
-async function client(t, server, interactive = false, subscribe = true) {
-  const ws = new WebSocket(server.endpoint, { headers: { Authorization: `Bearer ${token}` } });
+async function client(t, server, interactive = false, subscribe = true, bearer = token) {
+  const ws = new WebSocket(server.endpoint, { headers: { Authorization: `Bearer ${bearer}` } });
   const messages = [];
   const waiters = new Set();
   let nextId = 0;
@@ -85,7 +87,49 @@ async function client(t, server, interactive = false, subscribe = true) {
   if (subscribe) await request('thread/resume', { threadId: server.threadId });
   return { ws, request, wait, messages, answer: (id, decision) => ws.send(JSON.stringify({ id, result: { decision } })) };
 }
-const start = (c, text) => c.request('turn/start', { threadId: c.threadId, input: [{ type: 'text', text }] });
+const start = (c, text, clientUserMessageId) => c.request('turn/start', { threadId: c.threadId, input: [{ type: 'text', text }], clientUserMessageId });
+
+test('a same-user process without the daemon credential cannot answer a pending approval', async t => {
+  const { token: _, ...cfg } = config(t);
+  const launchFile = join(cfg.cwd, 'launch.json');
+  writeFileSync(launchFile, JSON.stringify(cfg));
+  const daemonSecret = crypto.randomUUID().replaceAll('-', '') + crypto.randomUUID().replaceAll('-', '');
+  const entry = fileURLToPath(new URL('../src/server.mjs', import.meta.url));
+  const adapter = spawn(process.execPath, [entry, '--cutex-daemon-pipe'], {
+    env: { ...process.env, DSH_CUTEX_CONFIG: launchFile },
+    stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true,
+  });
+  const exited = once(adapter, 'exit');
+  t.after(() => { if (adapter.exitCode === null) adapter.kill(); });
+  adapter.stdin.write(daemonSecret);
+  for (let attempt = 0; !existsSync(cfg.readyFile) && attempt < 200; attempt++) {
+    assert.equal(adapter.exitCode, null, 'adapter exited before publishing readiness');
+    await delay(50);
+  }
+  const server = JSON.parse(readFileSync(cfg.readyFile));
+  const daemon = await client(t, server, true, true, daemonSecret);
+  daemon.threadId = server.threadId;
+  await start(daemon, 'approval');
+  const approval = await daemon.wait(message => message.method === 'item/commandExecution/requestApproval');
+  const newcomer = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { request } from 'node:http';
+    const url = new URL(process.argv[1]);
+    url.protocol = 'http:';
+    const req = request(url, { headers: {
+      Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
+      'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    } }, res => { res.resume(); process.exitCode = res.statusCode === 401 ? 0 : 1; });
+    req.on('upgrade', (_, socket) => { socket.destroy(); process.exitCode = 1; });
+    req.on('error', () => { process.exitCode = 1; });
+    req.end();
+  `, server.endpoint], { stdio: 'ignore', windowsHide: true });
+  assert.deepEqual(await once(newcomer, 'exit'), [0, null]);
+  assert.equal((await daemon.request('dsh/runtime/status', { threadId: server.threadId })).pendingApprovals, 1);
+  daemon.answer(approval.id, 'accept');
+  await daemon.wait(message => message.method === 'turn/completed');
+  adapter.stdin.end();
+  assert.deepEqual(await exited, [0, null], 'closing the daemon pipe closes the adapter');
+});
 
 test('authenticated native identity, projected history, busy interrupt, disconnect and restart replay', async t => {
   const cfg = config(t);
@@ -99,11 +143,11 @@ test('authenticated native identity, projected history, busy interrupt, disconne
   const c = await client(t, server); c.threadId = server.threadId;
   assert.deepEqual(await c.request('thread/loaded/list'), { data: [server.threadId] });
   await assert.rejects(c.request('thread/resume', { threadId: 'other' }), /unknown native/);
-  await start(c, `hello ${token}`);
+  await start(c, `hello ${token}`, 'owner-one');
   await c.wait(m => m.method === 'turn/completed');
   const history = await c.request('thread/read', { threadId: server.threadId, includeTurns: true });
   const items = history.thread.turns[0].items;
-  assert.ok(items.some(i => i.type === 'userMessage'));
+  assert.deepEqual(items.filter(i => i.type === 'userMessage').map(i => i.clientId), ['owner-one']);
   assert.equal(items.find(i => i.type === 'agentMessage').text, 'hello world');
   assert.ok(items.some(i => i.type === 'dynamicToolCall' && i.tool === 'example' && i.status === 'completed'));
   assert.deepEqual({ used: history.thread.dshContext.used, size: history.thread.dshContext.size }, { used: 42, size: 2048 });
@@ -141,6 +185,34 @@ test('authenticated native identity, projected history, busy interrupt, disconne
   assert.deepEqual(resumed.thread.turns.map(turn => turn.id), before.thread.turns.map(turn => turn.id));
   assert.equal(resumed.thread.turnsTruncated, undefined);
   assert.equal((await restarted.request('dsh/runtime/status', { threadId: server.threadId })).capabilities.revert, true);
+});
+
+test('the busy probe covers an accepted delivery after the old turn ends and before the pump starts', { timeout: 20000 }, async t => {
+  let runtime;
+  let hold = true;
+  const pump = DshRuntime.prototype.pumpDeliveries;
+  t.mock.method(DshRuntime.prototype, 'pumpDeliveries', function () {
+    runtime = this;
+    if (!hold) pump.call(this);
+  });
+  const server = await startServer(config(t));
+  t.after(() => server.close());
+  const owner = await client(t, server, true); owner.threadId = server.threadId;
+  const first = (await start(owner, 'wait')).turn;
+  await owner.wait(message => message.method === 'item/reasoning/textDelta');
+  await owner.request('thread/inter_agent_message', { threadId: server.threadId, messageId: 'amsg-drain-once',
+    author: 'fixture-sender', recipient: 'fixture-recipient', content: 'queued at turn end', deliveryMode: 'after_turn' });
+  await owner.request('turn/interrupt', { threadId: server.threadId, turnId: first.id });
+  await owner.wait(message => message.method === 'turn/completed' && message.params.turn.id === first.id);
+  assert.deepEqual(await owner.request('thread/busy', { threadId: server.threadId }), { busy: true, turnId: null });
+  hold = false;
+  pump.call(runtime);
+  await owner.wait(message => message.method === 'turn/completed' && message.params.turn.id !== first.id);
+  assert.deepEqual(await owner.request('thread/busy', { threadId: server.threadId }), { busy: false, turnId: null });
+  const history = await owner.request('thread/read', { threadId: server.threadId, includeTurns: true });
+  const delivered = history.thread.turns.flatMap(turn => turn.items).filter(item => item.type === 'userMessage'
+    && item.content.some(block => block.type === 'text' && block.text.includes('"cutexMessageId":"amsg-drain-once"')));
+  assert.equal(delivered.length, 1);
 });
 
 for (const order of ['native-first', 'acp-first']) {
@@ -217,7 +289,7 @@ test('approval fans out only to interactive subscribers; observer cannot answer,
   const approval = await owner.wait(m => m.method === 'item/commandExecution/requestApproval');
   const forwarded = await second.wait(m => m.method === 'item/commandExecution/requestApproval');
   assert.equal(forwarded.id, approval.id);
-  assert.deepEqual(approval.params.availableDecisions, ['accept', 'decline', 'cancel']);
+  assert.deepEqual(approval.params.availableDecisions, ['accept', 'acceptForSession', 'decline', 'cancel']);
   observer.answer(approval.id, 'accept');
   assert.equal((await owner.request('dsh/runtime/status', { threadId: server.threadId })).pendingApprovals, 1);
   assert.ok(!observer.messages.some(m => m.method === approval.method));
@@ -230,15 +302,33 @@ test('approval fans out only to interactive subscribers; observer cannot answer,
   assert.deepEqual(JSON.parse(history.thread.turns[0].items.find(i => i.type === 'agentMessage').text), { outcome: { outcome: 'selected', optionId: 'allow' } });
 });
 
-test('unsupported persistent approval decision cancels the native permission', async t => {
+test('session approval is translated to allow-once and remembered on the next turn', async t => {
   const server = await startServer({ ...config(t), args: ['--input-type=module', '-e', approvalFixture] }); t.after(() => server.close());
   const owner = await client(t, server, true); owner.threadId = server.threadId;
   await start(owner, 'approval');
   const approval = await owner.wait(m => m.method === 'item/commandExecution/requestApproval');
   owner.answer(approval.id, 'acceptForSession');
   await owner.wait(m => m.method === 'turn/completed');
+  const turn = (await start(owner, 'approval')).turn;
+  await owner.wait(m => m.method === 'turn/completed' && m.params.turn.id === turn.id);
   const history = await owner.request('thread/read', { threadId: server.threadId, includeTurns: true });
-  assert.deepEqual(JSON.parse(history.thread.turns[0].items.find(i => i.type === 'agentMessage').text), { outcome: { outcome: 'cancelled' } });
+  assert.equal(owner.messages.filter(m => m.method === approval.method).length, 1);
+  assert.deepEqual(history.thread.turns.map(turn => JSON.parse(turn.items.find(i => i.type === 'agentMessage').text)),
+    Array(2).fill({ outcome: { outcome: 'selected', optionId: 'allow' } }));
+});
+
+test('an automatic DSH policy refusal is shown with its code and without a user denial', async t => {
+  const server = await startServer({ ...config(t), args: ['--input-type=module', '-e', approvalFixture],
+    approvalPolicy: 'never', sandboxMode: 'workspace-write' });
+  t.after(() => server.close());
+  const owner = await client(t, server, true); owner.threadId = server.threadId;
+  await start(owner, 'approval');
+  await owner.wait(m => m.method === 'turn/completed');
+  const history = await owner.request('thread/read', { threadId: server.threadId, includeTurns: true });
+  const item = history.thread.turns[0].items.find(i => i.id === 'tool-1');
+  assert.equal(item.error.code, 'acp_policy_workspace_tool');
+  assert.doesNotMatch(JSON.stringify(item), /user denied/);
+  assert.ok(!owner.messages.some(m => m.method === 'item/commandExecution/requestApproval'));
 });
 
 test('pending approval transfers to reconnecting controller; cancel aborts unresolved approval', async t => {
@@ -303,13 +393,15 @@ test('CLI explicit config publishes ready IPC and authenticated shutdown exits',
   writeFileSync(file, JSON.stringify({ ...disk, token }));
   assert.equal(configFromEnv({ DSH_CUTEX_CONFIG: file }).token, token);
   assert.equal(configFromEnv({ DSH_CUTEX_CONFIG: file, DSH_CUTEX_TOKEN: 'explicit-override' }).token, 'explicit-override');
-  const child = spawn(process.execPath, [serverFile], { env: { HOME: cfg.cwd, USERPROFILE: cfg.cwd, DSH_CUTEX_CONFIG: file, DSH_CUTEX_TOKEN: token }, windowsHide: true, stdio: 'pipe' });
+  const child = spawn(process.execPath, [serverFile, '--cutex-daemon-pipe'], { env: { HOME: cfg.cwd, USERPROFILE: cfg.cwd, DSH_CUTEX_CONFIG: file }, windowsHide: true, stdio: 'pipe' });
+  const daemonSecret = 'a'.repeat(64);
+  child.stdin.write(daemonSecret);
   t.after(() => { if (child.exitCode === null) child.kill(); });
   const exited = once(child, 'exit');
   for (let count = 0; !existsSync(cfg.readyFile) && count < 200; count++) await delay(25);
   assert.ok(existsSync(cfg.readyFile), 'CLI ready file missing');
   const server = JSON.parse(readFileSync(cfg.readyFile));
-  const c = await client(t, server);
+  const c = await client(t, server, true, true, daemonSecret);
   assert.deepEqual(await c.request('dsh/server/shutdown'), {});
   const [code] = await exited;
   assert.equal(code, 0);
@@ -442,13 +534,15 @@ for await (const line of createInterface({input:process.stdin})) {
  }
 }`;
   writeFileSync(file, JSON.stringify({ ...cfg, args: ['--input-type=module', '-e', childFixture], secretEnvMappings: [{ source: 'PROFILE_KEY', target: 'DEEPSEEK_API_KEY' }] }));
-  const child = spawn(process.execPath, [serverFile], { env: { HOME: cfg.cwd, USERPROFILE: cfg.cwd, DSH_CUTEX_CONFIG: file, PROFILE_KEY: secret, UNRELATED_SECRET: 'must-not-inherit' }, windowsHide: true, stdio: 'pipe' });
+  const child = spawn(process.execPath, [serverFile, '--cutex-daemon-pipe'], { env: { HOME: cfg.cwd, USERPROFILE: cfg.cwd, DSH_CUTEX_CONFIG: file, PROFILE_KEY: secret, UNRELATED_SECRET: 'must-not-inherit' }, windowsHide: true, stdio: 'pipe' });
+  const daemonSecret = 'b'.repeat(64);
+  child.stdin.write(daemonSecret);
   t.after(() => { if (child.exitCode === null) child.kill(); });
   const exited = once(child, 'exit');
   for (let count = 0; !existsSync(cfg.readyFile) && count < 200; count++) await delay(25);
   assert.ok(existsSync(cfg.readyFile));
   const server = JSON.parse(readFileSync(cfg.readyFile));
-  const c = await client(t, server); c.threadId = server.threadId;
+  const c = await client(t, server, true, true, daemonSecret); c.threadId = server.threadId;
   await start(c, 'echo fake key'); await c.wait(m => m.method === 'turn/completed');
   const result = await c.request('thread/read', { threadId: server.threadId, includeTurns: true });
   const echo = JSON.parse(result.thread.turns[0].items.find(i => i.type === 'agentMessage').text);
@@ -486,7 +580,7 @@ test('NDJSON transport preserves split UTF-8, multiplexes lines and bounds unter
   assert.notEqual(transport.readyState, WebSocket.OPEN);
 });
 
-test('Unix socket serves the daemon WebSocket client with private mode, approvals, reconnect and no bearer handshake', { skip: process.platform === 'win32' }, async t => {
+test('Unix socket serves history and reconnect but cannot register as an approval responder', { skip: process.platform === 'win32' }, async t => {
   const cfg = config(t);
   chmodSync(cfg.cwd, 0o700);
   const socketPath = join(cfg.cwd, 's');
@@ -522,10 +616,7 @@ test('Unix socket serves the daemon WebSocket client with private mode, approval
     return { socket: { destroy: () => socket.terminate() }, peer, request, wait };
   }
   const first = await open();
-  await first.request('turn/start', { threadId: server.threadId, input: [{ type: 'text', text: 'approval' }] });
-  const approval = await first.wait(m => m.method === 'item/commandExecution/requestApproval');
-  assert.equal(approval.params.threadId, server.threadId);
-  first.peer.send(JSON.stringify({ id: approval.id, result: { decision: 'accept' } }));
+  await first.request('turn/start', { threadId: server.threadId, input: [{ type: 'text', text: 'normal' }] });
   await first.wait(m => m.method === 'turn/completed');
   first.socket.destroy();
   const next = await open();

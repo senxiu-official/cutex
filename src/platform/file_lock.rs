@@ -1,5 +1,30 @@
 //! Advisory file-lock helpers shared by every non-blocking lock site.
 
+use std::fs::File;
+use std::path::Path;
+
+/// Open a stable owner-private advisory lock file without truncating it.
+pub fn open_private(path: &Path, create: bool) -> anyhow::Result<File> {
+    #[cfg(windows)]
+    {
+        use crate::platform::private_fs::{open_private_file_path, PrivateFsError};
+        open_private_file_path(path, create, false).map_err(|error| match error {
+            PrivateFsError::Io(error) => error.into(),
+            error => error.into(),
+        })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(create)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(metadata.file_type().is_file() && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.permissions().mode() & 0o7777 == 0o600, "lock is not a private owner file");
+        Ok(file)
+    }
+}
+
 /// A non-blocking file lock failed because another handle holds it ("busy,
 /// try again"), not because of an I/O fault. Unix reports `WouldBlock`;
 /// fs2 uses `LockFileEx` on Windows, whose competing-lock error is

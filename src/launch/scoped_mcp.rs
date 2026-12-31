@@ -434,6 +434,16 @@ pub fn load_store() -> anyhow::Result<ScopedMcpStore> {
     load_store_at(&store_path()?)
 }
 
+fn read_projection<T: serde::de::DeserializeOwned + Default>() -> anyhow::Result<T> {
+    let path = store_path()?;
+    match fs::File::open(&path) {
+        Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))
+            .with_context(|| format!("invalid scoped MCP store: {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
 #[derive(Debug)]
 pub enum UpdateError {
     Invalid(String),
@@ -600,7 +610,7 @@ pub fn replace_scope(
 /// app-server process; such keys are rendered inline instead.
 pub(crate) fn reserved_process_env(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    upper.starts_with("CUTEX_")
+    crate::config::env::is_product_key(key)
         || upper.starts_with("CODEX_")
         || matches!(
             upper.as_str(),
@@ -943,6 +953,15 @@ mod tests {
 
     fn servers(value: Value) -> BTreeMap<String, Value> {
         value.as_object().unwrap().clone().into_iter().collect()
+    }
+
+    #[test]
+    fn both_product_prefixes_are_reserved_without_changing_stdio_wire_keys() {
+        for name in ["CUTEX_AGENT_ID", "TETHYS_UNE_AGENT_ID", "tethys_une_mcp_hdr_42"] {
+            assert!(reserved_process_env(name));
+        }
+        assert!(!reserved_process_env("KIMI_CUTEX_CONFIG"));
+        assert!(!reserved_process_env("DSH_CUTEX_TOKEN"));
     }
 
     #[test]

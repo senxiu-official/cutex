@@ -22,6 +22,7 @@
 //! `GET /v2/profile-auto-pick?provider=&model=&effort=` previews the ranking
 //! without creating anything.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::TcpStream;
@@ -338,13 +339,14 @@ fn reason_text(picked: &ScoredCandidate, rule: &str, count: usize) -> String {
 }
 
 /// Rank `candidates` and build the explanation.
-pub fn pick_from(
+fn pick_from(
     requested: &str,
     provider: &str,
     spend: &Spend,
     candidates: &[Candidate],
     excluded: Vec<Excluded>,
     now: i64,
+    noun: &'static str,
 ) -> Result<ProfilePick, PickRefusal> {
     let mut scored: Vec<ScoredCandidate> = candidates.iter().map(|candidate| score(candidate, spend, now)).collect();
     scored.sort_by(|a, b| b.hours.total_cmp(&a.hours).then_with(|| a.profile.cmp(&b.profile)));
@@ -357,12 +359,14 @@ pub fn pick_from(
                 excluded.iter().map(|item| format!("{}: {}", item.profile, item.reason)).collect::<Vec<_>>().join(", ")
             )
         };
-        return Err(refusal(
-            "no_auto_pick_candidate",
+        let detail = if noun == "account" {
             format!(
-                "no '{provider}' profile can be picked automatically{why}; turn on 「参与自动选择」 for one, or pass a profile name"
-            ),
-        ));
+                "No '{provider}' {noun} can be picked automatically{why}. Ask the owner to enable automatic selection for one, or pass a name in the `profile` field."
+            )
+        } else {
+            format!("no '{provider}' profile can be picked automatically{why}; turn on 「参与自动选择」 for one, or pass a profile name")
+        };
+        return Err(refusal("no_auto_pick_candidate", detail));
     };
     let picked = scored[index].clone();
     Ok(ProfilePick {
@@ -401,6 +405,25 @@ pub enum Resolution {
 /// `refresh_stale`: re-read an opted-in profile whose last gauge read is
 /// older than 15 minutes (creation does; the preview does not).
 pub fn resolve_live(profile: &str, spend: &Spend, refresh_stale: bool) -> Result<Resolution, PickRefusal> {
+    resolve_live_with_wording(profile, spend, refresh_stale, "profile", None)
+}
+
+pub(crate) fn resolve_live_scoped_for_agent(
+    profile: &str,
+    spend: &Spend,
+    refresh_stale: bool,
+    policy: &crate::agent_management::profile_scope::Policy,
+) -> Result<Resolution, PickRefusal> {
+    resolve_live_with_wording(profile, spend, refresh_stale, "account", Some(policy))
+}
+
+fn resolve_live_with_wording(
+    profile: &str,
+    spend: &Spend,
+    refresh_stale: bool,
+    noun: &'static str,
+    policy: Option<&crate::agent_management::profile_scope::Policy>,
+) -> Result<Resolution, PickRefusal> {
     use super::feature_profiles::{require_agent_id, AGENT_REFUSAL_CODE};
     require_agent_id(profile).map_err(|error| refusal(AGENT_REFUSAL_CODE, error.to_string()))?;
     let kind = requested(profile);
@@ -413,22 +436,26 @@ pub fn resolve_live(profile: &str, spend: &Spend, refresh_stale: bool) -> Result
     if crate::profiles::settings_api::find(&store, profile.trim()).is_some() {
         return Ok(Resolution::Profile);
     }
-    unavailable_reason(&store).map_or(Ok(()), |reason| Err(refusal("auto_pick_unavailable", reason)))?;
+    unavailable_reason_with_wording(&store, noun).map_or(Ok(()), |reason| Err(refusal("auto_pick_unavailable", reason)))?;
     let Requested::Provider(provider) = kind else {
-        return Err(refusal(
-            "provider_required",
-            format!(
-                "'auto' needs a provider: pass profile \"auto:<provider>\" ({})",
-                provider_hint(&store)
-            ),
-        ));
+        let hint = provider_hint(&store, noun);
+        let detail = if noun == "account" {
+            format!("'auto' needs a provider. Pass \"auto:<provider>\" in the `profile` field ({hint})")
+        } else {
+            format!("'auto' needs a provider: pass profile \"auto:<provider>\" ({hint})")
+        };
+        return Err(refusal("provider_required", detail));
     };
-    live_pick(&store, profile, &provider, spend, refresh_stale).map(Resolution::Picked)
+    live_pick(&store, profile, &provider, spend, refresh_stale, noun, policy).map(Resolution::Picked)
 }
 
 /// Why auto-pick is closed on this host: a profile already has a reserved
 /// name (an older release would resolve `auto:…` to it).
 pub fn unavailable_reason(store: &crate::profiles::model::AccountsStore) -> Option<String> {
+    unavailable_reason_with_wording(store, "profile")
+}
+
+fn unavailable_reason_with_wording(store: &crate::profiles::model::AccountsStore, noun: &'static str) -> Option<String> {
     let names: Vec<&str> = store
         .accounts
         .iter()
@@ -437,7 +464,7 @@ pub fn unavailable_reason(store: &crate::profiles::model::AccountsStore) -> Opti
         .collect();
     (!names.is_empty()).then(|| {
         format!(
-            "rename profile {} first: 'auto' and 'auto:…' are reserved for the automatic pick",
+            "rename {noun} {} first: 'auto' and 'auto:…' are reserved for the automatic pick",
             names.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(", ")
         )
     })
@@ -448,18 +475,24 @@ fn family(account: &StoredAccount) -> String {
 }
 
 /// `auto:<family>` choices that have an opted-in profile on this host.
-fn provider_hint(store: &crate::profiles::model::AccountsStore) -> String {
+fn provider_hint(store: &crate::profiles::model::AccountsStore, noun: &'static str) -> String {
     let mut families: Vec<String> =
         store.accounts.iter().filter(|account| account.auto_pick).map(family).collect();
     families.sort();
     families.dedup();
     if families.is_empty() {
-        "no profile has 「参与自动选择」 turned on".to_string()
+        if noun == "account" {
+            "no account is opted into automatic selection".into()
+        } else {
+            "no profile has 「参与自动选择」 turned on".into()
+        }
     } else {
-        format!(
-            "with 「参与自动选择」 profiles: {}",
-            families.iter().map(|family| format!("auto:{family}")).collect::<Vec<_>>().join(", ")
-        )
+        let list = families.iter().map(|family| format!("auto:{family}")).collect::<Vec<_>>().join(", ");
+        if noun == "account" {
+            format!("providers with opted-in accounts: {list}")
+        } else {
+            format!("with 「参与自动选择」 profiles: {list}")
+        }
     }
 }
 
@@ -469,13 +502,19 @@ fn live_pick(
     provider: &str,
     spend: &Spend,
     refresh_stale: bool,
+    noun: &'static str,
+    policy: Option<&crate::agent_management::profile_scope::Policy>,
 ) -> Result<ProfilePick, PickRefusal> {
     let accounts: Vec<&StoredAccount> =
-        store.accounts.iter().filter(|account| family(account) == provider).collect();
+        store.accounts.iter().filter(|account| family(account) == provider
+            && policy.is_none_or(|policy| policy.allows_id(&account.id))).collect();
     if accounts.is_empty() {
+        if let Some(policy) = policy.filter(|policy| policy.restricted()) {
+            return Err(refusal(crate::agent_management::profile_scope::OUTSIDE, policy.refusal(store)));
+        }
         return Err(refusal(
             "unknown_provider",
-            format!("no profile on this host is from provider '{provider}' ({})", provider_hint(store)),
+            format!("no {noun} on this host is from provider '{provider}' ({})", provider_hint(store, noun)),
         ));
     }
     let now = chrono::Utc::now().timestamp();
@@ -522,7 +561,7 @@ fn live_pick(
             active_agents: pool_work.len(),
         });
     }
-    let mut pick=pick_from(requested, provider, spend, &candidates, excluded, now)?;
+    let mut pick=pick_from(requested, provider, spend, &candidates, excluded, now, noun)?;
     for candidate in &mut pick.candidates {candidate.burn_source="history_or_weighted_work".into()}
     Ok(pick)
 }
@@ -633,7 +672,7 @@ pub fn load(action_id: &str) -> Option<ProfilePick> {
 
 fn prune_pick_files() {
     let Ok(dir) = pick_dir() else { return };
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(dir)) else { return };
     for entry in entries.flatten() {
         let old = entry
             .metadata()
@@ -746,7 +785,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
                 profiles.fold((0, 0), |(count, opted), account| (count + 1, opted + usize::from(account.auto_pick)));
             let outcome = match &unavailable {
                 Some(reason) => Err(refusal("auto_pick_unavailable", reason.clone())),
-                None => live_pick(&store, &format!("auto:{family}"), &family, &spend, false),
+                None => live_pick(&store, &format!("auto:{family}"), &family, &spend, false, "profile", None),
             };
             let (pick, refused) = match outcome {
                 Ok(pick) => (serde_json::to_value(pick).unwrap_or(Value::Null), Value::Null),

@@ -43,6 +43,27 @@ fn t0() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap()
 }
 
+#[test]
+fn observation_expiry_reopens_with_an_index_for_legacy_rows() {
+    let fixture = Fixture::new();
+    fixture.go("old", Next::sending().create(owner(Strategy::Auto))).unwrap();
+    {
+        let db = Connection::open(fixture.root.join(DATABASE_FILE)).unwrap();
+        db.execute_batch("DROP INDEX IF EXISTS input_ledger_unbudgeted_observation;
+            UPDATE input_ledger SET observation_deadline_ms=NULL, surface='nextUp'
+            WHERE input_id='old';").unwrap();
+    }
+    let fixture = fixture.reopen();
+    assert_eq!(fixture.ledger.unbudgeted(1000).unwrap()[0].input_id, "old");
+    let mut guard = fixture.ledger.lock().unwrap();
+    let db = guard.connection.as_mut().unwrap();
+    let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {UNBUDGETED_OBSERVATIONS}")).unwrap();
+    let plan = stmt.query_map([1000], |row| row.get::<_, String>(3)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert!(plan.iter().any(|step| step.contains("input_ledger_unbudgeted_observation")), "{plan:?}");
+    assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
+}
+
 fn sender(kind: SenderKind) -> InputSender {
     InputSender { kind, id: "sender".into(), name: "Sender".into(), host: None, cutex_session_id: None }
 }
@@ -74,6 +95,27 @@ fn note(kind: InputKind, timing: Timing) -> NewInput {
 }
 
 // --- state machine -----------------------------------------------------------
+
+#[test]
+fn attention_owner_evidence_uses_context_or_the_exact_bound_lease_input() {
+    let f = Fixture::new();
+    f.go("bound", Next::sending().create(owner(Strategy::Auto)).turn("lease-turn")).unwrap();
+    f.go("read", Next::sending().create(owner(Strategy::Auto))).unwrap();
+    f.go("read", Next::in_context(Evidence::TurnStartInput).turn("read-turn")).unwrap();
+    f.go("alarm", Next::sending().create(note(InputKind::Alarm, Timing::AfterTurn))).unwrap();
+    f.go("alarm", Next::accepted().turn("alarm-turn")).unwrap();
+    let keys = std::collections::BTreeMap::from([
+        (("s1".into(), "lease-turn".into()), ["bound".to_owned()].into()),
+        (("s1".into(), "read-turn".into()), Default::default()),
+        (("s1".into(), "alarm-turn".into()), ["alarm".to_owned()].into()),
+        (("s1".into(), "other-turn".into()), ["bound".to_owned()].into()),
+        (("other".into(), "lease-turn".into()), ["bound".to_owned()].into()),
+    ]);
+    assert_eq!(f.ledger.owner_turn_evidence(&keys).unwrap(),
+        [("s1".into(), "lease-turn".into()), ("s1".into(), "read-turn".into())]);
+    let unbound = [(("s1".into(), "lease-turn".into()), Default::default())].into();
+    assert!(f.ledger.owner_turn_evidence(&unbound).unwrap().is_empty());
+}
 
 #[test]
 fn legacy_timeline_retry_restriction_has_current_scope_diagnostics() {
@@ -189,6 +231,13 @@ fn pre_native_stale_hold_has_release_but_native_unknown_does_not() {
 
 #[test]
 fn dispatch_stale_release_redrive_failure_is_committed_and_not_retryable() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::input_ledger::tests::dispatch_stale_release_redrive_failure_is_committed_and_not_retryable",
+    ) {
+        return;
+    }
+    // Agent Bus requires the exact runner HOME for this entire operation.
+    let _home = crate::config::paths::test_home_env_lock();
     let _pin = pin_enabled(Some(true));
     let source = super::super::agent_bus_state::agent_bus_message_repository().unwrap();
     let id = format!("release-dispatch-{}", uuid::Uuid::new_v4());
@@ -681,6 +730,8 @@ fn list_returns_open_records_and_recently_settled_ones() {
     f.go("new", Next::rejected("invalid")).unwrap();
     let list = f.ledger.list("s1", ListQuery::default()).unwrap();
     assert_eq!(list.records.iter().map(|record| record.input_id.as_str()).collect::<Vec<_>>(), vec!["open", "new"]);
+    let open = f.ledger.unsettled_for_session("s1").unwrap();
+    assert_eq!(open.iter().map(|record| record.input_id.as_str()).collect::<Vec<_>>(), vec!["open"]);
     assert!(list.complete && !list.resync_required);
     let wide = f.ledger.list("s1", ListQuery { since_revision: None, include_settled_secs: 3600 }).unwrap();
     assert_eq!(wide.records.len(), 3);
@@ -854,7 +905,8 @@ fn input_state_reasons_are_enumerated_everywhere() {
     // listed after every earlier one.
     // `discarded{superseded}` came in r274.2 and is listed after those, then
     // `discarded{historyReverted}` (r274.2 §9.6).
-    const LATER: &[&str] = &["superseded", "historyReverted", "carriedByOwner"];
+    // `held{ownerIngress}` came with owner-ingress-v1 and is listed last.
+    const LATER: &[&str] = &["superseded", "historyReverted", "carriedByOwner", "ownerIngress"];
     let states = InputState::ALL.iter().filter(|state| **state != InputState::Sending).chain([&InputState::Sending]);
     for state in states {
         for reason in state.reasons().unwrap_or(&[]) {
@@ -965,6 +1017,97 @@ fn delivery(state: &str) -> Value {
     json!({"state": state, "reason": null, "turn": null, "lease": null, "runtimeConnected": state != "offline",
         "runtimeGeneration": 3, "heldCount": 0, "heldUntil": null, "stateRevision": 0,
         "observedAt": "2026-11-01T12:00:00.000Z"})
+}
+
+#[test]
+fn current_turn_inputs_keep_the_window_and_only_decode_carried_records() {
+    let f = Fixture::new();
+    for (i, id) in ["z", "a"].into_iter().enumerate() {
+        f.at(i as i64);
+        f.go(id, Next::received().create(owner(Strategy::Auto)))
+            .unwrap();
+        f.go(id, Next::sending()).unwrap();
+        f.go(
+            id,
+            Next::in_context(Evidence::TurnStartInput).turn("current"),
+        )
+        .unwrap();
+    }
+    for i in 0..32 {
+        f.go(
+            &format!("waiting-{i}"),
+            Next::received().create(owner(Strategy::Auto)),
+        )
+        .unwrap();
+    }
+    f.at(600);
+    let before = TEST_DECODED.get();
+    let all = f
+        .ledger
+        .list(
+            "s1",
+            ListQuery {
+                since_revision: None,
+                include_settled_secs: 600,
+            },
+        )
+        .unwrap();
+    assert_eq!(TEST_DECODED.get() - before, 34);
+    let before = TEST_DECODED.get();
+    let carried = f.ledger.current_turn_inputs("s1", "current").unwrap();
+    assert_eq!(TEST_DECODED.get() - before, 2);
+    assert_eq!(
+        carried
+            .iter()
+            .map(|r| r.input_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["z", "a"]
+    );
+    assert_eq!(
+        carried,
+        all.records
+            .into_iter()
+            .filter(|r| r.turn_id.as_deref() == Some("current"))
+            .collect::<Vec<_>>()
+    );
+    println!("current turn decoded records: list=34 keyed=2");
+    f.at(601);
+    let kept = f.ledger.current_turn_inputs("s1", "current").unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].input_id, "a");
+}
+
+#[test]
+fn repeated_delivery_observations_do_not_take_writer_locks() {
+    let f = Fixture::new();
+    let initial = f.ledger.delivery_changed("s1", &delivery("idle")).unwrap();
+    let wake = super::super::input_ledger_wake::refresh_and_check_open;
+    assert!(!wake(&f.ledger, "s1", &initial.delivery));
+    f.go("open", Next::received().create(owner(Strategy::Auto)))
+        .unwrap();
+    assert!(wake(&f.ledger, "s1", &initial.delivery));
+    let initial = f.ledger.delivery_changed("s1", &delivery("idle")).unwrap();
+    let before = TEST_WRITER_LOCKS.get();
+    for i in 0..100 {
+        let mut same = delivery("idle");
+        same["observedAt"] = json!(i.to_string());
+        same["stateRevision"] = json!(i);
+        let change = f.ledger.delivery_changed("s1", &same).unwrap();
+        assert!(!change.changed && !change.outboxed && change.records.is_empty());
+        assert_eq!(change.delivery, initial.delivery);
+        assert_eq!(change.state_revision, initial.state_revision);
+        assert_eq!(change.ledger_epoch, initial.ledger_epoch);
+    }
+    assert_eq!(TEST_WRITER_LOCKS.get() - before, 0);
+    println!("unchanged delivery writer acquisitions: r339=100 now=0");
+    let other = InputLedger::open(f.root.join(DATABASE_FILE));
+    let busy = other.delivery_changed("s1", &delivery("turn")).unwrap();
+    assert!(busy.changed);
+    let before = TEST_WRITER_LOCKS.get();
+    let back = f.ledger.delivery_changed("s1", &delivery("idle")).unwrap();
+    assert!(back.changed);
+    assert_eq!(back.state_revision, busy.state_revision + 1);
+    assert_eq!(TEST_WRITER_LOCKS.get() - before, 1);
 }
 
 #[test]
@@ -1180,6 +1323,188 @@ fn new_note(ledger: &InputLedger, session: &str, id: &str) -> Transition {
 }
 
 #[test]
+fn established_ledger_reads_pass_a_writer_waiting_for_the_file_lock() {
+    let p = TwoProcesses::new(journal_append);
+    let session = session_name();
+    new_note(p.b, &session, "committed");
+    // Model a process initializing the ledger: it owns .write.lock alone,
+    // so the second writer gets past the separate dispositions fence.
+    let file = p.a.writer_lock().unwrap();
+    let (waiting, queued) = std::sync::mpsc::channel();
+    *p.b.writer_waiting.lock().unwrap() = Some(waiting);
+    std::thread::scope(|threads| {
+        let writer = threads.spawn(|| new_note(p.b, &session, "later"));
+        queued.recv_timeout(Duration::from_secs(10)).expect("writer must queue");
+        let (send, recv) = std::sync::mpsc::channel();
+        let reader = p.b;
+        let id = session.clone();
+        threads.spawn(move || {
+            let page = reader.get(&id, &["committed".into(), "later".into()]).unwrap();
+            let delta = reader.since(&id, 0, 10).unwrap();
+            send.send((page, delta)).unwrap();
+        });
+        let result = recv.recv_timeout(Duration::from_secs(5));
+        drop(file);
+        writer.join().unwrap();
+        let (page, delta) = result.expect("a waiting writer must not block hot WAL reads");
+        assert_eq!(page.state_revision, 1);
+        assert_eq!(page.records[0].input_id, "committed");
+        assert_eq!(page.missing, ["later"]);
+        assert_eq!(delta.state_revision, 1);
+    });
+    assert_eq!(p.b.get(&session, &[]).unwrap().state_revision, 2);
+}
+
+#[test]
+fn same_ledger_reads_committed_state_during_a_write_transaction() {
+    let p = TwoProcesses::new(journal_append);
+    let session = session_name();
+    new_note(p.a, &session, "committed");
+    std::thread::scope(|threads| {
+        let mut held = p.a.lock_write().unwrap();
+        let tx = held.connection.as_mut().unwrap().transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        tx.execute("UPDATE input_ledger_sessions SET state_revision=99 WHERE session=?1", [&session]).unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let ledger = p.a;
+        let id = &session;
+        threads.spawn(move || {
+            let page = ledger.get(id, &["committed".into()]).unwrap();
+            let _ = send.send(page);
+        });
+        let page = recv.recv_timeout(Duration::from_secs(3));
+        tx.rollback().unwrap();
+        drop(held);
+        let page = page.expect("WAL read must finish while the same ledger owns an uncommitted write");
+        assert_eq!(page.state_revision, 1);
+        assert_eq!(page.records[0].input_id, "committed");
+    });
+    assert_eq!(new_note(p.a, &session, "later").state_revision, 2);
+}
+
+#[test]
+fn pinned_wal_read_does_not_block_a_local_batch_or_a_fresh_snapshot() {
+    let f = Fixture::new();
+    let ledger = &f.ledger;
+    f.go("first", Next::received().create(owner(Strategy::Auto))).unwrap();
+    std::thread::scope(|threads| {
+        let mut held = ledger.lock().unwrap();
+        let tx = held.connection.as_mut().unwrap().transaction().unwrap();
+        assert_eq!(session_row(&tx, "s1").unwrap().unwrap().state_revision, 1);
+        let (send, recv) = std::sync::mpsc::channel();
+        threads.spawn(move || {
+            let items = ["second", "third"].map(|id| {
+                (id.into(), Expect::NEW, Next::received().create(owner(Strategy::Auto)))
+            });
+            let changes = ledger.transition_batch("s1", items.into()).unwrap();
+            assert!(changes.iter().all(|row| row.state_revision == 2));
+            let page = ledger.get("s1", &["second".into(), "third".into()]).unwrap();
+            let _ = send.send(page);
+        });
+        let page = recv.recv_timeout(Duration::from_secs(5));
+        assert_eq!(session_row(&tx, "s1").unwrap().unwrap().state_revision, 1);
+        assert!(read_record(&tx, "s1", "second").unwrap().is_none());
+        drop(tx);
+        drop(held);
+        let page = page.expect("a pinned read must not delay a writer or a second reader");
+        assert_eq!(page.state_revision, 2);
+        assert_eq!(page.records.len(), 2);
+    });
+    assert_eq!(ledger.get("s1", &[]).unwrap().state_revision, 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn replaced_ledger_rejects_cached_reader_and_writer_without_replaying_on_reopen() {
+    let f = Fixture::new();
+    let old = f.ledger.epoch().unwrap();
+    let writer = InputLedger::open(f.ledger.path());
+    assert_eq!(writer.epoch().unwrap(), old);
+    let aside = f.root.join("retired");
+    std::fs::create_dir(&aside).unwrap();
+    // Move the entire database family aside but leave the epoch marker,
+    // just as recovery by another process preserves the prior generation.
+    for suffix in ["", "-wal", "-shm"] {
+        let name = format!("{DATABASE_FILE}{suffix}");
+        let path = f.root.join(&name);
+        if path.exists() {
+            std::fs::rename(path, aside.join(name)).unwrap();
+        }
+    }
+    let fresh = InputLedger::open(f.ledger.path());
+    let epoch = fresh.epoch().unwrap();
+    assert_ne!(epoch, old);
+    assert_eq!(fresh.pending_losses().unwrap()[0].previous_epoch, old);
+    assert!(matches!(f.ledger.get("s1", &[]), Err(LedgerError::FileReplaced)));
+    let result = writer.transition("s1", "stale", Expect::NEW, Next::received().create(owner(Strategy::Auto)));
+    assert!(matches!(result, Err(LedgerError::FileReplaced)));
+    assert!(!thread_holds_ledger_lock());
+    assert!(!ledger_error(writer.epoch().unwrap_err()).retryable);
+    assert_eq!(fresh.get("s1", &["stale".into()]).unwrap().missing, ["stale"]);
+    let new = fresh.transition("s1", "fresh", Expect::NEW, Next::received().create(owner(Strategy::Auto))).unwrap();
+    assert_eq!((new.ledger_epoch, new.state_revision), (epoch, 1));
+}
+
+#[test]
+fn failed_cold_open_does_not_publish_or_poison_the_connection_cache() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.ledger.path()).unwrap();
+    assert!(f.ledger.epoch().is_err());
+    assert!(f.ledger.connections.get().is_none());
+    std::fs::remove_dir(f.ledger.path()).unwrap();
+    let epoch = f.ledger.epoch().unwrap();
+    assert_eq!(epoch, f.reopen().ledger.epoch().unwrap());
+}
+
+#[test]
+fn queued_ledger_writer_rechecks_a_new_disposition_after_initializer_releases() {
+    let p = TwoProcesses::new(journal_append);
+    let session = session_name();
+    p.b.epoch().unwrap();
+    let file = p.a.writer_lock().unwrap();
+    let (waiting, queued) = std::sync::mpsc::channel();
+    *p.b.writer_waiting.lock().unwrap() = Some(waiting);
+    std::thread::scope(|threads| {
+        let writer = threads.spawn(|| new_note(p.b, &session, "withdrawn"));
+        queued.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let id = &session;
+        let ledger = p.b;
+        threads.spawn(move || {
+            let decision = super::super::input_disposal::request_at(ledger.path(), id, "withdrawn", t0());
+            let _ = send.send(decision);
+        });
+        let result = recv.recv_timeout(Duration::from_secs(3));
+        drop(file);
+        let transition = writer.join().unwrap();
+        let decision = result.expect("initializer wait must release the owner fence").unwrap();
+        assert_eq!(transition.record.state, InputState::Discarded);
+        assert_eq!(transition.record.details["ownerDisposition"]["dispositionId"], decision.disposition_id);
+        assert_eq!(transition.state_revision, 1);
+    });
+}
+
+#[test]
+fn cold_concurrent_ledger_writers_share_one_epoch_and_one_cas_winner() {
+    let f = Fixture::new();
+    let barrier = std::sync::Barrier::new(8);
+    let results = std::thread::scope(|threads| {
+        let workers: Vec<_> = (0..8).map(|_| threads.spawn(|| {
+            barrier.wait();
+            f.ledger.transition("s1", "one", Expect::NEW, Next::received().create(owner(Strategy::Auto)))
+        })).collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(results.iter().filter(|r| matches!(r, Err(LedgerError::Conflict { current_rev: 1 }))).count(), 7);
+    let winner = results.into_iter().find_map(Result::ok).unwrap();
+    let f = f.reopen();
+    let page = f.ledger.get("s1", &["one".into()]).unwrap();
+    assert_eq!(page.ledger_epoch, winner.ledger_epoch);
+    assert_eq!(page.state_revision, 1);
+    assert_eq!(page.records[0].rev, 1);
+}
+
+#[test]
 fn outbox_writers_queue_before_sqlite_without_spending_the_busy_timeout() {
     let p = TwoProcesses::new(journal_append);
     let session = session_name();
@@ -1188,9 +1513,11 @@ fn outbox_writers_queue_before_sqlite_without_spending_the_busy_timeout() {
     let reader = InputLedger::open(p.a.path());
     reader.epoch().unwrap();
     {
-        let mut guard = p.b.lock().unwrap();
+        let guard = p.b.lock().unwrap();
         assert!(guard.writer.is_none(), "an established reader does not take the writer lock");
-        guard.connection.as_mut().unwrap().busy_timeout(Duration::ZERO).unwrap();
+        drop(guard);
+        let mut writer = p.b.lock_write().unwrap();
+        writer.connection.as_mut().unwrap().busy_timeout(Duration::ZERO).unwrap();
     }
     let (waiting, queued) = std::sync::mpsc::channel();
     *p.b.writer_waiting.lock().unwrap() = Some(waiting);
@@ -1376,8 +1703,10 @@ fn outbox_failed_append_keeps_order_and_a_poison_row_is_dropped() {
     // A row that never appends is dropped after MAX_APPEND_ATTEMPTS rounds.
     new_note(p.a, &session, "f3");
     FAILING.store(true, std::sync::atomic::Ordering::SeqCst);
-    for _ in 0..MAX_APPEND_ATTEMPTS {
-        assert!(p.a.drain_outbox().is_err());
+    for attempt in 1..=MAX_APPEND_ATTEMPTS {
+        let error = p.a.drain_outbox().unwrap_err();
+        assert_eq!(error.to_string().starts_with("dropped "), attempt == MAX_APPEND_ATTEMPTS);
+        assert!(format!("{error:#}").contains("journal unavailable (test)"));
     }
     FAILING.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(!p.a.outbox_pending().unwrap());
@@ -1688,6 +2017,11 @@ fn rolled_back_terminal_projection_is_not_an_owner_disposition() {
 
 #[test]
 fn id_only_disposal_cleans_a_source_even_if_no_ledger_row_ever_existed() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::input_ledger::tests::id_only_disposal_cleans_a_source_even_if_no_ledger_row_ever_existed",
+    ) {
+        return;
+    }
     let worker_guard=super::super::input_disposal::test_worker_lock();
     let session=format!("source-only-{}",uuid::Uuid::new_v4());let id=format!("input-{}",uuid::Uuid::new_v4());
     let repository=super::super::user_input::user_input_repository().unwrap();
@@ -1780,6 +2114,11 @@ fn r47_after_turn_note_remains_admitted_after_sixty_one_seconds() {
 
 #[test]
 fn r47_drain_once_reaches_real_settle_local_and_removes_owner_source() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::input_ledger::tests::r47_drain_once_reaches_real_settle_local_and_removes_owner_source",
+    ) {
+        return;
+    }
     // This fixture owns the synchronous drain through its durable receipt assertion.
     let _worker=super::super::input_disposal::test_worker_lock();
     let session=format!("drain-real-{}",uuid::Uuid::new_v4());let id="real-queued-owner";
@@ -1793,4 +2132,211 @@ fn r47_drain_once_reaches_real_settle_local_and_removes_owner_source() {
     assert!(repository.list(&session).unwrap().1.is_empty());
     assert_eq!(ledger.get(&session,&[id.into()]).unwrap().records[0].state,InputState::Discarded);
     assert!(super::super::input_disposal::request(&session,id).unwrap().applied_at.is_some());
+}
+
+#[test]
+fn a_stalled_outbox_sink_cannot_occupy_the_submitting_worker() {
+    use std::sync::mpsc;
+    static FIRST: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
+    fn stalled(session: &str, method: String, params: Value) -> anyhow::Result<()> {
+        let gate = FIRST.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+        journal_append(session, method, params)
+    }
+    let pair = TwoProcesses::new(stalled);
+    let (entered, blocked) = mpsc::channel();
+    let (unblock, release) = mpsc::channel();
+    *FIRST.lock().unwrap() = Some((entered, release));
+    let busy = format!("a-{}", session_name());
+    let independent = format!("z-{}", session_name());
+    for n in 0..=DRAIN_BATCH {
+        new_note(pair.a, &busy, &format!("backlog-{n}"));
+    }
+    let (returned, observed) = mpsc::channel();
+    let writer = pair.a;
+    let thread = std::thread::spawn(move || {
+        writer.publish_outbox().unwrap();
+        returned.send(()).unwrap();
+    });
+    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+    let before_release = observed.recv_timeout(Duration::from_secs(2));
+    let slot_available = pair.a.publisher.try_lock().is_ok();
+    new_note(pair.a, &independent, "another");
+    pair.a.publish_outbox().unwrap();
+    unblock.send(()).unwrap();
+    thread.join().unwrap();
+    before_release.expect("publish must hand off the durable row before entering the sink");
+    assert!(slot_available, "no in-process publisher mutex may cover the sink");
+    let until = Instant::now() + Duration::from_secs(10);
+    while pair.b.outbox_pending().unwrap() {
+        assert!(Instant::now() < until, "lost a publication while the sink was busy");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(revisions(&busy), (1..=DRAIN_BATCH as u64 + 1).collect::<Vec<_>>());
+    assert_eq!(revisions(&independent), [1]);
+    let journal = JOURNAL.lock().unwrap();
+    let delivered: Vec<_> = journal.iter()
+        .filter(|(s, _, _)| s == &busy || s == &independent)
+        .map(|(s, _, _)| s).collect();
+    assert_eq!(delivered[DRAIN_BATCH], &independent, "yield at the batch boundary");
+}
+
+// Only used in isolated_mirror_test children. Initialize the process
+// ledger with exactly the OnceLock value left by a failed publisher spawn.
+pub(in crate::management::v2) fn ledger_without_publisher() -> &'static InputLedger {
+    set_enabled_override(Some(false));
+    let ledger = default_ledger().unwrap();
+    ledger.sweeper.set(None).unwrap();
+    set_enabled_override(Some(true));
+    ledger
+}
+
+thread_local! {
+    static COLD_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::management::v2) fn on_cold_publish(check: impl FnOnce() + 'static) {
+    COLD_PUBLISH.with(|slot| assert!(slot.replace(Some(Box::new(check))).is_none()));
+}
+
+pub(super) fn observe_cold_publish() {
+    if let Some(check) = COLD_PUBLISH.with(|slot| slot.take()) { check(); }
+}
+
+include!("receipt_mirror_test_support.rs");
+
+#[test]
+fn steer_fallback_preserves_diagnostics_and_drains_after_the_last_lane() {
+    isolated_mirror_test("steer_fallback_preserves_diagnostics_and_drains_after_the_last_lane", || {
+        use super::super::{owner_ingress, session_coordination};
+        use crate::app_server::pre_turn_notes::Report;
+        let ledger = ledger_without_publisher();
+        let session = "steer-fallback";
+        let lane = session_coordination::session_lane(session).unwrap();
+        let path = ledger.publish_lock_path();
+        let report = Report { admitted: vec!["real-note".into()], ..Default::default() };
+        for (id, running) in [("cli", false), ("management", true)] {
+            owner_ingress::set_running_for_test(running);
+            let outcome = with_steer_publication(session, true, || {
+                let _outer = lane.lock().unwrap();
+                with_steer_publication(session, true, || {
+                    let _inner = lane.lock().unwrap();
+                    record(session, id, Expect::NEW, Next::received().create(owner(Strategy::Queue))).unwrap();
+                    report.attach_to_input(session, id);
+                });
+                assert!(ledger.outbox_pending().unwrap());
+                if !running { assert!(!path.exists()); }
+                "refused"
+            });
+            assert_eq!(outcome, "refused");
+            assert!(!ledger.outbox_pending().unwrap());
+            assert!(path.is_file());
+            let row = ledger.get(session, &[id.into()]).unwrap().records.pop().unwrap();
+            assert_eq!(row.details["passiveNotes"]["admitted"], json!(["real-note"]));
+            assert_eq!(ledger.drain_outbox().unwrap(), 0);
+        }
+    });
+}
+
+#[test]
+fn steer_fallback_recovers_from_open_failure_without_repeating_submission() {
+    isolated_mirror_test("steer_fallback_recovers_from_open_failure_without_repeating_submission", || {
+        use super::super::{owner_ingress, session_coordination};
+        let ledger = ledger_without_publisher();
+        owner_ingress::set_running_for_test(true);
+        let session = "steer-open-failure";
+        let lane = session_coordination::session_lane(session).unwrap();
+        let path = ledger.publish_lock_path();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut calls = 0;
+        let outcome = with_steer_publication(session, true, || {
+            let _guard = lane.lock().unwrap();
+            calls += 1;
+            record(session, "id", Expect::NEW, Next::received().create(owner(Strategy::Queue))).unwrap();
+            assert_eq!(PUBLISH_ERRORS.load(std::sync::atomic::Ordering::Relaxed), 0);
+            "accepted"
+        });
+        assert_eq!(outcome, "accepted");
+        assert_eq!(PUBLISH_ERRORS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(ledger.outbox_pending().unwrap());
+        std::fs::remove_dir(path).unwrap();
+        assert_eq!(ledger.drain_outbox().unwrap(), 1);
+        assert_eq!(ledger.drain_outbox().unwrap(), 0);
+        assert_eq!(calls, 1);
+    });
+}
+
+#[test]
+fn compaction_continues_past_a_thousand_and_records_dispositions_before_deletion() {
+    let f = Fixture::new();
+    f.go("closed", Next::waiting("afterTurn").create(note(InputKind::AgentMessage, Timing::AfterTurn))).unwrap();
+    f.go("closed", Next::discarded("settlementClosed")).unwrap();
+    let path = f.root.join(DATABASE_FILE);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001)
+        INSERT INTO input_ledger(session,input_id,rev,state,surface,terminal,updated_revision,updated_at_ms,record_json)
+        SELECT session, 'c'||i, rev,state,surface,terminal,updated_revision,updated_at_ms,
+            json_set(record_json,'$.inputId','c'||i)
+        FROM input_ledger,n WHERE input_id='closed';
+        CREATE TRIGGER stop_compact BEFORE DELETE ON input_ledger
+        BEGIN SELECT RAISE(ABORT,'projection interrupted'); END;").unwrap();
+    let now = t0() + chrono::Duration::days(8);
+    assert!(f.ledger.compact(now, Duration::ZERO, 1200).is_err());
+    assert!(super::super::input_disposal::check_at(&path,"s1",["c999"]).is_err());
+    db.execute_batch("DROP TRIGGER stop_compact").unwrap();
+    let mut removed = 0;
+    for _ in 0..9 {
+        let count = f.ledger.compact(now, Duration::ZERO, 128).unwrap();
+        removed += count;
+        if count < 128 { break; }
+    }
+    assert_eq!(removed, 1002);
+    assert_eq!(f.ledger.compact(now, Duration::ZERO, 128).unwrap(), 0);
+    assert!(f.ledger.since("s1", 1, 100).unwrap().resync_required);
+}
+
+#[test]
+fn turn_lookup_seeks_distinct_turns_and_preserves_order_across_states() {
+    let f = Fixture::new();
+    for id in ["z", "a", "other"] {
+        f.go(id, Next::sending().create(owner(Strategy::Auto)).turn(id)).unwrap();
+    }
+    f.go("z", Next::accepted().turn("z")).unwrap();
+    let mut ids = vec!["z".into(), "".into(), "a".into(), "z".into()];
+    ids.extend((0..500).map(|n| format!("missing-{n}")));
+    let rows = f.ledger.turn_records("s1", &ids).unwrap();
+    assert_eq!(rows.iter().map(|r| r.input_id.as_str()).collect::<Vec<_>>(), ["a", "z"]);
+    let db = Connection::open(f.root.join(DATABASE_FILE)).unwrap();
+    let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {TURN_RECORDS}")).unwrap();
+    let plan = stmt.query_map(["s1", "[]"], |r| r.get::<_, String>(3)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert!(plan.iter().any(|s| s.contains("input_ledger_turn") && s.contains("<expr>=?")), "{plan:?}");
+    db.execute("UPDATE input_ledger SET record_json='{' WHERE input_id='other'", []).unwrap();
+    assert!(f.ledger.turn_records("s1", &ids).is_err());
+    assert!(f.ledger.turn_records("s1", &[]).unwrap().is_empty());
+}
+
+#[test]
+fn unsettled_cursor_seeks_only_eligible_rows_across_sessions() {
+    let f = Fixture::new();
+    f.go("done", Next::received().create(owner(Strategy::Auto))).unwrap();
+    f.go("done", Next::failed("routeLost")).unwrap();
+    assert!(f.ledger.unsettled_page(None, 1).unwrap().is_empty());
+    for session in ["s1", "s2"] {
+        f.ledger.transition(session,"open",Expect::ANY,Next::sending().create(owner(Strategy::Auto))).unwrap();
+    }
+    let first = f.ledger.unsettled_page(None, 1).unwrap();
+    assert_eq!(first[0].cutex_session_id, "s1");
+    let rest = f.ledger.unsettled_page(Some(&("s1".into(),"open".into())), 20).unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].cutex_session_id, "s2");
+    let db = Connection::open(f.root.join(DATABASE_FILE)).unwrap();
+    let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {UNSETTLED_PAGE}")).unwrap();
+    let plan = stmt.query_map(params!["s1","open",200], |r| r.get::<_,String>(3)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert!(plan.iter().any(|s| s.contains("SEARCH") && s.contains("input_ledger_unsettled")), "{plan:?}");
+    assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")), "{plan:?}");
 }

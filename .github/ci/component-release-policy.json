@@ -1,7 +1,7 @@
 {
   "schema": "cutex/component-release-policy/v1",
   "omit": {
-    "job-service": "Reuse the original production-signed Job Service 0.1.3 archive.",
-    "antigravity-runtime": "No signed Antigravity component is allocated for this release."
+    "claude-runtime": "Use the original claude-r83 archives (fixed SHA-256 in fetch-retained-components.py), signed once at their first publication; never rebuilt from this tree.",
+    "job-service": "Use the original signed 0.1.5 archives."
   }
 }

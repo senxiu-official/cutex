@@ -2,7 +2,7 @@
 //! authenticated pairing and can only commit a prior human-owner preparation.
 use super::wire::{Intent, Resource};
 use crate::peers::store::Peer;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -45,7 +45,7 @@ pub(crate) fn reserve_remote(
 ) -> Result<()> {
     let intent = &item.intent;
     let host = resource_host(intent);
-    let store = crate::peers::store::Store::open()?;
+    let store = crate::peers::store::Store::open().context(LocalPeerStore)?;
     let peer = resolve_pair(host)?;
     require_rights(&peer, intent.right_mask())?;
     let digest = digest(message, intent)?;
@@ -68,27 +68,9 @@ pub(crate) fn reserve_remote(
         ],
     )?;
     let proof = json!({"messageId":message,"preparationId":preparation,"digest":digest});
-    let response = match crate::peers::client::call(
-        &store,
-        &peer,
-        "POST",
-        "/peer/v1/mention-grants/commit",
-        Some(&proof),
-    ) {
-        Ok(response) => response,
-        Err(e) if e.retryable => {
-            let status = crate::peers::client::call(
-                &store,
-                &peer,
-                "POST",
-                "/peer/v1/mention-grants/status",
-                Some(&proof),
-            )?;
-            ensure!(status["preparationState"] == "committed", "peerUnavailable");
-            status
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let response = commit_remote(|path| {
+        crate::peers::client::call(&store, &peer, "POST", path, Some(&proof))
+    })?;
     let grant = &response["grant"];
     ensure!(
         response["digest"] == digest
@@ -161,9 +143,145 @@ pub(crate) fn activate_mirror(
     Ok(())
 }
 
-pub(crate) fn failure(e: &anyhow::Error) -> (u16, &'static str) {
-    match e.to_string().as_str() {
+pub(crate) struct Failure {
+    pub status: u16,
+    pub code: &'static str,
+    pub retryable: bool,
+    pub cause: String,
+    remote_status: Option<u64>,
+}
+
+impl Failure {
+    pub(crate) fn diagnostic(&self) -> Value {
+        let mut details = json!({"cause": self.cause});
+        if let Some(status) = self.remote_status {
+            details["remoteStatus"] = Value::from(status);
+        }
+        details
+    }
+
+    pub(crate) fn details(&self, host: &str) -> Value {
+        let mut details = self.diagnostic();
+        details["peerHostId"] = Value::from(host);
+        details
+    }
+}
+
+#[derive(Debug)]
+struct LocalPeerStore;
+
+impl std::fmt::Display for LocalPeerStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not load local peer store")
+    }
+}
+
+fn commit_remote(call: impl Fn(&str) -> crate::peers::Result<Value>) -> Result<Value> {
+    let call = |path: &str| {
+        call(path).map_err(|error| {
+            // The client reserves these codes for local persistence failures.
+            // Remote HTTP errors cannot supply either code.
+            if matches!(error.code.as_str(), "persistence_unavailable" | "peer_store_corrupt") {
+                anyhow::Error::new(error).context(LocalPeerStore)
+            } else {
+                error.into()
+            }
+        })
+    };
+    let commit_error = match call("/peer/v1/mention-grants/commit") {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    if commit_error.is::<LocalPeerStore>()
+        || !commit_error.downcast_ref::<crate::peers::Error>().is_some_and(|peer| peer.retryable)
+    {
+        return Err(commit_error);
+    }
+    let status = call("/peer/v1/mention-grants/status")?;
+    match status["preparationState"].as_str() {
+        Some("committed") => Ok(status),
+        Some("expired" | "revoked") => anyhow::bail!("preparationExpired"),
+        _ => Err(commit_error),
+    }
+}
+
+pub(crate) fn response_error(error: anyhow::Error) -> crate::peers::Error {
+    let failure = failure(&error);
+    let mut error = crate::peers::Error::new(failure.code, failure.status);
+    error.retryable = failure.retryable;
+    error.details = failure.diagnostic();
+    error
+}
+
+pub(crate) fn failure(e: &anyhow::Error) -> Failure {
+    if let Some(peer) = e.downcast_ref::<crate::peers::Error>() {
+        let local_store = e.is::<LocalPeerStore>() || peer.code == "peer_store_corrupt";
+        let (status, code) = match peer.code.as_str() {
+            _ if local_store => (503, "peerStoreUnavailable"),
+            _ if peer.status == 429 => (503, "peerUnavailable"),
+            "peer_unreachable" | "peer_unavailable" | "peer_not_found" | "peer_rate_limited"
+            | "peer_callback_unavailable" => (503, "peerUnavailable"),
+            "remote_credential_refused" | "peer_credential_required" | "identity_changed"
+            | "pair_changed" | "owner_pair_mismatch" | "pair_incomplete"
+            | "peer_policy_denied" => (403, "peerPolicyDenied"),
+            "peer_protocol_error" | "peer_unsupported" | "remote_unsupported"
+            | "peer_request_incompatible" => (409, "featureUnsupported"),
+            "persistence_unavailable" => (503, "persistenceUnavailable"),
+            "invalid_request" => (400, "invalidIntent"),
+            code => known_failure(code).unwrap_or((500, "internal")),
+        };
+        let remote_status = peer.details["remoteStatus"].as_u64();
+        return Failure {
+            status,
+            code,
+            retryable: code != "internal" && peer.retryable,
+            cause: if peer.code == "peer_unreachable" && remote_status.is_some() {
+                "peer_server_error".to_owned()
+            } else {
+                peer.code.clone()
+            },
+            remote_status,
+        };
+    }
+    let (status, code, cause) = if let Some(sqlite) = e.downcast_ref::<rusqlite::Error>() {
+        use rusqlite::ErrorCode::*;
+        let (storage, cause) = match sqlite {
+            rusqlite::Error::SqliteFailure(error, _) => (
+                matches!(
+                    error.code,
+                    DatabaseBusy | DatabaseLocked | SystemIoFailure | DiskFull | CannotOpen
+                        | DatabaseCorrupt | ReadOnly | NotADatabase | PermissionDenied
+                ),
+                format!("sqlite:{}", error.extended_code),
+            ),
+            _ => (false, "sqlite".to_owned()),
+        };
+        if storage {
+            (503, "persistenceUnavailable", cause)
+        } else {
+            (500, "internal", cause)
+        }
+    } else {
+        let (status, code) = e
+            .chain()
+            .find_map(|error| known_failure(&error.to_string()))
+            .unwrap_or((500, "internal"));
+        (status, code, code.to_owned())
+    };
+    Failure {
+        status,
+        code,
+        retryable: status == 503,
+        cause,
+        remote_status: None,
+    }
+}
+
+fn known_failure(code: &str) -> Option<(u16, &'static str)> {
+    Some(match code {
         "peerUnavailable" => (503, "peerUnavailable"),
+        "persistenceUnavailable" => (503, "persistenceUnavailable"),
+        "peerStoreUnavailable" => (503, "peerStoreUnavailable"),
         "featureUnsupported" => (409, "featureUnsupported"),
         "peerPolicyDenied" => (403, "peerPolicyDenied"),
         "resourceNotFound" => (404, "resourceNotFound"),
@@ -177,8 +295,8 @@ pub(crate) fn failure(e: &anyhow::Error) -> (u16, &'static str) {
         "staleRevision" => (409, "staleRevision"),
         "grantRevoked" => (409, "grantRevoked"),
         "grantNotFound" => (404, "grantNotFound"),
-        _ => (503, "persistenceUnavailable"),
-    }
+        _ => return None,
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -211,7 +329,9 @@ pub(crate) fn eligible_pair(peer: &Peer) -> Result<()> {
 }
 
 pub(crate) fn resolve_pair(host: &str) -> Result<Peer> {
-    let snapshot=crate::peers::store::Store::open()?.snapshot()?;
+    let snapshot = crate::peers::store::Store::open()
+        .and_then(|store| store.snapshot())
+        .context(LocalPeerStore)?;
     ensure!(snapshot.settings.enabled,"peerUnavailable");
     let peers=snapshot.peers;
     let mut matches = peers.into_values().filter(|p| {
@@ -410,4 +530,64 @@ pub(crate) fn commit(db: &mut Connection, peer: &Peer, input: Commit, now: i64) 
     ensure!(grant["state"] == "active", "grantRevoked");
     tx.commit()?;
     Ok(json!({"grant":grant,"digest":digest}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peers::Error;
+
+    #[test]
+    fn client_store_failures_are_local_on_commit_and_status() {
+        for local_failure_call in ["/peer/v1/mention-grants/commit", "/peer/v1/mention-grants/status"] {
+            let calls = std::cell::Cell::new(0);
+            let error = commit_remote(|path| {
+                calls.set(calls.get() + 1);
+                Err(if path == local_failure_call {
+                    Error::new("persistence_unavailable", 503)
+                } else {
+                    Error::new("peer_unreachable", 503)
+                })
+            }).unwrap_err();
+            assert_eq!(calls.get(), if local_failure_call.ends_with("/commit") { 1 } else { 2 });
+            assert!(error.is::<LocalPeerStore>());
+            let result = failure(&error);
+            assert_eq!((result.status, result.code), (503, "peerStoreUnavailable"));
+            assert_eq!(result.cause, "persistence_unavailable");
+        }
+    }
+
+    #[test]
+    fn status_distinguishes_terminal_preparations_from_unconfirmed_commits() {
+        let recover = |state: &str| {
+            commit_remote(|path| {
+                if path.ends_with("/commit") {
+                    Err(Error::new("peer_unreachable", 503))
+                } else {
+                    Ok(json!({"preparationState": state}))
+                }
+            })
+        };
+        for state in ["expired", "revoked"] {
+            let result = failure(&recover(state).unwrap_err());
+            assert_eq!((result.status, result.code), (409, "preparationExpired"));
+            assert!(!result.retryable);
+        }
+        let result = failure(&recover("prepared").unwrap_err());
+        assert_eq!((result.status, result.code), (503, "peerUnavailable"));
+        assert!(result.retryable);
+        assert_eq!(recover("committed").unwrap()["preparationState"], "committed");
+    }
+
+    #[test]
+    fn additional_sqlite_storage_failures_keep_their_extended_codes() {
+        use rusqlite::ffi::{Error as SqliteError, SQLITE_NOTADB, SQLITE_PERM, SQLITE_READONLY_DBMOVED};
+
+        for code in [SQLITE_READONLY_DBMOVED, SQLITE_NOTADB, SQLITE_PERM] {
+            let error = rusqlite::Error::SqliteFailure(SqliteError::new(code), None);
+            let result = failure(&error.into());
+            assert_eq!((result.status, result.code), (503, "persistenceUnavailable"));
+            assert_eq!(result.cause, format!("sqlite:{code}"));
+        }
+    }
 }

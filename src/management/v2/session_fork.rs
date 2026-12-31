@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 
 use crate::management::control_plane::HumanManagementPrincipal;
 use crate::management::server::ManagementRequestContext;
+use crate::session::fork::ReminderPolicy;
 
 use super::repository::EventRepository;
 use super::server::{
@@ -29,14 +30,24 @@ pub const EVENT: &str = "cutex/session/forked";
 pub const MAX_NAME_CHARS: usize = 128;
 
 /// Input of the app-layer fork handler.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionForkRequest {
+    pub request_id: String,
+    /// Owner-selected, completed adapter receipt from before journaling.
+    pub recover_claude_receipt: Option<String>,
+    /// Set only by the management recovery worker. Never accepted on the wire.
+    #[serde(skip)]
+    pub resume_target: Option<String>,
     /// Last turn the fork keeps (inclusive); `None`: newest completed turn.
     pub after_turn_id: Option<String>,
     /// Name of the new agent; `None`: `"<source name> (fork)"`.
     pub name: Option<String>,
     /// New profile of the same CLI kind and provider family; omitted keeps the source.
     pub profile: Option<String>,
+    pub worktree: Option<super::managed_worktrees::WorktreeOption>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub reminder_policy: ReminderPolicy,
 }
 
 /// Default name of a fork; `taken` names get a numbered suffix.
@@ -66,7 +77,8 @@ pub(super) fn parse_params(params: &Value) -> Result<SessionForkRequest, UserInp
         .ok_or_else(|| invalid_user_input_error("params must be an object"))?;
     if let Some(key) = object
         .keys()
-        .find(|key| !matches!(key.as_str(), "afterTurnId" | "name" | "profile"))
+        .find(|key| !matches!(key.as_str(), "afterTurnId" | "name" | "profile" | "worktree"
+            | "model" | "reasoningEffort" | "reminderPolicy" | "recoverClaudeReceipt"))
     {
         return Err(invalid_user_input_error(&format!("unknown parameter {key}")));
     }
@@ -109,10 +121,50 @@ pub(super) fn parse_params(params: &Value) -> Result<SessionForkRequest, UserInp
             ))
         }
     };
+    let worktree = serde_json::from_value::<Option<super::managed_worktrees::WorktreeOption>>(
+        object.get("worktree").cloned().unwrap_or(Value::Null),
+    )
+    .map_err(|err| invalid_user_input_error(&err.to_string()))?;
+    if let Some(options) = &worktree {
+        options.validate()?;
+    }
+    let optional_id = |field: &str| match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty()
+            && value.len() <= 200 && !value.chars().any(char::is_control) =>
+        {
+            Ok(Some(value.trim().to_owned()))
+        }
+        _ => Err(invalid_user_input_error(&format!("{field} must be a non-empty string or null"))),
+    };
+    let reminder_policy = object.get("reminderPolicy")
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value::<ReminderPolicy>(value.clone()))
+        .transpose()
+        .map_err(|error| invalid_user_input_error(&format!("invalid reminderPolicy: {error}")))?
+        .unwrap_or_default();
+    let recover_claude_receipt = optional_id("recoverClaudeReceipt")?;
+    if object.contains_key("recoverClaudeReceipt") && recover_claude_receipt.is_none() {
+        return Err(invalid_user_input_error("recoverClaudeReceipt cannot be null"));
+    }
+    if let Some(id) = &recover_claude_receipt {
+        if !uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == *id)
+            || object.keys().any(|k| !matches!(k.as_str(), "name" | "recoverClaudeReceipt" | "reminderPolicy"))
+        {
+            return Err(invalid_user_input_error("recovery needs a canonical Claude receipt UUID and permits only name and reminderPolicy"));
+        }
+    }
     Ok(SessionForkRequest {
+        request_id: String::new(),
+        recover_claude_receipt,
+        resume_target: None,
         after_turn_id,
         name,
         profile,
+        worktree,
+        model: optional_id("model")?,
+        reasoning_effort: optional_id("reasoningEffort")?,
+        reminder_policy,
     })
 }
 
@@ -144,12 +196,23 @@ pub(super) fn dispatch(
             outcome_unknown: false,
         });
     }
-    let fork = parse_params(&request.params)?;
+    let mut fork = parse_params(&request.params)?;
+    fork.request_id.clone_from(&request.request_id);
     // Asks (委托) in the runtime are native obligations: refuse, naming them.
     check_source_obligations(cutex_session_id)?;
     let facts = (context.fork_session)(owner, cutex_session_id, &fork);
     super::history::invalidate_session(cutex_session_id);
     let facts = facts?;
+    publish_fork(event_repository, context, cutex_session_id, &fork, facts)
+}
+
+fn publish_fork(
+    event_repository: &EventRepository,
+    context: ManagementRequestContext,
+    cutex_session_id: &str,
+    fork: &SessionForkRequest,
+    facts: Value,
+) -> Result<Value, UserInputExecutionError> {
     let new_id = facts
         .get("newCutexSessionId")
         .and_then(Value::as_str)
@@ -173,13 +236,16 @@ pub(super) fn dispatch(
             "forked session {new_id} is not readable after creation"
         ))
     })?;
-    let result = fork_result(cutex_session_id, &facts, new_session);
+    let mut result = fork_result(cutex_session_id, &facts, new_session);
+    if fork.worktree.is_some() {
+        result["worktreeWarning"] = json!(super::managed_worktrees::CHECKOUT_WARNING);
+    }
     append_cutex_event(
         event_repository,
         cutex_session_id,
         super::model::EventCorrelation {
             thread_id: result["sourceThreadId"].as_str().map(str::to_string),
-            management_request_id: Some(request.request_id.clone()),
+            management_request_id: Some(fork.request_id.clone()),
             ..Default::default()
         },
         EVENT,
@@ -187,6 +253,54 @@ pub(super) fn dispatch(
     )
     .map_err(post_operation_persistence_error)?;
     Ok(result)
+}
+
+/// Only reservations made by a previously authorized Management fork can
+/// enter this path. Legacy receipts require a fresh, explicit owner request.
+pub fn start_claude_recovery(context: ManagementRequestContext) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("cutex-claude-fork-recovery".into())
+        .spawn(move || loop {
+            if let Err(error) = recover_pending_claude_forks(context) {
+                eprintln!("Claude fork recovery: {error:#}");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        })?;
+    Ok(())
+}
+
+pub fn recover_pending_claude_forks(context: ManagementRequestContext) -> anyhow::Result<()> {
+    let repo = super::request_idempotency::request_idempotency_repository()?;
+    for intent in repo.pending_claude_forks()? {
+        if !repo.claim_claude_recovery(&intent)? {
+            continue;
+        }
+        // Do this before acquiring a dispatch permit. An archived or removed
+        // source may never be eligible for one again.
+        let source = crate::session::store::shared_session_row(&intent.source)?;
+        if repo.retire_claude_recovery(&intent, !intent.source_matches(source.as_deref()))? {
+            continue;
+        }
+        let mut fork = intent.request.clone();
+        fork.resume_target = Some(intent.target.clone());
+        let Some(_permit) = crate::maintenance::reserve_background_for_recipient(&intent.source)? else {
+            continue;
+        };
+        let owner = HumanManagementPrincipal::authenticated();
+        let facts = match (context.fork_session)(&owner, &intent.source, &fork) {
+            Ok(facts) if facts["newCutexSessionId"] == intent.target => facts,
+            _ => continue,
+        };
+        let events = super::repository::management_v2_repository()?;
+        let Ok(result) = publish_fork(events, context, &intent.source, &fork, facts) else {
+            continue;
+        };
+        let body = json!({"contractVersion":2,"cutexSessionId":intent.source,
+            "requestId":fork.request_id, "cutex":{"method":METHOD,"result":result}});
+        repo.settle_claude_fork(&intent, &body)?;
+        super::history::invalidate_session(&intent.source);
+    }
+    Ok(())
 }
 
 /// Recheck under the source lane when the backend owns that lane separately.
@@ -242,6 +356,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claude_fork_recovery_never_falls_back_to_an_ordinary_fork() {
+        let action=uuid::Uuid::new_v4().to_string();
+        let valid=parse_params(&json!({"recoverClaudeReceipt":action,"name":"Saved"})).unwrap();
+        assert_eq!(valid.recover_claude_receipt.as_deref(),Some(action.as_str()));
+        assert!(valid.resume_target.is_none());
+        for invalid in [
+            json!({"recoverClaudeReceipt":null}),json!({"recoverClaudeReceipt":"../other"}),
+            json!({"recoverClaudeReceipt":action,"afterTurnId":null}),
+            json!({"recoverClaudeReceipt":action,"profile":"another"}),
+            json!({"recoverClaudeReceipt":action,"model":"something"}),
+            json!({"resumeTarget":"internal"}),
+        ] {assert!(parse_params(&invalid).is_err(),"{invalid}");}
+    }
+
+    #[test]
     fn optional_profile_and_warning_facts_are_additive() {
         assert_eq!(
             parse_params(&json!({"profile":" target "}))
@@ -282,29 +411,62 @@ mod tests {
     }
 
     #[test]
+    fn params_parse_model_effort_and_reminder_policy() {
+        let params = json!({
+            "model":" gpt-example ", "reasoningEffort":"high", "reminderPolicy":{"mode":"firstN"}
+        });
+        super::super::contract_validation::validate_cutex_request(&json!({
+            "requestId":"fork-options", "method":METHOD, "params":params,
+        })).unwrap();
+        let request = parse_params(&params).unwrap();
+        assert_eq!(request.model.as_deref(), Some("gpt-example"));
+        assert_eq!(request.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(serde_json::to_value(request.reminder_policy).unwrap(), json!({"mode":"firstN","limit":3}));
+        for bad in [
+            json!({"model":"\t"}),
+            json!({"reasoningEffort":false}),
+            json!({"reminderPolicy":{"mode":"firstN","limit":0}}),
+            json!({"reminderPolicy":{"mode":"firstN","limit":-1}}),
+            json!({"reminderPolicy":{"mode":"firstN","limit":4294967296_u64}}),
+            json!({"reminderPolicy":{"mode":"always","limit":3}}),
+        ] {
+            assert!(parse_params(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn params_accept_optional_turn_and_name() {
         assert_eq!(
             parse_params(&json!({})).unwrap(),
             SessionForkRequest {
+                request_id: String::new(),
+                worktree: None,
                 after_turn_id: None,
                 name: None,
-                profile: None
+                profile: None,
+                ..SessionForkRequest::default()
             }
         );
         assert_eq!(
             parse_params(&json!({ "afterTurnId": " turn-2 ", "name": " Side quest " })).unwrap(),
             SessionForkRequest {
+                request_id: String::new(),
+                worktree: None,
                 after_turn_id: Some("turn-2".into()),
                 profile: None,
-                name: Some("Side quest".into())
+                name: Some("Side quest".into()),
+                ..SessionForkRequest::default()
             }
         );
         assert_eq!(
             parse_params(&json!({ "afterTurnId": null, "name": null })).unwrap(),
             SessionForkRequest {
+                request_id: String::new(),
+                worktree: None,
                 after_turn_id: None,
                 name: None,
-                profile: None
+                profile: None,
+                ..SessionForkRequest::default()
             }
         );
         for bad in [

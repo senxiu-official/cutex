@@ -72,13 +72,12 @@ fn permission_settings_map_onto_kimi_modes_and_rules() {
         record.approval_policy = approval.map(Into::into);
         permission_mapping(record)
     };
-    let cutex = ("allow", "mcp__cutex__*");
-    assert_eq!(case(&mut record, None, None), ("default", "ask", vec![cutex]));
-    assert_eq!(case(&mut record, Some("workspace-write"), Some("on-request")), ("default", "ask", vec![cutex]));
-    assert_eq!(case(&mut record, Some("danger-full-access"), Some("never")), ("auto", "never", vec![cutex]));
-    assert_eq!(case(&mut record, Some("full-access"), Some("on-request")), ("yolo", "ask", vec![cutex]));
-    assert_eq!(case(&mut record, Some("read-only"), None), ("default", "ask", vec![cutex, ("deny", "Write"), ("deny", "Edit")]));
-    assert_eq!(case(&mut record, Some("workspace-write"), Some("never")), ("default", "never", vec![cutex]));
+    assert_eq!(case(&mut record, None, None), ("default", "ask", vec![]));
+    assert_eq!(case(&mut record, Some("workspace-write"), Some("on-request")), ("default", "ask", vec![]));
+    assert_eq!(case(&mut record, Some("danger-full-access"), Some("never")), ("auto", "never", vec![]));
+    assert_eq!(case(&mut record, Some("full-access"), Some("on-request")), ("yolo", "ask", vec![]));
+    assert_eq!(case(&mut record, Some("read-only"), None), ("default", "ask", vec![("deny", "Write"), ("deny", "Edit")]));
+    assert_eq!(case(&mut record, Some("workspace-write"), Some("never")), ("default", "never", vec![]));
     // The permission alias alone (agent_create's full access) means never-ask.
     record.sandbox_mode = None;
     record.approval_policy = None;
@@ -156,7 +155,7 @@ fn config_declares_provider_models_switches_and_rules_without_the_key() {
         support_efforts: vec!["low".into(), "high".into()], default_effort: Some("high".into()), display_name: Some("K3".into()) });
     let mut record = record(&cwd, binding(&state, options));
     record.sandbox_mode = Some("read-only".into());
-    let parts = write_home(&record).unwrap();
+    let parts = write_home(&record, &["mcp__cutex__agent_list".into()]).unwrap();
     unsafe { std::env::remove_var(env) };
     assert_eq!(parts.secret_env, Some((env.to_string(), "sk-fake-kimi-unit".to_string())));
     assert_eq!((parts.mode, parts.approval_policy, parts.model.as_str()), ("default", "ask", "kimi-for-coding"));
@@ -178,19 +177,21 @@ fn config_declares_provider_models_switches_and_rules_without_the_key() {
     assert_eq!(disabled, DISABLED_TOOLS);
     let rules: Vec<_> = config["permission"]["rules"].as_array().unwrap().iter()
         .map(|rule| (rule["decision"].as_str().unwrap(), rule["pattern"].as_str().unwrap())).collect();
-    assert_eq!(rules, vec![("allow", "mcp__cutex__*"), ("deny", "Write"), ("deny", "Edit")]);
-    // Read-only is enforced by Kimi's PreToolUse hook (2.3.3 never applies the rules above).
+    assert_eq!(rules, vec![("deny", "Write"), ("deny", "Edit")]);
+    let enabled: Vec<_> = config["tools"]["enabled"].as_array().unwrap().iter().filter_map(toml::Value::as_str).collect();
+    assert_eq!(&enabled[..READ_ONLY_TOOLS.len()], READ_ONLY_TOOLS);
+    assert_eq!(&enabled[READ_ONLY_TOOLS.len()..], ["mcp__cutex__agent_list"]);
     assert!(parts.read_only && parts.redaction.is_none());
     let hooks = config["hooks"].as_array().unwrap();
     assert_eq!(hooks.len(), 1);
     assert_eq!((hooks[0]["event"].as_str(), hooks[0]["command"].as_str()), (Some("PreToolUse"), Some(READ_ONLY_HOOK_COMMAND)));
     let matcher = hooks[0]["matcher"].as_str().unwrap();
-    assert!(matcher.starts_with("^(?!(Read|Grep|Glob|") && matcher.ends_with("|mcp__cutex__.*)$)"), "{matcher}");
+    assert_eq!(matcher, format!("^(?!({})$)", enabled.join("|")));
     // cutex's own instructions go to Kimi's private AGENTS.md; the user's real one never leaks in through HOME.
     let agents = std::fs::read_to_string(state.join("home/kimi/AGENTS.md")).unwrap_or_default();
     assert!(agents.contains("# File references"), "{agents}");
     // The env credential refuses cleanly without its variable (no fallback).
-    let error = format!("{:#}", write_home(&record).err().unwrap());
+    let error = format!("{:#}", write_home(&record, &[]).err().unwrap());
     assert!(error.contains("credential_missing") && error.contains(env), "{error}");
     for dir in [state, cwd] {
         std::fs::remove_dir_all(dir).unwrap();
@@ -218,7 +219,7 @@ fn a_profile_api_key_launch_uses_the_profile_resolver_and_the_stored_key() {
     std::fs::create_dir_all(cwd.join(".git")).unwrap();
     let mut record = record(&cwd, binding(&state, KimiOptions { rg: None, credential: KimiCredentialSource::Profile, models: Vec::new() }));
     record.profile_binding = Some(bound);
-    let parts = write_home(&record).unwrap();
+    let parts = write_home(&record, &[]).unwrap();
     assert_eq!(parts.secret_env, Some((KIMI_KEY_ENV.to_string(), "sk-fake-r266-kimi-a".to_string())));
     assert_eq!(credential::for_redaction(&record).as_deref(), Some("sk-fake-r266-kimi-a"));
     assert_eq!(crate::runtime::dsh::credential_for_redaction(&record).as_deref(), Some("sk-fake-r266-kimi-a"));
@@ -226,7 +227,7 @@ fn a_profile_api_key_launch_uses_the_profile_resolver_and_the_stored_key() {
     assert!(!text.contains("sk-fake") && text.contains(KIMI_KEY_ENV), "{text}");
     // A Profile agent without its binding refuses (no env fallback).
     record.profile_binding = None;
-    assert!(format!("{:#}", write_home(&record).err().unwrap()).contains("invalid_binding"));
+    assert!(format!("{:#}", write_home(&record, &[]).err().unwrap()).contains("invalid_binding"));
     for dir in [state, cwd] {
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -267,6 +268,11 @@ fn catalog_and_node_requirements() {
     assert!(coding.image_input() && coding.capabilities.contains(&"thinking".to_string()));
     assert_eq!((coding.support_efforts.len(), coding.default_effort.as_deref()), (3, Some("max")));
     assert_eq!(catalog_model("k3").default_effort.as_deref(), Some("high"));
+    for id in ["k3.1-pro", "kimi-k3.1-pro"] {
+        let model = catalog_model(id);
+        assert!(model.capabilities.iter().any(|capability| capability == "always_thinking"));
+        assert!(model.support_efforts.is_empty());
+    }
     let unknown = catalog_model("some-relay-model");
     assert_eq!((unknown.max_context_size, unknown.capabilities.clone()), (262_144, vec!["tool_use".to_string()]));
     // An API-key launch declares the endpoint's models and the agent's own.

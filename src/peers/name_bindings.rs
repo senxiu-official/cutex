@@ -68,18 +68,18 @@ pub fn peer(store: &Store, id: &str) -> Result<Peer> {
         .get(id)
         .cloned()
         .ok_or_else(|| Error::new("peer_not_found", 404))?;
-    if !state.settings.enabled
-        || !peer.enabled
-        || peer.pending_until.is_some()
-        || peer.policy.outbound.visibility != super::policy::Visibility::All
-    {
+    if peer.policy.outbound.visibility != super::policy::Visibility::All {
         return Err(Error::new("peer_unavailable", 409));
+    }
+    let destination = super::asks::Destination::new(&peer);
+    if !state.settings.enabled || !peer.enabled || peer.pending_until.is_some() {
+        return Err(destination.resolution_failure(Error::new("peer_unavailable", 409)));
     }
     if matches!(
         peer.status.as_str(),
         "identityChanged" | "versionMismatch" | "removedByPeer"
     ) {
-        return Err(Error::new("peer_unsupported", 409));
+        return Err(destination.resolution_failure(Error::new("peer_unsupported", 409)));
     }
     Ok(peer)
 }

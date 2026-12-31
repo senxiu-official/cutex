@@ -276,7 +276,7 @@ fn delete_with_client(
             ..DeleteCommandError::new(
                 "delete_response_unconfirmed",
                 format!(
-                    "the Management response does not confirm the delete of {id}; check `cutex human session show {id}` and runtime/session-deletes/ before retrying"
+                    "the Management response does not confirm the delete of {id}; check `tethys-une-core human session show {id}` and runtime/session-deletes/ before retrying"
                 ),
                 json!({ "cutexSessionId": id, "response": response }),
             )
@@ -320,7 +320,7 @@ fn delete_error(error: anyhow::Error, id: &str) -> DeleteCommandError {
             ..DeleteCommandError::new(
                 "delete_response_unconfirmed",
                 format!(
-                    "{error:#}; the delete may or may not have happened: check `cutex human session show {id}` and runtime/session-deletes/ before retrying"
+                    "{error:#}; the delete may or may not have happened: check `tethys-une-core human session show {id}` and runtime/session-deletes/ before retrying"
                 ),
                 details,
             )

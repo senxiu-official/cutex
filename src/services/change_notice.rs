@@ -3,11 +3,20 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+use std::cell::RefCell;
 
 pub const SOURCE: &str = "cutex-services";
 pub const CONTROL: &str = "cutex.services.changed.v1";
 pub const EVENT: &str = "SERVICE_CHANGED";
 const WINDOW: TimeDelta = TimeDelta::seconds(30);
+/// Notices of one actor to one recipient for different services wait for
+/// each other (each still has its own 30 s window), at most this long after
+/// their first change, so a burst of edits reads as one message.
+const MAX_HOLD: TimeDelta = TimeDelta::seconds(120);
+/// At most this many service notices, and about this many bytes of changes,
+/// in one merged message (schemaVersion 2).
+const MERGE_MAX: usize = 8;
+const MERGE_BYTES: usize = 32_000;
 const MIN_SECRET_CHARS: usize = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +36,20 @@ enum ActorKind {
     PersonalAssistant,
 }
 
+thread_local! {
+    static ACTOR: RefCell<Option<Actor>> = const { RefCell::new(None) };
+}
+
+pub(super) fn with_actor<T>(caller: &Caller, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Actor>);
+    impl Drop for Restore {
+        fn drop(&mut self) { ACTOR.with(|slot| *slot.borrow_mut() = self.0.take()); }
+    }
+    let actor = Actor::for_caller(caller);
+    let _restore = Restore(ACTOR.with(|slot| slot.replace(Some(actor))));
+    run()
+}
+
 impl Actor {
     pub(super) fn for_caller(caller: &Caller) -> Self {
         let Caller::Agent {
@@ -37,9 +60,13 @@ impl Actor {
             return Self {
                 kind: ActorKind::Owner,
                 id: None,
-                name: "Owner".into(),
+                name: "Owner (UI)".into(),
             };
         };
+        if let Some(actor) = ACTOR.with(|slot| slot.borrow().as_ref()
+            .filter(|actor| actor.id.as_ref() == Some(id)).cloned()) {
+            return actor;
+        }
         let (kind, name) = crate::personal_assistants::Store::open_default()
             .ok()
             .and_then(|store| store.for_session(id).ok())
@@ -82,6 +109,8 @@ pub enum Action {
 pub struct Change {
     pub action: Action,
     pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authorization: Option<String>,
     before: Map<String, Value>,
     after: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -91,9 +120,12 @@ pub struct Change {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Service {
     slug: String,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,9 +142,7 @@ pub struct Notice {
 
 impl Notice {
     pub fn wake(&self) -> bool {
-        self.changes
-            .iter()
-            .any(|change| change.action == Action::Unregister)
+        false
     }
 
     pub fn payload(&self) -> Value {
@@ -311,6 +341,7 @@ pub(super) fn record(
     action: Action,
     reason: Option<&str>,
     now: DateTime<Utc>,
+    director: Option<&str>,
 ) {
     let Some(recipient) = before.owner_cutex_session_id.as_ref() else {
         return;
@@ -322,16 +353,30 @@ pub(super) fn record(
     let mut change = Change {
         action,
         at: now,
+        authorization: Some(match actor.kind {
+            ActorKind::Owner => "owner",
+            _ if actor.id.as_deref() == director => "director",
+            ActorKind::PersonalAssistant => "personalAssistantTier",
+            _ => "projectAuthority",
+        }.into()),
         before: old,
         after: new,
         withheld_fields: Vec::new(),
         reason: reason.map(|text| redacted(text.to_owned(), before, after)),
     };
-    if after.is_some_and(|after| before.env != after.env || !recipient_may_manage(after, recipient))
-        || !recipient_may_manage(before, recipient)
-    {
+    if after.is_some_and(|after| before.env != after.env) {
         change.withhold_launch_fields();
     }
+    for recipient in std::iter::once(recipient.as_str()).chain(director.filter(|id| {
+        *id != recipient.as_str() && Some(*id) != actor.id.as_deref()
+    })) {
+        enqueue_notice(registry, before, after, actor, now, recipient, change.clone());
+    }
+}
+
+fn enqueue_notice(registry: &mut Registry, before: &ServiceRecord, after: Option<&ServiceRecord>,
+    actor: &Actor, now: DateTime<Utc>, recipient: &str, change: Change) {
+    let action = change.action;
     if let Some(group) = registry
         .pending_service_notices
         .iter_mut()
@@ -341,7 +386,7 @@ pub(super) fn record(
                 && group.registration == before.created_at
                 && group.service.slug == before.slug
                 && group.recipient == *recipient
-                && group.actor.id == actor.id
+                && group.actor == *actor
                 && group.changes.len() < 16
                 && serde_json::to_vec(&group.changes).map_or(usize::MAX, |v| v.len()) < 20_000
         })
@@ -354,7 +399,7 @@ pub(super) fn record(
     }
     registry.pending_service_notices.push(Notice {
         id: format!("service-change-{}", uuid::Uuid::new_v4()),
-        recipient: recipient.clone(),
+        recipient: recipient.into(),
         ready_at: if action == Action::Unregister {
             now
         } else {
@@ -364,10 +409,27 @@ pub(super) fn record(
         service: Service {
             slug: before.slug.clone(),
             name: redacted(before.display_name.clone(), before, after),
+            project_id: before.project_id.clone(),
         },
         actor: actor.clone(),
         changes: vec![change],
     });
+    align_ready(&mut registry.pending_service_notices, recipient, actor, now);
+}
+
+/// One actor's changes to several services for one recipient become ready
+/// together (the latest window among them, capped at MAX_HOLD after each
+/// notice's first change), so `drain` merges them into one message. A
+/// notice already due is never touched.
+fn align_ready(notices: &mut [Notice], recipient: &str, actor: &Actor, now: DateTime<Utc>) {
+    let waiting = |notice: &Notice| notice.recipient == recipient && notice.actor == *actor && notice.ready_at > now;
+    let Some(latest) = notices.iter().filter(|notice| waiting(notice)).map(|notice| notice.ready_at).max() else {
+        return;
+    };
+    for notice in notices.iter_mut().filter(|notice| waiting(notice)) {
+        let first = notice.changes.first().map_or(now, |change| change.at);
+        notice.ready_at = latest.min(first + MAX_HOLD).max(notice.ready_at);
+    }
 }
 
 use crate::agent_bus::{
@@ -399,7 +461,8 @@ pub fn model_text(message: &AgentBusMessage) -> anyhow::Result<String> {
     let payload: Value = serde_json::from_str(&message.content)?;
     anyhow::ensure!(
         payload["type"] == EVENT
-            && payload["schemaVersion"] == 1
+            && (payload["schemaVersion"] == 1
+                || (payload["schemaVersion"] == 2 && payload["services"].is_array()))
             && message.control_payload.as_ref() == Some(&payload),
         "invalid service-change notice payload"
     );
@@ -409,14 +472,52 @@ pub fn model_text(message: &AgentBusMessage) -> anyhow::Result<String> {
     ))
 }
 
+/// The payload of one or more notices of one actor to one recipient: a
+/// single notice keeps schemaVersion 1; several (different services) become
+/// schemaVersion 2 with `services: [{service, changes}]` and the merged
+/// notice ids (a replay after a crash finds them through the first id).
+fn group_payload(group: &[Notice]) -> Value {
+    match group {
+        [single] => single.payload(),
+        _ => json!({
+            "schemaVersion": 2,
+            "type": EVENT,
+            "actor": group[0].actor,
+            "services": group.iter().map(|notice| json!({"service": notice.service, "changes": notice.changes})).collect::<Vec<_>>(),
+            "noticeIds": group.iter().map(|notice| notice.id.as_str()).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+/// The notice ids a recorded message carries (a merged one lists them).
+fn recorded_ids(id: &str, content: &str) -> Vec<String> {
+    serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|payload| {
+            payload["noticeIds"].as_array().map(|ids| {
+                ids.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()
+            })
+        })
+        .filter(|ids| ids.iter().any(|known| known == id))
+        .unwrap_or_else(|| vec![id.to_owned()])
+}
+
+fn queued_group(group: &[Notice]) -> anyhow::Result<AgentBusQueuedMessage> {
+    let first = group.first().ok_or_else(|| anyhow::anyhow!("empty service notice group"))?;
+    anyhow::ensure!(
+        group.iter().all(|notice| notice.recipient == first.recipient && notice.actor == first.actor),
+        "a merged service notice has one recipient and one actor"
+    );
+    first.queued_with(group_payload(group))
+}
+
 impl Notice {
-    fn queued(&self) -> anyhow::Result<AgentBusQueuedMessage> {
+    fn queued_with(&self, payload: Value) -> anyhow::Result<AgentBusQueuedMessage> {
         let delivery_mode = if self.wake() {
             AgentDeliveryMode::AfterTurn
         } else {
             AgentDeliveryMode::Passive
         };
-        let payload = self.payload();
         let content = payload.to_string();
         let at = self
             .changes
@@ -462,10 +563,25 @@ impl Notice {
 
 /// No runtime lookup is necessary. The durable inbox owns redelivery, even
 /// while the registrant is offline or archived.
+///
+/// Ready notices of one actor to one recipient are merged into one message
+/// (`group_payload`). The host's `agentBus.operationNotices.serviceChanges`
+/// switch is read once per pass, outside the service store: off, a ready
+/// notice is dropped instead of queued (decided when it becomes ready; one
+/// already recorded on the Bus is never touched).
 pub fn drain(
     store: &super::store::ServiceStore,
     repo: &AgentBusMessageRepository,
     now: DateTime<Utc>,
+) -> anyhow::Result<usize> {
+    drain_with(store, repo, now, crate::config::agent_bus::current().operation_notices.service_changes)
+}
+
+fn drain_with(
+    store: &super::store::ServiceStore,
+    repo: &AgentBusMessageRepository,
+    now: DateTime<Utc>,
+    send: bool,
 ) -> anyhow::Result<usize> {
     let registry = store.load()?;
     let ready: Vec<_> = registry
@@ -475,13 +591,16 @@ pub fn drain(
         .take(64)
         .collect();
     let mut committed = BTreeSet::new();
-    for mut notice in ready {
-        // A crash after the Bus commit can leave the outbox row behind.
-        // Its frozen payload must not be recomputed on replay.
-        if repo.snapshot_by_message_id(&notice.id)?.is_some() {
-            committed.insert(notice.id);
-            continue;
+    // A crash after the Bus commit can leave the outbox rows behind. Their
+    // frozen payload must not be recomputed on replay: a recorded message
+    // (merged or not) settles every notice it carries.
+    for notice in &ready {
+        if let Some(recorded) = repo.snapshot_by_message_id(&notice.id)? {
+            committed.extend(recorded_ids(&notice.id, &recorded.content));
         }
+    }
+    let mut groups: Vec<Vec<Notice>> = Vec::new();
+    for mut notice in ready.into_iter().filter(|notice| !committed.contains(&notice.id)) {
         if !registry
             .services
             .get(&notice.service.slug)
@@ -494,14 +613,27 @@ pub fn drain(
                 change.withhold_launch_fields();
             }
         }
-        match notice
-            .queued()
-            .and_then(|queued| repo.record_queued(queued))
-        {
-            Ok(_) => {
-                committed.insert(notice.id);
-            }
-            Err(error) => eprintln!("service notice {}: {error:#}", notice.id),
+        let size = serde_json::to_vec(&notice.changes).map_or(MERGE_BYTES, |bytes| bytes.len());
+        let joins = groups.iter_mut().rev().find(|group| {
+            group[0].recipient == notice.recipient
+                && group[0].actor == notice.actor
+                && group.len() < MERGE_MAX
+                && group.iter().map(|other| serde_json::to_vec(&other.changes).map_or(MERGE_BYTES, |bytes| bytes.len())).sum::<usize>() + size <= MERGE_BYTES
+        });
+        match joins {
+            Some(group) => group.push(notice),
+            None => groups.push(vec![notice]),
+        }
+    }
+    for group in groups {
+        let ids = group.iter().map(|notice| notice.id.clone());
+        if !send {
+            committed.extend(ids);
+            continue;
+        }
+        match queued_group(&group).and_then(|queued| repo.record_queued(queued)) {
+            Ok(_) => committed.extend(ids),
+            Err(error) => eprintln!("service notice {}: {error:#}", group[0].id),
         }
     }
     if !committed.is_empty() {
@@ -595,7 +727,7 @@ mod tests {
         assert_eq!(snapshot.state, "pending");
         assert_eq!(snapshot.to_cutex_session_id, REGISTRANT);
         assert_eq!(snapshot.from_cutex_session_id, None);
-        assert_eq!(snapshot.delivery_mode, "after_turn");
+        assert_eq!(snapshot.delivery_mode, "passive");
         assert_eq!(
             reopened
                 .canonical_message(&notice.id)
@@ -638,7 +770,7 @@ mod tests {
         store.request_restart("notice-web", &Caller::Owner).unwrap();
         let notice = store.load().unwrap().pending_service_notices.remove(0);
         assert!(!notice.wake());
-        assert_eq!(notice.queued().unwrap().delivery_mode, "passive");
+        assert_eq!(queued_group(std::slice::from_ref(&notice)).unwrap().delivery_mode, "passive");
     }
 
     #[test]
@@ -750,6 +882,7 @@ mod tests {
             Action::Restart,
             None,
             first,
+            None,
         );
         record(
             &mut registry,
@@ -759,6 +892,7 @@ mod tests {
             Action::Wake,
             None,
             first + TimeDelta::seconds(29),
+            None,
         );
         record(
             &mut registry,
@@ -768,6 +902,7 @@ mod tests {
             Action::Restart,
             None,
             first + WINDOW,
+            None,
         );
         record(
             &mut registry,
@@ -777,6 +912,7 @@ mod tests {
             Action::Restart,
             None,
             first + WINDOW,
+            None,
         );
         assert_eq!(registry.pending_service_notices.len(), 3);
         let groups = &registry.pending_service_notices;
@@ -786,5 +922,110 @@ mod tests {
         assert_eq!(groups[2].payload()["actor"]["kind"], "personalAssistant");
         assert_eq!(groups[2].payload()["actor"]["name"], "Desk PA");
         assert!(groups.iter().all(|notice| !notice.wake()));
+    }
+
+    fn register_api(store: &ServiceStore) {
+        store.register(serde_json::from_value::<RegisterRequest>(json!({
+            "slug":"notice-api","runtime":"managed","command":"fixture",
+            "ownerCutexSessionId":REGISTRANT,"lifetime":"persistent"
+        })).unwrap(), &Caller::Owner).unwrap();
+    }
+
+    fn owner() -> Actor {
+        Actor { kind: ActorKind::Owner, id: None, name: "Owner (UI)".into() }
+    }
+
+    /// The owner edits two services 20 s apart: they become ready together.
+    fn two_service_edits(store: &ServiceStore, first: DateTime<Utc>) {
+        let web = store.get("notice-web").unwrap();
+        let api = store.get("notice-api").unwrap();
+        let mut web_after = web.clone();
+        web_after.port = 18177;
+        let mut api_after = api.clone();
+        api_after.port = 18178;
+        store.mutate(|registry| {
+            record(registry, &web, Some(&web_after), &owner(), Action::Update, None, first, None);
+            record(registry, &api, Some(&api_after), &owner(), Action::Update, None, first + TimeDelta::seconds(20), None);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn one_actors_edits_to_several_services_merge_and_a_replay_sends_nothing_twice() {
+        let (_home, store) = fixture();
+        register_api(&store);
+        store.mutate(|registry| { registry.pending_service_notices.clear(); Ok(()) }).unwrap();
+        let first = Utc::now();
+        two_service_edits(&store, first);
+        let pending = store.load().unwrap().pending_service_notices;
+        assert_eq!(pending.len(), 2);
+        // Both wait for the later window (each still within MAX_HOLD of its first change).
+        assert!(pending.iter().all(|notice| notice.ready_at == first + TimeDelta::seconds(20) + WINDOW), "{pending:?}");
+        let repo = AgentBusMessageRepository::open(&store.dir().join("fixture-bus")).unwrap();
+        assert_eq!(drain_with(&store, &repo, first + WINDOW, true).unwrap(), 0, "not ready before the aligned window");
+        assert_eq!(drain_with(&store, &repo, first + TimeDelta::seconds(20) + WINDOW, true).unwrap(), 2);
+        let message = repo.canonical_message(&pending[0].id).unwrap();
+        assert!(repo.snapshot_by_message_id(&pending[1].id).unwrap().is_none(), "one message for both");
+        let payload = message.control_payload.clone().unwrap();
+        assert_eq!(payload["schemaVersion"], 2);
+        assert_eq!(payload["type"], EVENT);
+        assert_eq!(payload["actor"]["kind"], "owner");
+        assert_eq!(payload["services"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["services"][0]["service"]["slug"], "notice-web");
+        assert_eq!(payload["services"][1]["service"]["slug"], "notice-api");
+        assert_eq!(payload["services"][1]["changes"][0]["after"]["port"], 18178);
+        assert_eq!(payload["noticeIds"], json!([pending[0].id, pending[1].id]));
+        assert!(model_text(&message).unwrap().starts_with("Message Type: SERVICE_CHANGED\n"));
+        // A crash after the Bus commit: both notices are back in the outbox; nothing is sent twice.
+        store.mutate(|registry| { registry.pending_service_notices = pending.clone(); Ok(()) }).unwrap();
+        assert_eq!(drain_with(&store, &repo, first + TimeDelta::minutes(5), true).unwrap(), 2);
+        assert!(store.load().unwrap().pending_service_notices.is_empty());
+        assert!(repo.snapshot_by_message_id(&pending[1].id).unwrap().is_none());
+        // A notice already due is never held back for a later one, and the hold is capped.
+        let mut notices = pending.clone();
+        notices[0].ready_at = first;
+        notices[1].ready_at = first + TimeDelta::seconds(50);
+        align_ready(&mut notices, REGISTRANT, &owner(), first);
+        assert_eq!(notices[0].ready_at, first);
+        let mut late = pending.clone();
+        late[0].ready_at = first + WINDOW;
+        late[1].ready_at = first + TimeDelta::minutes(10);
+        align_ready(&mut late, REGISTRANT, &owner(), first);
+        assert_eq!(late[0].ready_at, first + MAX_HOLD);
+    }
+
+    #[test]
+    fn service_changes_switch_off_drops_ready_notices_and_keeps_later_ones() {
+        let (_home, store) = fixture();
+        register_api(&store);
+        store.mutate(|registry| { registry.pending_service_notices.clear(); Ok(()) }).unwrap();
+        let first = Utc::now();
+        two_service_edits(&store, first);
+        let pending = store.load().unwrap().pending_service_notices;
+        let repo = AgentBusMessageRepository::open(&store.dir().join("fixture-bus")).unwrap();
+        // Not ready yet: the switch has not decided anything.
+        assert_eq!(drain_with(&store, &repo, first, false).unwrap(), 0);
+        assert_eq!(store.load().unwrap().pending_service_notices.len(), 2);
+        // Ready while off: dropped, nothing on the Bus.
+        assert_eq!(drain_with(&store, &repo, first + TimeDelta::minutes(5), false).unwrap(), 2);
+        assert!(store.load().unwrap().pending_service_notices.is_empty());
+        assert!(pending.iter().all(|notice| repo.snapshot_by_message_id(&notice.id).unwrap().is_none()));
+        // On again: the next change is sent as before (one service: schemaVersion 1).
+        let web = store.get("notice-web").unwrap();
+        let mut after = web.clone();
+        after.port = 18179;
+        store.mutate(|registry| {
+            record(registry, &web, Some(&after), &owner(), Action::Update, None, first + TimeDelta::minutes(6), None);
+            Ok(())
+        }).unwrap();
+        let next = store.load().unwrap().pending_service_notices.remove(0);
+        assert_eq!(drain_with(&store, &repo, first + TimeDelta::minutes(7), true).unwrap(), 1);
+        let payload = repo.canonical_message(&next.id).unwrap().control_payload.unwrap();
+        assert_eq!(payload["schemaVersion"], 1);
+        assert_eq!(payload["service"]["slug"], "notice-web");
+    }
+
+    mod merge_tests {
+        include!("change_notice/merge_tests.rs");
     }
 }

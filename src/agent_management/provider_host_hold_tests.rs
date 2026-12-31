@@ -46,7 +46,12 @@ impl OnlineGate {
         let mut state = self.state.lock().unwrap();
         while state.entered < count {
             let now = std::time::Instant::now();
-            assert!(now < deadline, "runtime start never reached its readiness wait");
+            if now >= deadline {
+                // OpenOnDrop must reacquire this mutex while unwinding.
+                let entered = state.entered;
+                drop(state);
+                panic!("runtime start never reached its readiness wait ({entered}/{count})");
+            }
             state = self.changed.wait_timeout(state, deadline - now).unwrap().0;
         }
     }
@@ -97,6 +102,11 @@ fn online_request(action_id: &str, agent: &CutexSessionId) -> AgentManagementReq
 /// 28-40 s online wait, so every admission in that window was deferred.
 #[test]
 fn slow_runtime_start_leaves_the_fence_to_admission_and_other_agents() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::slow_runtime_start_leaves_the_fence_to_admission_and_other_agents",
+    ) {
+        return;
+    }
     let root = root("hold-admission");
     let provider = AgentManagementProvider::open(&root).unwrap();
     bind(&provider, "bind", "cutex.director", None);
@@ -164,6 +174,11 @@ impl crate::app_server::bus_bridge::RuntimeAgentBus for RetryingBus {
 /// to completion. Both the backoff and the slow try are covered.
 #[test]
 fn another_agents_create_and_online_proceed_during_a_bus_registration_retry() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::another_agents_create_and_online_proceed_during_a_bus_registration_retry",
+    ) {
+        return;
+    }
     use std::sync::atomic::Ordering::SeqCst;
     let root = root("hold-bus-retry");
     let provider = AgentManagementProvider::open(&root).unwrap();
@@ -230,6 +245,11 @@ fn another_agents_create_and_online_proceed_during_a_bus_registration_retry() {
 /// never runs a second runtime start alongside it.
 #[test]
 fn concurrent_starts_of_the_same_agent_stay_single_flight() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::concurrent_starts_of_the_same_agent_stay_single_flight",
+    ) {
+        return;
+    }
     let root = root("hold-single-agent");
     let provider = AgentManagementProvider::open(&root).unwrap();
     bind(&provider, "bind", "cutex.director", None);
@@ -268,6 +288,11 @@ fn concurrent_starts_of_the_same_agent_stay_single_flight() {
 /// first one's receipt.
 #[test]
 fn concurrent_duplicate_create_replays_the_single_flight() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::concurrent_duplicate_create_replays_the_single_flight",
+    ) {
+        return;
+    }
     let root = root("hold-same-action");
     let provider = AgentManagementProvider::open(&root).unwrap();
     bind(&provider, "bind", "cutex.director", None);
@@ -297,6 +322,11 @@ fn concurrent_duplicate_create_replays_the_single_flight() {
 /// the create without a second bootstrap or a second runtime.
 #[test]
 fn crash_between_intent_and_completion_is_recovered_by_replay() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::crash_between_intent_and_completion_is_recovered_by_replay",
+    ) {
+        return;
+    }
     let root = root("hold-crash");
     let provider = AgentManagementProvider::open(&root).unwrap();
     bind(&provider, "bind", "cutex.director", None);
@@ -440,6 +470,11 @@ fn verify_claim_outside_host_fence_releases_and_compares() {
 /// now models that second release point: admission gets the fence during it.
 #[test]
 fn live_claim_proof_after_readiness_leaves_the_fence_to_admission() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::live_claim_proof_after_readiness_leaves_the_fence_to_admission",
+    ) {
+        return;
+    }
     let root = root("hold-live-claim");
     let provider = AgentManagementProvider::open(&root).unwrap();
     bind(&provider, "bind", "cutex.director", None);

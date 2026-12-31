@@ -554,7 +554,7 @@ mod tests {
     #[ignore = "requires owner-authorized CUTEX_NCI_FIXTURE_DIR and live public DKIM DNS"]
     fn owner_nci_fixtures_pass_production_verifier() {
         let directory = std::path::PathBuf::from(
-            std::env::var_os("CUTEX_NCI_FIXTURE_DIR").expect("explicit fixture directory required"),
+            crate::config::env::var_os("CUTEX_NCI_FIXTURE_DIR").expect("explicit fixture directory required"),
         );
         let fixtures = [
             ("PBS JOB 181020325.gadi-pbs.eml", "exited"),

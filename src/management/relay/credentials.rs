@@ -93,15 +93,19 @@ pub(super) fn csr_fingerprints(pem: &str) -> anyhow::Result<(String, String)> {
         fingerprint(parsed.certification_request_info.subject_pki.raw),
     ))
 }
+fn storage_error(_: anyhow::Error) -> ApiError {
+    ApiError(503, "Service Unavailable", "persistence_unavailable", "authentication storage is temporarily unavailable")
+}
+
 fn caller() -> anyhow::Result<VerifiedClientToken> {
     let token = crate::management::listeners::current_client_token().ok_or_else(forbidden)?;
-    let store = ClientTokenStore::open_default()?;
+    let store = ClientTokenStore::open_default().map_err(storage_error)?;
     if matches!(
         token.principal,
         crate::management::users::Principal::Pending
-    ) || !token.still_valid_at(&store)
+    ) || !token.still_valid_at(&store).map_err(storage_error)?
         || !store
-            .list()?
+            .list().map_err(storage_error)?
             .iter()
             .any(|d| d.token_id == token.token_id && d.kind == KIND_DEVICE)
     {
@@ -171,7 +175,7 @@ pub(super) fn approve(
     changed();
     Ok(reply)
 }
-fn current_leaf(store: &Store, token: &VerifiedClientToken) -> anyhow::Result<CertificateRecord> {
+pub(super) fn current_leaf(store: &Store, token: &VerifiedClientToken) -> anyhow::Result<CertificateRecord> {
     let peer = current_peer()
         .filter(|p| p.device_id == token.token_id)
         .ok_or_else(forbidden)?;
@@ -179,12 +183,12 @@ fn current_leaf(store: &Store, token: &VerifiedClientToken) -> anyhow::Result<Ce
     // live (unrevoked, device present, inside the grace window).
     if super::grace_peer() {
         return store
-            .grace_uncached(&peer.certificate_id)?
+            .grace_uncached(&peer.certificate_id).map_err(storage_error)?
             .filter(|r| r.device_id == token.token_id)
             .ok_or_else(|| forbidden().into());
     }
     store
-        .active(&peer.certificate_id)?
+        .active(&peer.certificate_id).map_err(storage_error)?
         .filter(|r| r.device_id == token.token_id)
         .ok_or_else(|| forbidden().into())
 }
@@ -197,6 +201,7 @@ pub(super) fn certificate_reply(
     // Routes come only from owner-configured identity, never request headers,
     // the enrollment CSR, or the ordinary Management listener's address.
     let mut reply = json!({"schema":"cutex.relay-certificate.v1","hostId":super::super::instance::instance_id(),"deviceId":record.device_id,"certificateId":record.certificate_id,"certificatePem":record.certificate_pem,"caPem":identity.ca_pem,"serverCaSha256":fingerprint(&ca),"expiresAt":record.expires_at,"origin":format!("https://{}",identity.server_names[0])});
+    reply["dataRoute"] = json!("relay");
     if let Some(bind) = identity.tailnet_bind {
         reply["tailnet"] = json!({"dialHost":bind.ip().to_string(),"dialPort":bind.port()});
     }
@@ -205,7 +210,7 @@ pub(super) fn certificate_reply(
 fn route(request: &crate::http::server::SimpleHttpRequest) -> anyhow::Result<serde_json::Value> {
     let path = request.path.split('?').next().unwrap_or(&request.path);
     let token = caller()?;
-    let store = Store::open()?;
+    let store = Store::open().map_err(storage_error)?;
     if request.body.len() > 16384 {
         bail!(invalid());
     }
@@ -317,7 +322,13 @@ pub(crate) fn handle(
         Ok(value) => crate::http::server::write_json_response(stream, 200, "OK", &value),
         Err(error) => {
             super::refusal("certificate_api");
-            let fallback = invalid();
+            // A renewal checks disk again under the registry lock. Preserve
+            // typed policy failures and distinguish I/O from malformed input.
+            let fallback = if error.is::<std::io::Error>() {
+                ApiError(503, "Service Unavailable", "persistence_unavailable", "relay storage is temporarily unavailable")
+            } else {
+                invalid()
+            };
             let e = error.downcast_ref::<ApiError>().unwrap_or(&fallback);
             crate::management::v2::server::write_v2_error(
                 stream,

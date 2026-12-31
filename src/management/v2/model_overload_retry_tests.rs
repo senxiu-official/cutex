@@ -175,6 +175,11 @@ fn reserved_cancel_rejects_other_lane_even_with_equal_token_without_dispatch() {
 
 #[test]
 fn reserved_safety_cancel_retains_outer_lane_through_dispatch_and_unwind() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::reserved_safety_cancel_retains_outer_lane_through_dispatch_and_unwind",
+    ) {
+        return;
+    }
     let dir = root();
     let store = Store::at(dir.join("retry.json"));
     let session = format!("reserved-unwind-{}", uuid::Uuid::new_v4());
@@ -262,7 +267,9 @@ fn child(mode: &str, dir: &std::path::Path) -> std::process::Child {
             "management::v2::model_overload_retry::tests::p1_process_child",
             "--nocapture",
         ])
+        .env_remove("TETHYS_UNE_RETRY_P1_CHILD")
         .env("CUTEX_RETRY_P1_CHILD", mode)
+        .env_remove("TETHYS_UNE_RETRY_P1_DIR")
         .env("CUTEX_RETRY_P1_DIR", dir)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit())
@@ -271,10 +278,10 @@ fn child(mode: &str, dir: &std::path::Path) -> std::process::Child {
 }
 #[test]
 fn p1_process_child() {
-    let Ok(mode) = std::env::var("CUTEX_RETRY_P1_CHILD") else {
+    let Ok(mode) = crate::config::env::var("CUTEX_RETRY_P1_CHILD") else {
         return;
     };
-    let dir = PathBuf::from(std::env::var_os("CUTEX_RETRY_P1_DIR").unwrap());
+    let dir = PathBuf::from(crate::config::env::var_os("CUTEX_RETRY_P1_DIR").unwrap());
     let store = Store::at(dir.join("retry.json"));
     match mode.as_str() {
         "hold-os-lock" => {
@@ -339,6 +346,11 @@ fn p1_process_child() {
 
 #[test]
 fn p2_long_os_lock_does_not_block_safety_dispatch_and_latches() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::p2_long_os_lock_does_not_block_safety_dispatch_and_latches",
+    ) {
+        return;
+    }
     let dir = root();
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::at(dir.join("retry.json"));
@@ -387,6 +399,11 @@ fn p2_long_os_lock_does_not_block_safety_dispatch_and_latches() {
 
 #[test]
 fn p2_process_mutex_and_lane_contention_are_nonblocking_without_stealing_lane() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::p2_process_mutex_and_lane_contention_are_nonblocking_without_stealing_lane",
+    ) {
+        return;
+    }
     for lane_busy in [false, true] {
         let dir = root();
         std::fs::create_dir_all(&dir).unwrap();
@@ -442,6 +459,11 @@ fn p2_sync_failure_is_reported_and_process_latch_survives_reopen() {
 
 #[test]
 fn p1_os_lock_serializes_two_process_rmw_at_barrier() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::p1_os_lock_serializes_two_process_rmw_at_barrier",
+    ) {
+        return;
+    }
     let dir = root();
     std::fs::create_dir_all(&dir).unwrap();
     let mut a = child("writer-a", &dir);
@@ -467,6 +489,11 @@ fn p1_os_lock_serializes_two_process_rmw_at_barrier() {
 
 #[test]
 fn p1_cancel_settlement_survives_process_exit_on_both_commit_boundaries() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::p1_cancel_settlement_survives_process_exit_on_both_commit_boundaries",
+    ) {
+        return;
+    }
     use crate::asks::store::tests::TARGET;
     for mode in ["cancel-crash", "settle-crash"] {
         let (asks, store, id, _) = ask_fixture(mode);
@@ -503,6 +530,11 @@ fn p1_cancel_settlement_survives_process_exit_on_both_commit_boundaries() {
 
 #[test]
 fn p1_finalize_commit_barrier_cannot_end_rebound_turn_or_generation() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::p1_finalize_commit_barrier_cannot_end_rebound_turn_or_generation",
+    ) {
+        return;
+    }
     use crate::asks::store::tests::TARGET;
     for generation_only in [false, true] {
         let (asks, _, id, plan) = ask_fixture("stale-finalize");
@@ -546,6 +578,11 @@ fn p1_finalize_commit_barrier_cannot_end_rebound_turn_or_generation() {
 
 #[test]
 fn p1_scheduler_unreadable_history_racing_rebind_keeps_new_lease() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::p1_scheduler_unreadable_history_racing_rebind_keeps_new_lease",
+    ) {
+        return;
+    }
     use crate::asks::scheduler::{tests::FakeRuntime, TickReport};
     use crate::asks::store::tests::TARGET;
     let (asks, _, _, p) = ask_fixture("history-race");
@@ -617,6 +654,11 @@ fn p1_journal_fault_does_not_block_stop_but_fences_automation() {
 
 #[test]
 fn p1_binding_window_holds_new_overload_terminal_and_recovers() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::p1_binding_window_holds_new_overload_terminal_and_recovers",
+    ) {
+        return;
+    }
     use crate::asks::store::tests::TARGET;
     let (asks, _, id, mut p) = ask_fixture("binding-barrier");
     let session = format!("cutex.binding-{}", uuid::Uuid::new_v4().simple());
@@ -848,6 +890,11 @@ fn ask_fixture(label: &str) -> (AskStore, Store, String, Plan) {
 
 #[test]
 fn receipt_rebind_is_idempotent_and_old_completion_cannot_end_new_turn() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::receipt_rebind_is_idempotent_and_old_completion_cannot_end_new_turn",
+    ) {
+        return;
+    }
     use crate::asks::store::tests::TARGET;
     let (asks, _store, id, p) = ask_fixture("retry-rebind");
     let original = asks.snapshot().unwrap().asks[&id].attempts[0]
@@ -880,6 +927,11 @@ fn receipt_rebind_is_idempotent_and_old_completion_cannot_end_new_turn() {
 
 #[test]
 fn owner_stop_ends_held_attempt_and_unknown_send_is_never_reported_failed() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::owner_stop_ends_held_attempt_and_unknown_send_is_never_reported_failed",
+    ) {
+        return;
+    }
     use crate::asks::store::tests::TARGET;
     for uncertain in [false, true] {
         let (asks, store, id, _) = ask_fixture(if uncertain {
@@ -919,6 +971,11 @@ fn owner_stop_ends_held_attempt_and_unknown_send_is_never_reported_failed() {
 
 #[test]
 fn failure_before_send_and_restart_settle_original_once() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::failure_before_send_and_restart_settle_original_once",
+    ) {
+        return;
+    }
     use crate::asks::store::tests::TARGET;
     for phase in [Phase::Pending, Phase::Firing] {
         let (asks, store, id, _) = ask_fixture("retry-pre-send");
@@ -947,6 +1004,11 @@ fn failure_before_send_and_restart_settle_original_once() {
 
 #[test]
 fn cancellation_never_settles_a_replacement_lease_or_running_turn() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::cancellation_never_settles_a_replacement_lease_or_running_turn",
+    ) {
+        return;
+    }
     use crate::asks::store::tests::TARGET;
     let (asks, store, id, p) = ask_fixture("retry-replacement");
     rebind(&asks, TARGET, &p, "continued").unwrap();
@@ -1003,6 +1065,11 @@ fn http(method: &str, path: &str, body: Value) -> (u16, Value) {
 
 #[test]
 fn http_contract_get_and_fenced_delete_match_desktop() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::http_contract_get_and_fenced_delete_match_desktop",
+    ) {
+        return;
+    }
     let id = format!("cutex.retry-http-{}", uuid::Uuid::new_v4().simple());
     let store = Store::open_default().unwrap();
     store
@@ -1040,6 +1107,11 @@ fn http_contract_get_and_fenced_delete_match_desktop() {
 
 #[test]
 fn concurrent_claim_and_compare_cancel_have_one_winner() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::concurrent_claim_and_compare_cancel_have_one_winner",
+    ) {
+        return;
+    }
     let dir = root();
     let store = Store::at(dir.join("retry.json"));
     store
@@ -1076,6 +1148,11 @@ fn concurrent_claim_and_compare_cancel_have_one_winner() {
 
 #[test]
 fn actual_observer_holds_failed_attempt_until_continuation_finishes() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::model_overload_retry::tests::actual_observer_holds_failed_attempt_until_continuation_finishes",
+    ) {
+        return;
+    }
     use crate::asks::store::tests::TARGET;
     let (asks, _, ask_id, mut plan) = ask_fixture("retry-observer");
     let session = format!("cutex.held-{}", uuid::Uuid::new_v4().simple());

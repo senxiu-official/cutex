@@ -15,6 +15,7 @@
 //! and the PID-based stop signals its whole process family
 //! (`platform::process::terminate_process_and_wait`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::fmt;
 #[cfg(any(target_os = "linux", windows))]
 use std::time::Duration;
@@ -36,6 +37,9 @@ use crate::launch::command::LaunchCommand;
 #[cfg(target_os = "linux")]
 use crate::platform::command::command_exists_in_path;
 
+#[cfg(target_os = "linux")]
+mod linux_stop;
+
 pub const CUTEX_MANAGED_AGENT_ISOLATION_ENV_VAR: &str = "CUTEX_MANAGED_AGENT_ISOLATION";
 pub const CUTEX_MANAGED_AGENT_SCOPE_UNIT_ENV_VAR: &str = "CUTEX_MANAGED_AGENT_SCOPE_UNIT";
 
@@ -44,8 +48,8 @@ const MANAGED_AGENT_SLICE: &str = "cutex-agents.slice";
 /// stop issued from another logon session (SSH, service) finds the same job;
 /// the job's DACL admits only the current user.
 const WINDOWS_JOB_NAMESPACE: &str = "Global\\";
-#[cfg(any(target_os = "linux", windows))]
-const SCOPE_STOP_WAIT: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const JOB_STOP_WAIT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const SCOPE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -147,10 +151,61 @@ impl SystemdUserManager {
     pub fn detect() -> Option<Self> {
         let configured = std::env::var_os("XDG_RUNTIME_DIR");
         let conventional = format!("/run/user/{}", unsafe { libc::geteuid() });
+        // A private test home is not a separate login. Never fall through
+        // to the owner's user manager, even when XDG is absent or unusable.
+        #[cfg(any(test, debug_assertions))]
+        if crate::config::paths::real_home_forbidden() {
+            return Self::detect_for_test(
+                crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").as_deref(),
+                configured.as_deref(),
+                Path::new(&conventional),
+            );
+        }
         configured.into_iter()
             .chain([conventional.into()])
             .filter_map(|dir| dir.into_string().ok())
             .find_map(Self::from_runtime_dir)
+    }
+
+    #[cfg(all(target_os = "linux", any(test, debug_assertions)))]
+    fn detect_for_test(
+        boundary: Option<&std::ffi::OsStr>,
+        configured: Option<&std::ffi::OsStr>,
+        conventional: &Path,
+    ) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let boundary = Path::new(boundary?);
+        let configured = Path::new(configured?);
+        let uid = unsafe { libc::geteuid() };
+        if !boundary.is_absolute() || !configured.starts_with(boundary)
+            || conventional.starts_with(boundary) || boundary.canonicalize().ok()? != boundary
+            || crate::config::paths::is_real_user_home(boundary)
+        {
+            return None;
+        }
+        let root = boundary.symlink_metadata().ok()?;
+        if !root.is_dir() || root.uid() != uid || root.mode() & 0o7777 != 0o700 {
+            return None;
+        }
+        let marker = boundary.join(crate::config::paths::PRIVATE_HOME_MARKER).symlink_metadata().ok()?;
+        if !marker.is_file() || marker.uid() != uid || marker.mode() & 0o022 != 0 {
+            return None;
+        }
+        // Reject traversal and any linked ancestor before probing the socket.
+        // The ordinary ownership, mode and socket checks still apply.
+        let mut path = boundary.to_path_buf();
+        for part in configured.strip_prefix(boundary).ok()?.components()
+            .chain(Path::new("systemd").components())
+        {
+            let std::path::Component::Normal(name) = part else { return None };
+            path.push(name);
+            let dir = path.symlink_metadata().ok()?;
+            if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o022 != 0 {
+                return None;
+            }
+        }
+        Self::from_runtime_dir(configured.to_str()?.to_owned())
     }
 
     #[cfg(target_os = "linux")]
@@ -414,7 +469,7 @@ impl LinuxRuntimeScope {
             ("CUTEX_LINUX_SCOPE_MEMORY_MAX_BYTES", "MemoryMax"),
             ("CUTEX_LINUX_SCOPE_TASKS_MAX", "TasksMax"),
         ] {
-            if let Some(value) = std::env::var_os(key) {
+            if let Some(value) = crate::config::env::var_os(key) {
                 let value = value.to_str()
                     .with_context(|| format!("{key} must be a positive decimal integer"))?;
                 args.push(scope_limit_argument(key, property, value)?);
@@ -563,7 +618,7 @@ fn terminate_systemd_scope(
         });
     };
     if !state.populated {
-        wait_for_scope_collection(unit_name)?;
+        wait_for_scope_collection(unit_name, linux_stop::COLLECTION_GRACE)?;
         return Ok(ManagedAgentScopeStopOutcome {
             found: false,
             stopped: true,
@@ -572,39 +627,22 @@ fn terminate_systemd_scope(
         });
     }
 
-    signal_scope(unit_name, "TERM", &state.cgroup_path)?;
-    if wait_for_scope_empty(&state.cgroup_path, SCOPE_STOP_WAIT)? {
-        wait_for_scope_collection(unit_name)?;
-        return Ok(ManagedAgentScopeStopOutcome {
-            found: true,
-            stopped: true,
-            forced: false,
-            detail: "scope_terminated".to_string(),
-        });
-    }
-    if !force {
-        return Ok(ManagedAgentScopeStopOutcome {
-            found: true,
-            stopped: false,
-            forced: false,
-            detail: "scope_terminate_timeout".to_string(),
-        });
-    }
-
-    signal_scope(unit_name, "KILL", &state.cgroup_path)?;
-    let stopped = wait_for_scope_empty(&state.cgroup_path, SCOPE_STOP_WAIT)?;
-    if stopped {
-        wait_for_scope_collection(unit_name)?;
-    }
+    use linux_stop::{Outcome, Signal};
+    let outcome = linux_stop::stop(force, |signal| {
+        let name = match signal { Signal::Term => "TERM", Signal::Kill => "KILL" };
+        signal_scope(unit_name, name, &state.cgroup_path)
+    }, |grace| wait_for_scope_empty(&state.cgroup_path, grace), |grace| wait_for_scope_collection(unit_name, grace))?;
+    let (stopped, forced, detail) = match outcome {
+        Outcome::Terminated => (true, false, "scope_terminated"),
+        Outcome::ForceKilled => (true, true, "scope_force_killed"),
+        Outcome::TermTimeout => (false, false, "scope_terminate_timeout"),
+        Outcome::KillTimeout => (false, true, "scope_force_kill_timeout"),
+    };
     Ok(ManagedAgentScopeStopOutcome {
         found: true,
         stopped,
-        forced: true,
-        detail: if stopped {
-            "scope_force_killed".to_string()
-        } else {
-            "scope_force_kill_timeout".to_string()
-        },
+        forced,
+        detail: detail.into(),
     })
 }
 
@@ -638,7 +676,7 @@ pub fn terminate_managed_agent_scope(
         });
     }
     windows_job::terminate_job(&job)?;
-    let stopped = windows_job::wait_for_job_empty(&job, SCOPE_STOP_WAIT)?;
+    let stopped = windows_job::wait_for_job_empty(&job, JOB_STOP_WAIT)?;
     Ok(ManagedAgentScopeStopOutcome {
         found: true,
         stopped,
@@ -720,10 +758,10 @@ fn current_systemd_scope_support(_require_launcher: bool) -> SystemdScopeSupport
 
 #[cfg(target_os = "linux")]
 fn systemd_run_has_required_options() -> bool {
-    let output = Command::new("systemd-run")
+    let output = checked_operation!(ProcessStart, Command::new("systemd-run")
         .arg("--help")
         .stdin(Stdio::null())
-        .output();
+        .output());
     let Ok(output) = output else {
         return false;
     };
@@ -754,6 +792,23 @@ fn scope_systemctl() -> anyhow::Result<Command> {
 
 #[cfg(target_os = "linux")]
 fn query_scope_state(unit_name: &str) -> anyhow::Result<Option<SystemdScopeState>> {
+    let (load_state, control_group) = query_scope_properties(unit_name)?;
+    if load_state == "not-found" {
+        return Ok(None);
+    }
+    if load_state != "loaded" {
+        anyhow::bail!("managed Agent scope {unit_name} has unexpected LoadState={load_state}");
+    }
+    let control_group = control_group
+        .filter(|value| !value.is_empty())
+        .with_context(|| format!("managed Agent scope {unit_name} omitted ControlGroup"))?;
+    let cgroup_path = cgroup_fs_path(unit_name, &control_group)?;
+    let populated = cgroup_is_populated(&cgroup_path)?;
+    Ok(Some(SystemdScopeState { control_group, cgroup_path, populated }))
+}
+
+#[cfg(target_os = "linux")]
+fn query_scope_properties(unit_name: &str) -> anyhow::Result<(String, Option<String>)> {
     let output = scope_systemctl()?
         .args([
             "--user",
@@ -785,25 +840,9 @@ fn query_scope_state(unit_name: &str) -> anyhow::Result<Option<SystemdScopeState
             control_group = Some(value.trim());
         }
     }
-    if load_state == Some("not-found") {
-        return Ok(None);
-    }
-    if load_state != Some("loaded") {
-        anyhow::bail!(
-            "managed Agent scope {unit_name} has unexpected LoadState={}",
-            load_state.unwrap_or("missing")
-        );
-    }
-    let control_group = control_group
-        .filter(|value| !value.is_empty())
-        .with_context(|| format!("managed Agent scope {unit_name} omitted ControlGroup"))?;
-    let cgroup_path = cgroup_fs_path(unit_name, control_group)?;
-    let populated = cgroup_is_populated(&cgroup_path)?;
-    Ok(Some(SystemdScopeState {
-        control_group: control_group.to_string(),
-        cgroup_path,
-        populated,
-    }))
+    let load_state = load_state.filter(|value| !value.is_empty())
+        .with_context(|| format!("managed Agent scope {unit_name} omitted LoadState"))?;
+    Ok((load_state.to_string(), control_group.map(str::to_owned)))
 }
 
 #[cfg(target_os = "linux")]
@@ -885,15 +924,46 @@ fn wait_for_scope_empty(cgroup_path: &Path, timeout: Duration) -> anyhow::Result
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_scope_collection(unit_name: &str) -> anyhow::Result<()> {
-    let started = Instant::now();
-    while started.elapsed() < SCOPE_STOP_WAIT {
-        if query_scope_state(unit_name)?.is_none() {
+fn wait_for_scope_collection(unit_name: &str, timeout: Duration) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // During collection the manager can still report `loaded` after
+        // dropping ControlGroup. Only `not-found` proves the unit was removed.
+        if query_scope_properties(unit_name)?.0 == "not-found" {
             return Ok(());
         }
-        thread::sleep(SCOPE_POLL_INTERVAL);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("managed Agent scope stopped but was not collected: {unit_name}");
+        }
+        thread::sleep(remaining.min(SCOPE_POLL_INTERVAL));
     }
-    anyhow::bail!("managed Agent scope stopped but was not collected: {unit_name}")
+}
+
+/// After stopping legacy PIDs, finish the Linux scope confirmation instead
+/// of treating process exit as proof that systemd has released the unit name.
+#[cfg(target_os = "linux")]
+pub fn confirm_managed_agent_scope_stop(cutex_session_id: &str) -> anyhow::Result<bool> {
+    let unit = managed_agent_scope_unit_name(cutex_session_id);
+    let (load_state, group) = query_scope_properties(&unit)?;
+    match load_state.as_str() {
+        "not-found" => return Ok(true),
+        "loaded" => {
+            if let Some(group) = group.filter(|value| !value.is_empty()) {
+                if cgroup_is_populated(&cgroup_fs_path(&unit, &group)?)? {
+                    return Ok(false);
+                }
+            }
+        }
+        _ => anyhow::bail!("managed Agent scope {unit} has unexpected LoadState={load_state}"),
+    }
+    wait_for_scope_collection(&unit, linux_stop::COLLECTION_GRACE)?;
+    Ok(true)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn confirm_managed_agent_scope_stop(cutex_session_id: &str) -> anyhow::Result<bool> {
+    managed_agent_scope_is_absent(cutex_session_id)
 }
 
 #[cfg(test)]
@@ -938,6 +1008,58 @@ mod tests {
         assert!(first
             .chars()
             .all(|value| value.is_ascii_alphanumeric() || matches!(value, '.' | '-' | '_')));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_manager_detection_never_escapes_to_a_valid_conventional_socket() {
+        use std::os::unix::{fs::{DirBuilderExt, PermissionsExt, symlink}, net::UnixListener};
+        let _guard = crate::config::paths::test_home_env_lock();
+        let base = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("sm-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let boundary = base.join("private");
+        let xdg = boundary.join("xdg");
+        let other = base.join("login");
+        let socket = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("systemd")).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(dir.join("systemd"), std::fs::Permissions::from_mode(0o700)).unwrap();
+            UnixListener::bind(dir.join("systemd/private")).unwrap()
+        };
+        let _conventional = socket(&other);
+        let _fixture = socket(&xdg);
+        let private = Some(boundary.as_os_str());
+        let detect = |candidate: &Path| {
+            SystemdUserManager::detect_for_test(private, Some(candidate.as_os_str()), &other)
+        };
+        std::fs::set_permissions(&boundary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(detect(&xdg).is_none(), "missing marker");
+        let marker = boundary.join(crate::config::paths::PRIVATE_HOME_MARKER);
+        std::fs::write(&marker, b"fixture").unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(detect(&xdg).unwrap().runtime_dir, xdg.to_str().unwrap());
+        assert!(SystemdUserManager::detect_for_test(private, None, &other).is_none());
+        assert!(SystemdUserManager::detect_for_test(None, Some(xdg.as_os_str()), &other).is_none());
+        assert!(SystemdUserManager::detect_for_test(private, Some(xdg.as_os_str()), &xdg).is_none());
+        assert!(detect(Path::new("")).is_none());
+        assert!(detect(Path::new("xdg")).is_none());
+        assert!(detect(&other).is_none());
+        assert!(detect(&boundary.join("../login")).is_none());
+        assert!(detect(&boundary.join("missing")).is_none());
+        symlink(&other, boundary.join("alias")).unwrap();
+        assert!(detect(&boundary.join("alias")).is_none());
+        let indirect = boundary.join("indirect");
+        std::fs::create_dir(&indirect).unwrap();
+        symlink(other.join("systemd"), indirect.join("systemd")).unwrap();
+        assert!(detect(&indirect).is_none());
+        std::fs::set_permissions(&boundary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(detect(&xdg).is_none(), "shared boundary");
+        std::fs::set_permissions(&boundary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        symlink(other.join("systemd/private"), &marker).unwrap();
+        assert!(detect(&xdg).is_none(), "linked marker");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(target_os = "linux")]

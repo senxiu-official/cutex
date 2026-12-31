@@ -11,6 +11,7 @@
 //! copies its bytes once from the login staging home. No function here returns,
 //! logs or formats a token.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read};
@@ -166,6 +167,13 @@ pub fn load() -> anyhow::Result<KimiAccountsFile> {
 
 /// Read-modify-write under the registry file lock.
 pub fn update_registry<T>(change: impl FnOnce(&mut KimiAccountsFile) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    update_registry_then(change, Ok)
+}
+
+fn update_registry_then<T, U>(
+    change: impl FnOnce(&mut KimiAccountsFile) -> anyhow::Result<T>,
+    finish: impl FnOnce(T) -> anyhow::Result<U>,
+) -> anyhow::Result<U> {
     static IN_PROCESS: Mutex<()> = Mutex::new(());
     let _guard = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
     let lock = lock_path()?;
@@ -187,8 +195,7 @@ pub fn update_registry<T>(change: impl FnOnce(&mut KimiAccountsFile) -> anyhow::
         registry.version = FILE_VERSION;
         write_private_pretty_json_atomic(&registry_path()?, &registry, "Kimi accounts")?;
     }
-    drop(file);
-    Ok(result)
+    finish(result)
 }
 
 pub fn validate_label(label: &str) -> anyhow::Result<String> {
@@ -258,14 +265,20 @@ pub fn profiles_using(store: &AccountsStore, id: &str) -> Vec<ProfileRef> {
 
 /// Every account's usage: profiles naming it, sessions whose frozen binding is on it.
 pub fn usage_by_account(registry: &KimiAccountsFile) -> BTreeMap<String, AccountUsage> {
+    account_usage(registry, false).unwrap_or_default()
+}
+
+fn account_usage(registry: &KimiAccountsFile, strict: bool) -> anyhow::Result<BTreeMap<String, AccountUsage>> {
     let mut out: BTreeMap<String, AccountUsage> =
         registry.accounts.iter().map(|account| (account.id.clone(), AccountUsage::default())).collect();
-    if let Ok(store) = crate::profiles::settings_api::load_store() {
-        for (id, usage) in out.iter_mut() {
+    match crate::profiles::settings_api::load_store() {
+        Ok(store) => for (id, usage) in out.iter_mut() {
             usage.profiles = profiles_using(&store, id);
-        }
+        },
+        Err(error) if strict => return Err(error),
+        Err(_) => {}
     }
-    let _ = crate::session::store::with_cutex_session_store(|sessions| {
+    let sessions = crate::session::store::with_cutex_session_store(|sessions| {
         for record in sessions.sessions.values() {
             let Some(account) = record.profile_binding.as_ref().and_then(|binding| binding.credential.kimi_account_id.as_deref()) else {
                 continue;
@@ -283,7 +296,10 @@ pub fn usage_by_account(registry: &KimiAccountsFile) -> BTreeMap<String, Account
             });
         }
     });
-    out
+    if strict {
+        sessions?;
+    }
+    Ok(out)
 }
 
 #[derive(Debug)]
@@ -308,6 +324,8 @@ impl std::fmt::Display for RemoveError {
     }
 }
 
+impl std::error::Error for RemoveError {}
+
 impl From<anyhow::Error> for RemoveError {
     fn from(error: anyhow::Error) -> Self {
         Self::Other(error)
@@ -326,26 +344,23 @@ pub fn remove(id: &str, delete_home: bool) -> Result<RemoveOutcome, RemoveError>
     if validate_id(id).is_err() {
         return Err(RemoveError::NotFound);
     }
-    let registry = load()?;
-    if registry.find(id).is_none() {
-        return Err(RemoveError::NotFound);
-    }
-    let usage = usage_by_account(&registry).remove(id).unwrap_or_default();
-    if !usage.profiles.is_empty() || usage.sessions.iter().any(|s| s.lifecycle == "active") {
-        return Err(RemoveError::InUse(usage));
-    }
-    cancel_logins_of(id);
-    let removed = update_registry(|registry| {
-        let index = registry.accounts.iter().position(|account| account.id == id).context("Kimi account removed concurrently")?;
+    let _profile_guard = crate::profiles::lifecycle::lock();
+    update_registry_then(|registry| {
+        let index = registry.accounts.iter().position(|account| account.id == id).ok_or(RemoveError::NotFound)?;
+        let usage = account_usage(registry, true)?.remove(id).unwrap_or_default();
+        if !usage.profiles.is_empty() || usage.sessions.iter().any(|s| s.lifecycle == "active") {
+            return Err(RemoveError::InUse(usage).into());
+        }
         Ok(registry.accounts.remove(index))
-    })?;
-    let home = account_home(id)?;
-    let mut home_deleted = false;
-    if delete_home && home.exists() {
-        std::fs::remove_dir_all(&home).with_context(|| format!("delete {}", home.display()))?;
-        home_deleted = true;
-    }
-    Ok(RemoveOutcome { removed, kept_home: (!home_deleted && home.exists()).then_some(home), home_deleted })
+    }, |removed| {
+        cancel_logins_of(id);
+        let home = account_home(id)?;
+        let home_deleted = delete_home && home.try_exists()?;
+        if home_deleted {
+            std::fs::remove_dir_all(&home).with_context(|| format!("delete {}", home.display()))?;
+        }
+        Ok(RemoveOutcome { removed, kept_home: (!home_deleted && home.exists()).then_some(home), home_deleted })
+    }).map_err(|error| error.downcast::<RemoveError>().unwrap_or_else(RemoveError::Other))
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +426,20 @@ pub fn credential_path(home: &Path, slot: &str) -> anyhow::Result<PathBuf> {
     Ok(home.join("credentials").join(format!("{slot}.json")))
 }
 
+fn refresh_digest(refresh: &str) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(refresh.as_bytes()))
+}
+
+pub(crate) fn mark_refresh_rejected(path: &Path, refresh: &str) -> anyhow::Result<()> {
+    write_private_bytes_atomic(&path.with_extension("refresh-rejected"), refresh_digest(refresh).as_bytes())
+}
+
+pub(crate) fn refresh_rejected(path: &Path, refresh: &str) -> bool {
+    std::fs::read_to_string(path.with_extension("refresh-rejected"))
+        .is_ok_and(|digest| digest == refresh_digest(refresh))
+}
+
 /// Classify a credential file as Kimi does (`token-state.ts`).
 pub fn read_credential_state(path: &Path) -> CredentialState {
     let Ok(raw) = std::fs::read(path) else { return CredentialState::Missing };
@@ -419,7 +448,7 @@ pub fn read_credential_state(path: &Path) -> CredentialState {
     if !non_empty("access_token") {
         return CredentialState::Revoked;
     }
-    if !non_empty("refresh_token") {
+    if !non_empty("refresh_token") || refresh_rejected(path, object["refresh_token"].as_str().unwrap_or_default()) {
         // Kimi treats it as valid until a refresh is needed; it cannot be
         // refreshed, so it is not a usable login for cutex.
         return CredentialState::Revoked;
@@ -520,7 +549,7 @@ impl Drop for RefreshLock {
     fn drop(&mut self) {
         if let Some((stop, handle)) = self.keeper.take() {
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = handle.join();
+            let _ = checked_operation!(ThreadWait, handle.join());
         }
         let _ = std::fs::remove_dir(&self.dir);
     }
@@ -861,18 +890,12 @@ fn spawn_login(cli: &super::kimi::KimiCli, account: &KimiAccount, staging_home: 
         .env("TMPDIR", &tmp)
         .env("TEMP", &tmp)
         .env("TMP", &tmp)
-        .env("KIMI_CODE_WATCH", "0")
-        .env("KIMI_DISABLE_TELEMETRY", "1")
-        .env("KIMI_DISABLE_CRON", "1")
-        .env("KIMI_CODE_NO_AUTO_UPDATE", "1")
-        .env("KIMI_CODE_REGION_MARKER", "off");
-    for (key, value) in &cli.env {
-        command.env(key, value);
-    }
+        .envs(cli.env.iter().map(|(key, value)| (key, value)))
+        .envs(crate::runtime::privacy::KIMI_SWITCHES.iter().copied());
     if let Some((oauth_host, base_url)) = test_hosts {
         command.env("KIMI_CODE_OAUTH_HOST", oauth_host).env("KIMI_CODE_BASE_URL", base_url);
-        if let Some(private) = std::env::var_os("CUTEX_TEST_PRIVATE_HOME") {
-            command.env("CUTEX_TEST_PRIVATE_HOME", private);
+        if let Some(private) = crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME") {
+            command.env_remove("TETHYS_UNE_TEST_PRIVATE_HOME").env("CUTEX_TEST_PRIVATE_HOME", private);
         }
     }
     command.current_dir(staging).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -888,7 +911,7 @@ fn spawn_login(cli: &super::kimi::KimiCli, account: &KimiAccount, staging_home: 
         command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         crate::platform::windows_job::create_agent_job(&format!("cutex-kimi-login-{}", uuid::Uuid::new_v4().simple()))?
     };
-    let child = command.spawn().map_err(|error| anyhow::anyhow!("start kimi login: {}", error.kind()))?;
+    let child = checked_operation!(ProcessStart, command.spawn()).map_err(|error| anyhow::anyhow!("start kimi login: {}", error.kind()))?;
     let process = LoginProcess { child, #[cfg(windows)] job, staging: staging_home };
     #[cfg(windows)]
     crate::platform::windows_job::adopt_suspended_child(&process.job, &process.child)?;
@@ -905,8 +928,8 @@ fn kill_login(child: &mut Child) {
         LOGIN_GROUP_KILLS.with(|count| count.set(count.get() + 1));
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = checked_operation!(ProcessStop, child.kill());
+    let _ = checked_operation!(ProcessWait, child.wait());
 }
 
 #[cfg(all(test, unix))]
@@ -1049,7 +1072,7 @@ fn drive_login(mut process: LoginProcess, entry: Arc<(Mutex<LoginEntry>, Condvar
                     let _ = crate::platform::windows_job::wait_for_job_empty(&process.job, Duration::from_secs(3));
                 }
                 if let Some(reader) = reader.take() {
-                    let _ = reader.join();
+                    let _ = checked_operation!(ThreadWait, reader.join());
                 }
                 if status.success() {
                     {

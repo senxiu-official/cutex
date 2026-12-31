@@ -2,6 +2,21 @@ use super::super::tests::{new_owner, params, queued, steered, Fake, SESSION, THR
 use super::*;
 
 #[test]
+fn paused_batch_leaves_the_current_turn_and_inputs_untouched() {
+    let mut fake = Fake::new();
+    fake.admission_paused = true;
+    let first = queued(&fake, "pause-a");
+    let second = queued(&fake, "pause-b");
+    let request = request(&[first.clone(), second.clone()]);
+    let error = run_many(&fake, SESSION, &request, None).unwrap_err();
+    assert_eq!(error.code, "agent_paused");
+    assert!(!error.retryable);
+    assert!(fake.calls().is_empty());
+    assert_eq!(fake.record("pause-a"), first);
+    assert_eq!(fake.record("pause-b"), second);
+}
+
+#[test]
 fn paged_history_proves_each_original_user_message_and_ignores_admission_markers() {
     let ids = vec!["a".into(), "b".into(), "c".into()];
     let mut cursors = Vec::new();
@@ -96,6 +111,36 @@ fn held(f: &Fake, id: &str) -> InputRecord {
         .transition(SESSION, id, Expect::ANY, Next::held("hostBusy"))
         .unwrap()
         .record
+}
+
+#[test]
+fn final_gate_defers_every_reserved_batch_member_and_resumes_once_in_order() {
+    for reason in ["admissionBusy", "agentPaused"] {
+        let f = Fake::new();
+        let records = [steered(&f, "a"), queued(&f, "b"), held(&f, "c")];
+        let original = request(&records);
+        f.final_gate.set(Some(reason));
+        let (result, execution) = run_many(&f, SESSION, &original, None).unwrap();
+        assert!(matches!(result.outcome, Outcome::Held { .. }));
+        assert_eq!(execution.unwrap().disposition, UserInputDisposition::Held);
+        assert_eq!(f.calls().iter().filter(|s| s.as_str() == "reserve").count(), 3);
+        assert!(f.batches.borrow().is_empty() && f.sent_inputs.borrow().is_empty());
+        let current = [f.record("a"), f.record("b"), f.record("c")];
+        for record in &current {
+            assert_eq!(record.state, InputState::Held);
+            assert_eq!(record.details[MARK]["deferredIds"], json!(["a","b","c"]));
+            assert!(f.repository.delivery(SESSION, &record.input_id).unwrap().is_none());
+        }
+        let identity = current[0].details[MARK]["identity"].clone();
+        run_many_mode(&f, SESSION, &request(&current), None, Some(&identity)).unwrap();
+        assert_eq!(f.batches.borrow().len(), 1);
+        assert_eq!(f.batches.borrow()[0].iter().map(|v| v["clientUserMessageId"].as_str().unwrap())
+            .collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(f.sent_inputs.borrow()[0][0]["text"], "c");
+        assert!(f.parked.borrow().is_empty());
+        run_many(&f, SESSION, &original, None).unwrap();
+        assert_eq!(f.sent_inputs.borrow().len(), 1);
+    }
 }
 
 #[test]

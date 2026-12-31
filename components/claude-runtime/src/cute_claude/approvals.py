@@ -14,7 +14,7 @@ import shlex
 import time
 from dataclasses import dataclass, field
 from .store import identifier
-from .errors import require
+from .errors import RpcError, require
 from .questions import questions_wire, read_answers, valid_no_answer
 
 MODES = {'default', 'acceptEdits', 'auto', 'bypassPermissions'}
@@ -102,15 +102,28 @@ class Approvals:
     def effective_mode(self, tid):
         return 'plan' if self.planning(tid) else self.mode(tid)
 
+    async def apply_live_mode(self, tid, owner, requested):
+        actual = await owner.set_permission_mode(requested)
+        if actual == requested:
+            return
+        confirmed = actual if isinstance(actual, str) and actual in MODES | {'plan'} else None
+        if confirmed is not None:
+            if confirmed != 'plan':
+                self.server.store.db.execute('INSERT OR REPLACE INTO thread_tool_approvals VALUES(?,?)', (tid, confirmed))
+            self.server.store.db.execute('INSERT OR REPLACE INTO thread_plan_mode VALUES(?,?)', (tid, int(confirmed == 'plan')))
+        message = (f'Claude reported permission mode {confirmed}, not {requested}' if confirmed else
+                   f'Claude did not confirm permission mode {requested}')
+        raise RpcError(-32020, message, {'requestedMode': requested, 'actualMode': confirmed})
+
     async def set_plan(self, tid, enabled):
         # Like Claude Code (shift+tab), plan mode can change while a turn runs:
         # the native session applies it from its next tool call on.
         self.server.store.thread(tid)
-        if self.planning(tid) == enabled:
-            return
         owner = getattr(self.server.engine.driver, 'owners', {}).get(tid)
         if owner is not None:
-            await owner.set_permission_mode('plan' if enabled else self.mode(tid))
+            await self.apply_live_mode(tid, owner, 'plan' if enabled else self.mode(tid))
+        elif self.planning(tid) == enabled:
+            return
         self.server.store.db.execute('INSERT OR REPLACE INTO thread_plan_mode VALUES(?,?)', (tid, int(enabled)))
 
     async def configure(self, tid, mode):
@@ -120,7 +133,7 @@ class Approvals:
         # set_permission_mode applies it to the live session at once.
         owner = getattr(self.server.engine.driver, 'owners', {}).get(tid) if hasattr(self.server.engine, 'driver') else None
         if owner is not None:
-            await owner.set_permission_mode('plan' if self.planning(tid) else mode)
+            await self.apply_live_mode(tid, owner, 'plan' if self.planning(tid) else mode)
         self.server.store.db.execute('INSERT OR REPLACE INTO thread_tool_approvals VALUES(?,?)', (tid,mode))
         return {'threadId':tid, 'mode':mode, 'scope':'sdk-tools'}
 
@@ -181,10 +194,10 @@ class Approvals:
                 await self.server.engine.emit(tid,'thread/status/changed',{
                     'threadId':tid,'status':{'type':'active','activeFlags':[]}})
 
-    async def request_command(self, tid, turn_id, item_id, command, reason=None, rules=None):
+    async def request_command(self, tid, turn_id, item_id, command, reason=None, rules=None, *, allow_session=True):
         """`item/commandExecution/requestApproval` for a native tool call; returns the decision.
         ``rules``: Claude permission rules offered for "always allow in this project"."""
-        decisions = ['accept', 'acceptForSession']
+        decisions = ['accept', 'acceptForSession'] if allow_session else ['accept']
         if rules:
             decisions.append({RULE_DECISION: {'rules': list(rules)}})
         params = {

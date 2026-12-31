@@ -1,8 +1,9 @@
 import { createServer } from 'node:http';
+import { createConnection } from 'node:net';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFileSync, writeFileSync, renameSync, unlinkSync, lstatSync, chmodSync, statSync } from 'node:fs';
+import { readFileSync, readSync, writeFileSync, renameSync, unlinkSync, lstatSync, chmodSync, statSync } from 'node:fs';
 import { isAbsolute, resolve, dirname, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DshRuntime, capabilities, DEFAULT_MODEL } from './runtime.mjs';
@@ -84,6 +85,34 @@ function readImage(item) {
 
 /** One native DSH session per independent server; peer lifetime never owns runtime lifetime. */
 export async function startServer(config) {
+  const daemonPipe = process.argv[2] === '--cutex-daemon-pipe';
+  const pipeName = daemonPipe ? process.argv[3] : undefined;
+  let lease;
+  if (daemonPipe) {
+    const secret = Buffer.alloc(64);
+    if (pipeName) {
+      check(process.platform === 'win32' && pipeName.startsWith('\\\\.\\pipe\\cutex-acp-'), 'invalid ACP bootstrap pipe');
+      lease = createConnection(pipeName);
+      let offset = 0;
+      for await (const chunk of lease.iterator({ destroyOnReturn: false })) {
+        check(offset + chunk.length <= secret.length, 'invalid ACP daemon credential length');
+        offset += chunk.copy(secret, offset);
+        if (offset === secret.length) break;
+      }
+      check(offset === secret.length, 'missing ACP daemon credential');
+    } else {
+      // fd 0 is inherited on Linux. The daemon retains its write end.
+      lease = process.stdin;
+      for (let offset = 0; offset < secret.length;) {
+        const read = readSync(0, secret, offset, secret.length - offset);
+        check(read > 0, 'missing ACP daemon credential');
+        offset += read;
+      }
+    }
+    const token = secret.toString('ascii');
+    check(/^[a-f0-9]{64}$/.test(token), 'invalid ACP daemon credential');
+    config = { ...config, token, socketPath: undefined };
+  }
   if (config.socketPath !== undefined) validateSocketPath(config.socketPath);
   else check(typeof config.token === 'string' && config.token.length >= 24 && !/[\s\x00-\x1f\x7f]/.test(config.token), 'explicit bearer token (at least 24 characters) required');
   check(!config.readyFile || isAbsolute(config.readyFile), 'readyFile must be absolute');
@@ -145,7 +174,7 @@ export async function startServer(config) {
     });
   }
   const reader = config.readOnly ? new HistoryReader(config) : null;
-  const advertised = reader ? { ...capabilities, resume: false, interrupt: false, readOnly: true, tokenUsage: false, threadSettingsUpdate: false } : { ...capabilities, tokenUsage: true, interAgentMessages: true, inputAdmissions: ['exclusive_turn'] };
+  const advertised = reader ? { ...capabilities, resume: false, interrupt: false, readOnly: true, tokenUsage: false, threadSettingsUpdate: false } : { ...capabilities, tokenUsage: true, interAgentMessages: true, inputAdmissions: ['exclusive_turn'], externalInputDelegationSourceV1: true };
   runtime = reader ? { sessionId: config.threadId, cwd: config.cwd, replay: () => reader.events(), close: async () => reader.close(), rpc: {} }
     : new DshRuntime({ ...config, secrets, model: config.model ?? (config.secretEnvMappings?.length ? DEFAULT_MODEL : undefined), sessionsRoot: config.sessionsRoot, installRoot: config.env?.DSH_INSTALL_ROOT ?? config.env?.DSH_SPIKE_INSTALL_ROOT, approve, emit: event => {
     // Raw ACP updates remain internal; only the projected app-server events go on wire.
@@ -236,7 +265,7 @@ export async function startServer(config) {
       check(object(caps), 'capabilities must be an object');
       check(caps.optOutNotificationMethods === undefined || (Array.isArray(caps.optOutNotificationMethods) && caps.optOutNotificationMethods.every(x => typeof x === 'string')), 'invalid notification opt-outs');
       peer.initialized = true;
-      peer.interactive = caps.dshInteractiveApprovals === true;
+      peer.interactive = !unix && (caps.dshInteractiveApprovals === true);
       peer.optOut = new Set(caps.optOutNotificationMethods ?? []);
       return { userAgent: 'cutex-dsh-app-server/experimental', capabilities: advertised, runtimeId };
     }
@@ -266,7 +295,7 @@ export async function startServer(config) {
     }
     if (method === 'thread/read') return { thread: thread(params.includeTurns === true) };
     if (method === 'thread/turns/list' || method === 'thread/items/list') return history().handle(method, params);
-    if (method === 'thread/busy') return { busy: Boolean(runtime.turnId), turnId: runtime.turnId ?? null };
+    if (method === 'thread/busy') return { busy: Boolean(runtime.turnId || runtime.recovering || runtime.deliveries.wantsTurn()), turnId: runtime.turnId ?? null };
     if (method === 'dsh/runtime/status') return { runtimeId, threadId: runtime.sessionId, sessionId: runtime.sessionId,
       ...(config.threadId === undefined ? {} : { nativeSessionId: runtime.sessionId }),
       busy: Boolean(runtime.turnId), activeTurnId: runtime.turnId ?? null, pendingApprovals: pending.size,
@@ -284,7 +313,8 @@ export async function startServer(config) {
         : { type: 'image', sha256: createHash('sha256').update(i.url).digest('hex') });
       subscribe(peer);
       // prompt records turn/started synchronously before its first await.
-      const task = runtime.prompt(params.input.filter(i => i.type === 'text').map(i => i.text).join('\n'), decoded, originals);
+      const clientId = typeof params.clientUserMessageId === 'string' && params.clientUserMessageId ? params.clientUserMessageId : undefined;
+      const task = runtime.prompt(params.input.filter(i => i.type === 'text').map(i => i.text).join('\n'), decoded, originals, clientId);
       const turn = { id: runtime.turnId, status: 'inProgress', items: [], error: null };
       void task.catch(error => { lastError = redact(error.message); });
       return { turn };
@@ -357,7 +387,7 @@ export async function startServer(config) {
         const request = pending.get(message.id);
         if (request?.targets.has(peer) && peer.ready && peer.interactive && peer.subscribed) {
           const decision = message.error ? null : message.result?.decision;
-          settle(message.id, ['accept', 'decline', 'cancel'].includes(decision) ? { decision } : null);
+          settle(message.id, ['accept', 'acceptForSession', 'decline', 'cancel'].includes(decision) ? { decision } : null);
         }
         return;
       }
@@ -379,7 +409,12 @@ export async function startServer(config) {
   }
   async function close() {
     if (closing) return closing;
+    if (lease && runtime.turnId) {
+      try { runtime.store.append({ method: 'acp/daemonInterrupted', params: { threadId: runtime.sessionId, turnId: runtime.turnId } }); }
+      catch { console.error('acp_daemon_interruption_write_failed'); }
+    }
     closing = (async () => {
+      lease?.destroy();
       for (const id of pending.keys()) settle(id, null);
       for (const peer of peers) peer.ws.terminate();
       http.closeAllConnections?.();
@@ -402,6 +437,14 @@ export async function startServer(config) {
     } else {
       await new Promise((done, reject) => { http.once('error', reject); http.listen(0, '127.0.0.1', done); });
       endpoint = `ws://127.0.0.1:${http.address().port}`;
+    }
+    if (lease) {
+      const leaseEnded = () => { void close().catch(() => { process.exitCode = 1; }); };
+      lease.once('end', leaseEnded);
+      lease.once('close', leaseEnded);
+      lease.once('error', leaseEnded);
+      check(!lease.destroyed && !lease.readableEnded, 'ACP daemon lease ended during startup');
+      lease.resume();
     }
     const ready = { pid: process.pid, endpoint, threadId: wireThreadId(), runtimeId,
       ...(config.threadId === undefined ? {} : { nativeSessionId: config.readOnly ? reader.nativeSessionId ?? null : runtime.sessionId }) };
@@ -456,7 +499,12 @@ export function configFromEnv(env = process.env) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const server = await startServer(configFromEnv());
+    const config = configFromEnv();
+    if (!config.readOnly && process.argv[2] !== '--cutex-daemon-pipe') {
+      console.error('acp_daemon_transport_required: DSH needs a Cutex daemon with private ACP transport.');
+      process.exit(78);
+    }
+    const server = await startServer(config);
     const stop = () => { void server.close().catch(() => { process.exitCode = 1; }); };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);

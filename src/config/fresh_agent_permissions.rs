@@ -8,11 +8,12 @@
 //!
 //! - Runs at the start of EVERY `cutex` process (before any command writes
 //!   into the home), so the first process of a brand-new home sees it empty.
-//!   A start that finds the record changes nothing: a home this binary
+//!   A start that finds a completed record changes nothing: a home this binary
 //!   created is never mistaken for an existing one on its second start.
 //! - **Existing** home = any of `accounts.json` (profiles), the session
 //!   store (`cutex-sessions.sqlite3` / `cutex-sessions.json`), the `runtime`
-//!   dir or the legacy `~/.codez-cli` dir is present, or `config.json` holds
+//!   dir (except for the daemon admission lock alone) or the legacy
+//!   `~/.codez-cli` dir is present, or `config.json` holds
 //!   a key outside the bootstrap set (see [`BOOTSTRAP_CONFIG_KEYS`]: the
 //!   tokens and listener / instance settings the install guide writes before
 //!   the first `cutex` command). A bootstrap-only `config.json` is no
@@ -22,10 +23,13 @@
 //!   with the OLD built-in value (`danger-full-access`, `never`, network
 //!   off), so new agents launch exactly as before. The record lists the
 //!   previous stored values and what was written.
-//! - **Fresh** home = none of those: nothing is written but the record; new
-//!   agents follow the new built-in default.
-//! - The config edit is done on the raw JSON (unknown fields kept) and before
-//!   the record, so an interrupted run is simply repeated (idempotent).
+//! - **Fresh** home = none of those. New agents follow the built-in default.
+//!   Seed the host settings that differ from legacy missing-field defaults
+//!   explicitly, so an upgrade (even with a former "fresh" record) keeps its
+//!   behavior and rollback can read a new installation's choices.
+//! - Existing homes get their raw JSON edit before the record. For fresh
+//!   homes, record the decision *first* with a pending bit: otherwise a
+//!   crash could turn the seeded config into evidence for full access.
 //! - Errors never fail the command; the migration is retried on the next one.
 //!   One exception: a FRESH home whose decision cannot be recorded fails the
 //!   process ([`FreshDecisionUnrecorded`]) before any command writes into the
@@ -73,18 +77,34 @@ pub const BOOTSTRAP_CONFIG_KEYS: &[&str] = &[
     "instance",
 ];
 
-/// Whether `config.json` shows prior use. Missing = no; unreadable,
-/// unparsable or not an object = error (the migration is retried).
-fn config_is_evidence(config_path: &Path) -> anyhow::Result<bool> {
+/// Missing means empty. Invalid data must never be replaced with defaults.
+fn read_config(config_path: &Path) -> anyhow::Result<Map<String, Value>> {
     let raw = match std::fs::read(config_path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(error) => return Err(error).with_context(|| format!("read {}", config_path.display())),
     };
-    let config = serde_json::from_slice::<Value>(&raw)
-        .with_context(|| format!("parse {}", config_path.display()))?;
-    let root = config.as_object().context("config.json is not an object")?;
-    Ok(root.keys().any(|key| !BOOTSTRAP_CONFIG_KEYS.contains(&key.as_str())))
+    serde_json::from_slice(&raw).with_context(|| format!("parse {}", config_path.display()))
+}
+
+// Management acquires this lock before migrations. An empty runtime
+// directory, or one with any other entry, remains evidence of prior use.
+fn daemon_lock_only(runtime: &Path) -> anyhow::Result<bool> {
+    let mut entries = std::fs::read_dir(runtime)?;
+    Ok(entries.next().transpose()?.is_some_and(|e| e.file_name() == "management-daemon.lock")
+        && entries.next().is_none())
+}
+
+fn finish_fresh_install(config_path: &Path, record_path: &Path, mut record: Value) -> anyhow::Result<()> {
+    let mut config = read_config(config_path)?;
+    config.entry("archive_delete_empty").or_insert(json!(false));
+    let workflows = config.entry("workflows").or_insert_with(|| json!({}));
+    let defaults = crate::workflows::WorkflowSettings::fresh_install();
+    workflows.as_object_mut().context("workflows is not an object")?
+        .entry("autoResumeAfterRestart").or_insert(json!(defaults.auto_resume_after_restart));
+    crate::config::atomic::write_private_pretty_json_atomic(config_path, &config, "config file")?;
+    record.as_object_mut().context("invalid install record")?.remove("freshDefaultsPending");
+    crate::config::atomic::write_private_pretty_json_atomic(record_path, &record, "fresh-agent-permissions record")
 }
 
 /// Agent permission defaults before 2026-10-15 (stored key, value).
@@ -98,7 +118,7 @@ fn previous_builtin() -> [(&'static str, Value); 3] {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    /// The record existed: nothing done.
+    /// The record existed. Any interrupted initialization has been finished.
     AlreadyDone,
     Fresh,
     /// Existing home; the fields written (empty = all were explicit already).
@@ -112,7 +132,7 @@ pub struct FreshDecisionUnrecorded;
 
 impl std::fmt::Display for FreshDecisionUnrecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("could not record the fresh-agent-permissions decision for this new cutex home; nothing else was written, fix the home's permissions / disk and run cutex again")
+        f.write_str("could not finish initializing this new cutex home, fix the home's permissions / disk and run cutex again")
     }
 }
 
@@ -151,39 +171,36 @@ pub fn run_on_startup(component: &str, quiet: bool) -> anyhow::Result<()> {
 pub fn run_at(cutex_dir: &Path, legacy_exists: bool, now: DateTime<Utc>) -> anyhow::Result<Outcome> {
     // This one-time raw-JSON migration preserves unknown fields; share the
     // normal config writer fence across its decision and exact-byte update.
-    let _config_guard = super::store::config_write_lock(&cutex_dir.join("config.json"))?;
+    let config_path = cutex_dir.join("config.json");
+    let _config_guard = super::store::config_write_lock(&config_path)?;
     let archive = cutex_dir.join(ARCHIVE_ROOT);
     let record_path = archive.join(RECORD_FILE);
     if record_path.exists() {
+        let input = std::io::BufReader::new(std::fs::File::open(&record_path)?);
+        let record: Value = serde_json::from_reader(input)?;
+        if record["schema"] == RECORD_SCHEMA && record["home"] == "fresh" && record["freshDefaultsPending"] == true {
+            finish_fresh_install(&config_path, &record_path, record).context(FreshDecisionUnrecorded)?;
+        }
         return Ok(Outcome::AlreadyDone);
     }
+    let mut config = read_config(&config_path)?;
     let mut evidence: Vec<String> = Vec::new();
-    if config_is_evidence(&cutex_dir.join("config.json"))? {
+    if config.keys().any(|key| !BOOTSTRAP_CONFIG_KEYS.contains(&key.as_str())) {
         evidence.push("config.json".into());
     }
-    evidence.extend(
-        EVIDENCE
-            .iter()
-            .filter(|name| cutex_dir.join(name).exists())
-            .map(|name| name.to_string()),
-    );
+    for name in EVIDENCE {
+        let path = cutex_dir.join(name);
+        if path.try_exists()? && !(*name == "runtime" && daemon_lock_only(&path)?) {
+            evidence.push(name.to_string());
+        }
+    }
     if legacy_exists {
         evidence.push(".codez-cli (legacy)".into());
     }
     let mut previous = Value::Null;
     let mut written = Map::new();
     if !evidence.is_empty() {
-        let config_path = cutex_dir.join("config.json");
-        let mut config = match std::fs::read(&config_path) {
-            Ok(raw) => serde_json::from_slice::<Value>(&raw)
-                .with_context(|| format!("parse {}", config_path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
-            Err(error) => return Err(error).with_context(|| format!("read {}", config_path.display())),
-        };
-        let root = config
-            .as_object_mut()
-            .context("config.json is not an object")?;
-        let defaults = root
+        let defaults = config
             .entry("new_thread_defaults")
             .or_insert_with(|| json!({}));
         if defaults.is_null() {
@@ -211,7 +228,7 @@ pub fn run_at(cutex_dir: &Path, legacy_exists: bool, now: DateTime<Utc>) -> anyh
     }
     let fresh = evidence.is_empty();
     let home = if fresh { "fresh" } else { "existing" };
-    let record = json!({
+    let mut record = json!({
         "schema": RECORD_SCHEMA,
         "at": now.to_rfc3339_opts(SecondsFormat::Secs, true),
         "home": home,
@@ -225,7 +242,14 @@ pub fn run_at(cutex_dir: &Path, legacy_exists: bool, now: DateTime<Utc>) -> anyh
         }
         crate::management::client_tokens::ensure_private_dir(&cutex_dir.join("archive"))?;
         crate::management::client_tokens::ensure_private_dir(&archive)?;
-        crate::config::atomic::write_private_pretty_json_atomic(&record_path, &record, "fresh-agent-permissions record")
+        if fresh {
+            record["freshDefaultsPending"] = json!(true);
+        }
+        crate::config::atomic::write_private_pretty_json_atomic(&record_path, &record, "fresh-agent-permissions record")?;
+        if fresh {
+            finish_fresh_install(&config_path, &record_path, record)?;
+        }
+        Ok(())
     })();
     if let Err(error) = written_record {
         return Err(if fresh { error.context(FreshDecisionUnrecorded) } else { error });
@@ -262,7 +286,10 @@ mod tests {
     fn a_fresh_home_gets_auto_and_stays_fresh_on_its_second_start() {
         let root = temp_home("fresh").join(".cutex");
         assert_eq!(run_at(&root, false, Utc::now()).unwrap(), Outcome::Fresh);
-        assert!(!root.join("config.json").exists());
+        let saved = read_config(&root.join("config.json")).unwrap();
+        assert_eq!(saved["archive_delete_empty"], false);
+        assert_eq!(saved["workflows"], json!({"autoResumeAfterRestart": false}));
+        assert!(record(&root).get("freshDefaultsPending").is_none());
         assert_eq!(record(&root)["home"], "fresh");
         let agent = agent_defaults(&root).resolve(ThreadKind::Agent);
         assert_eq!((agent.sandbox.as_str(), agent.approval.as_str()), ("workspace-write", "on-request"));
@@ -356,7 +383,10 @@ mod tests {
             assert_eq!(rec["home"], "fresh");
             assert_eq!(rec["evidence"], json!([]));
             let raw: Value = serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
-            assert_eq!(raw, config, "bootstrap config left untouched");
+            let mut expected = config;
+            expected["archive_delete_empty"] = json!(false);
+            expected["workflows"] = json!({"autoResumeAfterRestart": false});
+            assert_eq!(raw, expected, "bootstrap values kept");
             let agent = agent_defaults(&root).resolve(ThreadKind::Agent);
             assert_eq!((agent.sandbox.as_str(), agent.approval.as_str()), ("workspace-write", "on-request"));
             assert!(agent.network_access);
@@ -366,6 +396,98 @@ mod tests {
             assert_eq!(record(&root)["home"], "fresh");
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn daemon_admission_alone_is_fresh_but_prior_runtime_state_is_not() {
+        for used in [false, true] {
+            let root = temp_home("admission");
+            let runtime = root.join("runtime");
+            std::fs::create_dir(&runtime).unwrap();
+            std::fs::write(runtime.join("management-daemon.lock"), b"").unwrap();
+            if used {
+                std::fs::write(runtime.join("state"), b"").unwrap();
+            }
+            let outcome = run_at(&root, false, Utc::now()).unwrap();
+            assert_eq!(outcome == Outcome::Fresh, !used);
+            let config: CodezConfig = serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
+            assert_eq!(config.workflows.auto_resume_after_restart, used);
+            assert_eq!(config.archive_delete_empty, used);
+            assert!(config.workflows.require_approval);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn workflow_upgrades_keep_old_missing_fields_and_explicit_choices() {
+        for (before, resume) in [
+            (json!({}), true),
+            (json!({"workflows": {"defaultMaxAgents": 4}}), true),
+            (json!({"workflows": {"autoResumeAfterRestart": true}}), true),
+            (json!({"workflows": {"autoResumeAfterRestart": false}}), false),
+        ] {
+            let root = temp_home("workflow-upgrade");
+            let archive = root.join(ARCHIVE_ROOT);
+            std::fs::create_dir_all(&archive).unwrap();
+            let old = json!({"schema": RECORD_SCHEMA, "home": "fresh"});
+            std::fs::write(archive.join(RECORD_FILE), old.to_string()).unwrap();
+            let path = root.join("config.json");
+            std::fs::write(&path, before.to_string()).unwrap();
+            assert_eq!(run_at(&root, false, Utc::now()).unwrap(), Outcome::AlreadyDone);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before.to_string());
+            let config: CodezConfig = serde_json::from_value(before).unwrap();
+            assert_eq!(config.workflows.auto_resume_after_restart, resume);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn pending_fresh_install_retries_without_reclassifying_or_overwriting() {
+        let root = temp_home("interrupted");
+        let archive = root.join(ARCHIVE_ROOT);
+        std::fs::create_dir_all(&archive).unwrap();
+        let pending = json!({"schema": RECORD_SCHEMA, "home": "fresh", "freshDefaultsPending": true});
+        std::fs::write(archive.join(RECORD_FILE), pending.to_string()).unwrap();
+        let path = root.join("config.json");
+        std::fs::write(&path, b"{").unwrap();
+        let error = run_at(&root, false, Utc::now()).unwrap_err();
+        assert!(error.downcast_ref::<FreshDecisionUnrecorded>().is_some());
+        assert_eq!(record(&root), pending);
+        let before = json!({"workflows": {"autoResumeAfterRestart": true}, "archive_delete_empty": true, "future": 42});
+        std::fs::write(&path, before.to_string()).unwrap();
+        assert_eq!(run_at(&root, false, Utc::now()).unwrap(), Outcome::AlreadyDone);
+        assert_eq!(Value::Object(read_config(&path).unwrap()), before);
+        assert!(record(&root).get("freshDefaultsPending").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_delete_empty_keeps_legacy_choices_and_fresh_opt_in_after_restart() {
+        for choice in [None, Some(true), Some(false)] {
+            let root = temp_home("archive-upgrade");
+            let path = root.join("config.json");
+            std::fs::write(root.join("accounts.json"), b"{}").unwrap();
+            if let Some(value) = choice {
+                std::fs::write(&path, json!({"archive_delete_empty": value}).to_string()).unwrap();
+            }
+            assert!(matches!(run_at(&root, false, Utc::now()).unwrap(), Outcome::Existing { .. }));
+            let config: CodezConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(config.archive_delete_empty, choice.unwrap_or(true));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        let root = temp_home("archive-opt-in");
+        let path = root.join("config.json");
+        assert_eq!(run_at(&root, false, Utc::now()).unwrap(), Outcome::Fresh);
+        let mut config: CodezConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!config.archive_delete_empty);
+        config.archive_delete_empty = true;
+        let saved = serde_json::to_value(config).unwrap();
+        assert_eq!(saved["workflows"]["autoResumeAfterRestart"], false);
+        std::fs::write(&path, saved.to_string()).unwrap();
+        assert_eq!(run_at(&root, false, Utc::now()).unwrap(), Outcome::AlreadyDone);
+        assert_eq!(read_config(&path).unwrap()["archive_delete_empty"], true);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -101,8 +101,7 @@ pub fn resolve_agent_message_sender_name(
         .as_ref()
         .filter(|value| !value.trim().is_empty())
     {
-        return state
-            .lock()
+        return AgentBusState::roster(state, Some(agent_id))
             .ok()
             .and_then(|state| state.agents.get(agent_id).map(|agent| agent.name.clone()))
             .unwrap_or_else(|| agent_id.clone());
@@ -176,19 +175,21 @@ pub fn resolve_agent_target_for_sender_with_sessions(
 pub fn resolve_agent_target_with_notes(
     state:&Arc<Mutex<AgentBusState>>,target:&str,sender_agent_id:Option<&str>,all_groups:bool,
 ) -> anyhow::Result<(String,Vec<crate::agent_names::RenameNote>)> {
-    let (exact_runtime,visible)={
-        let state=state.lock().map_err(|_|anyhow!("agent bus state lock poisoned"))?;
-        (state.agents.contains_key(target),visible_agents_for_request(&state,sender_agent_id,all_groups))
-    };
-    if exact_runtime||visible.iter().any(|agent|agent.session_id.as_deref()==Some(target)) {
-        return resolve_registered_target(state,target,sender_agent_id,all_groups,None).map(|id|(id,Vec::new()));
-    }
+    // An old endpoint may still advertise this durable ID as its native
+    // session. Consult the current session before accepting a roster alias.
     if is_full_durable_cutex_session_id(target) {
         let mut sessions=CutexSessionStore::default();
         if let Some(record)=crate::session::store::shared_session_row(target)? {
             sessions.sessions.insert(target.into(),(*record).clone());
         }
         return resolve_registered_target(state,target,sender_agent_id,all_groups,Some(&sessions)).map(|id|(id,Vec::new()));
+    }
+    let (exact_runtime,visible)={
+        let state = AgentBusState::roster_for(state, |id| sender_agent_id == Some(id) || target == id)?;
+        (state.agents.contains_key(target),visible_agents_for_request(&state,sender_agent_id,all_groups))
+    };
+    if exact_runtime||visible.iter().any(|agent|agent.session_id.as_deref()==Some(target)) {
+        return resolve_registered_target(state,target,sender_agent_id,all_groups,None).map(|id|(id,Vec::new()));
     }
     let sessions=crate::session::store::with_cutex_session_store(|store| {
         let mut selected=CutexSessionStore::default();
@@ -233,16 +234,22 @@ fn resolve_registered_target(
     state:&Arc<Mutex<AgentBusState>>,target:&str,sender_agent_id:Option<&str>,all_groups:bool,
     sessions:Option<&CutexSessionStore>,
 ) -> anyhow::Result<String> {
-    let state = state
-        .lock()
-        .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
+    // Reconciliation can publish the session row before the runtime is in
+    // the roster. Bind the wait to that runtime, including for formal names.
+    // The ordinary durable resolver still checks ambiguity and visibility.
+    let record = sessions.and_then(|store| store.sessions.values()
+        .find(|record| record.cutex_session_id == target));
+    let current = record.and_then(|record| record.current_runtime_agent_id.as_deref());
+    let state = AgentBusState::roster_for(state, |id| {
+        sender_agent_id == Some(id) || target == id || current == Some(id)
+    })?;
     let visible_agents = visible_agents_for_request(&state, sender_agent_id, all_groups);
     let scope_label = if all_groups {
         "registered agent scope"
     } else {
         "visible group scope"
     };
-    if durable_target_requested(target, sessions) {
+    if record.is_some() || is_full_durable_cutex_session_id(target) {
         return resolve_durable_target(&state, &visible_agents, target, sessions, scope_label)
             .map(|agent| agent.id)
             .map_err(anyhow::Error::from);
@@ -305,15 +312,6 @@ pub fn is_full_durable_cutex_session_id(target: &str) -> bool {
     target
         .strip_prefix("cutex.")
         .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
-}
-
-fn durable_target_requested(target: &str, sessions: Option<&CutexSessionStore>) -> bool {
-    sessions.is_some_and(|store| {
-        store
-            .sessions
-            .values()
-            .any(|record| record.cutex_session_id == target)
-    }) || is_full_durable_cutex_session_id(target)
 }
 
 fn roster_agent_matches_session(agent: &AgentBusAgent, record: &CutexSessionRecord) -> bool {
@@ -490,7 +488,7 @@ pub fn resolve_agent_target_from_agent_list(
     } else {
         agents.to_vec()
     };
-    if durable_target_requested(target, None) {
+    if is_full_durable_cutex_session_id(target) {
         return resolve_durable_target(
             &AgentBusState::default(),
             &visible_agents,
@@ -512,8 +510,7 @@ pub fn agent_bus_agent_snapshot_by_id(
     state: &Arc<Mutex<AgentBusState>>,
     agent_id: &str,
 ) -> Option<AgentBusAgent> {
-    state
-        .lock()
+    AgentBusState::roster(state, Some(agent_id))
         .ok()
         .and_then(|state| state.agents.get(agent_id).cloned())
 }

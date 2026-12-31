@@ -442,6 +442,66 @@ fn builder_error_does_not_block_later_notice_or_owner_and_limit_is_respected() {
 }
 
 #[test]
+fn native_delivery_reads_one_view_per_stage_and_rechecks_during_freeze() {
+    let f = Fixture::new();
+    f.on(|| {
+        let repo = &f.repository;
+        f.queue("view");
+        f.queue("unrelated");
+        assert!(matches!(repo.native_delivery(SESSION, "missing").unwrap(), NativeDelivery::Missing));
+        assert!(repo.native_delivery(SENDER, "view").is_err());
+        let (initial, cost) = crate::store::metrics::measure(|| repo.native_delivery(SESSION, "view").unwrap());
+        let NativeDelivery::Present(initial) = initial else { panic!("missing view") };
+        assert_eq!(initial.canonical().unwrap().id, "view");
+        assert!(initial.unfrozen() && !initial.skipped_wait());
+        // Fresh keyed writes at the default version have no state/version
+        // row. A hit is counted at both SQL materialization and decode.
+        assert_eq!(cost.rows_visited, 1, "only the selected message");
+        assert_eq!(cost.rows_materialized, 2, "one message read and decoded");
+        repo.set_owner_hold(SESSION, "view", true).unwrap();
+        assert!(repo.freeze_native_source(SESSION, "view", &initial, envelope).is_err());
+        repo.set_owner_hold(SESSION, "view", false).unwrap();
+        repo.freeze_external_input(SESSION, "view", envelope).unwrap();
+        let (current, cost) = crate::store::metrics::measure(|| repo.native_delivery(SESSION, "view").unwrap());
+        let NativeDelivery::Present(current) = current else { panic!("missing frozen view") };
+        // The owner hold upgraded the store and persisted state/version.
+        assert_eq!(cost.rows_visited, 2, "only the selected message and version");
+        assert_eq!(cost.rows_materialized, 4, "one message and version read and decoded");
+        assert!(!current.unfrozen());
+        f.note("passive");
+        let NativeDelivery::Present(note) = repo.native_delivery(SESSION, "passive").unwrap()
+            else { panic!("missing note") };
+        assert!(!note.canonical().unwrap().trigger_turn);
+    });
+}
+
+#[test]
+fn external_freeze_rechecks_hold_and_reuses_competing_identity_after_preparation() {
+    let f = Fixture::new();
+    f.on(|| {
+        let repo = &f.repository;
+        f.queue("preparing");
+        let result = repo.freeze_external_input(SESSION, "preparing", |message| {
+            // Fail promptly on regression before attempting a nested writer.
+            drop(repo.process_lock.try_lock().expect("builder owns the process lock"));
+            let file = open_private_lock(&repo.root.join(AGENT_BUS_LOCK_FILE))?;
+            file.try_lock().expect("builder owns the file lock");
+            drop(file);
+            assert!(repo.set_owner_hold(SESSION, "preparing", true)?);
+            envelope(message)
+        });
+        assert!(result.unwrap_err().to_string().contains("held by owner"));
+        assert!(repo.snapshot_by_message_id("preparing").unwrap().unwrap().external_input.is_none());
+        f.queue("competing");
+        let frozen = repo.freeze_external_input(SESSION, "competing", |_| {
+            repo.freeze_external_input(SESSION, "competing", envelope)?;
+            anyhow::bail!("loser must not override the winner")
+        }).unwrap();
+        assert_eq!(frozen, envelope(&repo.canonical_message("competing").unwrap()).unwrap());
+    });
+}
+
+#[test]
 fn competing_native_freeze_and_owner_reservation_choose_one_identity() {
     let f = Fixture::new();
     f.on(|| f.queue("race"));
@@ -649,10 +709,51 @@ fn explicit_recipient_retry_releases_unknown_owner_reservation_only_when_request
         let new_receipt = json!({"messageId":retried.message.id,"durable":true,"receiptScope":"local-inbox"});
         f.repository.record_local_inbox(SESSION,"explicit-retry",&new_receipt).unwrap();
         assert_eq!(f.repository.canonical_message("explicit-retry").unwrap().id,"explicit-retry");
-        assert!(!f.repository.record_native_context_injected(SESSION,"explicit-retry",&frozen,"old-turn").unwrap(),"late original attempt cannot settle the retry");
-        assert!(f.repository.record_native_context_injected(SESSION,"explicit-retry",&retried,"retry-turn").unwrap());
+        let mut receipt = crate::app_server::external_input::Receipt {
+            schema: "codex.external-input-receipt.v1".into(),
+            receipt_id: String::new(),
+            owner_id: SESSION.into(),
+            thread_id: retried.thread_id.clone(),
+            message_id: retried.message.id.clone(),
+            semantic_sha256: retried.semantic_sha256.clone(),
+            response_item_id: retried.message.id.clone(),
+            turn_id: "retry-turn".into(),
+            ordinal: 1,
+        };
+        assert!(!f.repository.record_native_context_injected(SESSION,"explicit-retry",&frozen,&receipt,9).unwrap(),"late original attempt cannot settle the retry");
+        assert!(f.repository.record_native_context_injected(SESSION,"explicit-retry",&retried,&receipt,9).is_err());
+        receipt.receipt_id = receipt.digest_id();
+        assert!(f.repository.record_native_context_injected(SESSION,"explicit-retry",&retried,&receipt,9).unwrap());
         let delivered = f.repository.snapshot_by_message_id("explicit-retry").unwrap().unwrap();
         assert_eq!(delivered.state,"delivered");
+        assert_eq!(delivered.external_input_receipt, Some(receipt));
+        assert_eq!(delivered.external_input_commit_generation, Some(9));
         assert_eq!(f.ledger.get(SESSION,&["explicit-retry".into()]).unwrap().records.len(),1,"source identity stays stable");
+    });
+}
+
+#[test]
+fn terminal_carry_is_retried_even_without_admission_candidates() {
+    let f = Fixture::new();
+    f.on(|| {
+        f.queue("terminal-carry");
+        let first = f
+            .repository
+            .reserve_owner_carries(SESSION, "owner-retry", 1, envelope)
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let writer = AgentBusMessageRepository::open(f.root.join("bus")).unwrap();
+        writer
+            .mutate_message("terminal-carry", |store| {
+                store.messages.get_mut("terminal-carry").unwrap().snapshot.state = "delivered".into();
+                Ok(())
+            })
+            .unwrap();
+        assert!(f.repository.read_admission(SESSION, |rows| Ok(rows.next().is_none())).unwrap());
+        let retried = f
+            .repository
+            .reserve_owner_carries(SESSION, "owner-retry", 1, |_| panic!("retry rebuilt"))
+            .unwrap();
+        assert_eq!(retried, first);
     });
 }

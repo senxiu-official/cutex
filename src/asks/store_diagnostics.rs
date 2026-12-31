@@ -320,6 +320,10 @@ impl Drop for Span {
                 .is_ok();
         #[cfg(test)]
         let emit = emit || TEST_SINK.with(|sink| sink.borrow().is_some());
+        if emit && crate::management::v2::control_timing::admission::under_authority() {
+            crate::management::v2::control_timing::admission::Reason::SuppressedUnderAuthority.count();
+            return;
+        }
         if emit {
             let stages = STAGES
                 .iter()
@@ -331,7 +335,7 @@ impl Drop for Span {
                 "pid":std::process::id(),"operation":op.label(),"mode":mode.label(),
                 "acquisition":if self.acquired {"acquired"} else {"failed"},"released":true,
                 "waitNs":wait,"holdNs":hold,"reclaimNs":reclaim,"stagesNs":stages,
-                "site":format!("{}:{}", self.site.file(), self.site.line())});
+                "site":format!("{}:{}", crate::platform::lock_accounting::source(self.site), self.site.line())});
             #[cfg(test)]
             if TEST_SINK.with(|sink| {
                 let hook = sink.borrow_mut().take();
@@ -344,8 +348,7 @@ impl Drop for Span {
             }) {
                 return;
             }
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr().lock(), "cutex-asks-lock-slow {value}");
+            crate::platform::lock_accounting::async_report("cutex-delegations-lock-slow", move || value.to_string());
         }
     }
 }
@@ -367,18 +370,17 @@ impl Drop for SuppressedCurrent {
 impl Waiter {
     #[track_caller]
     pub fn new(operation: Operation, mode: Mode) -> Self {
+        Self::with_kind(operation, mode, crate::platform::lock_accounting::Kind::Blocking)
+    }
+    #[track_caller]
+    fn with_kind(operation: Operation, mode: Mode, kind: crate::platform::lock_accounting::Kind) -> Self {
         let span = Span::begin(operation, mode, std::panic::Location::caller());
         let untracked = span
             .is_none()
             .then(|| SuppressedCurrent(CURRENT.with(|current| current.replace(None))));
-        let accounting = if matches!(mode, Mode::Exclusive) {
-            Some(crate::platform::lock_accounting::Attempt::begin(
-                crate::platform::lock_accounting::Lock::AsksWrite,
-                crate::platform::lock_accounting::Kind::Blocking,
-            ))
-        } else {
-            None
-        };
+        let accounting = Some(crate::platform::lock_accounting::Attempt::asks(
+            kind, operation.label(), matches!(mode, Mode::Shared),
+        ));
         Self {
             span,
             untracked,
@@ -435,9 +437,39 @@ impl LockGuard {
             }
         }
     }
-    /// File close releases the OS lock BEFORE any reclaim or slow-log output.
+    #[track_caller]
+    pub fn try_acquire_exclusive(file: File, operation: Operation) -> io::Result<Option<Self>> {
+        Self::try_acquire(file, operation, Mode::Exclusive)
+    }
+
+    #[track_caller]
+    pub fn try_acquire(file: File, operation: Operation, mode: Mode) -> io::Result<Option<Self>> {
+        let waiter = Waiter::with_kind(operation, mode, crate::platform::lock_accounting::Kind::Try);
+        let result = match mode {
+            Mode::Shared => fs2::FileExt::try_lock_shared(&file),
+            Mode::Exclusive => fs2::FileExt::try_lock_exclusive(&file),
+        };
+        match result {
+            Ok(()) => Ok(Some(waiter.acquired(file))),
+            Err(error) if crate::platform::file_lock::lock_contended(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    // A concurrent fork can keep this open file description alive until
+    // exec, even with CLOEXEC. End the flock at the guard boundary. Close
+    // the handle unconditionally, including on an unlock error or unwind.
+    fn unlock_and_close(&mut self) {
+        if let Some(file) = self.file.take() {
+            #[cfg(unix)]
+            let _ = fs2::FileExt::unlock(&file);
+            drop(file);
+        }
+    }
+
+    /// Release the OS lock BEFORE any reclaim or slow-log output.
     pub fn release(mut self) -> Released {
-        drop(self.file.take());
+        self.unlock_and_close();
         if let Some(a) = &mut self.accounting {
             a.released();
         }
@@ -452,7 +484,7 @@ impl LockGuard {
 }
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        drop(self.file.take());
+        self.unlock_and_close();
         if let Some(a) = &mut self.accounting {
             a.released();
         }
@@ -591,6 +623,37 @@ mod tests {
             })
             .unwrap();
         store
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inherited_descriptor_cannot_extend_an_ask_guard() {
+        let (store, dir) = fixture("inherited-ask-fd");
+        for (operation, mode) in [
+            (Operation::Write, Mode::Exclusive),
+            (Operation::Inspect, Mode::Shared),
+        ] {
+            for release in [false, true] {
+                let guard = LockGuard::acquire(store.lock_file().unwrap(), operation, mode).unwrap();
+                // A dup retains the same open file description as a child
+                // between fork and exec, without forking the test runner.
+                let inherited = guard.file.as_ref().unwrap().try_clone().unwrap();
+                let contender = store.lock_file().unwrap();
+                let busy = fs2::FileExt::try_lock_exclusive(&contender).unwrap_err();
+                assert!(crate::platform::file_lock::lock_contended(&busy));
+                let reclaim = if release {
+                    Some(guard.release())
+                } else {
+                    drop(guard);
+                    None
+                };
+                fs2::FileExt::try_lock_exclusive(&contender).unwrap();
+                drop(inherited);
+                drop(reclaim);
+                fs2::FileExt::unlock(&contender).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -778,6 +841,12 @@ mod tests {
 
     #[test]
     fn replaced_generation_survives_until_unlocked_and_new_commit_is_visible() {
+        // A store in another test can replace this process-wide cache entry.
+        if crate::test_support::test_runs_in_private_home(
+            "asks::store::diagnostics::tests::replaced_generation_survives_until_unlocked_and_new_commit_is_visible",
+        ) {
+            return;
+        }
         let store = large_store("diagnostic-replaced");
         let strong = store.shared().unwrap();
         let old = Arc::downgrade(&strong);

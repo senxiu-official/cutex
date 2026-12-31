@@ -275,6 +275,7 @@ pub fn view(
 ) -> anyhow::Result<crate::app_server::external_input::view::StructuredView> {
     use crate::app_server::external_input::view::StructuredView;
     let mut data = serde_json::json!({
+        "kind": "claudeTask", "code": EVENT_TYPE,
         "senderName": SOURCE_ID,
         "senderId": SOURCE_ID,
         "deliveryMode": message.delivery_mode.event_label(),
@@ -297,6 +298,21 @@ pub fn view(
     Ok(view)
 }
 
+/// Receipts frozen before 9fcffe46 used the same v1 schema without kind/code.
+/// Accept exactly those two producer shapes. The caller still verifies the
+/// digest of the original envelope, including its unmodified view.
+pub(crate) fn matches_frozen_view(
+    frozen: Option<&crate::app_server::external_input::view::StructuredView>,
+    mut current: crate::app_server::external_input::view::StructuredView,
+) -> bool {
+    let Some(frozen) = frozen else { return false };
+    if frozen == &current { return true; }
+    let Some(data) = current.data.as_object_mut() else { return false };
+    data.remove("kind");
+    data.remove("code");
+    frozen == &current
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +322,25 @@ mod tests {
         json!({"noticeId":"task-a","taskId":"task-a","taskType":"local_agent","status":"completed",
                "description":"Review docs","summary":"All good.","summaryTruncated":false,
                "originTurnId":"turn-1","toolUseId":"toolu_1","transcript":"claude:sid:task:task-a"})
+    }
+
+    #[test]
+    fn frozen_task_view_accepts_only_the_two_exact_v1_shapes() {
+        let message = message("cutex.a");
+        let (notice, _) = model_text(&message).unwrap();
+        let build = || view(&message, &notice).unwrap();
+        let mut old = build();
+        assert!(matches_frozen_view(Some(&old), build()));
+        old.data.as_object_mut().unwrap().remove("code");
+        assert!(!matches_frozen_view(Some(&old), build()));
+        old.data.as_object_mut().unwrap().remove("kind");
+        assert!(matches_frozen_view(Some(&old), build()));
+        old.data["taskId"] = json!("another");
+        assert!(!matches_frozen_view(Some(&old), build()));
+        let mut corrupt = build();
+        corrupt.data["kind"] = json!("other");
+        assert!(!matches_frozen_view(Some(&corrupt), build()));
+        assert!(!matches_frozen_view(None, build()));
     }
 
     pub(crate) fn message(owner: &str) -> AgentBusMessage {
@@ -401,6 +436,8 @@ mod tests {
         let (notice, _) = model_text(&message("cutex.a")).unwrap();
         let view = view(&message("cutex.a"), &notice).unwrap();
         assert_eq!(view.schema, VIEW_SCHEMA);
+        assert_eq!(view.data["kind"], "claudeTask");
+        assert_eq!(view.data["code"], "claude_task");
         assert_eq!(view.data["senderName"], SOURCE_ID);
         assert_eq!(view.data["deliveryKind"], "wake");
         assert_eq!(view.data["status"], "completed");

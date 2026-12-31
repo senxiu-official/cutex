@@ -54,12 +54,12 @@ pub fn home_dir() -> Option<PathBuf> {
     // hooks require: `HOME` == `CUTEX_TEST_PRIVATE_HOME`, absolute, marker
     // file, not the real profile), else no home at all.
     #[cfg(not(debug_assertions))]
-    if let Some(boundary) = std::env::var_os("CUTEX_TEST_PRIVATE_HOME") {
+    if let Some(boundary) = private_home_boundary() {
         return release_private_test_home(&boundary, std::env::var_os("HOME").as_deref());
     }
     #[cfg(debug_assertions)]
     {
-        if std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_some() {
+        if private_home_boundary().is_some() {
             return private_test_home_dir();
         }
         if in_test_harness() {
@@ -79,6 +79,11 @@ pub fn home_dir() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
+pub(super) fn private_home_boundary() -> Option<std::ffi::OsString> {
+    std::env::var_os("TETHYS_UNE_TEST_PRIVATE_HOME")
+        .or_else(|| std::env::var_os("CUTEX_TEST_PRIVATE_HOME"))
+}
+
 fn environment_home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
@@ -87,7 +92,7 @@ fn environment_home() -> Option<PathBuf> {
 
 #[cfg(all(not(test), debug_assertions))]
 fn private_test_home_dir() -> Option<PathBuf> {
-    let boundary = std::env::var_os("CUTEX_TEST_PRIVATE_HOME")
+    let boundary = private_home_boundary()
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)?;
     if !boundary.is_dir() || !boundary.join(PRIVATE_HOME_MARKER).is_file() {
@@ -173,7 +178,8 @@ pub fn in_test_harness() -> bool {
 
 #[cfg(debug_assertions)]
 fn forbid_real_home_env() -> bool {
-    std::env::var_os(FORBID_REAL_HOME_ENV).is_some_and(|value| !value.is_empty() && value != "0")
+    ["TETHYS_UNE_TEST_FORBID_REAL_HOME", FORBID_REAL_HOME_ENV].iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty() && value != "0"))
 }
 
 /// True when this process must never use the real `~/.cutex` (tests, and
@@ -183,7 +189,7 @@ pub fn real_home_forbidden() -> bool {
         return true;
     }
     // Any build: a process given a private test home never uses the real one.
-    if std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_some_and(|value| !value.is_empty()) {
+    if private_home_boundary().is_some() {
         return true;
     }
     #[cfg(debug_assertions)]
@@ -205,9 +211,12 @@ pub fn ensure_not_real_state(path: &Path) -> anyhow::Result<()> {
     let Some(real) = real_user_home() else {
         return Ok(());
     };
-    let real_state = comparable(&real.join(".cutex"));
     let candidate = comparable(path);
-    if candidate == real_state || is_within(&candidate, &real_state) {
+    if [super::identity::LEGACY_DATA_NAME, super::identity::DATA_NAME, super::identity::REGISTRY_NAME]
+        .iter().any(|name| {
+            let real_state = comparable(&real.join(name));
+            candidate == real_state || is_within(&candidate, &real_state)
+        }) {
         anyhow::bail!(
             "refusing to use the real cutex home {} from a test process (set CUTEX_TEST_PRIVATE_HOME and HOME to a private test dir)",
             path.display()
@@ -263,14 +272,33 @@ fn auto_test_home() -> PathBuf {
     root.clone()
 }
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
+/// Check a recorded state directory before moving or deleting it. A Windows
+/// drive or UNC prefix change does not authorize an unrelated directory.
+pub fn same_managed_directory(recorded: &Path, expected: &Path) -> anyhow::Result<bool> {
+    #[cfg(windows)]
+    {
+        let Some(parent) = expected.parent() else {
+            return Ok(false);
+        };
+        Ok(windows::child_of(recorded, parent)? && windows::same_directory(recorded, expected)?)
+    }
+    #[cfg(not(windows))]
+    Ok(recorded == expected)
+}
+
 pub fn config_dir() -> anyhow::Result<PathBuf> {
     // `CUTEX_HOME` selects an independent instance (docs/INSTANCES.md).
     let dir = match crate::config::instance::custom_home()? {
         Some(home) => home,
-        None => home_dir()
-            .context("Could not determine home directory")?
-            .join(".cutex"),
+        None => super::identity::default_data_root(
+            &home_dir().context("Could not determine home directory")?,
+        )?,
     };
+    #[cfg(windows)]
+    let dir = windows::external_directory(dir)?;
     ensure_not_real_state(&dir)?;
     Ok(dir)
 }
@@ -357,6 +385,9 @@ pub fn runtime_tmp_dir() -> anyhow::Result<PathBuf> {
 /// would otherwise hand its own natives the other home's temporary directory
 /// (and with it a writable root outside its home).
 pub fn is_foreign_runtime_tmp(path: &Path) -> bool {
+    if crate::management::v2::storage_directories::inherited_managed_temp(path) {
+        return true;
+    }
     let own = runtime_dir().ok().map(|dir| dir.join(RUNTIME_TMP_DIR_NAME));
     is_foreign_runtime_tmp_of(path, own.as_deref())
 }
@@ -364,6 +395,7 @@ pub fn is_foreign_runtime_tmp(path: &Path) -> bool {
 /// Includes per-launch children inherited from this instance's own shells.
 pub fn is_runtime_tmp_path(path: &Path) -> bool {
     is_foreign_runtime_tmp_of(path, None)
+        || crate::management::v2::storage_directories::inherited_managed_temp(path)
 }
 
 fn is_foreign_runtime_tmp_of(path: &Path, own: Option<&Path>) -> bool {
@@ -377,6 +409,10 @@ fn is_foreign_runtime_tmp_of(path: &Path, own: Option<&Path>) -> bool {
         })
     }
     fn same_path(left: &Path, right: &Path) -> bool {
+        #[cfg(windows)]
+        if left.is_absolute() && right.is_absolute() {
+            return windows::same_directory(left, right).unwrap_or(false);
+        }
         if let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) {
             return left == right;
         }
@@ -408,7 +444,17 @@ pub fn launch_tmp_dir(configured: Option<&str>) -> anyhow::Result<PathBuf> {
         .filter(|path| !path.is_empty())
         .filter(|path| !is_foreign_runtime_tmp(Path::new(path)))
     {
+        #[cfg(windows)]
+        if Path::new(path).is_absolute() {
+            return windows::external_directory(path.into());
+        }
         return Ok(path.into());
+    }
+    if let Some(id) = crate::management::v2::storage_directories::creation_temp_root() {
+        let path = crate::management::v2::storage_directories::temp_path(&id)?;
+        #[cfg(windows)]
+        let path = windows::external_directory(path)?;
+        return Ok(path);
     }
     runtime_tmp_dir()
 }

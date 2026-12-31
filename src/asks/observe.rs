@@ -283,10 +283,15 @@ fn observe_inner(
             let mut message_artifact = None;
             if method == "item/completed" && answer::is_final_agent_message(&item) {
                 if let Some(text) = answer::agent_message_text(&item) {
-                    message_artifact = Some(store.put_artifact(text.as_bytes(), "text/markdown; charset=utf-8", &readers, Some(&ask_id), now)?);
+                    message_artifact = Some(store.prepare_artifact(text.as_bytes(), "text/markdown; charset=utf-8", &readers, Some(&ask_id), now)?);
                 }
             }
-            store.with_state(|state| {
+            let job_result = method == "item/completed" && super::awaits::submitted_job(&item).is_some();
+            let mut tool_progress = super::model::Activity::default();
+            if method == "item/completed" {
+                super::continuation::runtime::observe_tool_progress(&mut tool_progress, &item);
+            }
+            let update = |state: &mut AskState| {
                 state.update_ask(&ask_id, now, |ask| {
                     let track_progress = method == "item/completed"
                         && ask.bounded_continuation.current.is_some();
@@ -305,7 +310,7 @@ fn observe_inner(
                         record.activity.last_activity_at = Some(now_rfc3339(now));
                     }
                     if track_progress {
-                        super::continuation::runtime::observe_tool_progress(&mut record.activity, &item);
+                        super::continuation::runtime::merge_tool_progress(&mut record.activity, tool_progress.clone());
                     }
                     if method == "item/started" {
                         if is_tool_item(&kind) || kind == "agentMessage" {
@@ -332,38 +337,43 @@ fn observe_inner(
                     }
                     if let Some(artifact) = &message_artifact {
                         record.activity.last_activity_at=Some(now_rfc3339(now));
-                        record.last_message_artifact = Some(artifact.clone());
+                        record.last_message_artifact = Some(artifact.artifact_id.clone());
                         // A final answer is already visible. A reminder now
                         // only invites a second summary while completion is
                         // still in flight to the observer.
                         record.compaction_reminder_pending = false;
                     }
                 });
-                if method == "item/completed" {
+                if job_result {
                     super::awaits::observe_item(state, &ask_id, attempt, &item, now);
                 }
-            })?;
+            };
+            if job_result {
+                store.with_state(update)?;
+            } else {
+                store.edit_attempt_metadata(&lease, message_artifact.as_ref(), update)?;
+            }
         }
         "turn/diff/updated" => {
             if let Some(diff) = params.get("diff").and_then(Value::as_str) {
-                let artifact = store.put_artifact(diff.as_bytes(), "text/x-diff; charset=utf-8", &[], Some(&ask_id), now)?;
-                store.with_state(|state| {
+                let artifact = store.prepare_artifact(diff.as_bytes(), "text/x-diff; charset=utf-8", &[], Some(&ask_id), now)?;
+                store.edit_attempt_metadata(&lease, Some(&artifact), |state| {
                     state.update_ask(&ask_id, now, |ask| {
                         if let Some(record) = ask.attempts.iter_mut().find(|record| record.n == attempt) {
-                            record.native_diff_artifact = Some(artifact);
+                            record.native_diff_artifact = Some(artifact.artifact_id.clone());
                         }
-                    })
+                    });
                 })?;
             }
         }
         "thread/tokenUsage/updated" => {
             let usage = params.get("tokenUsage").cloned();
-            store.with_state(|state| {
+            store.edit_attempt_metadata(&lease, None, |state| {
                 state.update_ask(&ask_id, now, |ask| {
                     if let Some(record) = ask.attempts.iter_mut().find(|record| record.n == attempt) {
-                        record.token_usage = usage;
+                        record.token_usage = usage.clone();
                     }
-                })
+                });
             })?;
         }
         "turn/completed" => {
@@ -460,6 +470,11 @@ fn requeue_quota_failure(
         // r290 P7: Stop can win while the quota callback runs outside this lock.
         if state.asks.get(ask_id).and_then(|a|a.attempts.iter().find(|r|r.n == attempt))
             .is_some_and(|r|r.stop_requested || super::handler_failure::owner_stopped(state, session, r)) {
+            return false;
+        }
+        // A continuation can commit while the quota callback runs. Settle it
+        // through the continuation path instead of requeuing its source turn.
+        if state.asks.get(ask_id).is_some_and(|ask| super::continuation::runtime::has_active_plan(ask, attempt)) {
             return false;
         }
         if workflow_step && state.asks.get(ask_id).is_some_and(|ask| {
@@ -853,6 +868,7 @@ mod tests {
     fn board_in_flight_tools_are_attempt_bound_durable_and_completed() {
         let (world, dir) = world("board-tools");
         let (store, store_dir) = temp_store("board-tools");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let started = now - chrono::Duration::minutes(20);
@@ -883,6 +899,7 @@ mod tests {
     fn caller_projection_keeps_own_message_and_unknown_view_identity() {
         let (world, dir) = world("caller-identity");
         let (store, store_dir) = temp_store("caller-identity");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("identity", "x"), now).unwrap().0.ask_id).unwrap();
@@ -913,6 +930,7 @@ mod tests {
     fn answers_are_captured_from_the_leased_turn_only() {
         let (world, dir) = world("observe");
         let (store, store_dir) = temp_store("observe");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -923,9 +941,25 @@ mod tests {
         assert_eq!(store.snapshot().unwrap().asks[&ask].execution, ExecutionState::Running);
         observe(&store, TARGET, "item/started", &item("turn-1", json!({"type": "commandExecution", "command": "cargo test"})), now).unwrap();
         observe(&store, TARGET, "item/started", &item("turn-1", json!({"type": "userMessage", "id": "u"})), now).unwrap();
+        let before = store.snapshot().unwrap().revision;
+        for _ in 0..2 {
+            observe(&store, TARGET, "thread/tokenUsage/updated", &json!({"turnId": "turn-1", "tokenUsage": {"total": 20}}), now).unwrap();
+            observe(&store, TARGET, "turn/diff/updated", &json!({"turnId": "turn-1", "diff": "+test"}), now).unwrap();
+            assert_eq!(store.snapshot().unwrap().revision, before + 2);
+        }
         observe(&store, TARGET, "item/completed", &item("turn-1", json!({"type": "agentMessage", "phase": "final_answer", "text": "All tests pass."})), now).unwrap();
         observe(&store, TARGET, "item/completed", &item("turn-1", json!({"type": "agentMessage", "phase": "commentary", "text": "checking"})), now).unwrap();
         let state = store.snapshot().unwrap();
+        assert_eq!(state.revision, before + 3);
+        let attempt = &state.asks[&ask].attempts[0];
+        assert_eq!(attempt.token_usage, Some(json!({"total": 20})));
+        let diff = attempt.native_diff_artifact.as_ref().unwrap();
+        // Diffs grant no direct readers. The linked ask still authorizes its participants.
+        let (metadata, bytes) = store.read_artifact(diff, Some(REQUESTER)).unwrap().unwrap();
+        assert_eq!(bytes, b"+test");
+        assert!(metadata.readers.is_empty());
+        assert_eq!(metadata.asks, vec![ask.clone()]);
+        assert!(store.read_artifact(diff, Some("unrelated-session")).unwrap().is_none());
         assert_eq!(state.asks[&ask].attempts[0].activity.tool_calls, 1);
         assert_eq!(state.asks[&ask].attempts[0].activity.line.as_deref(), Some("running cargo test"));
         observe(&store, TARGET, "turn/completed", &completed("turn-1", "completed"), now).unwrap();
@@ -967,12 +1001,14 @@ mod tests {
     fn an_attempt_ends_once_whoever_reports_it() {
         let (world, dir) = world("finalize-once");
         let (store, store_dir) = temp_store("finalize-once");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let mut review = new_ask("a", "x");
         review.options.review = true;
         let ask = store.with_state(|state| state.create_ask(review, now).unwrap().0.ask_id).unwrap();
-        crate::asks::scheduler::tick(&world, &runtime, &store, now).unwrap();
+        let report = crate::asks::scheduler::tick(&world, &runtime, &store, now).unwrap();
+        assert_eq!(report.admitted, [ask.clone()]);
         observe(&store, TARGET, "turn/started", &json!({"turn": {"id": "turn-1"}}), now).unwrap();
         let turn = json!({"id": "turn-1", "status": "completed", "items": [{"type": "agentMessage", "text": "done"}]});
         // Both read the attempt as running before either wrote.
@@ -999,6 +1035,7 @@ mod tests {
     fn stored_duplicate_answers_show_once() {
         let (world, dir) = world("dup-answers");
         let (store, store_dir) = temp_store("dup-answers");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let mut review = new_ask("a", "x");
@@ -1073,19 +1110,38 @@ mod tests {
     fn interrupted_and_failed_turns() {
         let (world, dir) = world("interrupt");
         let (store, store_dir) = temp_store("interrupt");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
         crate::asks::scheduler::tick(&world, &runtime, &store, now).unwrap();
         observe(&store, TARGET, "item/completed", &item("turn-1", json!({"type": "agentMessage", "text": "partial"})), now).unwrap();
-        observe(&store, TARGET, "turn/completed", &completed("turn-1", "interrupted"), now).unwrap();
+        let lease = store.snapshot().unwrap().leases[TARGET].clone();
+        let late = store.prepare_artifact(b"too late", "text/plain", &[REQUESTER.into()], Some(&ask), now).unwrap();
+        // Stop wins after the observer took its lease snapshot but before
+        // the observer can commit the final message and its reader grants.
+        store.edit_attempt_metadata(&lease, Some(&late), |draft| {
+            assert!(!crate::platform::lock_accounting::thread_holds_file_lock());
+            observe(&store, TARGET, "turn/completed", &completed("turn-1", "interrupted"), now).unwrap();
+            draft.asks.get_mut(&ask).unwrap().attempts[0].last_message_artifact = Some(late.artifact_id.clone());
+        }).unwrap();
+        let stopped = store.snapshot().unwrap().revision;
+        observe(&store, TARGET, "item/completed", &item("turn-1", json!({"type":"agentMessage","text":"too late"})), now).unwrap();
+        store.clear_test_snapshot();
         let state = store.snapshot().unwrap();
+        assert_eq!(state.revision, stopped);
+        assert!(state.leases.is_empty());
+        assert_eq!(state.answers.len(), 1);
+        assert!(!state.artifacts.contains_key(&late.artifact_id));
+        assert!(store.read_artifact(&late.artifact_id, Some(REQUESTER)).unwrap().is_none());
         assert_eq!(state.asks[&ask].execution, ExecutionState::Interrupted);
         assert_eq!(state.asks[&ask].attempts[0].interrupt_reason, Some(InterruptReason::OwnerStopped));
         assert!(state.asks[&ask].is_open(), "an interrupted ask stays open for a retry");
         let answer = &state.answers[state.asks[&ask].answer_id.as_ref().unwrap()];
         assert_eq!(answer.status, AnswerStatus::Interrupted);
         assert!(answer.artifact_id.is_some(), "partial message kept");
+        assert_eq!(state.asks[&ask].attempts[0].last_message_artifact, answer.artifact_id);
+        assert_eq!(store.read_artifact(answer.artifact_id.as_ref().unwrap(), Some(REQUESTER)).unwrap().unwrap().1, b"partial");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(store_dir);
     }
@@ -1103,6 +1159,7 @@ mod tests {
     fn quota_failed_attempts_go_back_to_the_queue() {
         let (world, dir) = world("quota-requeue");
         let (store, store_dir) = temp_store("quota-requeue");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -1163,9 +1220,98 @@ mod tests {
     }
 
     #[test]
+    fn workflow_gate_and_capacity_wait_follow_the_exact_attempt() {
+        use crate::workflows::asks_bridge::{capacity_deadline, workflow_gate};
+        let (world, dir) = world("wf-capacity");
+        let (store, store_dir) = temp_store("wf-capacity");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
+        let runtime = FakeRuntime::idle(&[TARGET]);
+        let mut now = Utc::now();
+        let mut request = new_ask("wr-0123456789abcdef:0123456789abcdef#1", "x");
+        request.requester = Requester::Owner;
+        let id = store.with_state(|state| state.create_ask(request, now).unwrap().0.ask_id).unwrap();
+        for (i, seconds) in [15, 45, 120, 0].into_iter().enumerate() {
+            crate::asks::scheduler::tick(&world, &runtime, &store, now).unwrap();
+            let state = store.snapshot().unwrap();
+            let lease = &state.leases[TARGET];
+            assert_eq!(state.asks[&id].attempts.len(), i + 1);
+            assert_eq!(workflow_gate(&state, TARGET, lease), Some(false));
+            let mut old = lease.clone();
+            old.runtime_generation += 1;
+            assert_eq!(workflow_gate(&state, TARGET, &old), None);
+            let turn = json!({"threadId":"t", "turn":{"id":lease.turn_id, "status":"failed",
+                "items":[], "error":{"codexErrorInfo":"serverOverloaded","message":"at capacity"}}});
+            for _ in 0..2 {
+                observe_with(&store, TARGET, "turn/completed", &turn, now, &|| true).unwrap();
+            }
+            let state = store.snapshot().unwrap();
+            assert!(!state.leases.contains_key(TARGET));
+            // Mirror the runtime's terminal transition independently of the
+            // Ask observer, so a busy turn cannot mask the backoff fence.
+            runtime.set(TARGET, |status| status.active_turn_id = None);
+            let ask = &state.asks[&id];
+            if seconds == 0 {
+                assert_eq!(ask.execution, ExecutionState::Failed);
+                assert_eq!(capacity_deadline(ask), None);
+                break;
+            }
+            assert_eq!(ask.execution, ExecutionState::Queued);
+            assert_eq!(ask.quota_requeues, 0);
+            now += chrono::Duration::seconds(seconds);
+            assert_eq!(capacity_deadline(ask), Some(now_rfc3339(now).as_str()));
+            let polled = crate::workflows::asks_bridge::poll(&store, &[id.clone()]);
+            assert!(matches!(&polled[&id], crate::workflows::asks_bridge::AskPoll::Pending {
+                activity: Some(line), blocked: false, .. } if line.contains("capacity")));
+            crate::asks::scheduler::tick(&world, &runtime, &store, now - chrono::Duration::seconds(1)).unwrap();
+            assert_eq!(runtime.submitted.borrow().len(), i + 1);
+        }
+        assert_eq!(runtime.submitted.borrow().len(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn workflow_overload_does_not_replay_effects_or_owner_stop() {
+        use crate::workflows::asks_bridge::{capacity_delay, workflow_gate};
+        let (world, dir) = world("wf-effects");
+        let (store, store_dir) = temp_store("wf-effects");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
+        let runtime = FakeRuntime::idle(&[TARGET]);
+        let now = Utc::now();
+        let mut request = new_ask("wr-0123456789abcdef:0123456789abcdef#1:repair", "x");
+        request.requester = Requester::Owner;
+        let id = store.with_state(|state| state.create_ask(request, now).unwrap().0.ask_id).unwrap();
+        crate::asks::scheduler::tick(&world, &runtime, &store, now).unwrap();
+        store.with_state(|state| {
+            let lease = state.leases[TARGET].clone();
+            let mut turn = json!({"id":lease.turn_id,"status":"failed","items":[],
+                "error":{"codexErrorInfo":"other","message":"Selected model is at capacity"}});
+            let delay = |s: &AskState, t: &Value| capacity_delay(s, &s.asks[&id], s.asks[&id].current_attempt().unwrap(), t);
+            assert_eq!(delay(state, &turn), None);
+            turn["error"]["codexErrorInfo"] = json!("serverOverloaded");
+            assert_eq!(delay(state, &turn), Some(15));
+            turn["items"] = json!([{"type":"fileChange"}]);
+            assert_eq!(delay(state, &turn), None);
+            turn["items"] = json!([]);
+            state.update_ask(&id, now, |ask| ask.current_attempt_mut().unwrap().activity.tool_calls = 1);
+            assert_eq!(delay(state, &turn), None);
+            state.update_ask(&id, now, |ask| {
+                let r = ask.current_attempt_mut().unwrap();
+                r.activity.tool_calls = 0;
+                r.stop_requested = true;
+            });
+            assert_eq!(workflow_gate(state, TARGET, &lease), Some(true));
+            assert_eq!(delay(state, &turn), None);
+        }).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
     fn workflow_quota_failure_after_a_tool_does_not_redeliver_the_step() {
         let (world, dir) = world("workflow-quota-tool");
         let (store, store_dir) = temp_store("workflow-quota-tool");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let mut request = new_ask("wr-0123456789abcdef:0123456789abcdef#1", "x");

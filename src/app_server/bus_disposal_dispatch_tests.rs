@@ -32,6 +32,17 @@ fn disposal_during_native_rpc_blocks_bus_submit(size_retry: bool) {
             semantic_sha256: super::super::inter_agent_semantic_sha256(&params),
         })
         .unwrap();
+    // The dispatcher shares one RPC deadline across status and submit.
+    // Prepare the empty admission stores and disposal schema before the
+    // loopback race. Only the peer may dispose of the actual input.
+    let asks = crate::asks::store::AskStore::open_default().unwrap();
+    assert_eq!(
+        crate::asks::pause_admission::gate(&asks, &binding.owner_id).unwrap(),
+        crate::asks::pause_admission::Gate::Open,
+    );
+    assert!(!crate::management::v2::owner_held::blocks_delivery(&binding.owner_id).unwrap());
+    crate::management::v2::input_disposal::request(&binding.owner_id, "unrelated-input").unwrap();
+    assert!(!crate::management::v2::input_disposal::requested(&binding.owner_id, &message.id).unwrap());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let submits = Arc::new(AtomicUsize::new(0));
@@ -45,6 +56,7 @@ fn disposal_during_native_rpc_blocks_bus_submit(size_retry: bool) {
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
         let mut ws = tungstenite::accept(stream).unwrap();
+        let mut saw_status = false;
         while let Ok(tungstenite::Message::Text(text)) = ws.read() {
             let request: serde_json::Value = serde_json::from_str(text.as_ref()).unwrap();
             let method = request["method"].as_str().unwrap_or("");
@@ -55,6 +67,7 @@ fn disposal_during_native_rpc_blocks_bus_submit(size_retry: bool) {
                 "initialize" => json!({"externalInputVersion":1,"externalInputVersions":[1,2],
                     "externalInputDeliveries":["after_turn","passive"]}),
                 "thread/externalInput/status" => {
+                    saw_status = true;
                     if !size_retry {
                         crate::management::v2::input_disposal::request(&owner, &input).unwrap();
                     }
@@ -64,6 +77,7 @@ fn disposal_during_native_rpc_blocks_bus_submit(size_retry: bool) {
                             "deliveryState":"unknown","receipt":null,"processing":{"state":"none","attemptId":null,"reason":null}}]})
                 }
                 "thread/externalInput/submit" => {
+                    assert!(saw_status, "the first submit must follow status reconciliation");
                     count.fetch_add(1, Ordering::SeqCst);
                     // Persist disposal after a definite first rejection, before
                     // the production spill/retry callback can send again.
@@ -94,6 +108,7 @@ fn disposal_during_native_rpc_blocks_bus_submit(size_retry: bool) {
                 break;
             }
         }
+        saw_status
     });
     let client = AppServerClient::connect(AppServerClientOptions::new(
         AppServerEndpoint::LoopbackWebSocket {
@@ -163,14 +178,17 @@ fn disposal_during_native_rpc_blocks_bus_submit(size_retry: bool) {
     )
     .unwrap();
     drop(connection);
-    peer.join().unwrap();
+    let saw_status = peer.join().unwrap();
+    let last_error = status.lock().unwrap().last_error.clone();
+    assert!(saw_status, "status RPC missing: {last_error:?}");
     assert!(outcome.retained_pending);
     assert_eq!(
         submits.load(Ordering::SeqCst),
         usize::from(size_retry),
-        "no submit after the durable disposal request"
+        "no submit after the durable disposal request: {last_error:?}"
     );
-    let error = status.lock().unwrap().last_error.clone().unwrap();
+    assert!(crate::management::v2::input_disposal::requested(&binding.owner_id, &message.id).unwrap());
+    let error = last_error.unwrap();
     assert!(
         error.contains("input disposed by owner"),
         "must stop at the disposal fence, not another fixture error: {error}"

@@ -9,6 +9,7 @@
 //!   it a requester stop of a running ask is refused (`n2_unavailable`) and
 //!   owner resume only reopens the cutex admission.
 
+use cutex::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -17,13 +18,14 @@ use chrono::Utc;
 use serde_json::json;
 
 use cutex::app_server::external_input::{
-    Delivery, Envelope, ExclusiveSubmit, ExternalInputClient, HoldReason, MessageKey, ProcessingState,
+    Delivery, Envelope, ExclusiveSubmit, ExternalInputClient, HoldReason, ImageCapability, MessageKey, ProcessingState,
 };
-use cutex::asks::scheduler::{AskRuntime, NativeMessageStatus, RespondOutcome, Submission, SubmitOutcome, TargetStatus};
+use cutex::asks::scheduler::{AskRuntime, NativeMessageStatus, ReconciliationTurn, RespondOutcome, Submission, SubmitOutcome, TargetStatus};
 use cutex::app_server::external_input::size::ReceiverLimit;
 use cutex::asks::store::AskStore;
 
 mod client_cache;
+mod reconnect_gate;
 mod resume_gate;
 
 #[cfg(test)]
@@ -38,6 +40,8 @@ use super::app_server_user_input;
 
 /// Scheduler period.
 const TICK: Duration = Duration::from_millis(1000);
+#[cfg(test)]
+pub(super) const TEST_SCHEDULER_TICK: Duration = TICK;
 /// A reconnect to the same session is not retried sooner.
 const RECONNECT_RETRY: Duration = Duration::from_secs(30);
 
@@ -89,36 +93,155 @@ fn reconnect_for_owner_queue(runtime: &ManagementAskRuntime) {
         .and_then(|queue| queue.sessions_with_queued_items())
     {
         Ok(sessions) => sessions,
-        Err(error) => return eprintln!("asks: owner queue reconnect check: {error:#}"),
+        Err(error) => return eprintln!("delegation: owner queue reconnect check: {error:#}"),
     };
-    for session in owner_queue_reconnects(sessions, |session| {
-        let Some(record) = record(session) else { return false };
-        if record.claude_session.is_some() || record.dsh_session.is_some() {
-            return false;
-        }
-        let connected = app_server_runtime::runtime_manager().status(session).ok().flatten()
-            .is_some_and(|status| status.connected && status.runtime_generation == record.runtime_generation);
-        !connected && cutex::asks::wake::runtime_binding_live(&record)
-    }) {
-        if let Err(error) = runtime.reconnect(&session) {
-            eprintln!("asks: reconnect of {session} for queued owner input failed: {error:#}");
+    for session in sessions {
+        let attempt = match owner_queue_candidate(&session) {
+            Ok(Some(attempt)) => attempt,
+            Ok(None) => continue,
+            Err(error) => {
+                eprintln!("delegation: owner queue observation of {session} failed: {error:#}");
+                continue;
+            }
+        };
+        let record = attempt.record.clone();
+        if let Err(error) = runtime.schedule_reconnect(&session, Some(attempt)) {
+            owner_queue_error(&record, Some(OwnerQueueError::Reconnect));
+            eprintln!("delegation: reconnect of {session} for queued owner input failed: {error:#}");
         }
     }
 }
 
-/// The sessions with queued owner input whose live Codex runtime is not
-/// connected here (pure).
-fn owner_queue_reconnects(sessions: Vec<String>, disconnected_live: impl Fn(&str) -> bool) -> Vec<String> {
-    sessions.into_iter().filter(|session| disconnected_live(session)).collect()
+use cutex::management::v2::input_ledger_wake::{owner_queue_disconnected, owner_queue_error, OwnerQueueError};
+use cutex::management::v2::user_input::InputDelivery;
+use cutex::session::model::CutexSessionRecord;
+
+#[derive(Clone)]
+struct OwnerQueueAttempt {
+    record: std::sync::Arc<CutexSessionRecord>,
+    queue_id: String,
+    client_id: String,
+}
+
+impl OwnerQueueAttempt {
+    fn same_target(&self, current: &Self) -> bool {
+        let (a, b) = (&self.record, &current.record);
+        a.cutex_session_id == b.cutex_session_id && a.runtime_generation == b.runtime_generation
+            && a.current_runtime_agent_id == b.current_runtime_agent_id
+            && a.app_server_thread_id() == b.app_server_thread_id()
+            && a.app_server_runtime == b.app_server_runtime && a.explicit_launch == b.explicit_launch
+            && a.runtime_backend == b.runtime_backend
+            && self.queue_id == current.queue_id && self.client_id == current.client_id
+    }
+}
+
+fn owner_queue_sendable(record: &CutexSessionRecord, thread: &str, delivery: Option<InputDelivery>) -> bool {
+    record.app_server_thread_id() == Some(thread) && delivery.is_none()
+}
+
+fn owner_queue_candidate(session: &str) -> anyhow::Result<Option<OwnerQueueAttempt>> {
+    use cutex::asks::pause_admission::{owner_gate, Gate};
+    let Some(record) = cutex::session::store::session_row_by_key(session)? else { return Ok(None) };
+    if record.cutex_session_id != session || record.claude_session.is_some() || record.dsh_session.is_some() {
+        return Ok(None);
+    }
+    let check = || -> anyhow::Result<Option<OwnerQueueAttempt>> {
+        if !owner_queue_disconnected(&record, app_server_runtime::runtime_manager().status(session))?
+            || !cutex::asks::wake::runtime_binding_live(&record)
+            || cutex::agent_management::agent_execution_blocked(&record)
+        {
+            return Ok(None);
+        }
+        let queue = cutex::management::v2::user_input::user_input_repository()?;
+        let Some((_, thread, item)) = queue.next_flushable(session, false)? else { return Ok(None) };
+        if !owner_queue_sendable(&record, &thread, queue.delivery(session, &item.client_user_message_id)?) {
+            return Ok(None);
+        }
+        let asks = queue.ask_store();
+        if asks.owner_requested_offline(session)? || owner_gate(&asks, session)? != Gate::Open {
+            return Ok(None);
+        }
+        Ok(Some(OwnerQueueAttempt {
+            record: record.clone(), queue_id: item.queue_id, client_id: item.client_user_message_id,
+        }))
+    };
+    check().inspect_err(|_| owner_queue_error(&record, Some(OwnerQueueError::Observation)))
+}
+
+// Never convert an uncertain send into a new submission here. Only the
+// normal connection event can flush, through its own delivery CAS.
+fn reconnect_queued(
+    expected: &OwnerQueueAttempt,
+    observe: impl FnOnce(&str) -> anyhow::Result<Option<OwnerQueueAttempt>>,
+    connect: impl FnOnce(&CutexSessionRecord) -> anyhow::Result<()>,
+    connected: impl FnOnce(&CutexSessionRecord) -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<u64>> {
+    let record = &expected.record;
+    let observation_error = |_: &anyhow::Error| owner_queue_error(record, Some(OwnerQueueError::Observation));
+    let current = observe(&record.cutex_session_id).inspect_err(observation_error)?;
+    let Some(current) = current.filter(|item| expected.same_target(item)) else { return Ok(None) };
+    let fail = || owner_queue_error(record, Some(OwnerQueueError::Reconnect));
+    connect(&current.record).inspect_err(|_| fail())?;
+    if !connected(record).inspect_err(observation_error)? {
+        fail();
+        anyhow::bail!("owner queue reconnect has no matching live observer");
+    }
+    owner_queue_error(record, None);
+    Ok(Some(record.runtime_generation))
+}
+
+fn reconnect_owner_queue(attempt: &OwnerQueueAttempt) -> anyhow::Result<Option<u64>> {
+    reconnect_queued(attempt, owner_queue_candidate, |record| {
+        if record.explicit_launch.is_some() {
+            // Re-read the expected revision inside the existing session lane.
+            super::management_context::online_management_v2_session(None, &record.cutex_session_id,
+                json!({"expectedRuntimeUpdatedAt":record.updated_at}))
+                .map_err(|e| anyhow::anyhow!("{} ({})", e.message, e.code))?;
+        } else {
+            let config = cutex::config::store::load_codez_config();
+            super::app_server_runtime::recover_persisted_runtime_for_lifecycle(&config, record)?;
+        }
+        Ok(())
+    }, |record| {
+        let status = app_server_runtime::runtime_manager().status(&record.cutex_session_id)?;
+        Ok(status.is_some_and(|s| s.connected && s.cutex_session_id == record.cutex_session_id
+            && s.runtime_generation == record.runtime_generation
+            && Some(s.thread_id.as_str()) == record.app_server_thread_id()))
+    })
 }
 
 #[derive(Default)]
 pub(crate) struct ManagementAskRuntime {
     /// One ExternalInput connection per session and runtime generation.
     clients: client_cache::ClientCache<ExternalInputClient>,
-    /// Last reconnect attempt per session (rate limit; one at a time).
-    reconnects: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Shared by pending asks and queued owner inputs.
+    reconnects: Mutex<reconnect_gate::Attempts>,
     resume_retries: Mutex<HashMap<String, resume_gate::Retry>>,
+}
+
+impl ManagementAskRuntime {
+    fn schedule_reconnect(&self, session: &str, attempt: Option<OwnerQueueAttempt>) -> anyhow::Result<()> {
+        let worker = self.reconnects.lock()
+            .map_err(|_| anyhow::anyhow!("reconnect lock poisoned"))?
+            .claim(session, std::time::Instant::now());
+        let Some(worker) = worker else { return Ok(()) };
+        let session = session.to_string();
+        std::thread::Builder::new()
+            .name("deleg-reconnect".into())
+            .spawn(move || {
+                let _in_flight = worker;
+                let result = match attempt {
+                    Some(item) => reconnect_owner_queue(&item),
+                    None => reconnect_live_runtime(&session).map(Some),
+                };
+                match result {
+                Ok(Some(generation)) => refresh_session_presence(&session, Some(generation)),
+                    Ok(None) => {},
+                    Err(error) => eprintln!("delegation: reconnect of {session} failed: {error:#}"),
+                }
+            })?;
+        Ok(())
+    }
 }
 
 /// RPC-only passive ingress keeps the stock bundle/occurrence custody fences
@@ -136,9 +259,7 @@ fn discard_note_report(report:&cutex::app_server::pre_turn_notes::Report) -> boo
 }
 
 pub(super) fn record(session: &str) -> Option<cutex::session::model::CutexSessionRecord> {
-    cutex::session::store::with_cutex_session_store(|store| store.sessions.get(session).cloned())
-        .ok()
-        .flatten()
+    cutex::session::store::session_row_by_key(session).ok().flatten().map(|record| (*record).clone())
 }
 
 /// Raw/internal interruptions do not grant or inherit the owner's narrow Stop
@@ -165,29 +286,38 @@ fn finish_wake_attempt(session: &str, reserved_at: Option<&str>) {
     }
 }
 
-pub(crate) fn image_model_for_occurrence(owner:&str,thread:&str,generation:u64)->Option<String>{
-    let live=super::management_context::load_app_server_runtime_status(owner).ok()??;
-    if !live.connected || !live.thread_settings_complete || live.runtime_generation!=generation || live.thread_id!=thread {return None}
-    live.thread_settings?.get("model")?.as_str().map(str::to_owned)
+pub(crate) fn image_model_for_occurrence(owner: &str, thread: &str, generation: u64) -> Option<String> {
+    let live = super::management_context::load_app_server_runtime_status(owner).ok()??;
+    live.image_model_for_occurrence(thread, generation).map(str::to_owned)
 }
 
 fn envelope(client: &ExternalInputClient, submission: &Submission) -> anyhow::Result<Envelope> {
     let b=client.binding();
-    let supports=submission.view.as_ref().and_then(|v|v.pointer("/data/ownerImageRefs")).is_some() &&
-        client.model_accepts_images(image_model_for_occurrence(&b.owner_id,&b.thread_id,b.runtime_generation).as_deref());
-    submission.envelope_for_runtime(b,client.supports_structured_view(),supports)
+    let capability = if submission.view.as_ref().and_then(|v| v.pointer("/data/ownerImageRefs")).is_some() {
+        client.image_capability(image_model_for_occurrence(&b.owner_id, &b.thread_id, b.runtime_generation).as_deref())
+    } else {
+        ImageCapability::Unknown
+    };
+    submission.envelope_for_runtime(b, client.supports_structured_view(), capability)
 }
 
-pub(super) fn pa_read_accepts_images(session:&str,thread:&str,generation:u64)->bool {
-    let Some(row)=record(session).filter(|r|r.runtime_generation==generation && r.app_server_thread_id()==Some(thread)) else {return false};
+pub(super) fn supports_delegation_source(session: &str, generation: u64) -> bool {
+    static RUNTIME: std::sync::OnceLock<ManagementAskRuntime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(Default::default).supports_delegation_source(session, generation)
+}
+
+pub(super) fn pa_read_image_capability(session: &str, thread: &str, generation: u64) -> ImageCapability {
+    let Some(row) = record(session).filter(|r| r.runtime_generation == generation && r.app_server_thread_id() == Some(thread)) else {
+        return ImageCapability::Unknown;
+    };
     if row.claude_session.is_some() {
-        return super::asks_claude::adapter_capabilities(session,generation).is_some_and(|caps|caps["externalInputImagesV1"]==true);
+        return ImageCapability::from_adapter_initialize(super::asks_claude::adapter_capabilities(session, generation).as_ref());
     }
-    if row.dsh_session.is_some() {return false;}
-    let Some(model)=image_model_for_occurrence(session,thread,generation) else {return false};
+    if row.dsh_session.is_some() { return ImageCapability::RuntimeUnsupported; }
+    let model = image_model_for_occurrence(session, thread, generation);
     static CLIENTS: std::sync::OnceLock<ManagementAskRuntime>=std::sync::OnceLock::new();
     CLIENTS.get_or_init(Default::default).with_client(session,generation,|client|
-        client.model_accepts_images(Some(&model))).unwrap_or(false)
+        client.image_capability(model.as_deref())).unwrap_or(ImageCapability::Unknown)
 }
 
 /// Same inputs give the same envelope (message_status rebuilds its key).
@@ -270,13 +400,40 @@ impl ManagementAskRuntime {
 
 impl ManagementAskRuntime {
     /// r276 agent pause on cute-codex: the bound `thread/toolGate/set`.
-    pub(crate) fn set_native_tool_gate(&self, session: &str, held: bool) -> anyhow::Result<super::tool_gate::Push> {
-        let record = record(session).ok_or_else(|| anyhow::anyhow!("no such session"))?;
-        self.with_client(session, record.runtime_generation, |client| {
+    pub(crate) fn set_native_tool_gate(&self, session: &str, held: bool, automatic: bool, generation: u64,
+        open_stamp: Option<uuid::Uuid>, signal: Option<&cutex::asks::automatic_gate::resume::Reopen>,
+    ) -> anyhow::Result<super::tool_gate::Push> {
+        let set = |client: &ExternalInputClient| -> anyhow::Result<super::tool_gate::Push> {
+            if signal.is_some_and(|hint| hint.expired() || !client.supports_automatic_turn_gate()) {
+                return Ok(super::tool_gate::Push::Unsupported);
+            }
             if !client.supports_tool_gate() {
                 return Ok(super::tool_gate::Push::Unsupported);
             }
-            client.set_tool_gate(held).map(|_| super::tool_gate::Push::Set)
+            if !client.supports_automatic_turn_gate() {
+                return client.set_tool_gate(held).map(|_| super::tool_gate::Push::Legacy);
+            }
+            let (revision, _) = client.inspect_bound_gates()?;
+            let _permit = (!automatic).then(||cutex::maintenance::reserve_recipient_dispatch(session)).transpose()?;
+            let store = AskStore::open_default()?;
+            if let Some(stamp) = open_stamp {
+                anyhow::ensure!(!held && !automatic, "invalid stamped open");
+                cutex::asks::automatic_gate::validate_stamped_open(&store,session,generation,stamp,signal)?;
+            } else {
+                cutex::asks::automatic_gate::validate_update(&store,session,generation,held,automatic)?;
+            }
+            client.set_bound_gates(held, automatic, &revision).map(|_| super::tool_gate::Push::Set)
+        };
+        if signal.is_some() {
+            // The worker owns a short-lived RPC-only connection. It must
+            // never queue behind the scheduler's per-session client lock.
+            let path = cutex::session::store::cutex_sessions_path()?;
+            return set(&ExternalInputClient::connect_rpc_only(&path, session, generation)?);
+        }
+        self.with_client_policy(session, generation, set, |result| {
+            // The read-only inspect succeeded. A local admission conflict
+            // neither sent a set nor invalidated this generation's connection.
+            result.as_ref().is_err_and(|e| !cutex::asks::pause_admission::is_deferred(e))
         })?
     }
 }
@@ -308,6 +465,43 @@ fn exact_interrupt_route(record: &cutex::session::model::CutexSessionRecord) -> 
     }
 }
 
+#[test]
+fn exclusive_lane_refuses_before_submit_and_preserves_nested_settlement() {
+    use cutex::management::v2::session_coordination::OperationLane;
+    let lane = OperationLane::new();
+    let other = OperationLane::new();
+    let owner = lane.lock().unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    let completed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let refusal = exclusive_lane(&lane).err();
+            let next = exclusive_lane(&other).is_ok();
+            sent.send((refusal, next)).unwrap();
+        });
+        let result = received.recv_timeout(Duration::from_secs(3));
+        drop(owner);
+        result
+    });
+    assert_eq!(completed.unwrap(), (Some(SubmitOutcome::Busy { reason: "session_lane_busy".into() }), true));
+    let _retry = lane.try_lock().expect("timed-out waiter left no ticket");
+    let _nested = exclusive_lane(&lane).expect("same-thread result admission");
+}
+
+// A durable submitting attempt already exists here. Only contention *before*
+// native I/O is a definite refusal. The scheduler can then release its lease
+// and move to the next target. Keep FIFO order and same-thread reentrancy.
+fn exclusive_lane(
+    lane: &cutex::management::v2::session_coordination::OperationLane,
+) -> Result<cutex::management::v2::session_coordination::OperationReservation<'_>, SubmitOutcome> {
+    use cutex::management::v2::session_coordination::ReservationError;
+    // Match the owner lane budget so a brief concurrent pause can settle
+    // and be reported by the in-lane pause check.
+    lane.lock_with_timeout(Duration::from_millis(150)).map_err(|error| match error {
+        ReservationError::WouldBlock => SubmitOutcome::Busy { reason: "session_lane_busy".into() },
+        _ => SubmitOutcome::Unsupported(error.to_string()),
+    })
+}
+
 fn gate_outcome(gate:anyhow::Result<cutex::asks::pause_admission::Gate>)->Option<SubmitOutcome> {
     use cutex::asks::pause_admission::Gate;
     match gate {
@@ -330,12 +524,22 @@ pub(crate) fn pause_admission_outcome_in_lane(session:&str)->Option<SubmitOutcom
     gate_outcome(AskStore::open_default().and_then(|store|cutex::asks::pause_admission::gate_bounded(&store,session)))
 }
 
+fn submit_native_after_preparation<T, R>(
+    session: &str,
+    prepare: impl FnOnce() -> anyhow::Result<T>,
+    send: impl FnOnce(T) -> anyhow::Result<R>,
+) -> anyhow::Result<Result<R, SubmitOutcome>> {
+    let prepared = prepare()?;
+    if let Some(outcome) = pause_admission_outcome_in_lane(session) {
+        return Ok(Err(outcome));
+    }
+    send(prepared).map(Ok)
+}
+
 /// `thread/read includeTurns:true` (the whole native history) and the turn
 /// in it: r273.1's read, and the fallback of the single-turn read.
-fn full_history_turn(session: &str, thread_id: String, turn_id: &str) -> Option<serde_json::Value> {
-    let thread = app_server_user_input::session_manager(session)
-        .commands(session)
-        .ok()?
+fn full_history_turn(handle: cutex::app_server::client::AppServerHandle, thread_id: String, turn_id: &str) -> Option<serde_json::Value> {
+    let thread = cutex::app_server::commands::AppServerCommands::new(handle)
         .thread_read(&cutex::app_server::commands::ThreadReadParams { thread_id, include_turns: true })
         .ok()?;
     thread
@@ -347,6 +551,18 @@ fn full_history_turn(session: &str, thread_id: String, turn_id: &str) -> Option<
 }
 
 impl AskRuntime for ManagementAskRuntime {
+    fn supports_delegation_source(&self, session: &str, generation: u64) -> bool {
+        let Some(record) = record(session).filter(|record| record.runtime_generation == generation) else {
+            return false;
+        };
+        if record.claude_session.is_some() {
+            return super::asks_claude::supports_delegation_source(session, generation);
+        }
+        if record.dsh_session.is_some() {
+            return super::asks_dsh::supports_delegation_source(session, generation);
+        }
+        self.with_client(session, generation, |client| client.supports_delegation_source()).unwrap_or(false)
+    }
     // r290 P7: only the original, settled process binding can prove a crash.
     fn runtime_exited(&self, session: &str, generation: u64) -> bool {
         let Some(record) = record(session) else { return false; };
@@ -361,6 +577,12 @@ impl AskRuntime for ManagementAskRuntime {
     }
     fn result_window_context(&self, session: &str) -> Option<cutex::asks::result_coalescing::Context> {
         cutex::asks::result_coalescing::context_for_session(session)
+    }
+    fn native_turn_active(&self, session: &str, generation: u64, turn: &str) -> bool {
+        app_server_runtime::runtime_manager().status(session).ok().flatten().is_some_and(|status| {
+            status.connected && status.runtime_generation == generation
+                && status.active_turn_id.as_deref() == Some(turn)
+        })
     }
     fn target_status(&self, session: &str) -> TargetStatus {
         let Some(record) = record(session) else {
@@ -412,6 +634,13 @@ impl AskRuntime for ManagementAskRuntime {
     }
 
     fn submit_exclusive(&self, session: &str, generation: u64, submission: &Submission) -> SubmitOutcome {
+        let _account_admission = match cutex::profiles::cleanup_admission::admit_session(session) {
+            Ok(admission) => admission,
+            Err(error) if error.is::<cutex::profiles::cleanup_admission::Busy>() => {
+                return SubmitOutcome::Busy { reason: "profile_cleanup_in_progress".into() };
+            }
+            Err(error) => return SubmitOutcome::Unsupported(error.to_string()),
+        };
         if record(session).is_some_and(|record| record.claude_session.is_some()) {
             return super::asks_claude::submit(session, generation, submission);
         }
@@ -423,8 +652,9 @@ impl AskRuntime for ManagementAskRuntime {
             Ok(lock) => lock,
             Err(error) => return SubmitOutcome::Unsupported(format!("{error:#}")),
         };
-        let Ok(_guard) = lock.lock() else {
-            return SubmitOutcome::Unsupported("session input lock poisoned".into());
+        let _guard = match exclusive_lane(&lock) {
+            Ok(guard) => guard,
+            Err(outcome) => return outcome,
         };
         if let Err(error)=cutex::management::v2::input_disposal::check_submission(session,submission) {
             return SubmitOutcome::Unsupported(format!("{error:#}"));
@@ -437,7 +667,9 @@ impl AskRuntime for ManagementAskRuntime {
         }
         if let Some(record) = record(session) {
             if let Some(thread) = record.app_server_thread_id() {
-                super::turn_notes::synchronize_in_lane(session, thread, Some(generation)).attach_to_input(session,&submission.message_id);
+                // Native submission ids name attempts or coalesced events.
+                // Keep note diagnostics on their sources, as for Claude and DSH.
+                super::turn_notes::synchronize_in_lane(session, thread, Some(generation));
             }
         }
         #[cfg(debug_assertions)]
@@ -445,23 +677,37 @@ impl AskRuntime for ManagementAskRuntime {
             return outcome;
         }
         let mut size = (None, None);
+        let mut pause = None;
         let result = self.with_client_policy(session, generation, |client| {
             if !client.supports_exclusive_turn() {
                 return Ok(None);
             }
-            cutex::management::v2::input_disposal::check_submission(session,submission)?;
-            let envelope = envelope(client, submission)?;
-            size = (Some(model_item_bytes(&envelope)), canonical_limit(client));
-            let store = AskStore::open_default()?;
-            let scoped = store.inspect(|state| cutex::asks::returns::stop_answer_submission(state,session,generation,submission))??;
-            let outcome = if scoped { client.submit_stop_answer(&envelope)? } else { client.submit_exclusive(&envelope)? };
-            if envelope.version == 3 {
-                if let ExclusiveSubmit::Started { status, .. } | ExclusiveSubmit::Replayed(status) = &outcome {
-                    cutex::management::v2::owner_images::observe_image_status(status)?;
+            match submit_native_after_preparation(session, || {
+                cutex::management::v2::input_disposal::check_submission(session,submission)?;
+                let envelope = envelope(client, submission)?;
+                size = (Some(model_item_bytes(&envelope)), canonical_limit(client));
+                let store = AskStore::open_default()?;
+                let scoped = store.inspect(|state| cutex::asks::returns::stop_answer_submission(state,session,generation,submission))??;
+                Ok((envelope, scoped))
+            }, |(envelope, scoped)| {
+                let outcome = if scoped { client.submit_stop_answer(&envelope)? } else { client.submit_exclusive(&envelope)? };
+                if envelope.version == 3 {
+                    if let ExclusiveSubmit::Started { status, .. } | ExclusiveSubmit::Replayed(status) = &outcome {
+                        cutex::management::v2::owner_images::observe_image_status(status)?;
+                    }
+                }
+                Ok(outcome)
+            })? {
+                Ok(outcome) => Ok(Some(outcome)),
+                Err(outcome) => {
+                    pause = Some(outcome);
+                    Ok(None)
                 }
             }
-            Ok(Some(outcome))
         }, discard_submit_result);
+        if let Some(outcome) = pause {
+            return outcome;
+        }
         match result {
             // Connecting failed: nothing was sent.
             Err(error) => SubmitOutcome::Unsupported(format!("runtime unavailable: {error:#}")),
@@ -594,9 +840,12 @@ impl AskRuntime for ManagementAskRuntime {
 
     fn call_mcp_tool(&self, session: &str, server: &str, tool: &str, arguments: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
         let record = record(session).ok_or_else(|| anyhow::anyhow!("no such session"))?;
+        // Both runtimes use the submitting thread's authenticated Job MCP.
+        // Older Claude adapters do not implement this method. Never fall
+        // back to a human credential or allow submissions over this channel.
         if record.claude_session.is_some() {
-            // Claude runtimes have no cutex_job server (delegation await §8).
-            anyhow::bail!("the handler's Claude runtime has no {server} MCP server");
+            anyhow::ensure!(server == cutex::asks::awaits::JOB_SERVER && matches!(tool, "query" | "cancel"),
+                "unsupported Claude delegation job operation");
         }
         if record.dsh_session.is_some() {
             anyhow::bail!("the handler's DSH runtime has no {server} MCP server");
@@ -605,9 +854,15 @@ impl AskRuntime for ManagementAskRuntime {
             .app_server_thread_id()
             .ok_or_else(|| anyhow::anyhow!("the handler has no native thread"))?
             .to_string();
-        app_server_user_input::session_manager(session)
-            .commands(session)
-            .map_err(|error| anyhow::anyhow!("{error}"))?
+        let manager = app_server_user_input::session_manager(session);
+        let commands = if record.claude_session.is_some() {
+            let handle = manager.handle_for_generation(session, record.runtime_generation)
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            cutex::app_server::commands::AppServerCommands::new(handle)
+        } else {
+            manager.commands(session)?
+        };
+        commands
             .mcp_server_tool_call(&serde_json::json!({
                 "threadId": thread_id,
                 "server": server,
@@ -622,14 +877,27 @@ impl AskRuntime for ManagementAskRuntime {
     /// (`thread/items/list`). Runtimes without the paged methods, and a turn
     /// too large to read whole, fall back to the full `thread/read`.
     fn read_turn(&self, session: &str, turn_id: &str) -> Option<serde_json::Value> {
+        self.read_turn_for_reconciliation(session, turn_id).map(|read| read.turn)
+    }
+
+    fn read_turn_for_reconciliation(&self, session: &str, turn_id: &str) -> Option<ReconciliationTurn> {
+        use cutex::session::model::CutexSessionRuntimeBackend::{ClaudeSubscription, Host, HostForeground};
         let record = record(session)?;
         let thread_id = record.app_server_thread_id()?.to_string();
+        let handle = app_server_user_input::session_manager(session)
+            .handle_for_generation(session, record.runtime_generation).ok()?;
+        // Bind the classification to the handle used by both history routes.
+        let backend = match record.runtime_backend {
+            Host | HostForeground if record.claude_session.is_some() || record.dsh_session.is_some() => None,
+            ClaudeSubscription if record.claude_session.is_none() || record.dsh_session.is_some() => None,
+            kind => Some(kind),
+        };
+        let classify = |turn| ReconciliationTurn { turn, backend };
         // Behind the input ledger switch like every 054 change; off: the
         // r273.1 full read below.
         if !cutex::management::v2::input_ledger::enabled() {
-            return full_history_turn(session, thread_id, turn_id);
+            return full_history_turn(handle, thread_id, turn_id).map(classify);
         }
-        let handle = app_server_user_input::session_manager(session).handle(session).ok()?;
         let key = cutex::management::v2::turn_index::Key::new(session, &thread_id, "live", record.runtime_generation);
         let mut call = |method: &str, params: serde_json::Value| {
             handle.request(method, params).map_err(|error| match error {
@@ -640,13 +908,13 @@ impl AskRuntime for ManagementAskRuntime {
             })
         };
         match cutex::management::v2::history::read_complete_turn(&key, &thread_id, turn_id, &mut call) {
-            Ok(turn) => return turn.map(|turn| turn.turn().clone()),
+            Ok(turn) => return turn.map(|turn| classify(turn.turn().clone())),
             // Not complete within the reader's budget: the old full read.
             Err(cutex::management::v2::history::HistoryCallError::Rpc(error))
                 if error.pointer("/data/code").and_then(serde_json::Value::as_str) == Some("history_turn_incomplete") => {}
             Err(_) => return None,
         }
-        full_history_turn(session, thread_id, turn_id)
+        full_history_turn(handle, thread_id, turn_id).map(classify)
     }
 
     fn respond_question(
@@ -715,16 +983,18 @@ impl AskRuntime for ManagementAskRuntime {
         let session = session.to_string();
         let reservation = cutex::asks::wake::pending_wake(&AskStore::open_default()?.snapshot()?,&session).map(str::to_string);
         std::thread::Builder::new()
-            .name("cutex-asks-wake".into())
+            .name("delegation-wake".into())
             .spawn(move || {
                 let admitted = (|| -> anyhow::Result<bool> {
+                    super::management_context::runtime_pa_preflight(&session)
+                        .map_err(|error| anyhow::anyhow!("{} ({})", error.message, error.code))?;
                     let lane = app_server_user_input::session_input_lock(&session)?;
                     let _operation = lane.lock().map_err(|_| anyhow::anyhow!("session input lock poisoned"))?;
                     if cutex::asks::pause_admission::is_held(&AskStore::open_default()?, &session)? { return Ok(false); }
                 // No owner principal: an agent launched from an explicit stock
                 // runtime review needs the owner to bring it online (refused).
                 if let Err(error) = super::management_context::automatic_online_management_v2_session(&session) {
-                    eprintln!("asks: auto-wake of {session} failed: {} ({})", error.message, error.code);
+                    eprintln!("delegation: auto-wake of {session} failed: {} ({})", error.message, error.code);
                     if !error.retryable {
                         // Only the owner can help (r208): tell the requesters
                         // and the owner instead of waiting silently.
@@ -733,7 +1003,7 @@ impl AskRuntime for ManagementAskRuntime {
                 }
                     Ok(true)
                 })();
-                if let Err(error) = admitted { eprintln!("asks: auto-wake admission for {session} unavailable: {error:#}"); }
+                if let Err(error) = admitted { eprintln!("delegation: auto-wake admission for {session} unavailable: {error:#}"); }
                 finish_wake_attempt(&session, reservation.as_deref());
             })?;
         Ok(())
@@ -749,9 +1019,11 @@ impl AskRuntime for ManagementAskRuntime {
         let requester = requester.to_string();
         let ask_id = ask_id.to_string();
         std::thread::Builder::new()
-            .name("cutex-asks-relaunch".into())
+            .name("deleg-relaunch".into())
             .spawn(move || {
                 let admitted = (|| -> anyhow::Result<()> {
+                    super::management_context::runtime_pa_preflight(&session)
+                        .map_err(|error| anyhow::anyhow!("{} ({})", error.message, error.code))?;
                     let lane = app_server_user_input::session_input_lock(&session)?;
                     let _operation = lane.lock().map_err(|_| anyhow::anyhow!("session input lock poisoned"))?;
                     if cutex::asks::pause_admission::is_held(&AskStore::open_default()?, &session)? { return Ok(()); }
@@ -772,7 +1044,7 @@ impl AskRuntime for ManagementAskRuntime {
                         ),
                     },
                     Err(error) => {
-                        eprintln!("asks: reviewed relaunch of {session} for {requester} failed: {} ({})", error.message, error.code);
+                        eprintln!("delegation: reviewed relaunch of {session} for {requester} failed: {} ({})", error.message, error.code);
                         if !error.retryable {
                             cutex::asks::wake::record_owner_action_default(&session, &error.code, &error.message);
                         }
@@ -780,23 +1052,23 @@ impl AskRuntime for ManagementAskRuntime {
                 }
                     Ok(())
                 })();
-                if let Err(error) = admitted { eprintln!("asks: reviewed relaunch admission for {session} unavailable: {error:#}"); }
+                if let Err(error) = admitted { eprintln!("delegation: reviewed relaunch admission for {session} unavailable: {error:#}"); }
                 finish_wake_attempt(&session, reservation.as_deref());
             })?;
         Ok(())
     }
 
     fn managed_online(&self, context: cutex::agent_management::AutomaticManagedOnline) -> anyhow::Result<()> {
-        std::thread::Builder::new().name("cutex-asks-managed-online".into()).spawn(move || {
+        std::thread::Builder::new().name("deleg-online".into()).spawn(move || {
             let config = cutex::config::store::load_codez_config();
             match cutex::agent_bus::client::agent_bus_automatic_managed_online(&config, &context) {
                 Ok(response) if response["outcome"]["status"] == "complete" => {
-                    eprintln!("asks: automatic managed online of {} completed", context.target);
+                    eprintln!("delegation: automatic managed online of {} completed", context.target);
                 }
                 Ok(response) => {
                     let outcome=&response["outcome"];
                     let detail=outcome["detail"].as_str().or_else(||outcome["failure"]["detail"].as_str()).unwrap_or("");
-                    eprintln!("asks: automatic managed online of {} refused ({})", context.target, outcome["status"]);
+                    eprintln!("delegation: automatic managed online of {} refused ({})", context.target, outcome["status"]);
                     // A pause/stop/controller change racing with dispatch is
                     // an ordinary automatic admission refusal, never a new
                     // owner-action question. Other real launch refusals keep
@@ -810,7 +1082,7 @@ impl AskRuntime for ManagementAskRuntime {
                 }
                 // Outcome uncertain: keep the durable budget reservation.
                 // Provider completion releases it; a later tick may retry it.
-                Err(error) => eprintln!("asks: automatic managed online transport for {}: {error:#}", context.target),
+                Err(error) => eprintln!("delegation: automatic managed online transport for {}: {error:#}", context.target),
             }
         })?;
         Ok(())
@@ -820,21 +1092,7 @@ impl AskRuntime for ManagementAskRuntime {
     /// in the background, at most one per session every
     /// [`RECONNECT_RETRY`]; never launches.
     fn reconnect(&self, session: &str) -> anyhow::Result<()> {
-        {
-            let mut last = self.reconnects.lock().map_err(|_| anyhow::anyhow!("reconnect lock poisoned"))?;
-            if last.get(session).is_some_and(|at| at.elapsed() < RECONNECT_RETRY) {
-                return Ok(());
-            }
-            last.insert(session.to_string(), std::time::Instant::now());
-        }
-        let session = session.to_string();
-        std::thread::Builder::new()
-            .name("cutex-asks-reconnect".into())
-            .spawn(move || match reconnect_live_runtime(&session) {
-                Ok(generation) => super::asks_runtime::refresh_session_presence(&session, Some(generation)),
-                Err(error) => eprintln!("asks: reconnect of {session} failed: {error:#}"),
-            })?;
-        Ok(())
+        self.schedule_reconnect(session, None)
     }
 
     fn steer_note(&self, session: &str, generation: u64, submission: &Submission) -> SubmitOutcome {
@@ -946,18 +1204,25 @@ pub(crate) fn rolling_archive_settings(var: impl Fn(&str) -> Option<String>) -> 
 /// (sooner while a backlog remains), first one 2 min after start; never on
 /// a request or admission path.
 fn spawn_rolling_archive() -> anyhow::Result<()> {
-    let Some(settings) = rolling_archive_settings(|name| std::env::var(name).ok())? else {
-        eprintln!("asks: rolling archive disabled (CUTEX_ASKS_ROLLING_ARCHIVE_HOURS=0)");
+    let Some(settings) = rolling_archive_settings(|name| cutex::config::env::var(name).ok())? else {
+        eprintln!("delegation: rolling archive disabled (CUTEX_ASKS_ROLLING_ARCHIVE_HOURS=0)");
         return Ok(());
     };
-    std::thread::Builder::new().name("cutex-asks-rolling-archive".into()).spawn(move || {
-        std::thread::sleep(Duration::from_secs(120));
+    std::thread::Builder::new().name("deleg-archive".into()).spawn(move || {
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(120)));
+        let mut last_defer = std::collections::BTreeMap::<String, std::time::Instant>::new();
         loop {
             let started = std::time::Instant::now();
             let next = match AskStore::open_default().and_then(|store| store.rolling_archive_pass(settings.max_age, settings.batch, Utc::now())) {
                 Ok(report) => {
-                    if report.moved.rows != 0 || report.fence_busy != 0 || report.replans != 0 {
-                        eprintln!("asks: rolling archive moved {} records / {} bytes ({} delegations) in {} ms; {} deferred, {} replans, {} fence-busy",
+                    if let Some(reason) = report.defer_reason.as_deref() {
+                        if last_defer.get(reason).is_none_or(|last| last.elapsed() >= Duration::from_secs(300)) {
+                            eprintln!("delegation: rolling archive deferred: {reason}");
+                            last_defer.insert(reason.to_owned(), std::time::Instant::now());
+                        }
+                    }
+                    if report.moved.rows != 0 {
+                        eprintln!("delegation: rolling archive moved {} records / {} bytes ({} delegations) in {} ms; {} deferred, {} replans, {} fence-busy",
                             report.moved.rows, report.moved.bytes, report.moved.asks, started.elapsed().as_millis(),
                             report.deferred_asks, report.replans, report.fence_busy);
                     }
@@ -965,9 +1230,48 @@ fn spawn_rolling_archive() -> anyhow::Result<()> {
                         Duration::from_secs(60)
                     } else { settings.interval }
                 }
-                Err(error) => { eprintln!("asks: rolling archive pass failed: {error:#}"); settings.interval }
+                Err(error) => { eprintln!("delegation: rolling archive pass failed: {error:#}"); settings.interval }
             };
-            std::thread::sleep(next);
+            checked_operation!(RetrySleep, std::thread::sleep(next));
+        }
+    })?;
+    Ok(())
+}
+
+/// An empty host or busy database may stay unready indefinitely. A persistent
+/// installation error gets a bounded budget, even with intervening contention.
+fn run_project_history_backfill(
+    mut prepare: impl FnMut() -> anyhow::Result<bool>,
+    mut wait: impl FnMut(Duration),
+) -> anyhow::Result<()> {
+    const MAX_FAILURES: u32 = 5;
+    let mut failures = 0;
+    loop {
+        let seconds = match prepare() {
+            Ok(true) => return Ok(()),
+            Ok(false) => 30,
+            Err(error) if cutex::store::sqlite_contention::describe(&error).is_some() => 30,
+            Err(error) => {
+                failures += 1;
+                if failures == MAX_FAILURES {
+                    return Err(error.context(format!("project history backfill stopped after {failures} failures")));
+                }
+                30 << (failures - 1)
+            }
+        };
+        wait(Duration::from_secs(seconds));
+    }
+}
+
+/// Readers continue using source rows until the corresponding summary is complete.
+fn spawn_project_history_backfill() -> anyhow::Result<()> {
+    std::thread::Builder::new().name("delegation-project-index".into()).spawn(|| {
+        if let Err(error) = run_project_history_backfill(
+            || AskStore::open_default()?.prepare_project_history_indexes(),
+            |delay| checked_operation!(RetrySleep, std::thread::sleep(delay)),
+        ) {
+            cutex::management::v2::health::report_delegation_backfill_stopped(&error);
+            eprintln!("delegation: ERROR: {error:#}. Incomplete summaries will be bypassed. Restart the daemon after correcting the storage error to retry.");
         }
     })?;
     Ok(())
@@ -976,15 +1280,18 @@ fn spawn_rolling_archive() -> anyhow::Result<()> {
 /// The driver: scheduler ticks, Management v2 notices, owner-queue flushes
 /// the scheduler unblocked, and periodic pruning.
 pub(crate) fn spawn_scheduler() -> anyhow::Result<()> {
+    super::tool_gate::start_resume_workers();
     use cutex::asks::scheduler_health::SCHEDULER;
     // Advance each startup step only after success. Retrying a full sequence
     // after a storage or thread error would duplicate already-started workers.
     let steps: &[fn() -> anyhow::Result<()>] = &[
         prepare_ask_archive,
+        spawn_project_history_backfill,
         spawn_rolling_archive,
         cutex::peers::worker::spawn,
         super::model_overload_retry::spawn_worker,
         super::claude_quota_continue::spawn_worker,
+        super::quota_guard::spawn_worker,
         cutex::runtime::kimi::account_tokens::spawn_keeper,
         spawn_admission,
     ];
@@ -1001,38 +1308,118 @@ pub(crate) fn spawn_scheduler() -> anyhow::Result<()> {
 }
 
 pub(crate) fn warm_short_id_indexes() {
-    if let Err(error) = AskStore::open_default().and_then(|store| store.prepare_short_id_indexes()) {
-        eprintln!("asks: short-ID index preparation warning: {error:#}");
+    if let Err(error) = AskStore::open_default().and_then(|store| warm_short_id_indexes_at(&store)) {
+        eprintln!("delegation: short-ID index preparation warning: {error:#}");
     }
 }
 
+fn warm_short_id_indexes_at(store: &AskStore) -> anyhow::Result<()> {
+    store.try_prepare_short_id_indexes()
+}
+
 fn prepare_ask_archive() -> anyhow::Result<()> {
-    // The persisted cutoff is reused at restart; an explicit mismatch fails.
-    let now = Utc::now();
-    let requested = std::env::var("CUTEX_ASKS_ARCHIVE_BEFORE").ok()
-        .map(|value| cutex::asks::archive::activation_cutoff(now, Some(&value))).transpose()?;
-    let archived = AskStore::open_default()?.archive_before(requested, now)?;
-    if archived.rows != 0 {
-        eprintln!("asks: archived {} records / {} bytes ({} delegations)", archived.rows, archived.bytes, archived.asks);
+    prepare_ask_archive_with(|| {
+        let now = Utc::now();
+        let requested = cutex::config::env::var("CUTEX_ASKS_ARCHIVE_BEFORE").ok()
+            .map(|value| cutex::asks::archive::activation_cutoff(now, Some(&value))).transpose()?;
+        AskStore::open_default()?.archive_before_batch(requested, now)
+    }, warm_short_id_indexes)
+}
+
+fn prepare_ask_archive_with(
+    archive: impl FnOnce() -> anyhow::Result<cutex::asks::archive::MoveReport>,
+    warm_indexes: impl FnOnce(),
+) -> anyhow::Result<()> {
+    match archive() {
+        Ok(moved) if moved.rows != 0 => {
+            eprintln!("delegation: archived {} records / {} bytes ({} delegations)", moved.rows, moved.bytes, moved.asks);
+        }
+        Ok(_) => {}
+        Err(error) if error.is::<cutex::asks::archive::FixedCutoffMismatch>() => {
+            eprintln!("delegation: ARCHIVE CUTOFF MISMATCH (CUTEX_ASKS_ARCHIVE_BEFORE); continuing scheduler startup with the saved cutoff: {error:#}");
+        }
+        Err(error) => eprintln!("delegation: startup archive warning; continuing scheduler startup: {error:#}"),
     }
     // This pass also covers stores first verified during legacy migration.
-    warm_short_id_indexes();
+    warm_indexes();
     Ok(())
 }
 
 #[derive(Default)]
 struct AdmissionWork {
-    published: std::collections::HashMap<String, u64>,
+    /// Last published (admission revision, idle delivery stall stamp).
+    published: std::collections::HashMap<String, (u64, u64)>,
     ridealongs: std::collections::BTreeSet<String>,
     deadlines: std::collections::HashMap<String, chrono::DateTime<Utc>>,
     pending: Vec<String>,
     busy_wait: Option<Duration>,
 }
 
+impl AdmissionWork {
+    fn collect_ready(
+        &mut self,
+        read_wait: impl FnOnce() -> Option<Duration>,
+        mut changed: impl FnMut(&str),
+        take_changes: impl FnOnce() -> Vec<String>,
+    ) {
+        // A setting change affects only sessions with next-step deliveries.
+        // Read before taking changes so existing sessions wake in this pass.
+        let configured = std::cell::LazyCell::new(read_wait);
+        if !self.ridealongs.is_empty() && *configured != self.busy_wait {
+            for session in &self.ridealongs { changed(session); }
+            self.busy_wait = *configured;
+        }
+        let now = Utc::now();
+        for (session, _) in self.deadlines.iter().filter(|(_, at)| **at <= now) {
+            changed(session);
+        }
+        self.deadlines.retain(|_, at| *at > now);
+        if self.pending.is_empty() {
+            self.pending.extend(take_changes().into_iter().rev());
+        }
+        // The first projection after idle may introduce a next-step delivery.
+        // Sample before that projection so a concurrent change is not lost.
+        if self.ridealongs.is_empty() && !self.pending.is_empty() {
+            self.busy_wait = *configured;
+        }
+    }
+}
+
+#[test]
+fn idle_admission_defers_settings_until_work_and_rechecks_active_ridealongs() {
+    let mut work = AdmissionWork::default();
+    let unexpected = |_: &str| panic!("unexpected admission wake");
+    work.collect_ready(|| panic!("idle settings read"), unexpected, Vec::new);
+    let wait = Some(Duration::from_secs(30));
+    work.collect_ready(|| wait, unexpected, || vec!["a".into(), "b".into()]);
+    assert_eq!(work.busy_wait, wait);
+    assert_eq!(work.pending.pop().as_deref(), Some("a"));
+    work.ridealongs.insert("a".into());
+    work.collect_ready(|| wait, unexpected, || panic!("pending work must stay first"));
+    assert_eq!(work.pending.pop().as_deref(), Some("b"));
+    let changed = std::cell::RefCell::new(Vec::new());
+    work.collect_ready(|| None, |id| changed.borrow_mut().push(id.to_owned()), || changed.take());
+    assert_eq!(work.pending.pop().as_deref(), Some("a"));
+    assert_eq!(work.busy_wait, None);
+    work.ridealongs.clear();
+    work.deadlines.insert("due".into(), Utc::now());
+    work.collect_ready(|| wait, |id| changed.borrow_mut().push(id.to_owned()), || changed.take());
+    assert_eq!(work.pending.pop().as_deref(), Some("due"));
+    assert!(work.deadlines.is_empty());
+    assert_eq!(work.busy_wait, wait);
+}
+
 fn spawn_admission() -> anyhow::Result<()> {
     use cutex::asks::scheduler_health::ADMISSION;
     let mut work = AdmissionWork::default();
     ADMISSION.spawn(move || {
+        match cutex::management::v2::user_input::user_input_repository().and_then(|queue| queue.sessions_with_queued_items()) {
+            Ok(sessions) => for session in sessions { cutex::management::v2::admission::changed(&session); },
+            Err(error) => eprintln!("admission: could not restore queued input wakeups: {error:#}"),
+        }
+        if let Err(error) = cutex::management::v2::user_input::user_input_repository().and_then(|queue| queue.prune_unbound_image_inputs()) {
+            eprintln!("admission: could not prune stale owner image bindings: {error:#}");
+        }
         run_admission(&mut work);
         Ok::<(), anyhow::Error>(())
     })?;
@@ -1041,7 +1428,6 @@ fn spawn_admission() -> anyhow::Result<()> {
 
 fn run_admission(work: &mut AdmissionWork) {
     use cutex::asks::scheduler_health::ADMISSION;
-    let AdmissionWork { published, ridealongs, deadlines, pending, busy_wait } = work;
     loop {
         let mut ok = true;
         cutex::management::v2::admission::wait_for_changes(TICK);
@@ -1056,35 +1442,36 @@ fn run_admission(work: &mut AdmissionWork) {
             ok = cutex::management::v2::agent_bus_state::agent_bus_message_repository()
                 .and_then(|bus| bus.refresh_admission_if_changed()).is_ok();
         }
-        let configured_wait = cutex::agent_bus::delivery::wake_busy_wait();
-        if configured_wait != *busy_wait {
-            for session in ridealongs.iter() { cutex::management::v2::admission::changed(session); }
-            *busy_wait = configured_wait;
-        }
-        let now = Utc::now();
-        for (session, _) in deadlines.iter().filter(|(_, at)| **at <= now) {
-            cutex::management::v2::admission::changed(session);
-        }
-        deadlines.retain(|_, at| *at > now);
-        if pending.is_empty() {
-            pending.extend(cutex::management::v2::admission::take_changes().into_iter().rev());
-        }
+        work.collect_ready(
+            cutex::agent_bus::delivery::wake_busy_wait,
+            cutex::management::v2::admission::changed,
+            cutex::management::v2::admission::take_changes,
+        );
+        let AdmissionWork { published, ridealongs, deadlines, pending, .. } = work;
         // A session panic requeues just that session and leaves the batch running.
         while let Some(session) = pending.last().cloned() {
             ADMISSION.run_admission_session(&session, || {
-                let result = (|| -> anyhow::Result<()> {
+                let result = (|| -> anyhow::Result<bool> {
                     let queue = cutex::management::v2::user_input::user_input_repository()?;
-                    let (_, _, _, admission) = queue.list_admission(&session)?;
+                    // Capture the deadline before projecting held/waiting. If
+                    // it expires during the projection this pass still keeps
+                    // the wake that publishes the new admission revision.
+                    let queue_deadline = queue.next_queue_retry(&session)?;
+                    let (_, queued, _, admission) = queue.list_admission(&session)?;
                     if !admission.items.iter().any(|item| item.kind == "owner" && item.state == "waiting") {
                         cutex::management::v2::admission_wait::clear(&session);
                     }
                     if admission.next_step.is_empty() { ridealongs.remove(&session); }
                     else { ridealongs.insert(session.clone()); }
                     if let Some(deadline) = admission.next_step.iter().filter_map(|item| item.next_step_at.as_deref())
-                        .filter_map(cutex::asks::parse_time).filter(|at| *at > Utc::now()).min() {
+                        .filter_map(cutex::asks::parse_time).filter(|at| *at > Utc::now())
+                        .chain(queue_deadline).min() {
                         deadlines.insert(session.clone(), deadline);
                     } else { deadlines.remove(&session); }
-                    if published.get(&session) != Some(&admission.revision) {
+                    // A stall view change (`delivery_stall::stamp`) does not move the revision,
+                    // so queueReordered may repeat a revision: only nextStep[].deliveryStall changed.
+                    let published_key = (admission.revision, cutex::management::v2::delivery_stall::stamp(&session));
+                    if published.get(&session) != Some(&published_key) {
                         cutex::management::v2::repository::management_v2_repository()?.append(cutex::management::v2::model::PendingEvent {
                             cutex_session_id: session.clone(), host_id: cutex::platform::host::current_host_name(),
                             source: cutex::management::v2::model::EventSource::Cutex, schema: None,
@@ -1094,13 +1481,14 @@ fn run_admission(work: &mut AdmissionWork) {
                                 params: serde_json::json!({ "admission": { "revision": admission.revision } }),
                             }),
                         })?;
-                        published.insert(session.clone(), admission.revision);
+                        published.insert(session.clone(), published_key);
                     }
-                    app_server_user_input::flush_queued_if_idle(&session)?;
-                    Ok(())
+                    if queued.is_empty() { return Ok(false); }
+                    app_server_user_input::automatic_flush::defer_admission(&session)
                 })();
                 match result {
-                    Ok(()) => cutex::management::v2::admission::admission_settled(&session),
+                    Ok(true) => {} // The coalesced worker owns completion and retries.
+                    Ok(false) => cutex::management::v2::admission::admission_settled(&session),
                     Err(error) => match cutex::management::v2::admission::retry_deferred(&session, &error) {
                         // A deferral is retried with backoff; log the start of a
                         // streak and then sparsely, not every retry (host-a
@@ -1123,48 +1511,110 @@ fn run_admission(work: &mut AdmissionWork) {
     }
 }
 
+fn fixed_archive_interval(archived_asks: usize) -> Duration {
+    if archived_asks >= cutex::asks::archive::FIXED_BATCH_ASKS {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(300)
+    }
+}
+
 fn run_scheduler() {
     use cutex::asks::scheduler_health::SCHEDULER;
     let runtime = ManagementAskRuntime::default();
+    let mut maintenance_cursor = 0;
     let mut last_prune = std::time::Instant::now();
     let mut last_sweep: Option<std::time::Instant> = None;
     let mut last_receipt_prune: Option<std::time::Instant> = None;
-    let mut last_archive=std::time::Instant::now();
+    let mut last_archive = std::time::Instant::now();
+    // Check for any backlog left by the startup batch before settling to
+    // the steady interval.
+    let mut archive_interval = fixed_archive_interval(cutex::asks::archive::FIXED_BATCH_ASKS);
     let mut ticks: u64 = 0;
+    let mut idle_watch = idle_watch::Watch::default();
+    let mut wake_retry = cutex::asks::scheduler::WakeRetry::default();
+    let mut sqlite_busy_streak: Option<(std::time::Instant, u32)> = None;
     // 054 decision 9: delegations that ended `outcomeUnknown` before
     // the input ledger existed get their `uncertain` record once, so
     // the owner can dismiss them (no-op with the switch off).
     if let Err(error) = SCHEDULER.housekeeping(|| {
         AskStore::open_default().and_then(|store| cutex::asks::ledger::backfill_outcome_unknown(&store))
     }) {
-        eprintln!("asks: input ledger backfill warning: {error:#}");
+        eprintln!("delegation: input ledger backfill warning: {error:#}");
     }
     loop {
         // Agent → owner messages made in the Agent Bus process.
         cutex::management::v2::owner_notify::publish_default();
-        let tick = drive_once(&runtime);
-        SCHEDULER.tick_finished(tick.is_ok());
-        if let Err(error) = tick {
-            eprintln!("asks: scheduler warning: {error:#}");
-        }
-        if ticks % 5 == 0 {
-            let refresh = AskStore::open_default().and_then(|store| refresh_presence(&store));
-            SCHEDULER.presence_finished(refresh.is_ok());
-            if let Err(error) = refresh {
-                eprintln!("asks: presence warning: {error:#}");
+        // Keep at most two idle readers until this pass finishes. Each read
+        // uses a new WAL view. No authority or transaction spans a dispatch.
+        let readers = cutex::store::observer::begin();
+        let mut opened = None;
+        let mut store_for_pass = || -> anyhow::Result<AskStore> {
+            if opened.is_none() {
+                opened = Some(AskStore::open_default()?);
             }
-            reconnect_for_owner_queue(&runtime);
+            Ok(opened.as_ref().unwrap().clone())
+        };
+        let tick = store_for_pass().and_then(|store|
+            drive_once(store, &runtime, &mut maintenance_cursor, &mut idle_watch, &mut wake_retry));
+        if tick.is_err() {
+            idle_watch.clear();
+            wake_retry = cutex::asks::scheduler::WakeRetry::default();
+        }
+        SCHEDULER.tick_finished(tick.is_ok());
+        match tick {
+            Err(error) => {
+                if let Some(details) = cutex::store::sqlite_contention::describe(&error) {
+                    let (_, count) = sqlite_busy_streak.get_or_insert_with(|| (std::time::Instant::now(), 0));
+                    *count = count.saturating_add(1);
+                    if *count == 1 || count.is_power_of_two() {
+                        eprintln!("delegation: scheduler busy at={} consecutive={count} {details}", Utc::now().to_rfc3339());
+                    }
+                } else {
+                    sqlite_busy_streak = None;
+                    eprintln!("delegation: scheduler warning: {error:#}");
+                }
+            }
+            Ok(()) => {
+                if let Some((started, count)) = sqlite_busy_streak.take() {
+                    eprintln!("delegation: scheduler recovered at={} consecutive={count} elapsed_ms={}",
+                        Utc::now().to_rfc3339(), started.elapsed().as_millis());
+                }
+            }
+        }
+        let retry_presence = presence_refresh::retry_due();
+        if ticks % 5 == 0 || retry_presence {
+            let refresh = store_for_pass().and_then(|store| refresh_presence(&store));
+            match refresh {
+                Ok(true) => SCHEDULER.presence_finished(true),
+                Ok(false) => SCHEDULER.presence_deferred(),
+                Err(error) => {
+                    SCHEDULER.presence_finished(false);
+                    eprintln!("delegation: presence warning: {error:#}");
+                }
+            }
+            if ticks % 5 == 0 { reconnect_for_owner_queue(&runtime); }
         }
         // r276: tell live runtimes about agent pauses (tool gate).
-        if let Err(error) = AskStore::open_default().and_then(|store| super::tool_gate::reconcile(&store, &runtime)) {
-            eprintln!("agent pause: tool gate warning: {error:#}");
-        }
+        use super::tool_gate::{self, Pass};
+        let deferred = store_for_pass().and_then(|store| tool_gate::reconcile(&store, &runtime, Pass::Regular))
+            .unwrap_or_else(|error| {
+                eprintln!("agent pause: tool gate warning: {error:#}");
+                None
+            });
+        drop(readers);
         ticks += 1;
-        if last_archive.elapsed()>=Duration::from_secs(300) {
-            if let Err(error) = SCHEDULER.housekeeping(|| AskStore::open_default().and_then(|store| store.archive_before(None, Utc::now()))) {
-                eprintln!("asks: incremental permanent archive warning: {error:#}");
+        if last_archive.elapsed() >= archive_interval {
+            match SCHEDULER.housekeeping(|| AskStore::open_default().and_then(|store| store.archive_before_batch(None, Utc::now()))) {
+                Ok(report) => archive_interval = fixed_archive_interval(report.asks),
+                // Contention tells us nothing about the remaining backlog.
+                Err(error) if error.is::<cutex::asks::store::ArchiveBatchContended>() => {}
+                Err(error) => {
+                    eprintln!("delegation: incremental permanent archive warning: {error:#}");
+                    archive_interval = fixed_archive_interval(0);
+                }
             }
-            last_archive=std::time::Instant::now();
+            last_archive = std::time::Instant::now();
         }
         if last_prune.elapsed() > Duration::from_secs(3600) {
             // Housekeeping only: closed asks leave through the
@@ -1218,14 +1668,35 @@ fn run_scheduler() {
             }
             last_receipt_prune = Some(std::time::Instant::now());
         }
-        std::thread::sleep(TICK);
+        tool_gate::finish_tick(TICK, deferred, |store| {
+            if let Err(error) = tool_gate::reconcile(store, &runtime, Pass::Recovery) {
+                eprintln!("agent pause: tool gate recovery warning: {error:#}");
+            }
+        });
     }
 }
 
-fn drive_once(runtime: &ManagementAskRuntime) -> anyhow::Result<()> {
-    let store = AskStore::open_default()?;
+#[path = "claude_idle_watch.rs"]
+mod idle_watch;
+
+fn drive_once(
+    store: AskStore,
+    runtime: &ManagementAskRuntime,
+    maintenance_cursor: &mut i64,
+    idle_watch: &mut idle_watch::Watch,
+    wake_retry: &mut cutex::asks::scheduler::WakeRetry,
+) -> anyhow::Result<()> {
     let world = cutex::asks::scheduler::HostWorld::load();
-    let report = cutex::asks::scheduler::tick(&world, runtime, &store, Utc::now())?;
+    let Some(_dispatch) = cutex::maintenance::reserve_background_dispatch()? else {
+        idle_watch.clear();
+        *wake_retry = cutex::asks::scheduler::WakeRetry::default();
+        return cutex::asks::maintenance::tick(&world, runtime, &store, Utc::now(), maintenance_cursor);
+    };
+    let started = std::time::Instant::now();
+    let report = cutex::store::sqlite_contention::runtime_phase(
+        cutex::asks::scheduler::tick_with_wake_retry(&world, runtime, &store, wake_retry, Utc::now()), "scheduler_tick", started,
+    )?;
+    idle_watch.after_tick(&store, &report);
     cutex::management::v2::asks::publish_pending_notices(&store);
     for session in report.released { cutex::management::v2::admission::changed(&session); }
     Ok(())
@@ -1293,7 +1764,7 @@ pub(crate) fn on_runtime_event(cutex_session_id: &str, runtime_generation: u64, 
         _ => Ok(()),
     };
     if let Err(error) = result {
-        eprintln!("asks: runtime event for {cutex_session_id}: {error:#}");
+        eprintln!("delegation: runtime event for {cutex_session_id}: {error:#}");
     }
 }
 
@@ -1330,6 +1801,10 @@ fn observe_presence(
         .unwrap_or(0);
     ObservedPresence {
         entry: cutex::asks::store::Presence {
+            delivery_backoff: if online && record.claude_session.is_some() {
+                cutex::management::v2::claude_observer::with_state(|s|
+                    s.delivery_backoff(session, record.runtime_generation))
+            } else { None },
             stop_answer_generation: None,
             online,
             busy: status.as_ref().is_some_and(|status| status.active_turn_id.is_some()),
@@ -1340,7 +1815,13 @@ fn observe_presence(
             runtime_generation: Some(record.runtime_generation),
             turn_id: status.as_ref().and_then(|status| status.active_turn_id.clone()),
             agent_pause: None,
+            maintenance_pause: None,
+            maintenance_evidence: None,
+            review_pause_id: None,
+            automatic_gate: None,
+            disconnected_gate_generation: None,
             wake_pending: None,
+            last_owner_activity_at: None,
         },
         runtime_generation: record.runtime_generation,
         binding_live: runtime_binding_live(record),
@@ -1366,7 +1847,21 @@ fn merge_presence(
     entry.runtime_generation = Some(observed.runtime_generation);
     entry.paused = paused;
     entry.agent_pause = previous.and_then(|previous| previous.agent_pause.clone());
+    entry.maintenance_evidence = previous.and_then(|p| p.maintenance_evidence.clone());
+    entry.maintenance_pause = previous.and_then(|p| p.maintenance_pause.clone());
+    entry.review_pause_id = previous.and_then(|p| p.review_pause_id.clone());
+    entry.automatic_gate = previous.and_then(|p| p.automatic_gate.clone())
+        .filter(|receipt| receipt.intent.generation == observed.runtime_generation);
+    if previous.is_some_and(|p| p.runtime_generation != entry.runtime_generation) {
+        if let Some(pause)=entry.agent_pause.as_mut() {
+            pause.held.clear();
+            pause.at=None;
+            pause.tool_gate=None;
+        }
+    }
+    entry.last_owner_activity_at = previous.and_then(|previous| previous.last_owner_activity_at);
     let proven = proven_generation
+        .filter(|generation| *generation == observed.runtime_generation)
         .or_else(|| previous.and_then(|previous| previous.lifecycle_generation))
         .filter(|generation| *generation == observed.runtime_generation && observed.binding_live);
     if let Some(generation) = proven {
@@ -1377,29 +1872,16 @@ fn merge_presence(
         .filter(|generation| entry.online && *generation==observed.runtime_generation);
     entry.wake_pending = if entry.online { None }
         else { previous.and_then(|previous| previous.wake_pending.clone()) };
+    entry.disconnected_gate_generation=(!entry.online && observed.binding_live).then_some(observed.runtime_generation);
+    cutex::asks::automatic_gate::refresh(&mut entry);
     entry
 }
 
-/// Refresh `agent_list` presence for every agent-enabled session.
-fn refresh_presence(store: &AskStore) -> anyhow::Result<()> {
-    let users = cutex::management::v2::user_input::user_input_repository().ok();
-    // Copy only the records it needs out of the cached store (not the whole
-    // store), and ask the runtime managers after the cache lock is released.
-    let records: Vec<cutex::session::model::CutexSessionRecord> =
-        cutex::session::store::with_cutex_session_store(|sessions| {
-            sessions
-                .sessions
-                .values()
-                .filter(|record| record.agent_enabled && !cutex::agent_management::agent_execution_blocked(&record))
-                .cloned()
-                .collect()
-        })?;
-    let observed: Vec<(String, ObservedPresence)> = records
-        .iter()
-        .map(|record| (record.cutex_session_id.clone(), observe_presence(record, users)))
-        .collect();
-    refresh_observed_presence(store, &observed)
-}
+mod presence_refresh;
+use presence_refresh::refresh_presence;
+pub(crate) use presence_refresh::refresh_session_presence;
+#[cfg(test)]
+use presence_refresh::{refresh_observed_presence, refresh_observed_session_presence};
 
 /// Reclaim a lost dispatch only when no delegation still needs it and a fresh
 /// session read under the launch fence proves no runtime/claim owns the slot.
@@ -1419,66 +1901,6 @@ fn reconcile_abandoned_wakes(
     }
 }
 
-fn refresh_observed_presence(store: &AskStore, observed: &[(String, ObservedPresence)]) -> anyhow::Result<()> {
-    use cutex::asks::{pause_admission, project_control};
-    let merged = |state: &cutex::asks::store::AskState, projects: &project_control::ProjectControlState,
-                  absent: &std::collections::BTreeSet<String>| {
-        let mut presence = std::collections::BTreeMap::new();
-        for (session, observed) in observed {
-            let paused = state.pauses.contains_key(session)
-                || state.presence.get(session).is_some_and(|p| p.agent_pause.is_some())
-                || project_control::is_paused_in(projects, session);
-            let entry = merge_presence(observed.clone(), state.presence.get(session), None, paused);
-            presence.insert(session.clone(), entry);
-        }
-        // Reconciliation retains sticky reasons even when no runtime record is
-        // currently observed. Include those entries in the comparison as well.
-        for control in projects.projects.values().filter(|p| p.pause_id.is_some()) {
-            for session in &control.members {
-                let paused = state.pauses.contains_key(session)
-                    || project_control::is_paused_in(projects, session)
-                    || presence.get(session).is_some_and(|p| p.agent_pause.is_some());
-                presence.entry(session.clone()).or_default().paused = paused;
-            }
-        }
-        reconcile_abandoned_wakes(state,&mut presence,absent);
-        presence
-    };
-    let _ = pause_admission::try_with_authority(|snapshot| {
-        let pending=store.inspect(|state|state.presence.iter()
-            .filter(|(_,p)|p.wake_pending.is_some()).map(|(id,_)|id.clone()).collect::<Vec<_>>())?;
-        let absent = if pending.is_empty() {std::collections::BTreeSet::new()} else {
-            cutex::session::store::with_cutex_session_store(|sessions|pending.into_iter().filter(|id|
-                sessions.sessions.get(id).is_some_and(|record|record.explicit_launch.is_some()
-                    && record.app_server_runtime.is_none() && record.app_server_launch_claim_id.is_none()
-                    && record.current_runtime_agent_id.is_none() && record.runtime_pid.is_none()))
-                .collect::<std::collections::BTreeSet<_>>())?
-        };
-        let changed = store.inspect(|state| {
-            let projects = project_control::project_snapshot(state, snapshot);
-            let presence = merged(state, &projects, &absent);
-            projects != state.project_control || presence != *state.presence
-                || presence.values().any(|p| !p.busy && p.agent_pause.as_ref().is_some_and(|pause|
-                    pause.phase == cutex::asks::store::AgentPausePhase::Pausing))
-        })?;
-        if !changed { return Ok(()); }
-        // Keep the same authority guard; re-read inside the final transaction
-        // because presence observers may have changed AskState in the meantime.
-        pause_admission::with_state_in(store, snapshot, |state, _| {
-        state.presence = merged(state, &state.project_control, &absent).into();
-        pause_admission::reconcile_in(state, snapshot);
-        let sessions: Vec<_> = state.presence.iter()
-            .filter(|(_, presence)| presence.agent_pause.is_some())
-            .map(|(session, _)| session.clone()).collect();
-        for session in sessions {
-            let busy = state.presence.get(&session).is_some_and(|presence| presence.busy);
-            cutex::asks::agent_pause::settle(state, &session, busy, Utc::now());
-        }
-        })
-    })?;
-    Ok(())
-}
-
 /// Presence learns a new turn at once (not at the next refresh): agent_tell
 /// reads the caller's turn for the wake loop guard and `senderTurnId`.
 fn note_turn_started(store: &AskStore, session: &str, params: &serde_json::Value) {
@@ -1491,7 +1913,7 @@ fn note_turn_started(store: &AskStore, session: &str, params: &serde_json::Value
         presence.turn_id = Some(turn.to_string());
     });
     if let Err(error) = result {
-        eprintln!("asks: presence of {session} not updated: {error:#}");
+        eprintln!("delegation: presence of {session} not updated: {error:#}");
     }
 }
 
@@ -1506,52 +1928,6 @@ fn note_turn_completed(store: &AskStore, session: &str, now: chrono::DateTime<Ut
     if let Err(error) = result {
         eprintln!("agent pause: terminal turn of {session} not settled: {error:#}");
     }
-}
-
-/// Refresh one session's presence right after a lifecycle action brought it
-/// online (`member_runtime` online/restart, `agent_create`, replace, rotate),
-/// instead of waiting for the next periodic refresh. `proven_generation` is
-/// the generation the action validated as ready.
-pub(crate) fn refresh_session_presence(session: &str, proven_generation: Option<u64>) {
-    let result = (|| -> anyhow::Result<()> {
-        let store = AskStore::open_default()?;
-        let Some(record) = cutex::session::store::with_cutex_session_store(|sessions| sessions.sessions.get(session).cloned())? else {
-            return Ok(());
-        };
-        let record = &record;
-        if !record.agent_enabled || cutex::agent_management::agent_execution_blocked(&record) {
-            return Ok(());
-        }
-        let users = cutex::management::v2::user_input::user_input_repository().ok();
-        let observed = observe_presence(record, users);
-        refresh_observed_session_presence(&store, session, observed, proven_generation)
-    })();
-    if let Err(error) = result {
-        eprintln!("asks: presence refresh for {session} failed: {error:#}");
-    }
-}
-
-fn refresh_observed_session_presence(store: &AskStore, session: &str, observed: ObservedPresence, proven_generation: Option<u64>) -> anyhow::Result<()> {
-    use cutex::asks::{pause_admission, project_control};
-    let merged = |state: &cutex::asks::store::AskState, projects: &project_control::ProjectControlState| {
-        let paused = state.pauses.contains_key(session)
-            || state.presence.get(session).is_some_and(|p|p.agent_pause.is_some())
-            || project_control::is_paused_in(projects, session);
-        merge_presence(observed.clone(), state.presence.get(session), proven_generation, paused)
-    };
-    let _ = pause_admission::try_with_authority(|snapshot| {
-        let changed = store.inspect(|state| {
-            let projects = project_control::project_snapshot(state, snapshot);
-            projects != state.project_control || state.presence.get(session) != Some(&merged(state, &projects))
-        })?;
-        if !changed { return Ok(()); }
-        pause_admission::with_state_in(store, snapshot, |state, _| {
-            let entry = merged(state, &state.project_control);
-            state.presence.insert(session.to_string(), entry);
-            pause_admission::reconcile_in(state, snapshot);
-        })
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1594,6 +1970,16 @@ mod presence_tests {
     }
 
     #[test]
+    fn owner_activity_survives_runtime_presence_refresh() {
+        let activity = Utc::now();
+        let previous = Presence { last_owner_activity_at: Some(activity), ..Default::default() };
+        for observed in [observed(true, 1, true), observed(false, 2, false)] {
+            let refreshed = merge_presence(observed, Some(&previous), None, false);
+            assert_eq!(refreshed.last_owner_activity_at, Some(activity));
+        }
+    }
+
+    #[test]
     fn automatic_managed_presence_keeps_pending_slot_until_online_is_proven() {
         let pending=Presence {wake_pending:Some("reservation-1".into()),..Default::default()};
         let offline=merge_presence(observed(false,2,false),Some(&pending),None,false);
@@ -1609,6 +1995,7 @@ mod presence_tests {
         const TARGET:&str="cutex.lost-dispatch";
         let mut state=AskState::default();
         state.create_ask(NewAsk {
+            owner_project: None,
             ask_id:None,action_id:"lost-dispatch".into(),
             requester:Requester::Agent {cutex_session_id:"cutex.director".into(),name:None},
             target_cutex_session_id:TARGET.into(),target_name:None,project_id:None,
@@ -1631,7 +2018,11 @@ mod presence_tests {
 
     #[test]
     fn asks_internal_interrupt_revokes_only_the_bound_receivers_owner_stop_proof() {
-        let _home=crate::cli_app::test_home::IsolatedTestHome::new_private("asks-interrupt-provenance").unwrap();
+        if crate::cli_app::test_home::runs_in_private_process(
+            "cli_app::asks_runtime::presence_tests::asks_internal_interrupt_revokes_only_the_bound_receivers_owner_stop_proof",
+        ) {
+            return;
+        }
         let session=format!("cutex.{}",uuid::Uuid::new_v4());let thread=uuid::Uuid::new_v4().to_string();
         let record=cutex::session::model::CutexSessionRecord::new(session.clone(),Some(thread.clone()),
             cutex::platform::host::current_host_name(),std::env::current_dir().unwrap().display().to_string(),None).unwrap();
@@ -1658,7 +2049,11 @@ mod presence_tests {
 
     #[test]
     fn exact_interrupt_reenters_existing_session_lane_before_binding_check() {
-        let _home=crate::cli_app::test_home::IsolatedTestHome::new_private("exact-stop-lane").unwrap();
+        if crate::cli_app::test_home::runs_in_private_process(
+            "cli_app::asks_runtime::presence_tests::exact_interrupt_reenters_existing_session_lane_before_binding_check",
+        ) {
+            return;
+        }
         let session="cutex.exact-stop-missing-original";
         let lane=app_server_user_input::session_input_lock(session).unwrap();
         let held=lane.lock().unwrap();
@@ -1701,6 +2096,8 @@ mod presence_tests {
         let kept = merge_presence(observed(false, 3, true), Some(&marked), None, false);
         assert!(kept.online);
         assert_eq!(kept.lifecycle_generation, Some(3));
+        assert_eq!(merge_presence(observed(false, 3, true), Some(&kept), Some(2), false)
+            .lifecycle_generation, Some(3));
         // Binding gone (stopped) or a new generation: no stale online claim.
         assert!(!merge_presence(observed(false, 3, false), Some(&marked), None, false).online);
         let next = merge_presence(observed(false, 4, true), Some(&marked), None, false);
@@ -1721,6 +2118,7 @@ mod presence_tests {
 
     #[test]
     fn unchanged_presence_refresh_leaves_revision_and_pause_commands_unchanged() {
+        if crate::cli_app::test_home::runs_in_private_process("cli_app::asks_runtime::presence_tests::unchanged_presence_refresh_leaves_revision_and_pause_commands_unchanged") { return; }
         let root=std::env::temp_dir().join(format!("cutex-presence-noop-{}",uuid::Uuid::new_v4()));
         let store=AskStore::at(&root);
         let observations=vec![("cutex.noop".into(),observed(true,3,true))];
@@ -1755,14 +2153,55 @@ mod presence_tests {
     }
 
     #[test]
+    fn gate_disconnect_is_not_a_confirmed_pause_or_a_dead_runtime() {
+        let mut state=cutex::asks::store::AskState::default();
+        state.presence.insert("cutex.x".into(),merge_presence(observed(true,7,true),None,None,false));
+        cutex::asks::agent_pause::pause(&mut state,"cutex.x","owner",None,Utc::now());
+        let disconnected=merge_presence(observed(false,7,true),state.presence.get("cutex.x"),None,true);
+        assert!(!disconnected.online);
+        assert_eq!(disconnected.agent_pause.as_ref().unwrap().automatic_turn_gate,
+            Some(cutex::asks::automatic_gate::Status::Pending));
+        let offline=merge_presence(observed(false,7,false),Some(&disconnected),None,true);
+        assert_eq!(offline.agent_pause.as_ref().unwrap().automatic_turn_gate,None);
+        let restarted=merge_presence(observed(true,8,true),Some(&offline),None,true);
+        assert_eq!(restarted.agent_pause.as_ref().unwrap().phase,cutex::asks::store::AgentPausePhase::Pausing);
+    }
+
+    #[test]
+    fn layered_maintenance_identity_survives_disconnect_and_replacement() {
+        let mut state = cutex::asks::store::AskState::default();
+        let id = "cutex.layered";
+        state.presence.insert(id.into(), merge_presence(observed(true,7,true),None,None,false));
+        cutex::asks::agent_pause::pause(&mut state,id,"owner",None,Utc::now());
+        let mut current = state.presence.remove(id).unwrap();
+        current.maintenance_pause = Some(serde_json::from_value(serde_json::json!({
+            "pause_id":"maintenance:existing","requested_at":"2026-12-27T00:00:00.000Z"
+        })).unwrap());
+        current.maintenance_evidence = Some(serde_json::from_value(serde_json::json!({
+            "pause_id":"maintenance:existing", "requested_at":"2026-12-27T00:00:00.000Z", "status":"Closed"
+        })).unwrap());
+        current.review_pause_id = Some("review-id".into());
+        let offline = merge_presence(observed(false,7,false),Some(&current),None,true);
+        let restarted = merge_presence(observed(true,8,true),Some(&offline),None,true);
+        assert_eq!(restarted.maintenance_pause,current.maintenance_pause);
+        assert_eq!(restarted.maintenance_evidence,current.maintenance_evidence);
+        assert_eq!(restarted.review_pause_id,current.review_pause_id);
+        assert_eq!(restarted.agent_pause.unwrap().phase,cutex::asks::store::AgentPausePhase::Pausing);
+    }
+
+    #[test]
     fn unchanged_observation_still_settles_an_idle_individual_pause() {
+        if crate::cli_app::test_home::runs_in_private_process("cli_app::asks_runtime::presence_tests::unchanged_observation_still_settles_an_idle_individual_pause") { return; }
         let root=std::env::temp_dir().join(format!("cutex-presence-settle-{}",uuid::Uuid::new_v4()));
         let store=AskStore::at(&root);
         let observations=vec![("cutex.noop".into(),observed(true,3,true))];
         refresh_observed_presence(&store,&observations).unwrap();
+        let roster=cutex::agent_management::AgentManagementStore::open_default().unwrap().directory_snapshot_shared().unwrap();
         store.with_state(|s| {
             s.presence.get_mut("cutex.noop").unwrap().busy=true;
             cutex::asks::agent_pause::pause(s,"cutex.noop","owner",None,Utc::now());
+            let intent=cutex::asks::automatic_gate::pending(s,"cutex.noop",&roster).unwrap();
+            cutex::asks::automatic_gate::acknowledge(s,"cutex.noop",&intent,cutex::asks::automatic_gate::Status::Confirmed);
             s.presence.get_mut("cutex.noop").unwrap().busy=false;
         }).unwrap();
         refresh_observed_presence(&store,&observations).unwrap();
@@ -1785,7 +2224,7 @@ mod envelope_tests {
 
     fn ask(view: bool) -> Submission {
         Submission {
-            message_id: "ask-1.1".into(),
+            delegation_source_v1: false, message_id: "ask-1.1".into(),
             source_agent: Some("cutex.lead".into()),
             event_type: "ASK",
             text: "sum 1..10".into(),
@@ -1892,6 +2331,95 @@ mod rolling_archive_settings_tests {
     use super::*;
 
     #[test]
+    fn summary_backfill_stops_after_bounded_errors_and_preserves_busy_retries() {
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let error = run_project_history_backfill(
+            || {
+                calls += 1;
+                assert!(calls <= 7, "unbounded retry");
+                if calls == 2 || calls == 6 { Ok(false) }
+                else { anyhow::bail!("permanent fixture error") }
+            },
+            |d| sleeps.push(d.as_secs()),
+        ).unwrap_err();
+        assert_eq!(calls, 7);
+        assert_eq!(sleeps, [30, 30, 60, 120, 240, 30]);
+        assert!(format!("{error:#}").contains("stopped after 5 failures: permanent fixture error"));
+        let mut busy = 0;
+        run_project_history_backfill(
+            || { busy += 1; Ok(busy > 8) },
+            |d| assert_eq!(d, Duration::from_secs(30)),
+        ).unwrap();
+        assert_eq!(busy, 9);
+    }
+
+    #[test]
+    fn startup_continues_past_archive_contention() {
+        use cutex::asks::model::{AskBody, Requester};
+        use cutex::asks::store::{ArchiveBatchContended, NewAsk};
+
+        let dir = std::env::temp_dir().join(format!("cutex-ask-startup-{}", uuid::Uuid::new_v4()));
+        let store = AskStore::at(&dir);
+        let now = Utc::now();
+        store.with_state(|state| {
+            state.create_ask(NewAsk {
+                owner_project: None,
+                ask_id: None,
+                action_id: "startup-contention".into(),
+                requester: Requester::Agent { cutex_session_id: "cutex.requester".into(), name: None },
+                target_cutex_session_id: "cutex.target".into(),
+                target_name: None,
+                project_id: None,
+                body: AskBody {
+                    text: "test".into(),
+                    text_artifact: None,
+                    text_bytes: 4,
+                    text_sha256: cutex::asks::sha256_hex(b"test"),
+                    attachments: vec![],
+                },
+                title: None,
+                options: Default::default(),
+                follow_up_of: None,
+                parent_ask: None,
+                gate: None,
+            }, now).unwrap();
+        }).unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true).write(true).open(dir.join("asks-v1.lock")).unwrap();
+        fs2::FileExt::lock_shared(&reader).unwrap();
+        let (archive_tx, archive_rx) = std::sync::mpsc::channel();
+        let (admission_tx, admission_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            prepare_ask_archive_with(
+                || {
+                    let result = store.archive_before_batch(None, now);
+                    archive_tx.send(result.as_ref().is_err_and(|e| e.is::<ArchiveBatchContended>())).unwrap();
+                    result
+                },
+                || warm_short_id_indexes_at(&store).unwrap(),
+            ).unwrap();
+            admission_tx.send(()).unwrap();
+        });
+        let contended = archive_rx.recv_timeout(Duration::from_secs(5));
+        let continued = admission_rx.recv_timeout(Duration::from_secs(1));
+        drop(reader);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(contended.unwrap());
+        continued.expect("index preparation delayed admission while the shared Ask lock was held");
+    }
+
+    #[test]
+    fn fixed_archive_retries_full_batches_sooner() {
+        let target = cutex::asks::archive::FIXED_BATCH_ASKS;
+        assert_eq!(fixed_archive_interval(target), Duration::from_secs(30));
+        assert_eq!(fixed_archive_interval(target + 1), Duration::from_secs(30));
+        assert_eq!(fixed_archive_interval(target - 1), Duration::from_secs(300));
+        assert_eq!(fixed_archive_interval(0), Duration::from_secs(300));
+    }
+
+    #[test]
     fn rolling_archive_defaults_disable_and_validation() {
         let none = |_: &str| None;
         let defaults = rolling_archive_settings(none).unwrap().unwrap();
@@ -1911,9 +2439,48 @@ mod rolling_archive_settings_tests {
 
     #[test]
     fn queued_owner_input_reconnects_only_disconnected_live_codex_runtimes() {
-        let sessions = vec!["connected".to_string(), "lost".to_string(), "stopped".to_string()];
-        let picked = owner_queue_reconnects(sessions, |session| session == "lost");
-        assert_eq!(picked, ["lost"]);
-        assert!(owner_queue_reconnects(Vec::new(), |_| true).is_empty());
+        let mut record = CutexSessionRecord::from_codex_session_id("queue-thread").unwrap();
+        record.runtime_generation = 7;
+        let attempt = OwnerQueueAttempt {
+            record: std::sync::Arc::new(record), client_id: "owner".into(), queue_id: "item".into(),
+        };
+        let mut replaced = attempt.clone();
+        std::sync::Arc::make_mut(&mut replaced.record).runtime_generation += 1;
+        let mut changed = attempt.clone();
+        changed.client_id.push('x');
+        for candidate in [None, Some(replaced), Some(changed)] {
+            assert_eq!(reconnect_queued(&attempt, |_| Ok(candidate), |_| panic!("unexpected reconnect"),
+                |_| panic!("unexpected verification")).unwrap(), None);
+        }
+        assert!(reconnect_queued(&attempt, |_| anyhow::bail!("observer unavailable"),
+            |_| panic!("unexpected reconnect"), |_| panic!("unexpected verification")).is_err());
+        let selected = |_: &str| Ok(Some(attempt.clone()));
+        assert!(reconnect_queued(&attempt, selected, |_| anyhow::bail!("reconnect failed"),
+            |_| panic!("unexpected verification")).is_err());
+        assert!(reconnect_queued(&attempt, selected, |_| Ok(()), |_| Ok(false)).is_err());
+        assert!(reconnect_queued(&attempt, selected, |_| Ok(()), |_| anyhow::bail!("read failed")).is_err());
+        let calls = std::cell::Cell::new(0);
+        let ok = reconnect_queued(&attempt, selected, |r| {
+            assert_eq!(r.runtime_generation, 7);
+            calls.set(calls.get() + 1);
+            Ok(())
+        }, |_| Ok(true)).unwrap();
+        assert_eq!(ok, Some(7));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn owner_queue_reconnect_does_not_replay_unknown_sending_or_accepted() {
+        let record = CutexSessionRecord::from_codex_session_id("queue-thread").unwrap();
+        let thread = record.app_server_thread_id().unwrap();
+        assert!(owner_queue_sendable(&record, thread, None));
+        assert!(!owner_queue_sendable(&record, "stale", None));
+        for delivery in [
+            InputDelivery::Unknown {thread_id: thread.into(), since: "now".into()},
+            InputDelivery::Sending {thread_id: thread.into(), since: "now".into()},
+            InputDelivery::Accepted {thread_id: thread.into(), turn_id: None, accepted_at: "now".into()},
+        ] {
+            assert!(!owner_queue_sendable(&record, thread, Some(delivery)));
+        }
     }
 }

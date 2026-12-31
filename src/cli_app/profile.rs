@@ -142,7 +142,7 @@ fn cmd_profile_show(target: Option<&str>) -> anyhow::Result<()> {
         }
         None => {
             let Some(active_id) = store.active_account_id.as_ref() else {
-                println!("No active account. Use `cutex use <name>` to select one.");
+                println!("No active account. Use `tethys-une-core use <name>` to select one.");
                 return Ok(());
             };
             let Some(account) = store
@@ -150,7 +150,7 @@ fn cmd_profile_show(target: Option<&str>) -> anyhow::Result<()> {
                 .iter()
                 .find(|candidate| &candidate.id == active_id)
             else {
-                println!("No active account. Use `cutex use <name>` to select one.");
+                println!("No active account. Use `tethys-une-core use <name>` to select one.");
                 return Ok(());
             };
             account
@@ -276,7 +276,7 @@ pub(crate) fn cmd_profile_copy(
     } else {
         println!(
             "{YELLOW}No credentials copied:{RESET} log the copy in (desktop: Settings → Profiles) \
-             or set its API key (`cutex profile edit {copied_name}`); `--with-api-key` copies an \
+             or set its API key (`tethys-une-core profile edit {copied_name}`); `--with-api-key` copies an \
              API key, a ChatGPT login is never copied."
         );
     }
@@ -420,7 +420,7 @@ pub(crate) fn cmd_profile_clone_status_line(from: Option<&str>) -> anyhow::Resul
     let store = load_store()?;
     if store.accounts.is_empty() {
         anyhow::bail!(
-            "No accounts configured. Use `cutex add --from-auth <path> --name <name>` to add one."
+            "No accounts configured. Use `tethys-une-core add --from-auth <path> --name <name>` to add one."
         );
     }
 
@@ -432,7 +432,7 @@ pub(crate) fn cmd_profile_clone_status_line(from: Option<&str>) -> anyhow::Resul
             let active_id = store
                 .active_account_id
                 .as_ref()
-                .ok_or_else(|| anyhow!("No active profile. Use `cutex use <name>` first."))?;
+                .ok_or_else(|| anyhow!("No active profile. Use `tethys-une-core use <name>` first."))?;
             store
                 .accounts
                 .iter()
@@ -830,7 +830,7 @@ fn profile_edit_target_id(
 
 fn choose_profile_for_edit(store: &AccountsStore) -> anyhow::Result<Option<String>> {
     if store.accounts.is_empty() {
-        anyhow::bail!("No profiles configured. Use `cutex login` to create one.");
+        anyhow::bail!("No profiles configured. Use `tethys-une-core login` to create one.");
     }
 
     let default_index = store

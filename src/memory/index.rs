@@ -14,7 +14,22 @@ const HEADER_BYTES: usize = 4096;
 const VOCABULARY: &str = "_areas.json";
 const VOCABULARY_BYTES: usize = 32 * 1024;
 const ORDER: &str = ".memory-index-v2.json";
-const BACKUP: &str = ".memory-index-v2-original.md";
+pub(super) fn topic_date(dir: &Path, name: &str) -> anyhow::Result<Option<String>> {
+    let Some(file) = open_regular(&dir.join(ORDER))? else { return Ok(None) };
+    let order: BTreeMap<String, NaiveDate> = serde_json::from_reader(io::BufReader::new(file))?;
+    Ok(order.get(name).map(ToString::to_string))
+}
+
+pub(super) fn set_topic_date(dir: &Path, name: &str, date: &str) -> anyhow::Result<()> {
+    let path = dir.join(ORDER);
+    let mut order: BTreeMap<String, NaiveDate> = match open_regular(&path)? {
+        Some(file) => serde_json::from_reader(io::BufReader::new(file))?,
+        None => BTreeMap::new(),
+    };
+    order.insert(name.to_owned(), date.parse()?);
+    write_private_pretty_json_atomic(&path, &order, "project memory creation dates")
+}
+pub(super) const BACKUP: &str = ".memory-index-v2-original.md";
 pub(crate) fn is_index_companion(name: &str) -> bool {
     matches!(name, HEADER | VOCABULARY | ORDER)
 }
@@ -156,6 +171,11 @@ impl MemoryStore {
         &self,
         diagnose: bool,
     ) -> Result<MemoryIndexView, MemoryError> {
+        if history::rewind::blocked(self.dir()) {
+            let mut view=MemoryIndexView::default();
+            view.index_problems.push(MemoryProblem::new("memory_rewind_busy"));
+            return Ok(view);
+        }
         let result = match fs::metadata(self.dir()) {
             Ok(_) => self
                 .write_lock()
@@ -171,6 +191,7 @@ impl MemoryStore {
             Err(error) => {
                 let mut view = MemoryIndexView::default();
                 report_reconcile_failure(&mut view, &error);
+                if history::History::stale_index(self){return Ok(view);}
                 view.index = self.read_existing_index().unwrap_or_else(|error| {
                     eprintln!("memory index fallback could not be read: {error}");
                     None
@@ -329,6 +350,13 @@ impl MemoryStore {
             }
         };
         view.index = self.read_existing_index()?;
+        if !is_current(&view) && history::History::stale_index(self){
+            view.index=None;
+        }
+        if let Err(error) = history::History::reconcile(self, &view.entries,is_current(&view)) {
+            eprintln!("project memory history unavailable: {error}");
+            view.index_problems.push(MemoryProblem::new("history_unavailable"));
+        }
         view.entries
             .sort_by(|left, right| left.file.cmp(&right.file));
         if let Some(vocabulary) = vocabulary {
@@ -338,6 +366,10 @@ impl MemoryStore {
         Ok((view, updated))
     }
 }
+pub(super) fn is_current(view: &MemoryIndexView) -> bool {
+    !view.index_problems.iter().any(|p| matches!(p.code, "index_reconcile_failed" | "history_unavailable" | "index_disk_limit"))
+}
+
 fn report_reconcile_failure(view: &mut MemoryIndexView, error: &impl std::fmt::Display) {
     eprintln!("memory index refresh failed: {error}");
     view.index_problems

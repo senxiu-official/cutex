@@ -1,7 +1,7 @@
 // Timeline index continuity across component rollback: an older component
 // (r264 / r265 1c36212c) appends to `events` without the derived index; the
 // current component must notice and index those events instead of serving
-// a stale index (QA host-a R1: rawEvents=2, indexed turns=[before]).
+// a stale index (QA Windows R1: rawEvents=2, indexed turns=[before]).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';

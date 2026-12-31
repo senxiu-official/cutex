@@ -24,6 +24,7 @@
 //! reads it). The copy is staged inside the target root and renamed into
 //! place.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashSet;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -273,7 +274,7 @@ fn scan(source: &Path, dir: &Path) -> Result<Scan, Refusal> {
         if depth > MAX_DEPTH {
             return Err(Refusal::TooDeep);
         }
-        let Ok(entries) = std::fs::read_dir(&current) else { continue };
+        let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(&current)) else { continue };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
@@ -348,7 +349,7 @@ pub fn list(source: &Path, target: &Path) -> Result<Value, ImportError> {
     let mut skills = Vec::new();
     let mut truncated = false;
     if let Some(real) = &real {
-        let mut names: Vec<String> = std::fs::read_dir(real)
+        let mut names: Vec<String> = checked_operation!(DirectoryScan, std::fs::read_dir(real))
             .context("source unreadable")?
             .take(MAX_SCANNED)
             .flatten()
@@ -458,6 +459,7 @@ pub fn import(source: &Path, target: &Path, names: &[String], overwrite: bool) -
 fn copy_into(target: &Path, name: &str, found: &Scan) -> anyhow::Result<()> {
     let staging_root = target.join(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4().simple()));
     let staged = staging_root.join(name);
+    let mut keep_staging = false;
     let result = (|| -> anyhow::Result<()> {
         std::fs::create_dir_all(&staged).with_context(|| format!("create {}", staged.display()))?;
         for dir in &found.dirs {
@@ -474,24 +476,45 @@ fn copy_into(target: &Path, name: &str, found: &Scan) -> anyhow::Result<()> {
         if std::fs::symlink_metadata(&dest).is_ok() {
             let old = staging_root.join(format!("{name}.old"));
             std::fs::rename(&dest, &old).with_context(|| format!("move the existing {name} aside"))?;
-            if let Err(err) = std::fs::rename(&staged, &dest) {
-                let _ = std::fs::rename(&old, &dest);
-                return Err(anyhow::Error::new(err).context(format!("replace {name}")));
+            finish_replacement(&staged, &dest, &old, &mut keep_staging, |from, to| std::fs::rename(from, to))
+                .with_context(|| format!("replace {name}"))?;
+            let archive_dir = target.parent().context("the Claude skills root has no parent")?.join("archive").join("skills");
+            if let Err(error) = super::skills_archive::archive_replaced_claude_skill(&archive_dir, &old, &dest) {
+                keep_staging = true;
+                return Err(error.context(format!("installed {name}, but could not archive its previous version; retained at {}", old.display())));
             }
         } else {
             std::fs::rename(&staged, &dest).with_context(|| format!("place {name}"))?;
         }
         Ok(())
     })();
-    // The staging root holds only the copy (or the replaced skill): remove it.
-    let _ = remove_tree(&staging_root);
+    if !keep_staging {
+        let _ = remove_tree(&staging_root);
+    }
     result
+}
+
+fn finish_replacement(
+    staged: &Path,
+    dest: &Path,
+    old: &Path,
+    keep_staging: &mut bool,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    if let Err(replace) = rename(staged, dest) {
+        if let Err(restore) = rename(old, dest) {
+            *keep_staging = true;
+            anyhow::bail!("{replace}; restoring the previous skill failed: {restore}; previous version retained at {}", old.display());
+        }
+        return Err(replace.into());
+    }
+    Ok(())
 }
 
 /// Removes a directory tree without following links (only inside our staging root).
 fn remove_tree(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(meta) if meta.is_dir() => checked_operation!(BulkDelete, std::fs::remove_dir_all(path)),
         Ok(_) => std::fs::remove_file(path),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),

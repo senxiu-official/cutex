@@ -28,6 +28,8 @@ pub(super) struct Location {
 
 pub(super) const HOME_TREES: &[&str] = &[
     ".ssh",
+    #[cfg(feature = "external-subagents")]
+    ".cutex-external",
     ".gemini",
     ".gnupg",
     ".password-store",
@@ -94,6 +96,10 @@ pub(super) const CUTEX_TREES: &[&str] = &[
     crate::profiles::kimi_accounts::HOMES_DIR,
     crate::profiles::stored_keys::KEYS_DIR,
     crate::management::v2::feature_profiles::DIR,
+    // One owner-local namespace includes private scratch directories, account
+    // configuration, pending briefs, receipts and the usage ledger.
+    #[cfg(feature = "external-subagents")]
+    "external-subagents",
     "management-clients",
     "archive/claude-tool-defaults",
     "archive/profile-generic-switches",
@@ -207,6 +213,10 @@ pub(super) fn locations() -> Vec<Location> {
         if cfg!(windows) {
             if let Some(base) = std::env::var_os("LOCALAPPDATA") { out.extend(runtime_host_locations(&PathBuf::from(base).join("runtime-host"))); }
         }
+        #[cfg(feature = "external-subagents")]
+        for path in crate::external_subagents::protected_homes() {
+            out.push(Location { path, tree: true, scan: IdentityScan::Full });
+        }
         out.extend(host_token_locations(&crate::config::paths::config_dir().unwrap_or_default()));
         // Inventory custody paths even when an executable has been removed or
         // a deployment is temporarily invalid. Launch validation must not make
@@ -295,7 +305,8 @@ pub(super) fn locations() -> Vec<Location> {
         if let Some(home) = std::env::var_os("CODEX_HOME") {
             add(&mut out, Path::new(&home), &[], &["auth.json", ".credentials.json", "config.toml", "cutex-shared-config.json"]);
         }
-        if let Some(home) = std::env::var_os("CUTEX_DESKTOP_USER_DATA") {
+        // Both roots may contain secrets, including the one shadowed at lookup.
+        for home in crate::config::env::protected_values("CUTEX_DESKTOP_USER_DATA") {
             add(&mut out, Path::new(&home), DESKTOP_TREES, DESKTOP_FILES);
         }
         if let Some(root) = std::env::var_os("XDG_CONFIG_HOME") {
@@ -407,6 +418,10 @@ pub(super) fn deployment_locations(home: &Path) -> Vec<Location> {
             for path in [job.api_token_file, job.grant_key_file] { out.push(Location { path, tree: false, scan: IdentityScan::Full }); }
         }
     }
+    #[cfg(feature = "external-subagents")]
+    for path in crate::external_subagents::protected_homes() {
+        out.push(Location { path, tree: true, scan: IdentityScan::Full });
+    }
     out.extend(host_token_locations(home));
 
     out
@@ -442,6 +457,7 @@ pub(super) const RUNTIME_IDENTITY_TREES: &[(&str, IdentityScan)] = &[
     ("kimi", IdentityScan::AccountHomes), ("kimi/redaction", IdentityScan::Full),
     ("app-server", IdentityScan::Full), ("job-service", IdentityScan::Full),
     ("nci-verification", IdentityScan::Full), ("peers/secrets", IdentityScan::Full),
+    ("browser-identities", IdentityScan::Full),
     ("users", IdentityScan::AccountHomes), ("docker-home", IdentityScan::ToolHome),
     ("thirdparty/userhome", IdentityScan::ToolHome),
 ];
@@ -458,7 +474,7 @@ pub(super) fn runtime_secret_key(root: &[String], path: &[String]) -> bool {
     let Some(first) = relative.first() else { return false; };
     // These are user-authored content stores, including owner-private blobs.
     if matches!(first.as_str(), "artifacts" | "attachments" | "documents" | "file-reverts" | "workflows") { return false; }
-    if matches!(first.as_str(), "app-server" | "job-service" | "nci-verification") { return true; }
+    if matches!(first.as_str(), "app-server" | "job-service" | "nci-verification" | "browser-identities") { return true; }
     if relative.starts_with(&["peers".into(), "secrets".into()]) || relative.starts_with(&["kimi".into(), "redaction".into()]) { return true; }
     for file in RUNTIME_IDENTITY_FILES {
         if same_file_family(&key(Path::new(file)), relative) { return true; }
@@ -502,6 +518,7 @@ pub(super) const PRIVATE_WRITER_CASES: &[(&str, &str)] = &[
     ("materialized Kimi credentials", "profiles/p/kimi/credentials/kimi-code.json"),
     ("deleted profile credential", "deleted-profiles/old-p/claude/.credentials.json"),
     ("deleted profile private metadata", "deleted-profiles/old-p/profile.json"),
+    ("account deletion recovery receipt", "profiles/.deletion-receipt-p/profile.json"),
     ("Claude bound launch key", "runtime/claude/sessions/session/claude-api-key.bound.json"),
     ("Claude API launch config", "runtime/claude/sessions/session/claude-api-account.json"),
     ("Claude RPC token", "runtime/claude/sessions/session/rpc-token"),
@@ -523,6 +540,8 @@ pub(super) const PRIVATE_WRITER_CASES: &[(&str, &str)] = &[
     ("inbound IMAP password", "runtime/inbound-mail/config.json"),
     ("peer bearer token", "runtime/peers/secrets/peer.token"),
     ("peer credential verifiers", "runtime/peers/peers.json"),
+    ("browser identity peer key material", "runtime/browser-identities/directory.sqlite3"),
+    ("browser identity peer key WAL", "runtime/browser-identities/directory.sqlite3-wal"),
     ("Kimi credential fingerprints", "runtime/kimi/redaction/account.json"),
     ("client credential verifiers", "management-clients/tokens.json"),
     ("client verifier migration copy", "runtime/users/backup-timestamp/tokens.json"),

@@ -2,6 +2,7 @@
 //! /v2/artifact-store`, auto capture): path rules, reading / hashing, git
 //! provenance, the store write, the quota notice and the events.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use crate::config::artifacts::ArtifactSettings;
 
 #[derive(Clone, Debug)]
 pub struct PublishRequest {
+    pub notify_readers: bool,
     pub scope: Scope,
     pub path: String,
     /// Relative paths are joined to this.
@@ -24,7 +26,7 @@ pub struct PublishRequest {
     /// The file must be inside one of these.
     pub roots: Vec<PathBuf>,
     /// Narrow PA-only workspace exception, supplied by the authenticated host.
-    pub pa_workspace: Option<paths::PrivateWorkspace>,
+    pub private_workspaces: Vec<paths::PrivateWorkspace>,
     /// Default names are relative to the first of these containing the file.
     pub name_bases: Vec<PathBuf>,
     pub name: Option<String>,
@@ -226,7 +228,9 @@ fn git_command(dir: &Path, args: &[&str]) -> std::process::Command {
     for protocol in ["file", "ext", "ssh", "git", "http", "https"] {
         command.args(["-c", &format!("protocol.{protocol}.allow=never")]);
     }
-    command.args(args).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
+    // Windows Rust 1.95 drains two pipes together. A single captured pipe
+    // would take the blocking read_to_end path on an overlapped handle.
+    command.args(args).stderr(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -243,13 +247,25 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// `git hash-object --no-filters --stdin` of `bytes` (the repository's
 /// object format).
 fn hash_object(dir: &Path, bytes: &[u8]) -> Option<String> {
+    let command = git_command(dir, &["hash-object", "--no-filters", "--stdin"]);
+    let output = git_output_with_input(command, bytes)?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn git_output_with_input(mut command: std::process::Command, bytes: &[u8]) -> Option<std::process::Output> {
     use std::io::Write as _;
-    let mut child = git_command(dir, &["hash-object", "--no-filters", "--stdin"]).stdin(std::process::Stdio::piped()).spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    let written = stdin.write_all(bytes);
-    drop(stdin);
-    let output = child.wait_with_output().ok()?;
-    (written.is_ok() && output.status.success()).then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+
+    let (child_stdin, mut stdin) = std::io::pipe().ok()?;
+    command.stdin(child_stdin);
+    std::thread::scope(|scope| {
+        // A Git diagnostic may fill stderr before Git finishes reading stdin.
+        let writer = std::thread::Builder::new().spawn_scoped(scope, move || stdin.write_all(bytes)).ok()?;
+        let child = command.spawn();
+        drop(command); // Close this copy of the read end, including on spawn failure.
+        let output = checked_operation!(ProcessWait, child.ok()?.wait_with_output()).ok()?;
+        checked_operation!(ThreadWait, writer.join()).ok()?.ok()?;
+        Some(output)
+    })
 }
 
 fn head_commit(root: &Path) -> Option<String> {
@@ -312,14 +328,16 @@ pub fn prepare(request: &PublishRequest, settings: &ArtifactSettings, git: &mut 
         ),
         None => None,
     };
-    if request.pa_workspace.as_ref().is_some_and(|workspace| !workspace.permits_producer(&request.producer)) {
+    if request.private_workspaces.iter().any(|workspace| !workspace.permits_producer(&request.producer, &request.scope)) {
         return Err(PublishError::Forbidden("the private workspace belongs to a different producer".into()));
     }
-    let resolved = paths::resolve_with_workspace(&request.path, request.base.as_deref(), &request.roots, request.pa_workspace.as_ref())?;
+    let resolved = paths::resolve_with_workspaces(&request.path, request.base.as_deref(), &request.roots, &request.private_workspaces)?;
     let name = name.unwrap_or_else(|| paths::default_name(&resolved.path, &request.name_bases));
-    let (content, sample) = read_content_with_workspace(&resolved, settings, true, request.pa_workspace.as_ref())?;
+    let workspace = request.private_workspaces.iter().find(|workspace| workspace.contains(&resolved.path));
+    let (content, sample) = read_content_with_workspace(&resolved, settings, true, workspace)?;
     let source_path = resolved.display();
     Ok(NewVersion {
+        notify_readers: request.notify_readers,
         scope: request.scope.clone(),
         default_kind: paths::default_kind_of(&name, &source_path).to_string(),
         media_type: paths::media_type(&source_path, &name, &sample),
@@ -405,11 +423,12 @@ mod tests {
 
     fn request(_host: &TestHost, workspace: &Path, path: &str) -> PublishRequest {
         PublishRequest {
+            notify_readers: false,
             scope: Scope::project("proj-a"),
             path: path.into(),
             base: Some(workspace.to_path_buf()),
             roots: vec![workspace.to_path_buf()],
-            pa_workspace: None,
+            private_workspaces: Vec::new(),
             name_bases: vec![workspace.to_path_buf()],
             name: None,
             kind: None,
@@ -509,6 +528,53 @@ mod tests {
         host.settings.borrow_mut().quota_bytes = 16;
         assert!(publish(&host, &request(&host, &workspace, "c.md"), now).is_err());
         assert_eq!(host.quota_notices.borrow().len(), 2, "a new episode notifies again");
+    }
+
+    #[test]
+    fn artifact_git_captures_large_stdout_and_hashes_stdin() {
+        let host = TestHost::new("git-large-output");
+        let workspace = host.workspace("repo");
+        git(&workspace, &["init", "-q"]).expect("initialize fixture repository");
+        let contents = vec![b'a'; 128 * 1024];
+        std::fs::write(workspace.join("large.txt"), &contents).unwrap();
+        let oid = git(&workspace, &["hash-object", "-w", "--no-filters", "large.txt"])
+            .expect("write the fixture blob");
+        let captured = git(&workspace, &["cat-file", "blob", &oid]).expect("read the fixture blob");
+        assert_eq!(captured.as_bytes(), contents);
+        assert_eq!(hash_object(&workspace, &contents).as_deref(), Some(oid.as_str()));
+    }
+
+    #[test]
+    fn artifact_git_drains_stderr_before_child_reads_stdin() {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        const CASE: &str = "artifacts::publish::tests::artifact_git_drains_stderr_before_child_reads_stdin";
+        const CHILD: &str = "CUTEX_ARTIFACT_GIT_DRAIN_TEST_CHILD";
+        const SIZE: usize = 128 * 1024;
+        if crate::config::env::var_os(CHILD).is_some() {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(15));
+                std::process::exit(1);
+            });
+            std::io::stderr().write_all(&vec![b'e'; SIZE]).unwrap();
+            let mut input = Vec::new();
+            std::io::stdin().read_to_end(&mut input).unwrap();
+            assert_eq!(input, vec![b'i'; SIZE]);
+            return;
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", CASE, "--nocapture"]).env_remove(crate::config::env::current_name(CHILD).as_ref()).env(CHILD, "1")
+            .stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let output = git_output_with_input(command, &vec![b'i'; SIZE]).expect("capture Git process output");
+        assert!(output.status.success());
+        assert_eq!(output.stderr, vec![b'e'; SIZE]);
     }
 
     #[test]

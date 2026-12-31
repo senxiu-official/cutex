@@ -760,7 +760,7 @@ mod tests {
     #[ignore = "requires an explicitly marked release business copy"]
     fn release_data_copy_service_notifications_validate_and_reopen() {
         let home =
-            PathBuf::from(std::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy"));
+            PathBuf::from(crate::config::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy"));
         assert!(home.is_absolute() && home.join(".cutex-release-data-copy").is_file());
         assert_eq!(
             crate::config::paths::config_dir()

@@ -3,6 +3,11 @@ use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod reminder;
+pub use reminder::Policy as ReminderPolicy;
+
+pub(crate) const PROVENANCE_DIR: &str = "runtime/session-forks";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForkOrigin {
@@ -37,16 +42,65 @@ pub fn save_at(root: &Path, id: &str, origin: &ForkOrigin) -> anyhow::Result<()>
 }
 pub fn save(id: &str, origin: &ForkOrigin) -> anyhow::Result<()> {
     save_at(
-        &crate::config::paths::runtime_dir()?.join("session-forks"),
+        &crate::config::paths::config_dir()?.join(PROVENANCE_DIR),
         id,
         origin,
     )
 }
+pub fn save_with_reminder(id: &str, origin: &ForkOrigin, policy: ReminderPolicy) -> anyhow::Result<()> {
+    reminder::initialize(id, policy)?;
+    save(id, origin)
+}
+
+pub fn limited_reminder_supported(record: &crate::session::model::CutexSessionRecord) -> bool {
+    if !crate::memory::harness::uses_identity_notes(record) {
+        return false;
+    }
+    if let Some(claude) = &record.claude_session {
+        return crate::runtime::claude::adapter_features(&claude.deployment.adapter_source)["externalInput"] == true;
+    }
+    if let Some(launch) = &record.explicit_launch {
+        return manifest_supports_identity_notes(&launch.bundle_manifest);
+    }
+    record.app_server_runtime.as_ref().is_some_and(|binding| {
+        crate::launch::stock::schema_has_external_input(&binding.schema_version, &binding.schema_sha256)
+    })
+}
+
+fn manifest_supports_identity_notes(path: &Path) -> bool {
+    std::fs::read(path).ok()
+        .and_then(|bytes| serde_json::from_slice::<crate::launch::stock::StockBundle>(&bytes).ok())
+        .is_some_and(|bundle| bundle.common_ingress())
+}
+
+pub fn fork_supports_limited_reminder(record: &crate::session::model::CutexSessionRecord) -> bool {
+    if record.claude_session.is_some() {
+        return limited_reminder_supported(record);
+    }
+    if !record.agent_enabled
+        || !model_overrides_supported(record)
+        || !crate::memory::harness::identity_notes_enabled()
+        || record.registration_class != crate::agent_bus::model::AgentRegistrationClass::Persistent
+    {
+        return false;
+    }
+    match crate::launch::local_deployment::LocalDeployment::selected() {
+        Ok(Some(selected)) => manifest_supports_identity_notes(&selected.bundle_manifest),
+        Ok(None) | Err(_) => false,
+    }
+}
+
+pub fn model_overrides_supported(record: &crate::session::model::CutexSessionRecord) -> bool {
+    if let Some(claude) = &record.claude_session {
+        return crate::runtime::claude::adapter_features(&claude.deployment.adapter_source)["forkProfileDefaults"] == true;
+    }
+    record.dsh_session.is_none() && record.codex_session_id.is_some()
+}
 pub fn load(id: &str) -> Option<ForkOrigin> {
     let path = path(
-        &crate::config::paths::runtime_dir()
+        &crate::config::paths::config_dir()
             .ok()?
-            .join("session-forks"),
+            .join(PROVENANCE_DIR),
         id,
     )
     .ok()?;
@@ -57,7 +111,20 @@ pub fn load(id: &str) -> Option<ForkOrigin> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 pub fn boundary_note(id: &str) -> Option<String> {
-    load(id).map(|origin| origin.boundary_note())
+    let origin = load(id)?;
+    match reminder::read(id) {
+        Ok(state) => matches!(state.policy(), ReminderPolicy::Always {}).then(|| origin.boundary_note()),
+        Err(error) => {
+            eprintln!("fork reminder unavailable for {id}: {error:#}");
+            None
+        }
+    }
+}
+
+pub(crate) fn boundary_note_checked(id: &str) -> anyhow::Result<Option<(String, uuid::Uuid)>> {
+    let Some(origin) = load(id) else { return Ok(None) };
+    let state = reminder::read(id)?;
+    Ok(state.active().then(|| (origin.boundary_note(), state.revision())))
 }
 /// Preserve source presentation intent on a NEW fork, independent of its target
 /// Profile. A fixed source keeps its exact avatar; explicit inherit follows the

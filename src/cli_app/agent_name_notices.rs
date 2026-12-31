@@ -1,4 +1,5 @@
 //! A rename commits its passive notes first; this worker only drains online recipients.
+use cutex::platform::lock_accounting::checked_operation;
 use cutex::agent_bus::{
     delivery::AgentDeliveryMode,
     model::{AgentBusEnvelopeKind, AgentBusMessage, AgentMessageKind},
@@ -15,7 +16,7 @@ pub(super) fn spawn(state: Arc<Mutex<AgentBusState>>) {
             if let Err(error) = drain(&state) {
                 eprintln!("agent-name notices: {error:#}");
             }
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(5)));
         })
         .expect("spawn agent-name notice dispatcher");
 }
@@ -23,9 +24,7 @@ pub(super) fn spawn(state: Arc<Mutex<AgentBusState>>) {
 fn drain(state: &Arc<Mutex<AgentBusState>>) -> anyhow::Result<()> {
     let path = cutex::session::store::cutex_sessions_path()?;
     if cutex::session::store::pending_rename_notes_at(&path,1)?.is_empty() {return Ok(())}
-    let registered = state
-        .lock()
-        .map_err(|_| anyhow::anyhow!("agent bus state lock poisoned"))?
+    let registered = AgentBusState::roster(state, None)?
         .agents
         .keys()
         .cloned()

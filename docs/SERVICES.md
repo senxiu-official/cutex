@@ -40,34 +40,16 @@ list. The response is an unpaginated snapshot, not an assignment reservation:
 the existing PATCH validation still runs if a session is archived or removed
 between listing and reassignment. No service, session or runtime is changed.
 
-## Remote gateway access (capability `services-remote-access-v1`)
-
-Every service view has `remoteAccess: bool` (older hosts: missing means false).
-The owner enables it with `PATCH /v2/services/{slug}`; agents cannot set it through
-registration or update. Registration of a new record defaults closed. An upsert
-of the same slug/registrant preserves the owner choice; a new registrant,
-registrant removal or delete/recreate resets it to false. This grant controls
-the separate client-certificate gateway, not a public port binding.
-If anyone other than the original registrant changes the content source during
-an upsert or update (command/arguments, cwd, environment, static root, runtime,
-target port, entry path or proxy Host policy), it also resets to false. The
-registrant's own content edits and other callers' label-only edits preserve it.
-
-The existing `cutex/services/changed` updated event carries the new view. The
-service process is not restarted. For optional registration preconditions,
-rollback behavior and the desktop contract, see
-[Management API reference](management/service-remote-access.md). The gateway
-reads only this field; one-time legacy-file migration is documented in
-`tools/ipad-services/README.md` and never combines two grant sources.
-
 ## Project ownership (capability `services-project-scope`)
 
 `ownerScope` is `session` or `project`; missing fields in older records mean
 `session`. `ownerCutexSessionId` remains the registering session. A project
-service also requires `projectId`. Its current Director and its registrant
-while still in that project may manage it, as may the owner. Director changes
-take effect on the next operation; a session service keeps its existing
-registrant-only management rule. Agent lists include `ownerScope` and
+service also requires `projectId`. Its current Director, the project's
+project-admin Personal Assistants and its registrant while still in that
+project may manage it, as may the owner. Director changes
+take effect on the next operation. A session service is managed by its
+registrant; when it carries a `projectId`, that project's current Director and
+project-admin Personal Assistants may manage it too. Agent lists include `ownerScope` and
 `youMayManage`, and show process details only to agents allowed to manage them.
 `loginLinkCommand` remains owner only.
 
@@ -76,7 +58,7 @@ single resolved project defaults new services to project scope; other callers
 default to session scope. Explicit project scope requires a current project;
 an explicit project request with an ambiguous Director context is refused. Agents cannot supply an owner
 or a project ID. `service_update` can promote a service of the caller's current
-project with `ownerScope: project`; only the owner can demote it to session.
+project with `scope: project`; only the owner can demote it to session.
 The owner's `PATCH /v2/services/{slug}` accepts `ownerScope` and `projectId`
 together, including conversion of legacy records without a project.
 
@@ -192,8 +174,8 @@ services only lose their registration. `cutex/services/changed` emits reason
 clears its tombstone and old viewing leases.
 
 Tombstones are stored in `services/registry.json` and include `slug`,
-`displayName`, `ownerCutexSessionId`, `lifetime`, `reason` (`idle`, `ttl` or
-`owner_archived`) and `reclaimedAt`.
+`displayName`, `ownerCutexSessionId`, `lifetime`, `reason` (`idle`, `ttl`,
+`owner_archived` or `project_archived`) and `reclaimedAt`.
 
 Ephemeral managed services have a finite automatic restart budget; the initial
 launch is not a restart. Exhaustion produces `health: "crashLooped"` and no
@@ -201,30 +183,54 @@ automatic retry. Explicit owner `/start` or `/open` resets the budget. Persisten
 services retain the existing exponential backoff. The exhausted state and
 restart count are persisted with runtime state.
 
+### Process resources
+
+Views of running `managed` services may include `process.rssBytes`,
+`process.cpuPercent` and `process.sampledAt` (RFC 3339 UTC). The supervisor
+samples all running managed services in one background sweep, at most once
+every 12 seconds. The supervisor atomically replaces the separate
+`services/resources.json` cache after each sweep. Agent Bus views match cached
+samples to the registration and launch in `state.json`. A sample expires
+after 36 seconds. Unknown fields are omitted, including CPU before a
+comparable second sample.
+
+RSS is the sum of live process-tree resident or working-set bytes. Shared pages
+can be counted once per process. CPU is normalized to one logical core at 100%.
+Windows Job Objects provide cumulative CPU including exited descendants. The
+tree fallback validates each child's creation time against its immediate
+parent. All samples verify the root's creation time captured at launch. The
+fallback reports CPU only between samples with comparable process membership.
+Tree walks are bounded at 128 members and omit incomplete totals. Static,
+external and worker views omit these fields.
+
 ### Persistent managed idle stop (capability `service-idle-presets-v1`)
 
 `idleStopPreset` on register/update is `1h`, `24h`, `7d` or `forever`.
-Agent tools spell it `idle_stop_preset`. Only `runtime: managed` with
-`lifetime: persistent` accepts a preset. New eligible registrations default to
-`24h`; records written before this capability retain `forever`. Ephemeral
-reclamation, external processes and static registrations are unchanged.
+Agent tools spell it `idle_stop_preset`. Persistent managed services and
+workers accept a preset. New foreground or uncategorised managed services
+use `24h` by default. Background managed services and workers default to
+`forever`.
 
 Idle stop kills only the owned process tree, retaining registration and its
 reserved port. Views show `health: stoppedIdle`, `stoppedIdleAt`, `idleStopAt`
 and `lastTrafficAt`. The durable idle marker is separate from `stopped` (the
 owner's manual stop), and sleepers remain asleep after daemon restart and
 prior-run process cleanup. Idle sleep/wake does not consume crash restarts.
-Management calculates deadlines from its live lifecycle facts. Agent Bus lists
-read the supervisor's persisted `idleStopAt` projection, on the existing
-last-traffic persistence cadence (up to one minute), rather than using the Bus
-process's own startup time or lease memory.
+Management and Agent Bus views combine the activity ledger with the
+supervisor's connection and lease projection to report idle deadlines.
 
 Authenticated proxy traffic, active proxy connections and viewing leases count
 as use. Health probes and tile reads neither renew idle time nor start a service.
 Direct port traffic is outside the proxy: it neither counts as use nor wakes a
 stopped process. Choose `forever` for direct-port-only services or always-needed
-backends. The deadline uses the latest creation, daemon/process start, proxy traffic or
-final lease release; live connections and leases suspend it.
+backends. The deadline uses the latest registration or recorded use. Daemon and process
+starts do not extend it. Live connections and leases suspend the deadline.
+
+A service view may include `idleBlockedReason: usage_ledger_unreadable` when
+the daemon cannot verify the activity ledger. `idleStopAt` and `idleReclaimAt`
+are null while their timed actions are deferred. Archive-triggered reclamation
+still runs for eligible ephemeral services. The reason clears when a current
+ledger snapshot is available.
 
 The first admitted proxy request or view-ticket open wakes an idle service and
 waits up to 15 seconds for readiness. Concurrent requests share one startup.
@@ -239,11 +245,12 @@ start it. Ephemeral open behavior stays unchanged.
 
 `service_restart {slug}` lets the owning agent restart its managed service after
 editing the code it runs. Ownership is the same as for `service_update` /
-`service_unregister` (only the agent that owns the record; `not_service_owner`
-otherwise; project services also permit their current Director). It needs no approval: command, cwd and env are unchanged, and the
+`service_unregister` (agents that may manage the service, `youMayManage` in
+`service_list`; `not_service_owner` otherwise). It needs no approval: command, cwd and env are unchanged, and the
 `managed_service` grant that let the command run covers its restarts. It
 refuses external and static services with 409 `not_managed` (cutex runs no
-process for them) and a service the owner stopped with 409 `service_stopped`:
+process for them), an archived service with 409 `service_archived`, and a
+service the owner stopped with 409 `service_stopped`:
 only the owner's `/start` brings a persistent service back (the owner-start path also
 clears `stopped`, which an agent must not override).
 
@@ -319,17 +326,14 @@ TTL reclaim so it remains restorable; it never deletes the service's root or any
 The external default is owner-configurable; with `agentPersistentApproval = ask`
 an agent requesting the persistent default still goes through the lifetime
 approval gate, with `off` it does not (see Agent approvals below). The effective lifetime
-is pinned before that mutation. For private debug smoke only,
-`CUTEX_SERVICES_DEBUG_IDLE_SECONDS=1..300` overrides the idle interval when
-`CUTEX_TEST_PRIVATE_HOME` (or `HOME` in an isolated instance) is marked,
-outside the real home, and contains the
-active state directory. Release builds omit this override.
+is pinned before that mutation.
 
 ## Agent approvals and reveal
 
 `service_register` accepts `lifetime`, persistent-only `purpose`, `idle_ttl_minutes`, `runtime: "static"`, `root` and `reveal`.
-`service_update` accepts `lifetime` and `idle_ttl_minutes`; only the owning agent can edit or downgrade
-its service. `service_update` raises the managed-execution approval only when
+`service_update` accepts `display_name`, `port`, `path`, `command`, `cwd`, `env`, `runtime`, `root`,
+`lifetime`, `idle_stop_preset`, `idle_ttl_minutes`, `tile`, `tile_path`, `scope` and `reason`; only
+an agent that may manage the service (`youMayManage` in `service_list`) can change it. `service_update` raises the managed-execution approval only when
 the effective runtime, command, cwd or env (after the env merge) differ from the
 stored record; restating unchanged values, or changing only port, path, name or
 lifetime, does not. The owner setting `agentPersistentApproval` (services settings,
@@ -346,7 +350,7 @@ The owner can always set lifetime directly through the management route.
 
 Every service approval (`managed_service`, `service_lifetime`, `static_root`)
 holds the agent's call up to 120 s when its façade opted in (capability
-`approval-wait`, `docs/agent-tool-security.md` §7.1): approved in that window,
+`approval-wait`, [agent-tool-security.md](agent-tool-security.md) §7.1): approved in that window,
 the call registers / updates and returns the normal result; denied, it answers
 `approval_denied`; otherwise `approval_required` as described here, and the
 agent retries after the decision notice.
@@ -430,7 +434,7 @@ outside this change. Treat a registered tree as locally trusted content.
 ## Tiles (capability `service-tiles`)
 
 A service can give the owner's home page a tile: a small read-only template the desktop draws in
-its own style (cutex-desktop docs/research/home-page-20261019.md §2). Register / update
+its own style. Register / update
 (`POST|PATCH /v2/services`, `service_register` / `service_update` as `tile` / `tile_path`) take:
 
 - `tile`: a static template, validated on write (400 `invalid_tile`, the message names the field);
@@ -499,7 +503,7 @@ Rollback: stop the daemon, restore `registry.json.pre-services-proxy` as
 `registry.json`, then switch to the old binary. Registrations made after the
 backup will be absent. Do not run old and new daemons against one home.
 
-The r258 previous-build preflight refuses rollback while the registry contains
+An older target build can refuse rollback in its preflight while the registry contains
 new retention intent (`ephemeralIdleMinutes: 0`, per-service TTL/pin) or any
 persistent purpose / owner organisation state. The normal upgrade backup also
 includes the complete `services/` directory; the preflight never strips fields.
@@ -510,21 +514,6 @@ desktop then shows the icon tile). However, `runtime: "static"` is an unknown en
 old reader: **one static record makes the entire registry fail to deserialize**.
 Unknown `crashLooped` runtime snapshots are discarded by the old reader's
 existing load-state fallback.
-
-## Reproducing acceptance
-
-Run `scripts/check-services-proxy.mjs` with the debug binary, optional 757f766
-binary, and optional Management/Bus ports (defaults 26170/26160). The lifecycle
-entry point runs the same combined smoke. The owner-approved daemon environment uses `HOME` pointing to marked
-`~/.cutex-gpt-svcproxy-dev`, `CUTEX_HOME` pointing to its `.cutex` directory,
-and `CUTEX_TEST_FORBID_REAL_HOME=1`. Only daemon/instance child processes omit
-`CUTEX_TEST_PRIVATE_HOME`: r223 forbids combining it with `CUTEX_HOME`, while
-its default instance rejects the allocated 26170/26160 ports. Rust tests retain
-both `HOME` and `CUTEX_TEST_PRIVATE_HOME` in the marked test home. The pool is 26180–26199, child processes are
-hidden, and only owned PIDs are stopped. The script refuses protected ports
-and existing dev state. Archive previous state inside this private home before
-another run. Generated credentials never appear in `result.json`. Visible
-Chromium acceptance requires the owner's approval.
 
 ## Portless workers (capability `services-workers-v1`)
 
@@ -545,30 +534,28 @@ owner's manual stop. An identical re-register preserves a stopped worker.
 
 Persistent workers default to idleStopPreset=forever. An explicit 1h/24h/7d
 uses existing start/lease activity clocks, not inferred business activity. Use
-forever for a continuously working collector/downloader; first-party download
-queues must not depend on a page being open. Explicit owner Start/Restart wakes
+forever for a continuously working collector/downloader. Explicit owner Start/Restart wakes
 an idle worker. HTTP visits cannot wake it. Finite idle sleep keeps registration
 and data. Old managed defaults are unchanged. Runtime changes between workers
 and web services are refused; unregister/re-register instead.
 
 Ownership handover is the existing atomic owner PATCH: set ownerScope/projectId
 and ownerCutexSessionId together. It emits the existing services/changed updated
-event and does not restart the process. Archiving an agent preserves today's
-persistent semantics. Disabling a future module must stop its background;
-quitting the desktop leaves persistent services running. Module installation
-binding, scoped background RPC, busy leases, resource budgets and cooperative
-shutdown are separate later work, not privileges granted by runtime=worker.
+event and does not restart the process. Archiving an agent preserves the
+existing persistent semantics. Quitting the desktop leaves persistent services
+running.
 
 Worker records are unreadable by predecessor daemons. Existing rollback-store
-preflight/export refuses them without changing the registry; deployment kits
-must also check for them before switching to any worker-unaware binary. Do not
-silently drop registrations or delete application data to make rollback pass.
+preflight/export refuses them without changing the registry. Do not silently
+drop registrations or delete application data to make rollback pass.
 
 ## Registrant change notices
 
 Changes committed by another actor are recorded with the service mutation.
 The recipient is the session registered immediately before the operation,
-including project-scope services. Agent Bus retains pending notices while
+including project-scope services. For a project service, the project's
+current Director also receives a copy when it is neither the registrant nor
+the actor. Agent Bus retains pending notices while
 that session is offline or archived. Regular delivery resumes when the
 session has an eligible runtime.
 
@@ -581,13 +568,19 @@ can generate a notice. View tickets and automatic proxy wakes do not carry
 a verified browser-partition identity. Browsing stays silent so an open
 tab cannot trigger a notice on each idle cycle.
 
-Management capability `servicesRegistrantChangeNotices` advertises the contract.
+Management capability `services-registrant-change-notices` advertises the contract.
 Received Agent Bus history rows include the payload as `serviceChange` and report
 `sender.id: "cutex-services"` with `senderKind: "cutex"`.
 The Agent Bus message uses sender `cutex-services` and control type
-`cutex.services.changed.v1`. The payload uses `schemaVersion: 1`,
+`cutex.services.changed.v1`. A notice for one service uses `schemaVersion: 1`,
 `type: "SERVICE_CHANGED"`, `service: {slug, name}`,
-`actor: {kind, id?, name}` and `changes: [{action, at, before, after, withheldFields?, reason?}]`.
+`actor: {kind, id?, name}` and
+`changes: [{action, at, authorization?, before, after, withheldFields?, reason?}]`.
+`authorization` is `owner`, `director`, `personalAssistantTier` or
+`projectAuthority`. Notices of one actor to one recipient for different
+services are merged into one message with `schemaVersion: 2`,
+`services: [{service, changes}]` and `noticeIds` (see
+[agent-bus-operations.md](agent-bus-operations.md)).
 Supported actor kinds are `owner`, `agent` and `personalAssistant`. Each
 change lists only affected fields. `envKeys` contains changed key names,
 including value-only changes. Environment values are excluded. Command and
@@ -600,6 +593,6 @@ the durable Agent Bus inbox. Rolling back to a daemon that predates this
 field can drop those undelivered groups on its next registry write. Notices
 already committed to Agent Bus remain in its inbox.
 
-The MCP tools `service_update`, `service_restart`, and
-`service_unregister` accept an optional `reason` of up to 500 characters.
+The MCP tools `service_update`, `service_restart`, `service_stop`,
+`service_touch` and `service_unregister` accept an optional `reason` of up to 500 characters.
 Management accepts the same field in update, delete and service action bodies.

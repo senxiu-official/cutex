@@ -85,8 +85,22 @@ fn now() -> DateTime<Utc> {
 }
 
 fn create(run: &mut Run, action: &str) -> String {
+    create_for(run, action, REQUESTER, TARGET)
+}
+
+// Dismissal reserves a process-wide lane by session id, even for an
+// independent AskStore. Give each affected fixture its own real identities.
+fn private_session() -> String {
+    format!("cutex.{}", uuid::Uuid::new_v4())
+}
+
+fn create_for(run: &mut Run, action: &str, requester: &str, target: &str) -> String {
+    let mut ask = new_ask(action, "Summarise the logs");
+    let Requester::Agent { cutex_session_id, .. } = &mut ask.requester else { panic!("agent fixture") };
+    *cutex_session_id = requester.into();
+    ask.target_cutex_session_id = target.into();
     let mut ask_id = String::new();
-    run.write(|state| ask_id = state.create_ask(new_ask(action, "Summarise the logs"), now()).unwrap().0.ask_id);
+    run.write(|state| ask_id = state.create_ask(ask, now()).unwrap().0.ask_id);
     ask_id
 }
 
@@ -272,6 +286,8 @@ fn request_review_queue_admit_run_moves_once_from_next_up_to_the_timeline() {
         ask.attempts.push(attempt(AttemptState::Submitting, None));
     });
     assert_eq!(run.record(TARGET, &ask).state, InputState::Waiting);
+    let native = &run.state.asks[&ask].attempts[0].native_message_id;
+    assert!(run.ledger.get(TARGET, std::slice::from_ref(native)).unwrap().records.is_empty());
     // The receipt: native IO happened.
     set(&mut run, &ask, |ask| ask.attempts[0] = attempt(AttemptState::Admitted, Some("turn-1")));
     assert_eq!(run.record(TARGET, &ask).surface, Surface::NextUp);
@@ -309,6 +325,7 @@ fn queued_reason_names_the_hold_and_the_lease_holder() {
         (Some(Hold::Blocked { by: BlockedReason::Quota }), None, "waiting{autoRetry}"),
         (Some(Hold::WaitingForApproval), None, "waiting{reviewPending}"),
         (Some(Hold::TargetBusy { position: None }), None, "waiting{targetBusy}"),
+        (None, None, "waiting{explicitQueue}"),
     ];
     for (hold, holder, expected) in cases {
         run.write(|state| {
@@ -353,7 +370,7 @@ fn request_refused_before_native_io_never_flaps() {
             ask.hold = Some(Hold::TargetBusy { position: Some(1) });
         });
     }
-    assert_eq!(run.path(&ask), ["waiting{targetBusy}"], "RC5: no sending ↔ waiting");
+    assert_eq!(run.path(&ask), ["waiting{explicitQueue}", "waiting{targetBusy}"], "RC5: no sending ↔ waiting");
     // After native IO (outcome unknown) a native refusal puts it back.
     set(&mut run, &ask, |ask| {
         ask.execution = ExecutionState::Admitted;
@@ -365,7 +382,7 @@ fn request_refused_before_native_io_never_flaps() {
         ask.attempts[0].state = AttemptState::Refused;
         ask.submit_retry = None;
     });
-    assert_eq!(run.path(&ask), ["waiting{targetBusy}", "sending", "waiting{targetBusy}"]);
+    assert_eq!(run.path(&ask), ["waiting{explicitQueue}", "waiting{targetBusy}", "sending", "waiting{targetBusy}"]);
 }
 
 #[test]
@@ -382,14 +399,16 @@ fn request_rejected_and_cancelled_leave_next_up() {
         ask.execution = ExecutionState::Cancelled;
         ask.closed = Some(CloseOutcome::Stopped);
     });
-    assert_eq!(run.path(&cancelled), ["waiting{targetBusy}", "discarded{askCancelled}"]);
+    assert_eq!(run.path(&cancelled), ["waiting{explicitQueue}", "discarded{askCancelled}"]);
     assert_eq!(run.record(TARGET, &cancelled).surface, Surface::None);
 }
 
 #[test]
 fn request_outcome_unknown_disposal_closes_stopped_without_retry() {
+    let target = private_session();
+    let target = target.as_str();
     let mut run = Run::new();
-    let ask = create(&mut run, "u");
+    let ask = create_for(&mut run, "u", REQUESTER, target);
     set(&mut run, &ask, |ask| ask.execution = ExecutionState::Queued);
     set(&mut run, &ask, |ask| {
         ask.execution = ExecutionState::Admitted;
@@ -401,8 +420,8 @@ fn request_outcome_unknown_disposal_closes_stopped_without_retry() {
         ask.attempts[0].state = AttemptState::Interrupted;
         ask.attempts[0].interrupt_reason = Some(InterruptReason::OutcomeUnknown);
     });
-    assert_eq!(run.path(&ask), ["waiting{targetBusy}", "sending", "uncertain{outcomeUnknown}"]);
-    let record = run.record(TARGET, &ask);
+    assert_eq!(run.path(&ask), ["waiting{explicitQueue}", "sending", "uncertain{outcomeUnknown}"]);
+    let record = run.record(target, &ask);
     assert!(il::dismissible(&record));
     assert_eq!(record.deadline, None, "uncertain never expires (decision 9)");
 
@@ -428,6 +447,7 @@ fn request_to_another_host_is_recorded_there() {
     let mut remote = run.state.asks[&ask].clone();
     let request = peer::Create {
         mention_grant_id: None,
+        assistant_member: None,
         requester: peer::Requester { cutex_session_id: REQUESTER.into(), name: None, caps: Default::default() },
         target: TARGET.into(), title: "x".into(), text: "x".into(),
         options: remote.options.clone(), hops: 0, request_sha256: String::new(),
@@ -439,7 +459,7 @@ fn request_to_another_host_is_recorded_there() {
             local_terminal: false, reconcile_at: None, interrupt_reason: None,
             state: "queued".into(), last_remote_revision: 0, pending_ops: vec![],
             last_error: None, next_attempt_at: None,
-            last_received_at: now_text(), failures: 0, accepted: false, admitted: false,
+            last_received_at: now_text(), failures: 0, accepted: false, admitted: false, rate_limit: None,
         },
     });
     remote.execution = ExecutionState::Running;
@@ -450,7 +470,11 @@ fn request_to_another_host_is_recorded_there() {
 // Delegation results (initiator side)
 
 fn answered(run: &mut Run, action: &str) -> (String, String) {
-    let ask = create(run, action);
+    answered_for(run, action, REQUESTER, TARGET)
+}
+
+fn answered_for(run: &mut Run, action: &str, requester: &str, target: &str) -> (String, String) {
+    let ask = create_for(run, action, requester, target);
     let mut delivery = None;
     run.write(|state| {
         let record = state.asks[&ask].clone();
@@ -727,6 +751,8 @@ fn result_coalesces_and_is_sent_without_flapping_while_the_host_is_busy() {
         run.write(|state| crate::asks::delivery::release_event(state, &event, now()));
     }
     let event = coalesce(&mut run, "m3");
+    let native = &run.state.events[&event].native_message_id;
+    assert!(run.ledger.get(REQUESTER, std::slice::from_ref(native)).unwrap().records.is_empty());
     // The native submit started a turn.
     let jobs = submitted_jobs(&run.state, REQUESTER, &[first.clone(), second.clone()], &event, Some("turn-9"));
     run.apply(jobs);
@@ -959,9 +985,11 @@ fn no_record(run: &Run, id: &str) -> bool {
 
 #[test]
 fn result_dismissed_by_the_owner_is_settled_and_never_sent() {
+    let requester = private_session();
+    let requester = requester.as_str();
     let mut run = Run::new();
-    let (_, id) = answered(&mut run, "d");
-    let record = run.record(REQUESTER, &id);
+    let (_, id) = answered_for(&mut run, "d", requester, TARGET);
+    let record = run.record(requester, &id);
     assert!(il::dismissible(&record));
     let (store, dir) = temp_store("ledger-dismiss-result");
     let state = run.state.clone();
@@ -975,8 +1003,8 @@ fn result_dismissed_by_the_owner_is_settled_and_never_sent() {
     let before = run.state.clone();
     let changes = crate::asks::store::ask_state_changes(&before, &after).unwrap();
     run.apply(store_jobs(&before, &after, &changes));
-    assert_eq!(run.record(REQUESTER, &id).state, InputState::Discarded);
-    assert_eq!(run.record(REQUESTER, &id).reason.as_deref(), Some("ownerDiscarded"));
+    assert_eq!(run.record(requester, &id).state, InputState::Discarded);
+    assert_eq!(run.record(requester, &id).reason.as_deref(), Some("ownerDiscarded"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1036,17 +1064,19 @@ fn lease_view_and_release_need_a_stale_unchanged_lease() {
 
 #[test]
 fn failed_owner_carry_discard_queued_event_releases_source_and_slot() {
+    let requester = private_session();
+    let requester = requester.as_str();
     use crate::asks::model::{AdmissionLease, LeaseHolder};
     let mut run = Run::new();
-    let (_, id) = answered(&mut run, "rover-queued-discard");
-    let record = run.record(REQUESTER, &id);
+    let (_, id) = answered_for(&mut run, "rover-queued-discard", requester, TARGET);
+    let record = run.record(requester, &id);
     let (store, dir) = temp_store("rover-queued-discard");
     store.with_state(|state| {
         *state = run.state.clone();
-        let event = crate::asks::delivery::coalesce_into_event(state, REQUESTER,
+        let event = crate::asks::delivery::coalesce_into_event(state, requester,
             "cutex-ask-owner-rover", now()).unwrap();
-        state.next_step_leases.insert(REQUESTER.into(), AdmissionLease {
-            cutex_session_id: REQUESTER.into(), holder: LeaseHolder::Event { event_id:event },
+        state.next_step_leases.insert(requester.into(), AdmissionLease {
+            cutex_session_id: requester.into(), holder: LeaseHolder::Event { event_id:event },
             native_message_id:"cutex-ask-owner-rover".into(), turn_id:None,
             runtime_generation:1, since:crate::asks::now_rfc3339(now()),
         });
@@ -1058,28 +1088,30 @@ fn failed_owner_carry_discard_queued_event_releases_source_and_slot() {
     assert!(after.events.is_empty());
     let changes = crate::asks::store::ask_state_changes(&run.state, &after).unwrap();
     run.apply(store_jobs(&run.state.clone(), &after, &changes));
-    assert_eq!(run.record(REQUESTER, &id).state, InputState::Discarded);
+    assert_eq!(run.record(requester, &id).state, InputState::Discarded);
     store.with_state(|state| crate::asks::delivery::acknowledge_event(state,
         "old-removed-event", "late-turn", now())).unwrap();
     assert_eq!(store.snapshot().unwrap().deliveries[&id], after.deliveries[&id]);
-    assert!(!after.next_step_leases.contains_key(REQUESTER));
-    assert_eq!(crate::asks::returns::results_admissible(&after, REQUESTER), Some(None));
+    assert!(!after.next_step_leases.contains_key(requester));
+    assert_eq!(crate::asks::returns::results_admissible(&after, requester), Some(None));
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn failed_owner_carry_discard_mixed_batch_marks_unknown_and_fences_late_receipts() {
+    let requester = private_session();
+    let requester = requester.as_str();
     use crate::asks::model::{AdmissionLease, LeaseHolder};
     let mut run = Run::new();
-    let (_, dismissed) = answered(&mut run, "mixed-discard");
-    let (_, sibling) = answered(&mut run, "mixed-sibling");
-    let record = run.record(REQUESTER, &dismissed);
+    let (_, dismissed) = answered_for(&mut run, "mixed-discard", requester, TARGET);
+    let (_, sibling) = answered_for(&mut run, "mixed-sibling", requester, TARGET);
+    let record = run.record(requester, &dismissed);
     let (store, dir) = temp_store("mixed-discard");
     let event_id = store.with_state(|state| {
         *state = run.state.clone();
-        let event = crate::asks::delivery::coalesce_into_event(state, REQUESTER, "cutex-ask-owner-mixed", now()).unwrap();
-        state.next_step_leases.insert(REQUESTER.into(), AdmissionLease {
-            cutex_session_id: REQUESTER.into(), holder: LeaseHolder::Event {event_id:event.clone()},
+        let event = crate::asks::delivery::coalesce_into_event(state, requester, "cutex-ask-owner-mixed", now()).unwrap();
+        state.next_step_leases.insert(requester.into(), AdmissionLease {
+            cutex_session_id: requester.into(), holder: LeaseHolder::Event {event_id:event.clone()},
             native_message_id:"cutex-ask-owner-mixed".into(), turn_id:None, runtime_generation:1,
             since:crate::asks::now_rfc3339(now()),
         });
@@ -1103,12 +1135,12 @@ fn failed_owner_carry_discard_mixed_batch_marks_unknown_and_fences_late_receipts
     assert_eq!(after.deliveries[&sibling].state,DeliveryState::Pending);
     assert!(after.deliveries[&sibling].passive,"unknown sibling must never be resent");
     assert_eq!(after.deliveries[&sibling].settled_by.as_deref(),Some(crate::asks::RESULTS_OUTCOME_UNKNOWN));
-    assert!(!after.next_step_leases.contains_key(REQUESTER));
+    assert!(!after.next_step_leases.contains_key(requester));
     let changes = crate::asks::store::ask_state_changes(&before, &after).unwrap();
     run.apply(store_jobs(&before, &after, &changes));
-    assert_eq!(run.record(REQUESTER, &dismissed).state, InputState::Discarded);
+    assert_eq!(run.record(requester, &dismissed).state, InputState::Discarded);
     let replacement = AdmissionLease {
-        cutex_session_id:REQUESTER.into(), holder:LeaseHolder::Event {event_id:"new-event".into()},
+        cutex_session_id:requester.into(), holder:LeaseHolder::Event {event_id:"new-event".into()},
         native_message_id:"cutex-ask-owner-new-message".into(), turn_id:None, runtime_generation:2,
         since:crate::asks::now_rfc3339(now()),
     };
@@ -1118,18 +1150,18 @@ fn failed_owner_carry_discard_mixed_batch_marks_unknown_and_fences_late_receipts
         new_event.native_message_id = replacement.native_message_id.clone();
         new_event.delivery_ids.clear();
         state.events.insert(new_event.event_id.clone(), new_event);
-        state.next_step_leases.insert(REQUESTER.into(),replacement.clone());
+        state.next_step_leases.insert(requester.into(),replacement.clone());
         crate::asks::delivery::acknowledge_event(state,&event_id,"late-old-turn",now());
-        crate::asks::returns::remove_event_lease(state,REQUESTER,&event_id);
+        crate::asks::returns::remove_event_lease(state,requester,&event_id);
     }).unwrap();
     let late = store.snapshot().unwrap();
     assert_eq!(late.deliveries[&dismissed], after.deliveries[&dismissed]);
     assert_eq!(late.deliveries[&sibling],after.deliveries[&sibling]);
-    assert_eq!(late.next_step_leases[REQUESTER], replacement);
+    assert_eq!(late.next_step_leases[requester], replacement);
     let changes = crate::asks::store::ask_state_changes(&after, &late).unwrap();
     run.apply(store_jobs(&after, &late, &changes));
-    assert_eq!(run.record(REQUESTER, &dismissed).state, InputState::Discarded);
-    assert_eq!(run.record(REQUESTER, &sibling).state, InputState::Uncertain);
+    assert_eq!(run.record(requester, &dismissed).state, InputState::Discarded);
+    assert_eq!(run.record(requester, &sibling).state, InputState::Uncertain);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1217,6 +1249,116 @@ fn a_shown_result_event_item_moves_its_deliveries_to_the_timeline() {
     run.apply(turn_ended_jobs(&run.state, REQUESTER, "turn-T", "turnInterrupted"));
     assert_eq!(run.path(&id).last().copied(), Some("uncertain{turnInterrupted}"));
     assert_eq!(run.record(REQUESTER, &id).surface, Surface::Timeline);
+}
+
+#[test]
+fn claude_result_leaves_next_up_when_the_automatic_turn_starts_streaming() {
+    claude_result_native_item_before_receipt("ordered-trigger", false);
+}
+
+#[test]
+fn claude_result_leaves_next_up_when_the_post_tool_hook_shows_it() {
+    claude_result_native_item_before_receipt("cutex-ask-soon-hook", true);
+}
+
+fn claude_result_native_item_before_receipt(native: &str, at_hook: bool) {
+    let mut run = Run::new();
+    let (_, id) = answered(&mut run, "shown");
+    let event = coalesce(&mut run, native);
+    let turn = "visible-turn";
+    if at_hook {
+        run.apply(submitted_jobs_in(&run.state, REQUESTER, std::slice::from_ref(&id),
+            &event, Some(native), Some(turn), false));
+        assert_eq!(run.record(REQUESTER, &id).state, InputState::Accepted);
+        let rev = run.record(REQUESTER, &id).rev;
+        run.apply(shown_jobs(&run.state, REQUESTER, native, "wrong-turn"));
+        assert_eq!(run.record(REQUESTER, &id).rev, rev);
+    } else {
+        run.write(|state| state.events.get_mut(&event).unwrap().automatic_batch_id = Some("ordered-auto-fixture".into()));
+        assert_eq!(run.record(REQUESTER, &id).state, InputState::Waiting);
+    }
+    assert_eq!(run.record(REQUESTER, &id).surface, Surface::NextUp);
+
+    run.apply(shown_jobs(&run.state, REQUESTER, native, turn));
+    let shown = run.record(REQUESTER, &id);
+    assert_eq!((shown.state, shown.surface, shown.turn_id.as_deref(), shown.timeline_item_id.as_deref()),
+        (InputState::Accepted, Surface::Timeline, Some(turn), Some(native)), "{native}");
+    assert_eq!(shown.details[il::READ_SIGNAL], "nativeItem");
+    assert!(!run.state.events[&event].acknowledged, "showing an item is not a receipt");
+    run.apply(shown_jobs(&run.state, REQUESTER, native, turn));
+    assert_eq!(run.record(REQUESTER, &id).rev, shown.rev);
+    run.write(|state| crate::asks::delivery::acknowledge_event(state, &event, turn, now()));
+    assert_eq!(run.record(REQUESTER, &id).state, InputState::InContext);
+}
+
+#[test]
+fn a_late_claude_item_cannot_move_a_result_after_its_batch_is_released() {
+    let mut run = Run::new();
+    let (_, id) = answered(&mut run, "late-shown");
+    let event = coalesce(&mut run, "old-item");
+    let old_projection = shown_jobs(&run.state, REQUESTER, "old-item", "old-turn");
+    run.write(|state| crate::asks::delivery::release_event(state, &event, now()));
+    let latest = run.record(REQUESTER, &id);
+    run.apply(old_projection);
+    let after = run.record(REQUESTER, &id);
+    assert_eq!(after.rev, latest.rev);
+    assert_eq!((after.state, after.surface), (InputState::Waiting, Surface::NextUp));
+}
+
+#[test]
+fn a_late_claude_item_cannot_move_a_result_after_an_absent_return() {
+    let mut run = Run::new();
+    let (_, id) = answered(&mut run, "absent-return");
+    let ids = std::slice::from_ref(&id);
+    let event = coalesce(&mut run, "absent-item");
+    run.apply(submitted_jobs_in(&run.state, REQUESTER, ids, &event, Some("absent-item"), None, false));
+    let shown = shown_jobs(&run.state, REQUESTER, "absent-item", "absent-turn");
+
+    // Absent enqueues the return before committing the release. The stale
+    // display can reach the ledger writer before the release's projection.
+    run.apply(returned_jobs(&run.state, REQUESTER, ids));
+    let returned = run.record(REQUESTER, &id);
+    run.apply(shown);
+    assert_eq!(run.record(REQUESTER, &id).rev, returned.rev);
+    run.write(|state| crate::asks::delivery::release_event(state, &event, now()));
+    assert_claude_result_shows_in_a_new_batch(&mut run, &id, &event);
+}
+
+#[test]
+fn a_late_claude_item_cannot_move_a_result_after_a_carrier_unread_return() {
+    let mut run = Run::new();
+    let (_, id) = answered(&mut run, "carrier-unread-return");
+    let ids = std::slice::from_ref(&id);
+    let event = coalesce(&mut run, "carrier-item");
+    run.write(|state| state.deliveries.get_mut(&id).unwrap().owner_input_id = Some("owner-input".into()));
+    run.apply(submitted_jobs_in(&run.state, REQUESTER, ids, &event, Some("carrier-item"), Some("carrier-turn"), false));
+    let shown = shown_jobs(&run.state, REQUESTER, "carrier-item", "carrier-turn");
+    let before_release = run.state.clone();
+
+    // Owner-carry release commits before the unread return is enqueued.
+    run.write(|state| crate::asks::delivery::release_event(state, &event, now()));
+    run.apply(returned_unread_jobs(&before_release, REQUESTER, ids));
+    let returned = run.record(REQUESTER, &id);
+    assert_eq!(returned.details[il::CARRIER_UNREAD], true);
+    run.apply(shown);
+    assert_eq!(run.record(REQUESTER, &id).rev, returned.rev);
+    assert_claude_result_shows_in_a_new_batch(&mut run, &id, &event);
+}
+
+fn assert_claude_result_shows_in_a_new_batch(run: &mut Run, id: &str, released: &str) {
+    let returned = run.record(REQUESTER, id);
+    assert_eq!((returned.state, returned.surface, returned.reason.as_deref()),
+        (InputState::Waiting, Surface::NextUp, Some("returned")));
+    assert_eq!(run.state.deliveries[id].state, DeliveryState::Pending);
+
+    let retry = coalesce(run, "retry-item");
+    assert_ne!(retry, released);
+    assert_eq!(run.record(REQUESTER, id).state, InputState::Waiting);
+    run.apply(shown_jobs(&run.state, REQUESTER, "retry-item", "retry-turn"));
+    let shown = run.record(REQUESTER, id);
+    assert_eq!((shown.state, shown.surface, shown.batch_id.as_deref(), shown.timeline_item_id.as_deref()),
+        (InputState::Accepted, Surface::Timeline, Some(retry.as_str()), Some("retry-item")));
+    assert!(!run.state.events[&retry].acknowledged);
 }
 
 #[test]
@@ -1984,37 +2126,45 @@ fn disposed_request_occurrence_stays_closed_but_explicit_new_work_enters_normall
 
 #[test]
 fn delivery_recipient_transfer_retires_old_tracking_without_acknowledging_new_recipient() {
+    let requester = private_session();
+    let requester = requester.as_str();
+    let target = private_session();
+    let target = target.as_str();
     let mut run=Run::new();
-    let (ask,id)=answered(&mut run,"transfer");
-    assert_eq!(run.record(REQUESTER,&id).state,InputState::Waiting);
-    run.write(|state| {state.deliveries.get_mut(&id).unwrap().routed_to=Some(TARGET.into());});
-    let old=run.record(REQUESTER,&id);
+    let (ask,id)=answered_for(&mut run, "transfer", requester, target);
+    assert_eq!(run.record(requester,&id).state,InputState::Waiting);
+    run.write(|state| {state.deliveries.get_mut(&id).unwrap().routed_to=Some(target.into());});
+    let old=run.record(requester,&id);
     assert_eq!((old.state,old.surface),(InputState::Discarded,Surface::None));
-    assert_eq!(run.record(TARGET,&id).state,InputState::Waiting);
+    assert_eq!(run.record(target,&id).state,InputState::Waiting);
     let (store,_dir)=temp_store("recipient-scope");
     store.with_state(|state|*state=run.state.clone()).unwrap();
     dismiss(&store,&old,now()).unwrap();
     let after=store.snapshot().unwrap();
     assert_eq!(after.deliveries[&id].state,DeliveryState::Pending);
-    assert_eq!(after.deliveries[&id].routed_to.as_deref(),Some(TARGET));
+    assert_eq!(after.deliveries[&id].routed_to.as_deref(),Some(target));
     assert_eq!(after.asks[&ask].closed,run.state.asks[&ask].closed);
 }
 
 #[test]
 fn r47_unknown_terminal_request_and_result_disposal_keep_stopped_semantics() {
+    let requester = private_session();
+    let requester = requester.as_str();
+    let target = private_session();
+    let target = target.as_str();
     for failed in [false,true] {
         for raw in [false,true] {
             for result in [false,true] {
                 let mut run=Run::new();
-                let (ask,id)=if result {answered(&mut run,"unknown-result")} else {
-                    let ask=create(&mut run,"unknown-request");(ask.clone(),ask)
+                let (ask,id)=if result {answered_for(&mut run, "unknown-result", requester, target)} else {
+                    let ask=create_for(&mut run, "unknown-request", requester, target);(ask.clone(),ask)
                 };
                 set(&mut run,&ask,|ask| {
                     ask.execution=if failed {ExecutionState::Failed} else {ExecutionState::Interrupted};
                     let mut unknown=attempt(AttemptState::Interrupted,None);
                     unknown.interrupt_reason=Some(InterruptReason::OutcomeUnknown);ask.attempts=vec![unknown];
                 });
-                let session=if result {REQUESTER} else {TARGET};
+                let session=if result {requester} else {target};
                 let record=run.record(session,&id);
                 let (store,_dir)=temp_store("decision9-restored");
                 store.with_state(|state|*state=run.state.clone()).unwrap();
@@ -2032,22 +2182,26 @@ fn r47_unknown_terminal_request_and_result_disposal_keep_stopped_semantics() {
 
 #[test]
 fn r47_disposal_does_not_close_running_work_or_a_different_request_occurrence() {
+    let requester = private_session();
+    let requester = requester.as_str();
+    let target = private_session();
+    let target = target.as_str();
     for raw in [false,true] {
-        let mut run=Run::new();let (ask,id)=answered(&mut run,"new-running-work");
+        let mut run=Run::new();let (ask,id)=answered_for(&mut run, "new-running-work", requester, target);
         set(&mut run,&ask,|ask| {
             ask.execution=ExecutionState::Running;
             let mut next=attempt(AttemptState::Submitting,None);next.admission_occurrence=1;
             ask.admission_occurrence=1;ask.attempts=vec![next];
         });
-        let record=run.record(REQUESTER,&id);
+        let record=run.record(requester,&id);
         let (store,_dir)=temp_store("running-not-stopped");
         store.with_state(|state|*state=run.state.clone()).unwrap();
-        if raw {dismiss_input_id(&store,REQUESTER,&id,now()).unwrap();} else {dismiss(&store,&record,now()).unwrap();}
+        if raw {dismiss_input_id(&store,requester,&id,now()).unwrap();} else {dismiss(&store,&record,now()).unwrap();}
         let source=store.snapshot().unwrap();
         assert_eq!(source.asks[&ask].execution,ExecutionState::Running);assert_eq!(source.asks[&ask].closed,None);
 
-        let mut run=Run::new();let ask=create(&mut run,"old-request-occurrence");
-        let old=run.record(TARGET,&ask);
+        let mut run=Run::new();let ask=create_for(&mut run, "old-request-occurrence", requester, target);
+        let old=run.record(target,&ask);
         set(&mut run,&ask,|ask| {
             ask.execution=ExecutionState::Interrupted;ask.admission_occurrence=1;
             let mut next=attempt(AttemptState::Interrupted,None);next.admission_occurrence=1;
@@ -2055,7 +2209,7 @@ fn r47_disposal_does_not_close_running_work_or_a_different_request_occurrence() 
         });
         let (store,_dir)=temp_store("old-occurrence-not-stopped");
         store.with_state(|state|*state=run.state.clone()).unwrap();
-        if raw {assert!(!dismiss_input_id(&store,TARGET,&old.input_id,now()).unwrap());} else {dismiss(&store,&old,now()).unwrap();}
+        if raw {assert!(!dismiss_input_id(&store,target,&old.input_id,now()).unwrap());} else {dismiss(&store,&old,now()).unwrap();}
         let source=store.snapshot().unwrap();assert_eq!(source.asks[&ask].closed,None);
         assert_eq!(source.asks[&ask].admission_occurrence,1);
     }
@@ -2063,13 +2217,17 @@ fn r47_disposal_does_not_close_running_work_or_a_different_request_occurrence() 
 
 #[test]
 fn r1_current_terminal_requests_close_for_restart_or_peer_removal_but_results_do_not() {
+    let requester = private_session();
+    let requester = requester.as_str();
+    let target = private_session();
+    let target = target.as_str();
     for reason in [InterruptReason::RuntimeRestart,InterruptReason::PeerRemoved] {
         for failed in [false,true] {
             for raw in [false,true] {
                 for result in [false,true] {
                     let mut run=Run::new();
-                    let (ask,id)=if result {answered(&mut run,"known-interruption-result")} else {
-                        let ask=create(&mut run,"known-interruption-request");(ask.clone(),ask)
+                    let (ask,id)=if result {answered_for(&mut run, "known-interruption-result", requester, target)} else {
+                        let ask=create_for(&mut run, "known-interruption-request", requester, target);(ask.clone(),ask)
                     };
                     if !result {
                         // Reproduce submitted but never ran: admission receipt
@@ -2078,14 +2236,14 @@ fn r1_current_terminal_requests_close_for_restart_or_peer_removal_but_results_do
                             ask.execution=ExecutionState::Admitted;
                             ask.attempts=vec![attempt(AttemptState::Admitted,None)];
                         });
-                        assert_eq!(run.record(TARGET,&id).state,InputState::Sending);
+                        assert_eq!(run.record(target,&id).state,InputState::Sending);
                     }
                     set(&mut run,&ask,|ask| {
                         ask.execution=if failed {ExecutionState::Failed} else {ExecutionState::Interrupted};
                         let mut ended=attempt(AttemptState::Interrupted,None);
                         ended.interrupt_reason=Some(reason);ask.attempts=vec![ended];
                     });
-                    let session=if result {REQUESTER} else {TARGET};
+                    let session=if result {requester} else {target};
                     let record=run.record(session,&id);
                     if !result && !failed {
                         assert_eq!(record.state,InputState::Uncertain);

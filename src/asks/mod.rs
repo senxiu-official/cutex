@@ -19,7 +19,15 @@
 
 pub mod answer;
 pub mod archive;
+mod project_history;
+pub(crate) mod collection_window;
+pub(crate) mod overview;
+pub(crate) mod overview_headers;
+#[cfg(test)]
+#[path = "overview_cost_tests.rs"]
+pub(crate) mod overview_cost;
 pub mod agent_pause;
+pub mod automatic_gate;
 pub mod result_coalescing;
 pub mod awaits;
 pub mod budget;
@@ -54,6 +62,7 @@ pub mod handler_failure;
 pub mod questions;
 pub mod render;
 pub mod returns;
+pub mod maintenance;
 pub mod revisions;
 pub mod scheduler;
 pub mod scheduler_health;

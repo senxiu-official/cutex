@@ -64,6 +64,21 @@
         "extensions": { "type": "array", "items": { "type": "string" } }
       }
     },
+    "backgroundInventory": {
+      "type": "object",
+      "description": "Claude's existing connection-local observer. Only complete and incomplete identify successful reads. Incomplete never proves a complete SDK task census.",
+      "required": ["state", "activeTasks", "connectionId", "threadId", "runtimeGeneration"],
+      "properties": {
+        "state": { "enum": ["complete","incomplete","unread","readError","disconnected","unknown","invalid","stale"] },
+        "activeTasks": { "type": ["integer","null"], "minimum": 0 },
+        "connectionId": { "type": ["string","null"] },
+        "threadId": { "type": "string" },
+        "runtimeGeneration": { "type": "integer", "minimum": 0 }
+      },
+      "if": { "properties": { "state": { "enum": ["complete","incomplete"] } } },
+      "then": { "properties": { "activeTasks": { "type": "integer" }, "connectionId": { "type": "string" } } },
+      "else": { "properties": { "activeTasks": { "type": "null" } } }
+    },
     "runtime": {
       "type": "object",
       "required": ["status", "runtimeGeneration"],
@@ -71,9 +86,13 @@
         "backend": { "type": "string" },
         "status": { "type": "string", "description": "online | offline | error | …" },
         "appServerConnected": { "type": "boolean" },
+        "connectionReason": { "enum": [null, "session_offline", "runtime_disconnected", "runtime_binding_mismatch", "runtime_closing", "runtime_stopped"], "description": "runtime-connection-reason. Null on a live bound observer. A reason describes the connection, never permission to start or retry." },
+        "ownerQueueReconnectError": { "enum": [null, "owner_queue_reconnect_failed", "owner_queue_observation_unavailable"] },
         "runtimeGeneration": { "type": "integer", "minimum": 0 },
         "runtimeAgentId": { "type": ["string", "null"] },
+        "workState": { "enum": ["generating", "toolExecuting", "held", "idle", "unknown"], "description": "runtime-work-state. Only generation and tool execution indicate foreground work. Missing or unknown evidence never authorizes a stop." },
         "activeTurnId": { "type": ["string", "null"] },
+        "backgroundInventory": { "$ref": "#/$defs/backgroundInventory" },
         "backgroundWork": { "anyOf": [{ "$ref": "#/$defs/backgroundWork" }, { "type": "null" }], "description": "session-background-work: process-local own background work, including Codex descendant terminals. Null when disconnected or unsupported; independent of turn activity." },
         "claudeDiagnostics": { "anyOf": [{ "$ref": "#/$defs/claudeDiagnostics" }, { "type": "null" }],
           "description": "Connection-local Claude startup warnings and active hook observations. Null when unavailable." },
@@ -81,6 +100,18 @@
         "activeTurnObservedAt": { "type": ["string", "null"] },
         "threadStatus": {},
         "threadSettings": { "type": ["object", "null"] },
+        "effectiveModel": { "type": ["string", "null"], "description": "Model ID observed from the currently connected runtime and thread. Null until observed." },
+        "modelCatalog": {
+          "type": ["object", "null"],
+          "description": "Configured catalog file for the profile that launched the connected runtime. Null when launch evidence is unavailable.",
+          "required": ["profileId", "launchedSha256", "currentSha256", "restartRequired"],
+          "properties": {
+            "profileId": { "type": "string" },
+            "launchedSha256": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$", "description": "SHA-256 of the runtime fields relevant to this thread in the verified launch catalog's effective model row." },
+            "currentSha256": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$", "description": "SHA-256 of the runtime fields relevant to this thread in the launching profile's current effective model row." },
+            "restartRequired": { "type": ["boolean", "null"], "description": "Whether the effective model's row was added or removed, or its runtime fields relevant to this thread changed. Null when the effective model or either catalog is unknown, or the row is absent from both catalogs." }
+          }
+        },
         "requiresVisibleTerminal": { "type": "boolean" },
         "tuiAttached": { "type": "boolean" },
         "lastEventAt": { "type": ["string", "null"] },
@@ -220,17 +251,19 @@
         "hostId": { "type": "string" },
         "displayName": { "type": "string" },
         "formalAgentName": { "type": ["string", "null"] },
+        "nameIsProfile": { "type": "boolean", "description": "A stored formal name also belongs to a current profile." },
         "displayNameOverride": { "type": ["string", "null"] },
         "note": { "type": ["string", "null"] },
         "badge": {"anyOf": [{"$ref": "#/$defs/badge"}, {"type": "null"}]},
         "avatar": { "anyOf": [{ "$ref": "#/$defs/avatar" }, { "type": "null" }] },
         "avatarFallback": { "anyOf": [{ "$ref": "#/$defs/avatar" }, { "type": "null" }] },
         "memoryInjection": { "type": "boolean", "default": true },
+        "autoOnlineOnBoot": { "type": "boolean" },
         "avatarMode": { "enum": ["fixed", "inherit", null] },
         "createdBy": { "$ref": "#/$defs/sessionCreatedBy" },
         "claudeAccount": {
           "type": "object",
-          "description": "Claude sessions only (capability claude-accounts): the account the session was created on (claude-accounts.json#/$defs/sessionAccount).",
+          "description": "Claude sessions only (capability claude-accounts): the session's bound account (claude-accounts.json#/$defs/sessionAccount).",
           "required": ["id", "label", "kind", "isDefault"],
           "properties": {
             "id": { "type": "string" },
@@ -239,9 +272,13 @@
             "isDefault": { "type": "boolean" }
           }
         },
+        "claudeAccountSwitch": {
+          "type": "boolean",
+          "description": "This Claude subscription session pins an adapter that supports verified history transfer for an in-place account switch."
+        },
         "launchBinding": {
           "type": "object",
-          "description": "Capability profile-runtime-variants: profile, runtime variant and credential reference frozen at creation (profile-runtime-variants.json#/$defs/launchBinding). Absent on older sessions. No secret.",
+          "description": "Capability profile-runtime-variants: selected profile, runtime variant and credential reference (profile-runtime-variants.json#/$defs/launchBinding). Supported Personal Assistant profile switches update it without changing the pinned runtime. May be absent on older sessions. No secret.",
           "required": ["profileId", "variantId", "runtime", "credential"],
           "properties": {
             "profileId": { "type": "string" },
@@ -266,8 +303,10 @@
             "schema": { "anyOf": [{ "$ref": "#/$defs/appServerSchema" }, { "type": "null" }] }
           }
         },
+        "workState": { "enum": ["generating", "toolExecuting", "held", "idle", "unknown"], "description": "runtime-work-state. Only generation and tool execution indicate foreground work. Missing or unknown evidence never authorizes a stop." },
         "runtime": { "$ref": "#/$defs/runtime" },
         "runtimeDefaults": { "type": ["object", "null"] },
+        "acpApproval": { "type": "object" },
         "activity": { "type": ["object", "null"] },
         "focus": {},
         "management": {},

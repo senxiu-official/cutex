@@ -16,6 +16,7 @@ pub struct StopPlan {
     pub(crate) selected:Vec<StopSelection>,
     pub(crate) partial:bool,
     pub(crate) stop_jobs:bool,
+    pub(crate) owner_requested:bool,
 }
 
 pub(crate) struct StopSelection {
@@ -77,7 +78,7 @@ pub fn prepare_stop(
         StopSelection {reference,readable:access.visible,authorized,jobs:stop_jobs&&access.stop_jobs}
     }).collect();
     Ok(StopPlan {state_revision:state.revision,lineage_revision:lineage.revision,
-        permission_revision:scope.permission_revision,local_host:local_host.into(),selected,partial,stop_jobs,
+        permission_revision:scope.permission_revision,local_host:local_host.into(),selected,partial,stop_jobs,owner_requested:false,
         fence:StopFence {root:root.clone(),action_id:action_id.into(),requested_by:scope.caller.clone(),
             descendants:cascade==Cascade::Descendants,created_at:now}})
 }
@@ -138,7 +139,8 @@ pub fn apply_stop(state:&mut AskState,plan:StopPlan,permission_revision:u64,now:
             if selection.readable{outcomes.push(json!({"id":ask.ask_id,"hostId":plan.local_host,"phase":"alreadyClosed","changed":false,"retryable":false,"reasonCode":null}));}
             continue;
         }
-        let result=crate::asks::tools::close_in_state(state,None,&ask.ask_id,"stop",selection.jobs,now);
+        let result=crate::asks::tools::close_in_state_with_authority(
+            state,None,&ask.ask_id,"stop",selection.jobs,plan.owner_requested,now);
         if selection.reference==plan.fence.root {
             if let Ok(value)=&result {root_result=value.clone();}
         }
@@ -180,12 +182,12 @@ pub fn stop(
     cascade:Cascade,stop_jobs:bool,action:&str,expected_revision:Option<u64>,now:DateTime<Utc>,
 )->Result<serde_json::Value,AskError>{
     use serde_json::json;
-    crate::asks::routing_policy::integration::with_authority(|roster|{
+    let host=crate::asks::routing_policy::integration::local_host_id();
+    store.with_control_authority(&[ask_id], |roster, writer|{
         let controllers=crate::asks::routing_policy::integration::ControllerView::load(roster)?;
         let caller=requester.unwrap_or("owner");
-        let host=crate::asks::routing_policy::integration::local_host_id();
         let input=json!({"id":ask_id,"cascade":cascade,"stopJobs":stop_jobs,"expectedRevision":expected_revision});
-        store.with_records(&[ask_id],|state|crate::asks::operations::execute(state,caller,"delegation.stop",action,&input,now,|state|{
+        writer.plan(|state|crate::asks::operations::execute(state,caller,"delegation.stop",action,&input,now,|state|{
             let root=state.asks.get(ask_id).ok_or_else(||error("ask_not_found"))?;
             if let Some(requester)=requester {
                 if !controllers.controlled_by(root,requester)?{return Err(error("ask_not_found"));}
@@ -200,11 +202,12 @@ pub fn stop(
                 Some((reference,NodeAccess{visible,available:true,read_attempts:visible,stop:authorized,stop_jobs:authorized,resume_continuation:false,resume_continuation_blocker:None,continuation_approval:None}))
             }).collect();
             let scope=ReadScope{caller:caller.into(),project:None,permission_revision:roster.store_revision,resources};
-            let plan=prepare_stop(state,&state.lineage,&host,&scope,&root_ref,cascade,stop_jobs,action,now)?;
+            let mut plan=prepare_stop(state,&state.lineage,&host,&scope,&root_ref,cascade,stop_jobs,action,now)?;
+            plan.owner_requested=requester.is_none();
             let result=apply_stop(state,plan,roster.store_revision,now)?;
             let pending=result["coverage"]!="complete"||result["nodeOutcomes"].as_array().is_some_and(|rows|rows.iter().any(|r|r["phase"]=="pendingRemote"||r["phase"]=="pendingInterrupt"||r["phase"]=="failed"));
             Ok((result,if pending{crate::asks::operations::EffectState::Partial}else{crate::asks::operations::EffectState::Committed}))
-        })).map_err(|e|AskError::new("persistence_unavailable",format!("{e:#}")))?
+        }))
     })
 }
 

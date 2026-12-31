@@ -101,6 +101,11 @@ mod tests {
 
     #[test]
     fn verified_child_refusal_blocks_all_automatic_starts_past_120_seconds() {
+        if crate::test_support::test_runs_in_private_home(
+            "runtime::claude::start_refusal::tests::verified_child_refusal_blocks_all_automatic_starts_past_120_seconds",
+        ) {
+            return;
+        }
         use crate::asks::{
             children::AgentFacts,
             scheduler::{

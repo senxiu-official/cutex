@@ -51,6 +51,7 @@ struct ProjectCreateEditor {
     display_name: String,
     badge_label: String,
     color: String,
+    workspace_root: String,
     director: Option<cutex::role_revision::CutexSessionId>,
     field: usize,
 }
@@ -91,7 +92,7 @@ impl ProjectSection {
         match self {
             Self::Overview => "Overview",
             Self::Members => "Members",
-            Self::Operators => "Operators",
+            Self::Operators => "Deputies",
         }
     }
 }
@@ -120,7 +121,7 @@ impl ProjectMenuAction {
         match self {
             Self::AgentActions(name) => format!("Agent actions: {name}"),
             Self::AgentSettings(name) => format!("Agent settings: {name}"),
-            Self::Operators => "Manage Operators".into(),
+            Self::Operators => "Manage Deputies".into(),
             Self::Appearance => "Edit project name / badge / color".into(),
             Self::Mutation(target) => target.label.clone(),
         }
@@ -142,7 +143,7 @@ pub(super) struct CutexProjectsModel {
     table_state: std::cell::RefCell<TableState>,
     help: Option<Help>,
     leave_review: Option<LeaveReview>,
-    text_cursors: [Option<usize>; 4],
+    text_cursors: [Option<usize>; 5],
     pub(super) open_settings_requested: bool,
     pub(super) member_action_requested: Option<(String, super::session_tui::SelectorEvent)>,
     durable_candidates: Vec<cutex::agent_management::DurableAgentCandidate>,
@@ -191,7 +192,7 @@ impl CutexProjectsModel {
             table_state: Default::default(),
             help: None,
             leave_review: None,
-            text_cursors: [None; 4],
+            text_cursors: [None; 5],
             open_settings_requested: false,
             durable_candidates: Vec::new(),
             import_request: None,
@@ -303,7 +304,7 @@ impl CutexProjectsModel {
     }
 
     fn begin_editor(&mut self) {
-        self.text_cursors = [None; 4];
+        self.text_cursors = [None; 5];
         let Some(details) = self.details.as_ref() else {
             return;
         };
@@ -318,7 +319,7 @@ impl CutexProjectsModel {
     }
 
     fn begin_create(&mut self) {
-        self.text_cursors = [None; 4];
+        self.text_cursors = [None; 5];
         if self.available_agents.is_empty() {
             self.notice = Some(
                 "No persistent durable Agent candidates are available. Adopt an Agent first; an Online runtime is not required.".to_string(),
@@ -329,6 +330,7 @@ impl CutexProjectsModel {
             display_name: String::new(),
             badge_label: "CX".to_string(),
             color: ProjectPaletteColor::Cyan.token(),
+            workspace_root: String::new(),
             director: None,
             field: 0,
         });
@@ -377,7 +379,7 @@ impl CutexProjectsModel {
     fn begin_operator_confirmation(&mut self) {
         let targets = self.operator_targets();
         let Some(target) = targets.get(self.operator_selected).cloned() else {
-            self.notice = Some("No Operator action is available in this Project.".to_string());
+            self.notice = Some("No Deputy action is available in this Project.".to_string());
             return;
         };
         self.pending_operator = Some(target);
@@ -425,7 +427,7 @@ impl CutexProjectsModel {
                 );
                 actions.push(ProjectMutationTarget {
                     label: "Archive Project (recoverable)".to_string(),
-                    operation: HumanManagementProjectMutationKind::Archive,
+                    operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
                 });
                 actions
             }
@@ -480,13 +482,13 @@ pub(super) fn run(
     sort_order: cutex::profiles::list_preferences::ListSort,
 ) -> anyhow::Result<(PrimaryPanelOutcome, CutexProjectsModel)> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        anyhow::bail!("Cutex Projects requires an interactive terminal");
+        anyhow::bail!("TethysUNE Core Projects requires an interactive terminal");
     }
     let needs_initial_load = previous_model.is_none();
     let mut model = previous_model.unwrap_or_else(|| {
         let mut loading = CutexProjectsModel::empty_with_failure("");
         loading.failure = None;
-        loading.notice = Some("Loading Cutex Projects…".to_string());
+        loading.notice = Some("Loading TethysUNE Core Projects…".to_string());
         loading
     });
     if needs_initial_load {
@@ -495,7 +497,7 @@ pub(super) fn run(
         // leave the user looking at a cleared terminal with no explanation.
         terminal.draw(|frame| render(frame, &model))?;
         model = load_model().unwrap_or_else(|error| {
-            CutexProjectsModel::empty_with_failure(format!("Cutex Projects unavailable: {error:#}"))
+            CutexProjectsModel::empty_with_failure(format!("TethysUNE Core Projects unavailable: {error:#}"))
         });
         model.sort_order = sort_order;
     } else if model.view == ProjectView::Create {
@@ -564,7 +566,7 @@ fn load_model() -> anyhow::Result<CutexProjectsModel> {
         table_state: Default::default(),
         help: None,
         leave_review: None,
-        text_cursors: [None; 4],
+        text_cursors: [None; 5],
         open_settings_requested: false,
         import_name_focused: false,
         durable_candidates,
@@ -712,7 +714,7 @@ fn load_details(model: &mut CutexProjectsModel) -> anyhow::Result<()> {
     let project_id = model
         .selected_project()
         .map(|project| project.project_id.clone())
-        .ok_or_else(|| anyhow::anyhow!("no Cutex Project is selected"))?;
+        .ok_or_else(|| anyhow::anyhow!("no TethysUNE Core Project is selected"))?;
     let client = model
         .client
         .as_ref()
@@ -797,6 +799,7 @@ fn save_project_create(model: &mut CutexProjectsModel) -> anyhow::Result<()> {
         expected_project_revision: Some(0),
         operation: HumanManagementProjectMutationKind::Create {
             director_cutex_session_id: director.cutex_session_id.clone(),
+            workspace_root: Some(editor.workspace_root.clone()),
             presentation: ProjectPresentationInput {
                 display_name: editor.display_name.clone(),
                 badge_label: editor.badge_label.clone(),
@@ -1010,12 +1013,14 @@ fn project_mutation_summary(request: &HumanManagementProjectMutationRequest) -> 
         HumanManagementProjectMutationKind::Create {
             director_cutex_session_id,
             presentation,
+            workspace_root,
         } => format!(
-            "Create Project {} ({}, badge {} / {}) with Initial Director {}",
+            "Create Project {} ({}, badge {} / {}) in {} with Initial Director {}",
             request.project_id,
             presentation.display_name,
             presentation.badge_label,
             presentation.color.token(),
+            workspace_root.as_deref().unwrap_or("a missing workspace"),
             director_cutex_session_id.as_str()
         ),
         HumanManagementProjectMutationKind::AddMember { cutex_session_id } => {
@@ -1041,7 +1046,7 @@ fn project_mutation_summary(request: &HumanManagementProjectMutationRequest) -> 
             Some(root) => format!("Set Project {} workspace root to {}", request.project_id, root),
             None => format!("Clear Project {} workspace root", request.project_id),
         },
-        HumanManagementProjectMutationKind::Archive => {
+        HumanManagementProjectMutationKind::Archive { .. } => {
             format!("Archive Project {}", request.project_id)
         }
         HumanManagementProjectMutationKind::Restore => {
@@ -1153,7 +1158,7 @@ fn project_status_details(model: &CutexProjectsModel) -> String {
     }
     if let Some(request) = &model.pending_operator {
         sections.push(format!(
-            "OPERATOR REVIEW (read only)\nOperation: {:?}\nOperator: {}\nOperator durable ID: {}",
+            "DEPUTY REVIEW (read only)\nOperation: {:?}\nDeputy: {}\nDeputy durable ID: {}",
             request.operation,
             request.name,
             request.cutex_session_id.as_str()
@@ -1166,7 +1171,7 @@ fn execute_operator_action(model: &mut CutexProjectsModel) -> anyhow::Result<()>
     let target = model
         .pending_operator
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Operator action is unavailable"))?;
+        .ok_or_else(|| anyhow::anyhow!("Deputy action is unavailable"))?;
     let details = model
         .details
         .as_ref()
@@ -1189,7 +1194,7 @@ fn execute_operator_action(model: &mut CutexProjectsModel) -> anyhow::Result<()>
     reload(model, true)?;
     model.section = ProjectSection::Operators;
     model.notice = Some(format!(
-        "Operator {:?} committed at grant revision {} (audit {})",
+        "Deputy {:?} committed at grant revision {} (audit {})",
         receipt.operation, receipt.grant_revision, receipt.audit_event.event_id
     ));
     Ok(())
@@ -1226,7 +1231,7 @@ fn execute_project_mutation(model: &mut CutexProjectsModel) -> anyhow::Result<()
         .project_mutation(&request)?;
     let leaves_active_list = matches!(
         operation,
-        HumanManagementProjectMutationKind::Archive | HumanManagementProjectMutationKind::Remove
+        HumanManagementProjectMutationKind::Archive { .. } | HumanManagementProjectMutationKind::Remove
     );
     model.pending_project_mutation = None;
     model.confirm_selected = false;
@@ -1291,6 +1296,7 @@ fn project_text_field(model: &mut CutexProjectsModel) -> Option<(&mut String, &m
                     1 => &mut e.display_name,
                     2 => &mut e.badge_label,
                     3 => &mut e.color,
+                    4 => &mut e.workspace_root,
                     _ => return None,
                 },
                 e.field,
@@ -1754,7 +1760,7 @@ fn handle_key(model: &mut CutexProjectsModel, key: KeyEvent) -> Option<PrimaryPa
         match key.code {
             KeyCode::Esc => {
                 if model.query.value().is_empty() {
-                    model.notice = Some("Ctrl+C exits Cutex".into());
+                    model.notice = Some("Ctrl+C exits TethysUNE Core".into());
                 } else {
                     model.query.reset();
                     model.retain_selection();
@@ -1982,7 +1988,7 @@ fn handle_project_widget_key(
             }
             KeyCode::Tab | KeyCode::Down => {
                 if let Some(editor) = model.create_editor.as_mut() {
-                    editor.field = (editor.field + 1).min(4);
+                    editor.field = (editor.field + 1).min(5);
                 }
             }
             KeyCode::BackTab | KeyCode::Up => {
@@ -2008,7 +2014,7 @@ fn handle_project_widget_key(
                 if model
                     .create_editor
                     .as_ref()
-                    .is_some_and(|editor| editor.field < 4)
+                    .is_some_and(|editor| editor.field < 5)
                 {
                     model.create_editor.as_mut().unwrap().field += 1;
                 } else if model.available_agents.is_empty() {
@@ -2110,7 +2116,7 @@ fn render(frame: &mut Frame<'_>, model: &CutexProjectsModel) {
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("Cutex", Style::new().fg(crate::cli_app::session_tui_layout::focus()).add_modifier(Modifier::BOLD)),
+            Span::styled(cutex::cli::CORE_PRODUCT, Style::new().fg(crate::cli_app::session_tui_layout::focus()).add_modifier(Modifier::BOLD)),
             Span::styled(" Projects", Style::new().fg(Color::White).add_modifier(Modifier::BOLD)),
         ])),
         areas[1],
@@ -2261,6 +2267,7 @@ fn render(frame: &mut Frame<'_>, model: &CutexProjectsModel) {
                     1 => e.display_name.as_str(),
                     2 => e.badge_label.as_str(),
                     3 => e.color.as_str(),
+                    4 => e.workspace_root.as_str(),
                     _ => return None,
                 },
             ))
@@ -2398,7 +2405,7 @@ fn render_list(frame: &mut Frame<'_>, area: Rect, model: &CutexProjectsModel) {
     if visible.is_empty() && chunks[1].height > 3 {
         frame.render_widget(
             Paragraph::new(if model.projects.is_empty() {
-                "No canonical Cutex Projects exist."
+                "No canonical TethysUNE Core Projects exist."
             } else {
                 "No Projects match this filter."
             })
@@ -2422,7 +2429,7 @@ fn render_project_summary(frame: &mut Frame<'_>, area: Rect, model: &CutexProjec
             field("Director", project.director_name.clone().unwrap_or_else(|| project.director_cutex_session_id.as_ref().map_or_else(|| "(none)".to_owned(), |id| id.as_str().to_owned()))),
             field("Members", project.active_member_count.to_string()),
             field("Archived members", project.archived_member_count.to_string()),
-            field("Operators", project.operator_count.to_string()),
+            field("Deputies", project.operator_count.to_string()),
             Line::default(),
             Line::from("Enter opens the project workspace."),
             Line::from("Alt+A actions · Alt+E appearance"),
@@ -2484,7 +2491,7 @@ fn render_details(frame: &mut Frame<'_>, area: Rect, model: &CutexProjectsModel)
     let Some(project) = model.details.as_ref() else {
         frame.render_widget(
             Paragraph::new("Project details are unavailable.")
-                .block(Block::bordered().title(" Cutex Project ")),
+                .block(Block::bordered().title(" TethysUNE Core Project ")),
             area,
         );
         return;
@@ -2542,7 +2549,7 @@ fn render_details(frame: &mut Frame<'_>, area: Rect, model: &CutexProjectsModel)
 fn render_overview(frame: &mut Frame<'_>, area: Rect, project: &CutexProjectWorkspace) {
     let role = match project.access_role {
         ProjectAccessRole::PrimaryDirector => "Primary Director",
-        ProjectAccessRole::AgentOperator => "Agent Operator",
+        ProjectAccessRole::AgentOperator => "Deputy",
         ProjectAccessRole::HumanManagement => "Human Management",
     };
     frame.render_widget(
@@ -2559,14 +2566,14 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, project: &CutexProjectWork
             )),
             Line::from(format!("Access boundary: {role}")),
             Line::from(format!(
-                "Members: {} ordinary, {} archived, {} permanently retired, {} operators (Ctrl+H includes archived)",
+                "Members: {} ordinary, {} archived, {} permanently retired, {} Deputies (Ctrl+H includes archived)",
                 views::project_members(project).len(),
                 project.archived_agents.len(),
                 project.retired_agents.len(),
                 project.agent_operators.len()
             )),
             Line::from(format!(
-                "Operator CAS revision: {}",
+                "Deputy CAS revision: {}",
                 project.operator_grant_revision
             )),
         ])
@@ -2587,7 +2594,7 @@ fn render_operators(frame: &mut Frame<'_>, area: Rect, model: &CutexProjectsMode
     let mut state = TableState::default().with_selected((!targets.is_empty()).then_some(model.operator_selected));
     frame.render_stateful_widget(Table::new(rows, [Constraint::Percentage(36), Constraint::Length(8), Constraint::Length(8), Constraint::Min(12)])
         .header(Row::new(["AGENT", "ACTION", "STATUS", "ID"]).style(Style::new().fg(Color::Gray)))
-        .block(Block::bordered().title(" Members / Operators · Enter review · Esc Members "))
+        .block(Block::bordered().title(" Members / Deputies · Enter review · Esc Members "))
         .row_highlight_style(Style::new().bg(crate::cli_app::session_tui_layout::selection())).highlight_symbol("> "), area, &mut state);
 }
 
@@ -2801,7 +2808,8 @@ fn render_create_editor(frame: &mut Frame<'_>, area: Rect, model: &CutexProjects
             field(1, "Display name", editor.display_name.clone()),
             field(2, "Badge (1-2 cells)", editor.badge_label.clone()),
             field(3, "Color", editor.color.clone()),
-            field(4, "Initial Director", director),
+            field(4, "Workspace directory", editor.workspace_root.clone()),
+            field(5, "Initial Director", director),
             Line::from(model.durable_candidates.iter().filter(|row| row.cutex_session_id.is_none()).map(|row| format!("Rejected store key {:?}: {}", row.raw_store_key, row.rejection.as_deref().unwrap_or("invalid identity"))).collect::<Vec<_>>().join("; ")),
             Line::from(""),
             Line::from(Span::styled(
@@ -2810,7 +2818,7 @@ fn render_create_editor(frame: &mut Frame<'_>, area: Rect, model: &CutexProjects
             )),
         ])
         .wrap(Wrap { trim: true })
-        .block(Block::bordered().border_style(Style::new().fg(crate::cli_app::session_tui_layout::focus())).title(" Create Cutex Project ")),
+        .block(Block::bordered().border_style(Style::new().fg(crate::cli_app::session_tui_layout::focus())).title(" Create TethysUNE Core Project ")),
         area,
     );
 }
@@ -2975,13 +2983,13 @@ fn render_operator_confirmation(frame: &mut Frame<'_>, area: Rect, model: &Cutex
         .as_ref()
         .map(|target| {
             format!(
-                "{:?} Agent Operator {} ({})?",
+                "{:?} Deputy {} ({})?",
                 target.operation,
                 target.name,
                 target.cutex_session_id.as_str()
             )
         })
-        .unwrap_or_else(|| "Operator action is unavailable.".to_string());
+        .unwrap_or_else(|| "Deputy action is unavailable.".to_string());
     let option = |confirmed: bool, label: &'static str| {
         Span::styled(
             format!(" {label} "),
@@ -3015,7 +3023,7 @@ fn render_operator_confirmation(frame: &mut Frame<'_>, area: Rect, model: &Cutex
             )),
         ])
         .wrap(Wrap { trim: true })
-        .block(Block::bordered().title(" Confirm Operator action ")),
+        .block(Block::bordered().title(" Confirm Deputy action ")),
         popup,
     );
 }
@@ -3088,8 +3096,8 @@ mod tests {
     fn project_action_search_accepts_typing_paste_and_clear() {
         let mut model = model_with_projects();
         model.begin_project_actions();
-        for c in "Oper".chars() { handle_key(&mut model, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)); }
-        handle_paste(&mut model, "ators");
+        for c in "Depu".chars() { handle_key(&mut model, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)); }
+        handle_paste(&mut model, "ties");
         assert_eq!(model.action_menu().len(), 1);
         assert!(matches!(model.action_menu()[0], ProjectMenuAction::Operators));
         handle_key(&mut model, KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -3172,7 +3180,7 @@ mod tests {
             None
         );
         handle_paste(&mut model, "draft-id");
-        for _ in 0..4 {
+        for _ in 0..5 {
             handle_key(&mut model, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         }
         assert_eq!(
@@ -3345,6 +3353,7 @@ mod tests {
         let editor = model.create_editor.as_mut().unwrap();
         editor.project_id = "alpha".into();
         editor.display_name = "Alpha".into();
+        editor.workspace_root = std::env::temp_dir().to_string_lossy().into_owned();
         editor.director = Some(initial_director);
         save_project_create(&mut model).unwrap();
         assert_eq!(model.view, ProjectView::ConfirmImport);
@@ -3837,7 +3846,7 @@ mod tests {
                         project_id: project.project_id.clone(),
                         expected_authority_epoch: Some(project.authority_epoch),
                         expected_project_revision: Some(project.project_revision),
-                        operation: HumanManagementProjectMutationKind::Archive,
+                        operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
                     })
                     .unwrap();
                 assert!(
@@ -4057,6 +4066,7 @@ mod tests {
             expected_project_revision: Some(0),
             operation: HumanManagementProjectMutationKind::Create {
                 director_cutex_session_id: id.clone(),
+                workspace_root: Some(std::env::temp_dir().to_string_lossy().into_owned()),
                 presentation: ProjectPresentationInput {
                     display_name: "ScPolyA 中文".into(),
                     badge_label: "SP".into(),
@@ -4185,7 +4195,7 @@ mod tests {
             let editor = model.create_editor.as_mut().unwrap();
             editor.project_id = "new-project".into();
             editor.display_name = "New Project".into();
-            editor.field = 4;
+            editor.field = 5;
         }
         handle_key(
             &mut model,
@@ -4242,7 +4252,7 @@ mod tests {
         editor.project_id = "draft-id".into();
         editor.display_name = "草稿项目".into();
         editor.director = Some(cutex::role_revision::CutexSessionId::new("cutex.second").unwrap());
-        editor.field = 4;
+        editor.field = 5;
         model.begin_director_picker();
         model.available_agents.reverse();
         assert_eq!(
@@ -4338,6 +4348,7 @@ mod tests {
                     display_name: String::new(),
                     badge_label: String::new(),
                     color: "green".into(),
+                    workspace_root: String::new(),
                     director: None,
                     field,
                 });
@@ -4885,6 +4896,7 @@ mod tests {
                 badge_label: "CX".into(),
                 color: ProjectPaletteColor::Magenta,
                 icon: None,
+                icon_picture: None,
                 revision: 2,
                 stored: true,
             },
@@ -5090,8 +5102,8 @@ mod tests {
     fn empty_error_state_never_falls_back_to_codex_workspaces() {
         let model = CutexProjectsModel::empty_with_failure("not authorized");
         let text = rendered(&model, 80, 16);
-        assert!(text.contains("Cutex Projects"));
-        assert!(text.contains("No canonical Cutex Projects"));
+        assert!(text.contains("TethysUNE Core Projects"));
+        assert!(text.contains("No canonical TethysUNE Core Projects"));
         assert!(!text.contains("Codex Workspaces"));
     }
 }

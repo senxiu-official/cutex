@@ -82,6 +82,7 @@ class FakeApi:
             return json.loads(json.dumps(self.sessions[sid]))
         assert body['method'] == 'cutex/runtime/online' and path.endswith('/cutex/requests'), body
         assert body['params']['expectedRuntimeGeneration'] == 3 and body['params']['openVisibleTerminal'] is False
+        assert body['params']['reason'] == 'cutex:upgrade-maintenance'
         with self.lock:
             self.online_requests.append((sid, body['requestId']))
             self.in_flight += 1
@@ -142,6 +143,28 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(self.by_id()['a']['code'], 'runtimeIntentChanged')
         self.assertFalse(api.online_requests)
         self.assertFalse(any(path.startswith('/v2/runtime-packages') for _, path, _ in api.calls))
+
+    def test_pa_admission_busy_retries_a_clean_claim_with_the_same_stop_intent(self):
+        stopped = row('a', 'A')
+        stopped['runtimeUpdatedAtAfterOffline'] = 'confirmed-stop'
+        self.manual([stopped])
+        api = FakeApi(['a'])
+        api.sessions['a']['updatedAt'] = 'confirmed-stop'
+        requests = []
+
+        def call(path, method='GET', body=None, timeout=60):
+            if method == 'POST' and path.endswith('/cutex/requests'):
+                requests.append(body)
+                self.assertEqual(body['params']['expectedRuntimeUpdatedAt'], 'confirmed-stop')
+                if len(requests) == 1:
+                    raise kit.HttpError(503, {'error': {'code': 'admission_busy',
+                        'details': {'reason': 'pa_lifecycle_busy', 'retryAfterMs': 250}}})
+            return api(path, method, body, timeout)
+
+        self.phase(call, {'autoOnline': {'admissionBusyBackoffSeconds': 0}}).run()
+        self.assertEqual(self.by_id()['a']['status'], 'online')
+        self.assertEqual(len(requests), 2)
+        self.assertNotEqual(requests[0]['requestId'], requests[1]['requestId'])
 
     # r290 P9: r289 already-offline Claude can keep updatedAt unchanged.
     # Its real stop receipt replacement must still supersede the kit stop.

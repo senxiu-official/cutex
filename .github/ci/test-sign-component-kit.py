@@ -20,19 +20,19 @@ class RouteTests(unittest.TestCase):
     def test_repository_root_exact_route(self):
         with patch.object(signer, "run", return_value=b'{"default_branch":"release"}') as request:
             self.assertEqual(signer.GitHub().api("")["default_branch"], "release")
-        request.assert_called_once_with(["gh", "api", "repos/senxiu-official/cutex"])
+        request.assert_called_once_with(["gh", "api", "repos/senxiu-official/tethys-une-core"])
 
     def test_release_exact_route(self):
         with patch.object(signer, "run", return_value=b'{"id":123}') as request:
             self.assertEqual(signer.GitHub().release(123)["id"], 123)
-        request.assert_called_once_with(["gh", "api", "repos/senxiu-official/cutex/releases/123"])
+        request.assert_called_once_with(["gh", "api", "repos/senxiu-official/tethys-une-core/releases/123"])
 
     def test_branch_context_exact_routes(self):
         commit = "a" * 40
         requests = []
         replies = [
-            (["gh", "api", "repos/senxiu-official/cutex"], {"default_branch": "release"}),
-            (["gh", "api", "repos/senxiu-official/cutex/branches/release"], {"commit": {"sha": commit}}),
+            (["gh", "api", "repos/senxiu-official/tethys-une-core"], {"default_branch": "release"}),
+            (["gh", "api", "repos/senxiu-official/tethys-une-core/branches/release"], {"commit": {"sha": commit}}),
             (["git", "rev-parse", "HEAD"], commit),
         ]
 
@@ -42,7 +42,7 @@ class RouteTests(unittest.TestCase):
             requests.append(args)
             return (json.dumps(result) if isinstance(result, dict) else result).encode()
 
-        env = {"GITHUB_REPOSITORY": "senxiu-official/cutex", "GITHUB_EVENT_NAME": "workflow_dispatch",
+        env = {"GITHUB_REPOSITORY": "senxiu-official/tethys-une-core", "GITHUB_EVENT_NAME": "workflow_dispatch",
                "GITHUB_SHA": commit, "GITHUB_REF": "refs/heads/release", "GITHUB_RUN_ID": "123"}
         with patch.dict(os.environ, env), patch.object(signer, "run", side_effect=execute):
             self.assertEqual(signer.context(signer.GitHub())["workflowCommit"], commit)
@@ -53,7 +53,7 @@ class RouteTests(unittest.TestCase):
         asset = {"id": 456, "size": len(body), "digest": "sha256:" + hashlib.sha256(body).hexdigest()}
 
         def execute(args, *, output):
-            self.assertEqual(args, ["gh", "api", "repos/senxiu-official/cutex/releases/assets/456",
+            self.assertEqual(args, ["gh", "api", "repos/senxiu-official/tethys-une-core/releases/assets/456",
                                     "-H", "Accept: application/octet-stream"])
             output.write(body)
 
@@ -68,7 +68,7 @@ class RouteTests(unittest.TestCase):
         with patch.object(signer, "run") as request:
             signer.GitHub().upload("sign-input-example", paths)
         request.assert_called_once_with(["gh", "release", "upload", "sign-input-example",
-                                        "--repo", "senxiu-official/cutex", *map(str, paths)])
+                                        "--repo", "senxiu-official/tethys-une-core", *map(str, paths)])
 
 
 class BundleTests(unittest.TestCase):
@@ -78,8 +78,8 @@ class BundleTests(unittest.TestCase):
         self.root = Path(tmp.name)
 
     def bundle(self, name="antigravity-runtime", *, patch_release=None, patch_files=None,
-               patch_component=None, rename=False, bundled=True):
-        version = "antigravity-r10" if bundled else name.split("-")[0] + "-r3"
+               patch_component=None, rename=False, bundled=True, agy_version="antigravity-r11"):
+        version = agy_version if bundled else name.split("-")[0] + "-r3"
         tag = f"component-{name}-{version}"
         platforms = ["windows-x64", "linux-x64"]
         component = dict(schema="cutex/component/v1", name=name, version=version, platforms=platforms.copy())
@@ -113,6 +113,8 @@ class BundleTests(unittest.TestCase):
             records.append(dict(item, component=name, version=version, platform=platform, assetTag=tag))
             assets[platform] = dict(item, signatureName=filename + ".minisig")
         caps = ["component-index-v1", "antigravity-runtime-profiles"] if bundled else []
+        if bundled and version == "antigravity-r11":
+            caps.append("runtime-setup-antigravity-v1")
         release = dict(version=version, payload="bundled-v1" if bundled else "adapter-v1",
                        compatible=dict(allCapabilities=caps), assetTag=tag, platforms=assets,
                        yanked=False, yankReason=None, externalRuntime=contract, externalRuntimeSha256=digest)
@@ -130,6 +132,9 @@ class BundleTests(unittest.TestCase):
 
     def test_allowed_bundles(self):
         self.assertEqual(len(self.bundle()), 3)
+        self.assertEqual(len(self.bundle(agy_version="antigravity-r10")), 3)
+        with self.assertRaisesRegex(signer.KitError, "Antigravity"):
+            self.bundle(agy_version="antigravity-r12")
         for name in ("dsh-runtime", "kimi-runtime"):
             self.assertEqual(len(self.bundle(name, bundled=False)), 3)
 

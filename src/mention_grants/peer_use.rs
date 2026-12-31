@@ -300,10 +300,11 @@ pub(crate) fn serve(db: &Connection, peer: &Peer, req: Use, now: i64, see: bool)
             json!({"id":agent.cutex_session_id,"name":agent.name,"host":crate::peers::pair::host()}),
         );
     }
-    artifact_page(&req.resource_id, req.version, req.cursor)
+    artifact_page(&req.resource_id, req.version, req.cursor,
+        &format!("remote:{}:{}", peer.host_id, req.recipient_session))
 }
 
-pub(super) fn artifact_page(id: &str, version: i64, cursor: u64) -> Result<Value> {
+pub(super) fn artifact_page(id: &str, version: i64, cursor: u64, reader: &str) -> Result<Value> {
     let store = crate::artifacts::store::ArtifactStore::open_default()?;
     let (a, v) = store
         .version(
@@ -317,24 +318,28 @@ pub(super) fn artifact_page(id: &str, version: i64, cursor: u64) -> Result<Value
     );
     let mut result = json!({"ok":true,"artifact_id":a.artifact_id,"version":v.version,"name":a.name,
         "bytes":v.bytes,"media_type":v.media_type,"cursor":null,"next_cursor":null,"text":null});
-    let path = crate::artifacts::read::locate(&store, &v)
+    let path = crate::artifacts::read::locate(&store, &v, &a.scope)
         .path
         .ok_or_else(|| anyhow::anyhow!("resourceNotFound"))?;
+    let finish = |result| {
+        crate::artifacts::version_notices::record_read(&store, id, v.version, reader, chrono::Utc::now());
+        result
+    };
     if !crate::artifacts::paths::is_text_media(&v.media_type) {
         result["binary"] = json!(true);
-        return Ok(result);
+        return Ok(finish(result));
     }
-    let (data, total) = crate::artifacts::read::window_for_version(&path, cursor, 8192, &v)?;
+    let (data, total) = crate::artifacts::read::window_for_version(&path, cursor, 8192, &v, &a.scope)?;
     let cursor = cursor.min(total);
     let Some(text) =
         crate::artifacts::read::text_of(&data, cursor.saturating_add(data.len() as u64) < total)
     else {
         result["binary"] = json!(true);
-        return Ok(result);
+        return Ok(finish(result));
     };
     let end = cursor.saturating_add(text.len() as u64);
     result["cursor"] = json!(cursor);
     result["next_cursor"] = json!((end < total).then_some(end));
     result["text"] = json!(text);
-    Ok(result)
+    Ok(finish(result))
 }

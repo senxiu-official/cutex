@@ -171,7 +171,7 @@ fn refreshed_permissions_and_corrupt_rows_never_fall_back_to_stale_cache() {
 #[test]
 #[ignore = "child only; parent supplies a private fixture path"]
 fn external_writer_child() {
-    let dir = std::env::var_os("CUTEX_PERF_CHILD_DIR").expect("private fixture required");
+    let dir = crate::config::env::var_os("CUTEX_PERF_CHILD_DIR").expect("private fixture required");
     AskStore::at(PathBuf::from(dir)).with_state(|s| {
         s.owner_offline.insert(tests::TARGET.into());
         s.presence.insert(tests::TARGET.into(),Presence { paused:true,..Default::default() });
@@ -186,6 +186,7 @@ fn real_child_write_is_observed_and_old_snapshot_stays_immutable() {
     let first = store.shared().unwrap();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["asks::store::read_perf_tests::external_writer_child","--exact","--ignored","--test-threads=1"])
+        .env_remove("TETHYS_UNE_PERF_CHILD_DIR")
         .env("CUTEX_PERF_CHILD_DIR",&dir).output().unwrap();
     assert!(child.status.success(),"{}",String::from_utf8_lossy(&child.stderr));
     let second = store.shared().unwrap();

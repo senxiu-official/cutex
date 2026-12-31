@@ -1,5 +1,6 @@
 """Host routing and non-atomic file/history failures from the r8 review."""
 import json
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import pytest
 
 from cute_claude.errors import RpcError
 from cute_claude.history import History, thread_wire
+from cute_claude.memory_writes import REWIND_PARAM, RewindWindow
 from cute_claude.r8_protocol import R8Protocol
 from cute_claude.r8_services import read_usage
 from test_r8_sessions import native
@@ -112,6 +114,35 @@ async def test_successful_file_and_history_rewind_reports_both_effects(native):
     result = await native.ops.revert(native.tid, native.turns[1], rewind_files=True)
     assert result['filesRewound'] is True and result['historyCommitted'] is True
     assert 'warnings' not in result
+
+
+async def test_unqualified_connection_cannot_claim_protected_memory_rewind(native, tmp_path):
+    rpc, peer = managed_rpc(native)
+    with pytest.raises(RpcError) as caught:
+        await rpc.dispatch(peer, 'claude/thread/revert', {'threadId': native.tid, 'beforeTurnId': native.turns[1],
+            'rewindFiles': True, REWIND_PARAM: {'directory': str(tmp_path), 'protection': 'snapshot', 'actionId': 'action'}})
+    assert caught.value.data == {'reason': 'memory_rewind_overlap', 'outcomeUnknown': False}
+    assert not native.store.db.execute('SELECT 1 FROM session_operations').fetchone()
+
+
+async def test_sdk_failure_still_returns_memory_hashes_before_any_history_change(native, tmp_path):
+    topic = tmp_path / 'topic.md'
+    topic.write_bytes(b'before')
+
+    async def rewind(*args, **kwargs):
+        topic.write_bytes(b'partly-rewound')
+        raise RpcError(-32009, 'native rewind failure')
+
+    native.engine.runtime_control = rewind
+    with pytest.raises(RpcError) as caught:
+        await native.ops.revert(native.tid, native.turns[1], rewind_files=True,
+                                memory_window=RewindWindow(tmp_path, 'snapshot', 'host-action'))
+    data = caught.value.data
+    assert data['outcomeUnknown'] is True and data['historyCommitted'] is False
+    assert data['memoryRewindAfter']['actionId'] == 'host-action'
+    assert data['memoryRewindAfter']['complete'] is True
+    assert data['memoryRewindAfter']['files'] == {'topic.md': hashlib.sha256(b'partly-rewound').hexdigest()}
+    assert [turn['id'] for turn in History(native.store).full_read(native.tid)] == native.turns
 
 
 async def test_fork_inherited_usage_does_not_add_model_requests(native):

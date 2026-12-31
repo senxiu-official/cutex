@@ -1,5 +1,5 @@
 use super::*;
-use crate::personal_assistants::own_schedule::OwnScheduleOperation;
+use crate::personal_assistants::own_schedule::ScheduleMutation;
 use rusqlite::OpenFlags;
 use serde_json::Value;
 
@@ -157,6 +157,17 @@ fn read_default() -> anyhow::Result<Option<Connection>> {
     Ok(Some(conn))
 }
 
+pub(crate) struct PaOwnMutation {
+    reply: Value,
+    changed: Option<Schedule>,
+}
+
+impl PaOwnMutation {
+    pub(crate) fn replayed(&self) -> bool {
+        self.changed.is_none()
+    }
+}
+
 impl Store {
     pub(crate) fn lookup_pa_own_default(
         receipt_key: &str,
@@ -187,43 +198,69 @@ impl Store {
         run()
     }
 
-    // The authority callback runs the commit while the PA registry transaction holds
-    // the verified binding and lifecycle gate. Scheduler -> PA is the existing order.
+    pub(crate) fn prepare_pa_own_writer(&self, no_wait: bool) -> anyhow::Result<Connection> {
+        let conn = self.connection()?;
+        if no_wait {
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+        }
+        Ok(conn)
+    }
+
     pub(crate) fn mutate_pa_own(
         &self,
         receipt_key: &str,
         digest: &str,
         target: &str,
-        operation: &OwnScheduleOperation,
+        operation: ScheduleMutation<'_>,
+        origin: Option<&crate::personal_assistants::recurring_source::Origin>,
+        reply: Value,
+        now: DateTime<Utc>,
+        authorize_commit: impl FnOnce(&mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Value> {
+        let mut conn = self.prepare_pa_own_writer(false)?;
+        let mutation = Self::mutate_pa_own_on(
+            &mut conn, receipt_key, digest, target, operation, origin, reply, now, authorize_commit,
+        )?;
+        Ok(self.finish_pa_own_mutation(mutation))
+    }
+
+    // The callback holds the PA registry transaction through the business
+    // commit. Scheduler -> PA is the existing order. Publication belongs to
+    // the caller so no project authority fence is held while events flush.
+    pub(crate) fn mutate_pa_own_on(
+        conn: &mut Connection,
+        receipt_key: &str,
+        digest: &str,
+        target: &str,
+        operation: ScheduleMutation<'_>,
         origin: Option<&crate::personal_assistants::recurring_source::Origin>,
         mut reply: Value,
         now: DateTime<Utc>,
         authorize_commit: impl FnOnce(&mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>,
-    ) -> anyhow::Result<Value> {
-        let mut conn = self.connection()?;
+    ) -> anyhow::Result<PaOwnMutation> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(prior) = own_receipt(&tx, receipt_key, digest)? {
-            return Ok(prior);
+        if let Some(reply) = own_receipt(&tx, receipt_key, digest)? {
+            return Ok(PaOwnMutation { reply, changed: None });
         }
         let zone = &chrono::Local;
         let row = match operation {
-            OwnScheduleOperation::Create { message, rule } => {
+            ScheduleMutation::Create { message, rule, enabled } => {
                 validate_fields(receipt_key, target, message, rule).map_err(invalid)?;
                 insert_schedule(
                     &tx,
                     CreateArgs {
                         action_id: receipt_key.to_owned(),
                         target_session_id: target.to_owned(),
-                        message: message.clone(),
+                        message: message.to_owned(),
                         rule: rule.clone(),
-                        enabled: true,
+                        enabled,
                     },
                     None,
                     now,
                     zone,
                 )?
             }
-            OwnScheduleOperation::Update {
+            ScheduleMutation::Update {
                 id,
                 expected_revision,
                 message,
@@ -237,35 +274,44 @@ impl Store {
                     row,
                     UpdateArgs {
                         action_id: receipt_key.to_owned(),
-                        expected_revision: *expected_revision,
+                        expected_revision,
                         target_session_id: target.to_owned(),
-                        message: message.clone(),
+                        message: message.to_owned(),
                         rule: rule.clone(),
-                        enabled: *enabled,
+                        enabled,
                     },
                     None,
                     now,
                     zone,
                 )?
             }
-            OwnScheduleOperation::Pause {
-                id,
-                expected_revision,
-            }
-            | OwnScheduleOperation::Delete {
+            ScheduleMutation::Resume {
                 id,
                 expected_revision,
             } => {
                 let row = read_owned(&tx, target, id)?;
-                let delete = matches!(operation, OwnScheduleOperation::Delete { .. });
-                stop_schedule(&tx, row, *expected_revision, delete, now)?
+                let args = UpdateArgs {
+                    action_id: receipt_key.to_owned(),
+                    expected_revision,
+                    target_session_id: target.to_owned(),
+                    message: row.message.clone(),
+                    rule: row.rule.clone(),
+                    enabled: true,
+                };
+                update_schedule(&tx, row, args, None, now, zone)?
             }
-            OwnScheduleOperation::SetBriefTimes { .. } => {
-                unreachable!("brief writes use the PA store")
+            ScheduleMutation::Stop {
+                id,
+                expected_revision,
+                delete,
+            } => {
+                let row = read_owned(&tx, target, id)?;
+                stop_schedule(&tx, row, expected_revision, delete, now)?
             }
         };
         if let Some(origin)=origin {crate::personal_assistants::recurring_source::bind_schedule(&tx,&row,origin)?;}
-        reply["result"] = serde_json::to_value(own_view(row.clone()))?;
+        let row = own_view(row);
+        reply["result"] = serde_json::to_value(&row)?;
         tx.execute(
             "INSERT INTO schedule_actions(action_id,digest,reply) VALUES(?1,?2,?3)",
             params![receipt_key, digest, serde_json::to_string(&reply)?],
@@ -281,7 +327,12 @@ impl Store {
             tx.is_none(),
             "schedule authority did not commit the transaction"
         );
-        if self.publish_host_events {
+        Ok(PaOwnMutation { reply, changed: Some(row) })
+    }
+
+    pub(crate) fn finish_pa_own_mutation(&self, mutation: PaOwnMutation) -> Value {
+        let PaOwnMutation { reply, changed } = mutation;
+        if let Some(row) = changed.filter(|_| self.publish_host_events) {
             crate::management::v2::documents::publish_host_event(
                 "cutex/schedules/changed",
                 serde_json::json!({"scheduleId":row.id,"targetSessionId":row.target_session_id,"revision":row.revision}),
@@ -291,7 +342,7 @@ impl Store {
                 serde_json::json!({"assistantId":reply["actor"]["assistantId"],"areas":["agenda","audit"]}),
             );
         }
-        Ok(reply)
+        reply
     }
 
     pub(crate) fn list_pa_own(

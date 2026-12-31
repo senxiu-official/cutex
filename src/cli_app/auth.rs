@@ -56,7 +56,7 @@ pub(crate) fn add(
     let runtime = runtime_from_option(docker_image, docker_user_name);
 
     if cli_kind == CliKind::Claude {
-        anyhow::bail!("Claude Code uses the shared official login; create a profile with cutex login --cli claude --name <name>")
+        anyhow::bail!("Claude Code uses the shared official login; create a profile with tethys-une-core login --cli claude --name <name>")
     } else {
         let snapshot = import_snapshot(auth_path, config_path)?;
         let mut account = StoredAccount::from_import(name.to_string(), &snapshot, runtime);
@@ -109,7 +109,7 @@ pub(crate) fn login(
 }
 
 pub(crate) fn login_interactive() -> anyhow::Result<()> {
-    println!("{BOLD}{CYAN}cutex login{RESET}\n");
+    println!("{BOLD}{CYAN}tethys-une-core login{RESET}\n");
 
     println!("{BOLD}Step 1:{RESET} Choose CLI");
     let cli_choice = prompt_choice(

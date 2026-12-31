@@ -2,8 +2,8 @@
 //! it reads and handles the notes other agents left it. It submits one owner
 //! input (`auto`, 023 Q2): an idle session starts a turn now, a busy one reads
 //! it at its next step like typed input (older Claude adapters: after the
-//! turn), an offline one is brought online first (as `startIfOffline`). Every
-//! pending note is read into that turn's context.
+//! turn), an offline one is brought online first (as `startIfOffline`). The
+//! runtime delivers eligible notes into context.
 
 use serde_json::json;
 use serde_json::Value;
@@ -16,7 +16,7 @@ use crate::management::server::ManagementRequestContext;
 pub const METHOD: &str = "cutex/agentBus/wake";
 pub const FEATURE: &str = "agent-bus-read-notes-v1";
 /// The owner input the wake sends.
-pub const WAKE_TEXT: &str = "Read and handle the unread notes other agents left for you.";
+pub const WAKE_TEXT: &str = "The owner triggered this wake-up without writing a message. Handle any notes from agents or services delivered here, without looking for more.";
 const CLIENT_ID: &str = "cutex-agent-bus-wake";
 /// Private retry-payload metadata, never forwarded as user/native input.
 pub const READ_NOTES_FIELD: &str = "_cutexReadNotes";
@@ -209,7 +209,10 @@ mod tests {
         assert_eq!(seen.method, "cutex/userInput/submit");
         assert_eq!(seen.params["strategy"], "auto");
         assert_eq!(seen.params["startIfOffline"], true);
-        assert_eq!(seen.params["input"][0]["text"], WAKE_TEXT);
+        assert_eq!(
+            seen.params["input"][0]["text"],
+            "The owner triggered this wake-up without writing a message. Handle any notes from agents or services delivered here, without looking for more."
+        );
         assert_eq!(seen.params["clientUserMessageId"], "agent-bus-wake-req-1");
         // Busy: `auto` too (023 Q2): steered into the running turn's next step.
         let result = dispatch_with(true, &session(Some("turn-1")), &request(Value::Null), || Ok(0), |submit| {

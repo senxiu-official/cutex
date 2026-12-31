@@ -29,6 +29,7 @@ pub const MEMORY_CHANGED_EVENT: &str = "cutex/memory/changed";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MemoryRoute {
+    Versions(String, Option<String>, Option<String>),
     Collection(String),
     File(String, String),
     SessionScope(String),
@@ -55,7 +56,14 @@ fn parse_route(path: &str) -> Option<MemoryRoute> {
     if let Some(rest) = path.strip_prefix("/v2/projects/") {
         let mut parts = rest.split('/');
         let project = percent_decode(parts.next()?)?;
-        if parts.next()? != "memory" {
+        let collection = parts.next()?;
+        if collection == "memory-versions" {
+            let id = parts.next().map(str::to_owned);
+            let action = parts.next().map(str::to_owned);
+            if parts.next().is_some() || id.as_ref().is_some_and(|s| s.len()!=32 || !s.bytes().all(|b|b.is_ascii_hexdigit())) {return None}
+            return Some(MemoryRoute::Versions(project, id, action));
+        }
+        if collection != "memory" {
             return None;
         }
         return match (parts.next(), parts.next()) {
@@ -215,6 +223,42 @@ pub fn execute_memory_route(
         change: None,
     };
     match (request.method.as_str(), route) {
+        ("GET", MemoryRoute::Versions(project, id, None)) => {
+            let (_, store) = require_project(source, &project)?;
+            let mut file = None;
+            let mut limit = 50;
+            let mut cursor = i64::MAX;
+            let bad = || error(400,"invalid_request","invalid memory version query");
+            for (k,v) in url::form_urlencoded::parse(request.path.split_once('?').map_or("", |(_,q)|q).as_bytes()){
+                match k.as_ref() {
+                    "file" => file=Some(v.into_owned()),
+                    "limit" => limit=v.parse().map_err(|_|bad())?,
+                    "cursor" => cursor=v.parse().map_err(|_|bad())?,
+                    _ => return Err(bad()),
+                }
+            }
+            Ok(ok(crate::memory::store::history::versions(&store,file.as_deref(),cursor,limit,id.as_deref()).map_err(history_error)?))
+        }
+        ("POST", MemoryRoute::Versions(project,Some(id),Some(action))) if action=="release-rewind" => {
+            let (_,store)=require_project(source,&project)?;
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all="camelCase",deny_unknown_fields)]
+            struct Release { confirm_sdk_stopped:bool, #[serde(default)] acknowledge_unverified_writer:bool }
+            let args:Release=serde_json::from_slice(&request.body).map_err(|_|error(400,"invalid_request","confirmSdkStopped required"))?;
+            Ok(ok(crate::memory::store::history::rewind::release(&store,&id,args.confirm_sdk_stopped,args.acknowledge_unverified_writer).map_err(history_error)?))
+        }
+        ("POST", MemoryRoute::Versions(project,Some(id),Some(action))) if matches!(action.as_str(),"undo"|"forget") => {
+            let (pid,store)=require_project(source,&project)?;
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all="camelCase", deny_unknown_fields)]
+            struct Mutation {action_id:String}
+            let args:Mutation=serde_json::from_slice(&request.body).map_err(|_|error(400,"invalid_request","actionId required"))?;
+            let body=crate::memory::store::history::change(&store,&id,&args.action_id,action=="forget",&source.project_members(&pid)).map_err(history_error)?;
+            let item=&body["items"][0];
+            let change=item["file"].as_str().filter(|_|item["status"]=="applied")
+                .map(|file|(project,file.to_owned(),if action=="forget"{"forgotten"}else{"restored"},None));
+            Ok(MemoryRouteResponse{status:200,body,change})
+        }
         ("GET", MemoryRoute::SessionScope(session)) => {
             let project = source
                 .session_project(&session)
@@ -307,7 +351,7 @@ pub fn execute_memory_route(
             let change = outcome.change.as_str();
             Ok(MemoryRouteResponse {
                 status: 200,
-                body: json!({
+                body: with_version(outcome.created_version_id, json!({
                     "contractVersion": 2,
                     "projectId": project_id.as_str(),
                     "file": outcome.document.file,
@@ -317,7 +361,7 @@ pub fn execute_memory_route(
                     "updatedAt": outcome.document.updated_at,
                     "frontmatter": outcome.document.frontmatter,
                     "indexUpdated": outcome.index_updated,
-                }),
+                })),
                 change: Some((
                     project_id.as_str().to_string(),
                     file.as_str().to_string(),
@@ -333,13 +377,13 @@ pub fn execute_memory_route(
             let outcome = store.delete(&file, &expected).map_err(memory_error)?;
             Ok(MemoryRouteResponse {
                 status: 200,
-                body: json!({
+                body: with_version(outcome.created_version_id, json!({
                     "contractVersion": 2,
                     "projectId": project_id.as_str(),
                     "file": file.as_str(),
                     "change": "deleted",
                     "indexUpdated": outcome.index_updated,
-                }),
+                })),
                 change: Some((
                     project_id.as_str().to_string(),
                     file.as_str().to_string(),
@@ -354,6 +398,28 @@ pub fn execute_memory_route(
             "method not allowed for this memory route",
         )),
     }
+}
+
+fn with_version(id: Option<String>, mut receipt: Value) -> Value {
+    if let Some(id) = id {
+        receipt["createdVersionId"] = Value::String(id);
+    }
+    receipt
+}
+
+fn history_error(err:anyhow::Error)->MemoryRouteError {
+    let (status,code)=match err.to_string().as_str(){
+        "memory_version_not_found"=>(404,"memory_version_not_found"),
+        "memory_redacted"=>(409,"memory_redacted"),
+        "memory_not_selectable"=>(409,"memory_not_selectable"),
+        "memory_action_conflict"=>(409,"memory_action_conflict"),
+        "memory_rewind_busy"=>(409,"memory_rewind_busy"),
+        "memory_conflict"|"in_flight"=>(409,"memory_conflict"),
+        "invalid_request"|"invalid_memory_file"=>(400,"invalid_request"),
+        "unsupported"|"unsafe_memory_link"=>(409,"memory_unsupported"),
+        _=>(503,"memory_history_unavailable"),
+    };
+    error(status,code,code)
 }
 
 /// Append `cutex/memory/changed` to each member session's stream.
@@ -507,6 +573,51 @@ mod tests {
     }
 
     const CONTENT: &str = "---\nname: user-role\ndescription: The user is the repo owner\nmetadata:\n  type: user\n---\n\nOwner of cutex.\n";
+
+    #[test]
+    fn version_routes_use_isolated_project_and_require_exact_actions() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::memory::tests::version_routes_use_isolated_project_and_require_exact_actions",
+        ) {
+            return;
+        }
+        let pid=ProjectId::new(format!("history-{}",uuid::Uuid::new_v4())).unwrap();
+        let source=TestSource{dir:MemoryStore::for_project(&pid).unwrap().dir().to_owned()};
+        let base="/v2/projects/proj%3Aa/memory-versions";
+        let run=|method:&str,path:&str,body|execute_memory_route(&request(method,path,body),&source);
+        let path="/v2/projects/proj%3Aa/memory/user-role.md";
+        let put=run("PUT",path,json!({"content":CONTENT})).unwrap().body;
+        super::super::schema_export::assert_valid("memory-versions","mutationReceipt",&put);
+        assert!(with_version(None,json!({})).get("createdVersionId").is_none());
+        let list=run("GET",&format!("{base}?file=user-role.md&limit=1"),Value::Null).unwrap().body;
+        assert!(!list.to_string().contains("Owner of cutex"));
+        let id=list["items"][0]["versionId"].as_str().unwrap();
+        assert_eq!(put["createdVersionId"],id);
+        let url=format!("{base}/{id}");
+        assert_eq!(run("GET",&url,Value::Null).unwrap().body["after"],CONTENT);
+        let release=format!("{url}/release-rewind");
+        assert!(is_memory_path(&release));
+        assert!(run("POST",&release,json!({})).is_err());
+        assert!(run("POST",&release,json!({"confirmSdkStopped":false})).is_err());
+        assert!(run("POST",&release,json!({"confirmSdkStopped":true,"pid":1})).is_err());
+        assert!(run("POST",&release,json!({"confirmSdkStopped":true})).is_err());
+        let action=json!({"actionId":"one"});
+        let undo=run("POST",&format!("{url}/undo"),action.clone()).unwrap();
+        assert_eq!(undo.body["status"],"applied");
+        super::super::schema_export::assert_valid("memory-versions","memoryReceipt",&undo.body);
+        let head=||run("GET",base,Value::Null).unwrap().body["items"][0]["versionId"].clone();
+        assert_eq!(undo.body["items"][0]["createdVersionId"],head());
+        assert_ne!(undo.body["items"][0]["createdVersionId"],id);
+        run("PUT",path,json!({"content":CONTENT})).unwrap();
+        let deleted=run("DELETE",path,Value::Null).unwrap().body;
+        super::super::schema_export::assert_valid("memory-versions","mutationReceipt",&deleted);
+        assert_eq!(deleted["createdVersionId"],head());
+        assert_ne!(deleted["createdVersionId"],undo.body["items"][0]["createdVersionId"]);
+        assert_eq!(run("POST",&format!("{url}/undo"),action.clone()).unwrap().body,undo.body);
+        assert!(run("POST",&format!("{url}/forget"),action).is_err());
+        assert!(run("POST",&format!("{url}/undo"),json!({"actionId":"two","file":"other.md"})).is_err());
+        crate::memory::store::history::purge(&pid).unwrap();
+    }
 
     #[test]
     fn routes_parse_and_claim_only_memory_paths() {

@@ -421,6 +421,26 @@ fn authorized_projects(store:&super::store::Store, authenticated:&Peer, q:&Activ
             .map_err(|_| Error::new("catalog_unavailable", 503))
 }
 
+pub(super) fn member_projects(
+    store: &super::store::Store, home: &Peer, epoch: &str, assistant: &str, revision: u64,
+    project: Option<&str>,
+) -> Result<BTreeSet<String>> {
+    let mut state = store.snapshot()?;
+    let peer = current_pair(&mut state, home, epoch)?;
+    let scope = peer.pa_scopes.get(assistant).filter(|scope| scope.revision == revision)
+        .ok_or_else(|| Error::new("scope_changed", 409))?;
+    let ids: Vec<_> = scope.projects.keys().filter(|id| project.is_none_or(|selected| selected == id.as_str()))
+        .cloned().collect();
+    let mut result = BTreeSet::new();
+    for chunk in ids.chunks(crate::personal_assistants::project_activity::MAX_ITEMS) {
+        result.extend(authorized_projects(store, home, &ActivityQuery {
+            destination_instance_id: super::instance_id(), epoch: epoch.into(), assistant_id: assistant.into(),
+            revision, project_ids: chunk.to_vec(), expected_grant: None,
+        })?);
+    }
+    Ok(result)
+}
+
 pub(crate) fn lookup_projects(store:&super::store::Store, authenticated:&Peer, body:Value)->Result<Value>{
     let q:ActivityQuery=serde_json::from_value(body).map_err(|_|Error::new("invalid_request",400))?;
     if q.destination_instance_id!=super::instance_id() || !(1..=crate::personal_assistants::project_activity::MAX_ITEMS).contains(&q.project_ids.len())

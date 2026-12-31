@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from test_subscription import sh, emit_reply
-from test_r8_services import envelope, install, invoke
+from test_r8_services import binding, envelope, install, invoke
 from cute_claude.external_input import semantic_digest
 from cute_claude.subscription import SdkResponseError
 
@@ -35,6 +35,52 @@ async def test_limit_then_continue_settles_passive_notes(sh, answered):
     for note in (before, during):
         status = service._status(tid, note["message"]["id"], note["semanticSha256"])
         assert status["deliveryState"] == "context_persisted", status
+
+
+async def test_quota_failed_batch_does_not_block_next_twelve_inputs(sh):
+    tid = await sh.thread()
+    service = install(sh, subscription=True)
+
+    def member(number, *, passive, result=False):
+        value = envelope(tid, f"input-{number}", passive=passive)
+        value["message"]["text"] = f"content of input {number:02}"
+        value["message"]["type"] = "delegation_result" if result else "agent_message"
+        value["message"]["source"] = {"kind": "agent", "id": "peer"}
+        value["semanticSha256"] = semantic_digest(value)
+        return value
+
+    failed_batch = [member(0, passive=True), member(1, passive=False, result=True),
+                    member(2, passive=True)]
+    waiting = [member(number, passive=True, result=number % 3 == 0) for number in range(3, 15)]
+
+    async def limit(**kw):
+        raise SdkResponseError({"error": "rate_limit", "content": []}, None)
+
+    sh.provider.behavior = limit
+    await invoke(service, sh, "submitBatch", {
+        **binding(tid), "triggerId": "input-1", "messages": failed_batch,
+    })
+    await sh.drain()
+    pending = [service._status(tid, value["message"]["id"], value["semanticSha256"])
+               for value in failed_batch]
+    assert all(row["processing"]["reason"] == "request_uncertain" and row["receipt"] is None
+               for row in pending)
+
+    sh.provider.behavior = None
+    await invoke(service, sh, "submitBatch", {
+        **binding(tid), "notesAtStart": True, "messages": waiting,
+    })
+    await sh.drain()
+    assert len(sh.provider.requests) == 1
+    continued = await sh.turn(tid, "Continue")
+    await sh.drain()
+    for value in waiting:
+        state = service._status(tid, value["message"]["id"], value["semanticSha256"])
+        assert state["receipt"]["turnId"] == continued
+    for value in failed_batch:
+        state = service._status(tid, value["message"]["id"], value["semanticSha256"])
+        assert state["receipt"] is None
+    assert len(sh.provider.requests) == 2
 
 
 @pytest.mark.parametrize("repeat_limit", [False, True])

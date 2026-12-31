@@ -53,8 +53,9 @@ pub(super) fn retire_previous(
     generation: u64,
     bus: &AgentBusMessageRepository,
 ) -> anyhow::Result<()> {
-    let management = cutex::config::paths::runtime_dir()?.join("management-v2");
-    let queue = AutomaticInputQueue::at_management_root(&management);
+    let Some(queue) = AutomaticInputQueue::for_binding_recovery(bus, session)? else {
+        return Ok(());
+    };
     let store = AskStore::open_default()?;
     queue.retire_replaced_bindings(&store, bus, session, thread, generation, Utc::now())
 }
@@ -78,11 +79,16 @@ fn drive_at_boundary(
     bus: &AgentBusMessageRepository,
     startup: Option<StartBudget>,
 ) -> anyhow::Result<Report> {
+    let Some(_dispatch) = cutex::maintenance::reserve_background_for_recipient(session)? else {
+        return Ok(Report::default());
+    };
     let queue = AutomaticInputQueue::at_management_root(
         &cutex::config::paths::runtime_dir()?.join("management-v2"),
     );
     let store = AskStore::open_default()?;
     let handle = manager().handle_for_generation(session, generation)?;
+    let deferred_recovery = super::super::asks_claude::adapter_capabilities(session, generation)
+        .is_some_and(|caps| caps["externalInputDeferredRecovery"] == 1);
     let binding = ExternalInputBinding {
         version: 1,
         owner_id: session.into(),
@@ -157,12 +163,16 @@ fn drive_at_boundary(
             let passive = if candidates.is_empty() {
                 StartBudget::default()
             } else {
+                let remaining = cutoff.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
                 validate_capacity(
                     &binding,
                     handle.request_with_timeout(
                         CAPACITY_METHOD,
                         capacity_params(&binding),
-                        cutoff.saturating_duration_since(Instant::now()),
+                        remaining,
                     )?,
                 )?
             };
@@ -193,6 +203,7 @@ fn drive_at_boundary(
                                     &candidate.id,
                                     &budget,
                                     settings.preview_bytes as usize,
+                                    crate::cli_app::asks_claude::supports_delegation_source(session, generation),
                                     now,
                                 )?
                             else {
@@ -210,10 +221,14 @@ fn drive_at_boundary(
                             let canonical_digest = snapshot
                                 .semantic_sha256
                                 .context("automatic Bus source is unverified")?;
+                            let remaining = cutoff.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return Ok(Break(()));
+                            }
                             let request = handle.request_with_timeout(
                                 "claude/input/status",
                                 json!({"threadId":thread, "messageId":candidate.id}),
-                                cutoff.saturating_duration_since(Instant::now()),
+                                remaining,
                             );
                             match probe_legacy_inbox(request)? {
                                 Break(()) => return Ok(Break(())),
@@ -225,17 +240,24 @@ fn drive_at_boundary(
                             }
                             let message = bus.canonical_message(&candidate.id)?;
                             let meta = bus.message_meta(&candidate.id)?;
-                            let payload = claude_message_params(
+                            let payload = match claude_message_params(
                                 sessions,
                                 thread,
                                 session,
                                 &message,
                                 meta.as_ref(),
                                 true,
-                            )?;
+                            ) {
+                                Ok(payload) => payload,
+                                Err(error) if cutex::member_requests::is_director_wake(&message)
+                                    && cutex::app_server::bus_bridge::quarantine_terminal_external_input(
+                                        session, &message, &error,
+                                    )? => return Ok(Continue(None)),
+                                Err(error) => return Err(error),
+                            };
                             Member {
                                 envelope: super::super::claude_ingress::envelope_for_runtime(
-                                    session, thread, generation, &payload, super::super::asks_claude::adapter_capabilities(session,generation).is_some_and(|c|c["externalInputImagesV1"]==true),
+                                    session, thread, generation, &payload, super::super::asks_claude::adapter_capabilities(session,generation).as_ref(),
                                 )?,
                                 origin: Origin::Bus { canonical_digest },
                             }
@@ -245,16 +267,14 @@ fn drive_at_boundary(
                 },
             )?;
             if let Some(plan) = plan.as_mut() {
-                if !active
-                    && plan.trigger.is_some()
-                    && admission::owner_defers_delivery(
-                        session,
-                        &store
-                            .queue_repository()?
-                            .admission_with_state(session, &state)?,
-                    )
-                {
-                    return Ok(None);
+                if !active && plan.trigger.is_some() {
+                    let projection = store.queue_repository()?.admission_with_state(session, &state)?;
+                    if (plan.members.iter().any(|member| cutex::member_requests::is_director_wake_id(member.input_id()))
+                        && admission::waiting_owner(&projection))
+                        || admission::owner_defers_delivery(session, &projection)?
+                    {
+                        return Ok(None);
+                    }
                 }
                 if !rides_start
                     && plan
@@ -290,7 +310,7 @@ fn drive_at_boundary(
             }
             Ok(plan)
         },
-        |method, params| {
+        |method, mut params| {
             if method == cutex::app_server::external_input::automatic_batch::SUBMIT_METHOD
                 && params["messages"].as_array().is_some_and(|members| {
                     members
@@ -302,6 +322,9 @@ fn drive_at_boundary(
             }
             let timeout =
                 if method == cutex::app_server::external_input::automatic_batch::STATUS_METHOD {
+                    if deferred_recovery {
+                        params["deferRecovery"] = json!(true);
+                    }
                     Duration::from_millis(250)
                 } else {
                     Duration::from_secs(3)
@@ -344,6 +367,7 @@ mod tests {
                 source: Source::Bus,
                 received_at: now,
                 may_wake: true,
+                skip_wait: false,
             })
             .collect();
         let mut probes = Vec::new();

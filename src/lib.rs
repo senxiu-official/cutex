@@ -21,6 +21,7 @@ pub mod artifacts;
 /// Asks (委托): call/return between persistent agents.
 pub mod asks;
 pub mod catalog;
+pub(crate) mod chat_bubbles;
 pub mod components;
 pub mod cli;
 pub mod compat;
@@ -32,6 +33,7 @@ pub mod http;
 pub mod im;
 pub mod launch;
 pub mod management;
+pub mod maintenance;
 pub mod memory;
 pub mod mention_grants;
 pub mod peers;
@@ -42,6 +44,12 @@ pub mod notify;
 pub mod observability;
 pub mod owner_notify;
 pub mod owner_pins;
+mod owner_variables;
+pub mod member_requests;
+// Staged A: no HTTP/MCP registration or dispatch until the whole feature is ready.
+#[allow(dead_code)]
+pub(crate) mod work_mode;
+pub mod project_agendas;
 pub mod platform;
 pub mod profiles;
 pub mod profile_quota_agents; // r290 P12.
@@ -67,6 +75,8 @@ pub mod ui;
 pub mod upgrade;
 /// Workflow runs (W1): approved orchestration scripts whose steps are asks.
 pub mod workflows;
+#[cfg(feature = "external-subagents")]
+pub(crate) mod external_subagents;
 
 #[cfg(test)]
 pub(crate) mod test_support;

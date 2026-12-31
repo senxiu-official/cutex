@@ -33,6 +33,7 @@ use super::gate::{GateInputs, GateVerdict};
 use super::model::*;
 use super::render::{self, RequesterLabel};
 use super::store::{AskError, AskState, AskStore, RuntimeCommand};
+use crate::app_server::external_input::ImageCapability;
 use crate::management::v2::admission::AdmissionSnapshot;
 use crate::management::v2::control_timing::{
     Path as ControlPath, Stage as ControlStage, Trace as ControlTrace,
@@ -72,6 +73,9 @@ pub struct TargetStatus {
 /// What one native submission is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Submission {
+    /// Negotiated once before submission and reconstructed from the durable
+    /// attempt/outbox entry. Existing records read as the legacy source.
+    pub delegation_source_v1: bool,
     pub message_id: String,
     /// `agent` source id (requester session) or `None` for the owner /
     /// cutex itself (service source `cutex-asks`).
@@ -89,8 +93,12 @@ pub struct Submission {
 
 /// Source id of events cutex itself submits (owner asks, ANSWER events).
 pub const CUTEX_ASKS_SOURCE: &str = "cutex-asks";
+pub const CUTEX_DELEGATIONS_SOURCE: &str = "cutex-delegations";
 
 impl Submission {
+    pub fn source(&self) -> crate::app_server::external_input::Source {
+        choose_submission_source(self.source_agent.as_deref(), self.delegation_source_v1)
+    }
     /// The native envelope of this submission for `binding`. Same inputs give
     /// the same envelope (status, reconcile and Human recovery rebuild its
     /// key). A runtime that does not advertise ExternalInput v2 gets it as v1
@@ -100,15 +108,12 @@ impl Submission {
         binding: &crate::launch::stock::ExternalInputBinding,
         structured_view: bool,
     ) -> anyhow::Result<crate::app_server::external_input::Envelope> {
-        self.envelope_for_runtime(binding,structured_view,false)
+        self.envelope_for_runtime(binding, structured_view, ImageCapability::RuntimeUnsupported)
     }
-    pub fn envelope_for_runtime(&self,binding:&crate::launch::stock::ExternalInputBinding, structured_view:bool, images:bool)
+    pub fn envelope_for_runtime(&self,binding:&crate::launch::stock::ExternalInputBinding, structured_view:bool, images:ImageCapability)
         -> anyhow::Result<crate::app_server::external_input::Envelope> {
-        use crate::app_server::external_input::{Delivery, Envelope, Message, Source, SourceKind};
-        let source = match &self.source_agent {
-            Some(agent) => Source { kind: SourceKind::Agent, id: agent.clone() },
-            None => Source { kind: SourceKind::Service, id: CUTEX_ASKS_SOURCE.into() },
-        };
+        use crate::app_server::external_input::{Delivery, Envelope, Message};
+        let source = self.source();
         let mut envelope = Envelope {
             version: 1,
             owner_id: binding.owner_id.clone(),
@@ -233,10 +238,14 @@ pub fn too_large_detail(kind: &str, text_bytes: usize, item_bytes: Option<u64>, 
 /// The ExternalInput source a submission carries (what the receiver
 /// measures together with the text).
 pub fn submission_source(source_agent: Option<&str>) -> crate::app_server::external_input::Source {
+    choose_submission_source(source_agent, false)
+}
+
+pub(crate) fn choose_submission_source(source_agent: Option<&str>, delegation_source_v1: bool) -> crate::app_server::external_input::Source {
     use crate::app_server::external_input::size;
     match source_agent {
         Some(agent) => size::agent_source(agent),
-        None => size::service_source(ASKS_SOURCE),
+        None => size::service_source(if delegation_source_v1 { CUTEX_DELEGATIONS_SOURCE } else { ASKS_SOURCE }),
     }
 }
 
@@ -254,12 +263,22 @@ pub fn fit_level(
     floor: u8,
     render: &mut dyn FnMut(u8) -> anyhow::Result<String>,
 ) -> anyhow::Result<Result<(String, RenderInfo), RenderInfo>> {
+    fit_level_with_source(budget, message_id, &submission_source(source_agent), event_type, floor, render)
+}
+
+fn fit_level_with_source(
+    budget: &crate::app_server::external_input::size::Budget,
+    message_id: &str,
+    source: &crate::app_server::external_input::Source,
+    event_type: &str,
+    floor: u8,
+    render: &mut dyn FnMut(u8) -> anyhow::Result<String>,
+) -> anyhow::Result<Result<(String, RenderInfo), RenderInfo>> {
     use crate::app_server::external_input::size::canonical_item_bytes;
-    let source = submission_source(source_agent);
     let mut last = None;
     for level in floor.min(super::RENDER_LEVELS - 1)..super::RENDER_LEVELS {
         let text = render(level)?;
-        let item_bytes = canonical_item_bytes(message_id, &source, event_type, &text);
+        let item_bytes = canonical_item_bytes(message_id, source, event_type, &text);
         let info = RenderInfo { level, text_bytes: text.len(), item_bytes, limit: budget.limit.item_limit(), rejected: false };
         if budget.fits(item_bytes, text.len()) {
             return Ok(Ok((text, info)));
@@ -377,6 +396,22 @@ pub struct QuestionResponse<'a> {
     pub answered_at: DateTime<Utc>,
 }
 
+pub struct ReconciliationTurn {
+    pub turn: Value,
+    pub backend: Option<crate::session::model::CutexSessionRuntimeBackend>,
+}
+
+impl ReconciliationTurn {
+    fn proves_normal_completion(&self, turn_id: &str) -> bool {
+        use crate::session::model::CutexSessionRuntimeBackend::{ClaudeSubscription, Host, HostForeground};
+        // These history implementations preserve the distinction between
+        // a normal completion and a turn cut off by a process exit.
+        matches!(self.backend, Some(Host | HostForeground | ClaudeSubscription))
+            && self.turn["id"].as_str() == Some(turn_id)
+            && self.turn["status"] == "completed"
+    }
+}
+
 /// The management process's runtime connections, as asks need them.
 pub trait AskRuntime {
     /// The live runtime's owner-input lane. Acquire it before freezing result
@@ -389,11 +424,15 @@ pub trait AskRuntime {
         None
     }
     fn target_status(&self, session: &str) -> TargetStatus;
+    /// Positive evidence for a live bound Native turn only. Cannot authorize
+    /// a submission, replace a capability check or infer that a turn ended.
+    fn native_turn_active(&self, _session: &str, _generation: u64, _turn: &str) -> bool { false }
     // r290 P7: positive process-exit evidence, never a transport disconnect.
     fn runtime_exited(&self, _session: &str, _generation: u64) -> bool { false }
     /// N1 submit. Implementations re-check owner input under the session's
     /// input lock and answer `Busy` when the owner got there first.
     fn submit_exclusive(&self, session: &str, generation: u64, submission: &Submission) -> SubmitOutcome;
+    fn supports_delegation_source(&self, _session: &str, _generation: u64) -> bool { false }
     fn supports_stop_answer(&self, _session: &str, _generation: u64) -> bool { false }
     fn query_awaited_job(&self, _session: &str, _job_id: &str) -> anyhow::Result<Value> {
         anyhow::bail!("job query unavailable")
@@ -423,6 +462,11 @@ pub trait AskRuntime {
     /// A turn of the thread from history (`thread/read` with turns):
     /// `{id, status, items, error}`; `None` when unknown or unreadable.
     fn read_turn(&self, session: &str, turn_id: &str) -> Option<Value>;
+    /// History used to settle an ended lease, and the backend of the reader
+    /// when authenticated to the runtime generation that supplied the turn.
+    fn read_turn_for_reconciliation(&self, session: &str, turn_id: &str) -> Option<ReconciliationTurn> {
+        self.read_turn(session, turn_id).map(|turn| ReconciliationTurn { turn, backend: None })
+    }
     /// Bring an offline agent online (auto-wake, §8.4). Default: unsupported.
     fn wake(&self, session: &str) -> anyhow::Result<()> {
         anyhow::bail!("auto-wake is not available for {session}")
@@ -508,6 +552,7 @@ pub trait SchedulerWorld {
         crate::config::result_coalescing::ResultCoalescing::default()
     }
     fn directory(&self) -> Result<Directory, AskError>;
+    fn all_unretired(&self, _targets: &[&str]) -> bool { false }
     fn gate_inputs(&self, requester: Option<&str>, target: &str) -> Result<GateInputs, AskError>;
     fn approvals(&self) -> Option<&ApprovalStore>;
     fn limits(&self) -> super::budget::AskLimits {
@@ -524,6 +569,9 @@ pub trait SchedulerWorld {
     /// Provenance facts of every agent (auto-wake policy).
     fn agent_facts(&self) -> Vec<super::children::AgentFacts> {
         Vec::new()
+    }
+    fn wake_facts(&self, _targets: &[String]) -> Vec<super::children::AgentFacts> {
+        self.agent_facts()
     }
     /// How far a bus message got (revision levels, delegation await §3.2)
     /// and the turn it went into; `None` when unknown.
@@ -577,6 +625,9 @@ impl SchedulerWorld for HostWorld {
     fn directory(&self) -> Result<Directory, AskError> {
         Directory::load()
     }
+    fn all_unretired(&self, targets: &[&str]) -> bool {
+        Directory::all_unretired(targets)
+    }
     fn gate_inputs(&self, requester: Option<&str>, target: &str) -> Result<GateInputs, AskError> {
         GateInputs::load(requester, target)
     }
@@ -594,6 +645,9 @@ impl SchedulerWorld for HostWorld {
     }
     fn agent_facts(&self) -> Vec<super::children::AgentFacts> {
         super::children::load_facts().unwrap_or_default()
+    }
+    fn wake_facts(&self, targets: &[String]) -> Vec<super::children::AgentFacts> {
+        super::children::load_wake_facts(targets).unwrap_or_default()
     }
     fn message_level(&self, message_id: &str) -> Option<(RevisionLevel, Option<String>)> {
         let repository = crate::management::v2::agent_bus_state::agent_bus_message_repository().ok()?;
@@ -649,7 +703,7 @@ pub fn admission_hold(state: &AskState, target: &str, status: &TargetStatus, hea
     if let Some(hold) = runtime_hold(state, target, status, head) {
         return Some(hold);
     }
-    if status.admission.as_ref().and_then(|order| admissible_head(state, target, order))
+    if status.admission.as_ref().and_then(|order| admissible_head(state, target, order, Utc::now()))
         .is_none_or(|item| item.kind != "ask" || item.id != head.ask_id)
     {
         return Some(Hold::TargetBusy { position: admission_position(status, &head.ask_id) });
@@ -657,23 +711,24 @@ pub fn admission_hold(state: &AskState, target: &str, status: &TargetStatus, hea
     None
 }
 
-fn ask_eligible(state: &AskState, target: &str, ask: &AskRecord) -> bool {
+fn ask_eligible(state: &AskState, target: &str, ask: &AskRecord, now: DateTime<Utc>) -> bool {
     !state.pauses.contains_key(target)
         && !super::agent_pause::is_paused(state, target)
         && (ask.execution == ExecutionState::Queued || ask.resume_pending())
+        && !admission_deferred(state, ask, now)
         && matches!(ask.hold, None | Some(Hold::TargetBusy { .. }))
 }
 
-fn admissible_head<'a>(state: &AskState, target: &str, admission: &'a AdmissionSnapshot) -> Option<&'a crate::management::v2::admission::AdmissionItem> {
+fn admissible_head<'a>(state: &AskState, target: &str, admission: &'a AdmissionSnapshot, now: DateTime<Utc>) -> Option<&'a crate::management::v2::admission::AdmissionItem> {
     // A wake resumes an existing delegation before ordinary queued work (§2.6).
-    if let Some(ask) = continuations_of(state, target).into_iter().find(|ask| ask_eligible(state, target, ask)) {
+    if let Some(ask) = continuations_of(state, target).into_iter().find(|ask| ask_eligible(state, target, ask, now)) {
         if let Some(item) = admission.items.iter().find(|item| item.kind == "ask" && item.id == ask.ask_id) {
             return Some(item);
         }
     }
     admission.items.iter().find(|item| match item.kind.as_str() {
         "owner" => item.state == "waiting",
-        "ask" => state.asks.get(&item.id).is_some_and(|ask| ask_eligible(state, target, ask)),
+        "ask" => state.asks.get(&item.id).is_some_and(|ask| ask_eligible(state, target, ask, now)),
         _ => false,
     })
 }
@@ -687,10 +742,11 @@ fn admission_position(status: &TargetStatus, ask_id: &str) -> Option<usize> {
 /// Only the head owner item may start a turn; a fresh input follows all waiting items.
 pub fn owner_may_flush(state: &AskState, session: &str, admission: &AdmissionSnapshot, queue_id: Option<&str>) -> bool {
     if super::agent_pause::is_paused(state, session)
-        || state.leases.contains_key(session) || admission.next_step.iter().any(|item| item.eligible) {
+        || (queue_id.is_some() && super::control::stop_held(state, session))
+        || state.leases.contains_key(session) || priority_input(session, admission).is_some() {
         return false;
     }
-    match (admissible_head(state, session, admission), queue_id) {
+    match (admissible_head(state, session, admission, Utc::now()), queue_id) {
         (None, None) => true,
         (Some(head), Some(id)) => head.kind == "owner" && head.id == id && head.state == "waiting",
         _ => false,
@@ -758,6 +814,7 @@ pub fn attempt_submission(store: &AskStore, ask: &AskRecord, attempt: &AttemptRe
         .and_then(|artifact| store.read_artifact(artifact, None).ok().flatten())
         .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())?;
     Some(Submission {
+        delegation_source_v1: attempt.delegation_source_v1,
         message_id: attempt.native_message_id.clone(),
         source_agent: ask.requester.session().map(str::to_string),
         event_type: render::ASK_EVENT,
@@ -768,9 +825,32 @@ pub fn attempt_submission(store: &AskStore, ask: &AskRecord, attempt: &AttemptRe
     })
 }
 
+/// Observation only. A caller must recheck identity and admission before acting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleHead {
+    pub generation: u64,
+    pub ask_id: String,
+    pub revision: u64,
+    pub priority_input: Option<String>,
+}
+
+impl IdleHead {
+    pub fn current(&self, state: &AskState, target: &str, now: DateTime<Utc>) -> bool {
+        !state.leases.contains_key(target)
+            && !super::control::stop_held(state, target)
+            && state.asks.get(&self.ask_id).is_some_and(|ask|
+                ask.target_cutex_session_id == target && ask.revision == self.revision
+                && ask.execution == ExecutionState::Queued && ask.hold.is_none()
+                && !ask.resume_pending() && ask_eligible(state, target, ask, now)
+                && submit_retry_due(ask, now)
+                && ask.current_attempt().is_none_or(|attempt| attempt.state.is_terminal()))
+    }
+}
+
 /// What one tick did (tests and diagnostics).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickReport {
+    pub idle_heads: std::collections::BTreeMap<String, IdleHead>,
     pub targets_considered: usize,
     pub paused_targets_skipped: usize,
     pub targets_scanned: usize,
@@ -855,6 +935,10 @@ fn fail_undeliverable(state: &mut AskState, session: &str, ask_id: &str, code: &
     );
 }
 
+fn needs_review(ask: &AskRecord) -> bool {
+    ask.remote.is_none() && ask.execution == ExecutionState::PendingReview
+}
+
 /// Review phase for `pendingReview` asks: observe (never consume) the
 /// approval; approved → queued, denied → rejected.
 fn review_pending(world: &dyn SchedulerWorld, store: &AskStore, report: &mut TickReport, now: DateTime<Utc>) -> anyhow::Result<()> {
@@ -862,7 +946,7 @@ fn review_pending(world: &dyn SchedulerWorld, store: &AskStore, report: &mut Tic
     let pending: Vec<AskRecord> = state
         .asks
         .values()
-        .filter(|ask| ask.remote.is_none() && ask.execution == ExecutionState::PendingReview)
+        .filter(|ask| needs_review(ask))
         .map(|ask| (**ask).clone())
         .collect();
     for ask in pending {
@@ -889,7 +973,7 @@ fn review_pending(world: &dyn SchedulerWorld, store: &AskStore, report: &mut Tic
         {
             continue;
         }
-        let reviewed=with_admission_state(world, store, |state, authority, controllers, host| {
+        let reviewed=with_ask_admission_state(world, store, Some(&ask), None, |state, authority, controllers, host| {
             if routing_admission_in(state, authority, controllers, host, &ask.ask_id, routing_required, false, now) == RoutingAdmission::Pass {
                 apply_review_verdict(state, &ask.ask_id, verdict, now);
                 true
@@ -946,6 +1030,11 @@ fn apply_review_verdict(state: &mut AskState, ask_id: &str, verdict: GateVerdict
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_START_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reconcile a lease whose attempt is still `submitting` (lost reply or a
 /// crash between submit and record): query native status by message id.
 fn reconcile_submitting(
@@ -960,6 +1049,8 @@ fn reconcile_submitting(
     };
     // Project only a due submission. Normal Running/Event leases never copy
     // the store, and neither the shared generation nor its lock crosses RPC.
+    #[cfg(test)]
+    TEST_START_READS.set(TEST_START_READS.get() + 1);
     let pending = store.inspect(|state| {
         let ask = state.asks.get(ask_id)?;
         Some((|| {
@@ -968,6 +1059,7 @@ fn reconcile_submitting(
                 return None;
             }
             Some((record.event_artifact.clone()?, Submission {
+                delegation_source_v1: record.delegation_source_v1,
                 message_id: record.native_message_id.clone(),
                 source_agent: ask.requester.session().map(str::to_string),
                 event_type: render::ASK_EVENT,
@@ -1111,12 +1203,41 @@ fn reconcile_submitting(
 /// status and terminal history. A completed turn is captured from history;
 /// otherwise the attempt ends `interrupted{runtimeRestart|outcomeUnknown}`
 /// with the partial message. Never re-run silently.
+#[cfg(test)]
 pub(crate) fn reconcile_bound(
+    runtime: &dyn AskRuntime, store: &AskStore, lease: &AdmissionLease,
+    report: &mut TickReport, now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    reconcile_bound_in(&busy_queue::Pass::default(), runtime, store, lease, report, now, false)
+}
+
+// Called only for leases in this tick's committed snapshot. An occurrence
+// that has already started cannot still need a receipt or a start recovery.
+// Any replacement is reconciled from its own lease on the next pass. This
+// says nothing about whether the native turn is still live.
+fn already_started(state: &AskState, lease: &AdmissionLease) -> bool {
+    let (LeaseHolder::Ask { ask_id, attempt }, Some(turn)) = (&lease.holder, &lease.turn_id) else {
+        return false;
+    };
+    !turn.is_empty() && state.asks.get(ask_id).is_some_and(|ask| {
+        ask.is_open() && ask.execution == ExecutionState::Running
+            && ask.current_attempt().is_some_and(|record| {
+                record.n == *attempt && record.state == AttemptState::Running
+                    && !record.stop_requested && record.turn_id == lease.turn_id
+                    && record.runtime_generation == lease.runtime_generation
+                    && record.native_message_id == lease.native_message_id
+            })
+    })
+}
+
+fn reconcile_bound_in(
+    pass: &busy_queue::Pass,
     runtime: &dyn AskRuntime,
     store: &AskStore,
     lease: &AdmissionLease,
     report: &mut TickReport,
     now: DateTime<Utc>,
+    started: bool,
 ) -> anyhow::Result<()> {
     if lease.turn_id.is_some() && !matches!(lease.holder, LeaseHolder::Ask { .. }) {
         return reconcile_bound_input(runtime, store, lease, now);
@@ -1124,7 +1245,7 @@ pub(crate) fn reconcile_bound(
     let (Some(turn_id), LeaseHolder::Ask { ask_id, attempt }) = (&lease.turn_id, &lease.holder) else {
         return Ok(());
     };
-    if crate::management::v2::model_overload_retry::holds_default(&lease.cutex_session_id, Some(turn_id)) {
+    if pass.holds(&lease.cutex_session_id, turn_id) {
         // A delegation stop can originate from its requester, outside the
         // target's owner HTTP lane. Never let the retry hold swallow it.
         let stopped = store.inspect(|state| state.asks.get(ask_id).is_none_or(|ask|
@@ -1133,6 +1254,14 @@ pub(crate) fn reconcile_bound(
         if stopped {
             crate::management::v2::model_overload_retry::cancel_default(&lease.cutex_session_id,"stopped")?;
         }
+        return Ok(());
+    }
+    if pass.active(runtime, lease) {
+        super::lease_reconcile::online(store.dir(), lease);
+        if !started {
+            super::start_catchup::reconcile(runtime, store, lease, now)?;
+        }
+        super::lease_reconcile::active_turn(store.dir(), lease);
         return Ok(());
     }
     let status = runtime.target_status(&lease.cutex_session_id);
@@ -1153,7 +1282,9 @@ pub(crate) fn reconcile_bound(
     super::lease_reconcile::online(store.dir(), lease);
     let restarted = status.runtime_generation != lease.runtime_generation;
     if !restarted && status.active_turn_id.as_deref() == Some(turn_id.as_str()) {
-        super::start_catchup::reconcile(runtime, store, lease, now)?;
+        if !started {
+            super::start_catchup::reconcile(runtime, store, lease, now)?;
+        }
         super::lease_reconcile::active_turn(store.dir(), lease);
         return Ok(());
     }
@@ -1179,8 +1310,16 @@ pub(crate) fn reconcile_bound(
     if !super::lease_reconcile::due(store.dir(), lease, now) {
         return Ok(());
     }
-    match runtime.read_turn(&lease.cutex_session_id, turn_id) {
-        Some(turn) if turn.get("status").and_then(Value::as_str) != Some("inProgress") => {
+    match runtime.read_turn_for_reconciliation(&lease.cutex_session_id, turn_id) {
+        Some(read) if read.proves_normal_completion(turn_id) => {
+            // Native history can prove a normal end before the live observer
+            // handles it. The committed continuation must see that same end.
+            super::observe::finalize_fenced(
+                store, &lease.cutex_session_id, ask_id, *attempt, &read.turn, None, now, lease,
+            )?;
+            super::lease_reconcile::forget(store.dir(), &lease.cutex_session_id);
+        }
+        Some(ReconciliationTurn { turn, .. }) if turn.get("status").and_then(Value::as_str) != Some("inProgress") => {
             super::observe::finalize_fenced(store, &lease.cutex_session_id, ask_id, *attempt, &turn, Some(InterruptReason::RuntimeRestart), now, lease)?;
             super::lease_reconcile::forget(store.dir(), &lease.cutex_session_id);
             report.interrupted.push(ask_id.clone());
@@ -1317,7 +1456,7 @@ pub(super) fn settle_stopped_attempt(store: &AskStore, session: &str, ask_id: &s
 /// stop deadline; it never manufactures a native completion.
 fn settle_unreachable_stops(
     world: &dyn SchedulerWorld,
-    runtime: &dyn AskRuntime,
+    scanned: Option<super::stop_settlement::RetirementScan>,
     store: &AskStore,
     report: &mut TickReport,
     now: DateTime<Utc>,
@@ -1334,8 +1473,8 @@ fn settle_unreachable_stops(
     if leased.is_empty() {
         return Ok(());
     }
-    // Loaded at most once per tick, and only for an offline target.
-    let mut directory: Option<Option<Directory>> = None;
+    let mut directory = scanned.and_then(|(observed, directory)|
+        observed.ptr_eq(&std::sync::Arc::downgrade(&state)).then_some(directory));
     for (session, ask_id, attempt) in leased {
         let Some(record) = state
             .asks
@@ -1353,7 +1492,6 @@ fn settle_unreachable_stops(
             if settle_stopped_attempt(store, &session, &ask_id, attempt, now)? { report.interrupted.push(ask_id); }
             continue;
         }
-        let _ = runtime;
         if !record.stop_requested {
             continue;
         }
@@ -1372,7 +1510,7 @@ pub fn bind_receipt(state: &mut AskState, session: &str, ask_id: &str, attempt: 
         }
     }
     state.update_ask(ask_id, now, |ask| {
-        super::continuation::runtime::accepted(ask, attempt, turn_id);
+        super::continuation::runtime::accepted(ask, attempt, turn_id, now);
         if let Some(record) = ask.attempts.iter_mut().find(|record| record.n == attempt) {
             if record.state == AttemptState::Submitting {
                 record.state = AttemptState::Admitted;
@@ -1416,7 +1554,7 @@ fn refuse_attempt(state: &mut AskState, session: &str, ask_id: &str, attempt: u3
 const NATIVE_BUSY_RETRY_PREFIX: &str = "native busy: ";
 
 fn has_routing(ask: &AskRecord) -> bool {
-    ask.routing_request.is_some() || ask.routing_approval_id.is_some() || ask.routing_grant_id.is_some()
+    ask.assistant_project_route || ask.routing_request.is_some() || ask.routing_approval_id.is_some() || ask.routing_grant_id.is_some()
 }
 
 /// Lock order is authority fence -> AskStore. Runtime IO stays outside. A
@@ -1427,23 +1565,51 @@ fn with_admission_state<T: Default>(
     run: impl FnOnce(&mut AskState, &crate::agent_management::AgentManagementSnapshot,
         &super::routing_policy::integration::ControllerView<'_>, &str) -> T,
 ) -> anyhow::Result<T> {
+    with_ask_admission_state(world, store, None, None, run)
+}
+
+fn with_ask_admission_state<T: Default>(
+    world: &dyn SchedulerWorld, store: &AskStore, ask: Option<&AskRecord>,
+    draft_queue: Option<&crate::management::v2::user_input::UserInputRepository>,
+    run: impl FnOnce(&mut AskState, &crate::agent_management::AgentManagementSnapshot,
+        &super::routing_policy::integration::ControllerView<'_>, &str) -> T,
+) -> anyhow::Result<T> {
+    let routed = ask.filter(|ask| ask.assistant_project_route);
+    let remote = routed.and_then(|ask| ask.peer_inbound.as_ref()?.request.assistant_member.as_ref().map(|proof| (ask, proof)));
+    let checked_peer = if let Some((ask, proof)) = remote {
+        match crate::agent_bus::contact_delivery::queued_peer_assistant(ask, proof) {
+            Ok(peer) => peer,
+            Err(_) => return Ok(T::default()),
+        }
+    } else { None };
+    let evidence = if let Some(ask) = routed.filter(|_| remote.is_none()) {
+        match crate::agent_bus::contact_delivery::queued_assistant(ask) {
+            Ok(evidence) => evidence,
+            Err(_) => return Ok(T::default()),
+        }
+    } else { None };
     let host=super::routing_policy::integration::local_host_id();
     // Always try the current lifecycle/authority fence, even when no pause was
     // visible on the previous snapshot. A lifecycle action may be joining this
     // worker: contention defers without taking AskStore or running callbacks.
     super::routing_policy::integration::try_with_authority_for_world(world, |snapshot| {
-            let controllers=super::routing_policy::integration::ControllerView::load(snapshot)?;
-            store.with_state(|state| {
-                let projects: Vec<_> = state.project_control.projects.values()
-                    .filter(|control| control.pause_id.is_some()).map(|control| control.project_id.clone()).collect();
-                for project in projects {
-                    // Same canonical membership helper as owner pause HTTP;
-                    // refreshed under the roster fence before pause checks.
-                    let membership = crate::management::v2::delegations::membership(snapshot, &project);
-                    super::project_control::reconcile(state, &project, &membership);
-                }
+            let mut controllers=super::routing_policy::integration::ControllerView::load(snapshot)?;
+            if let Some((_, proof)) = remote {
+                controllers.bind_peer_assistant_route(snapshot, proof,
+                    checked_peer.as_ref().map(|(id, host)| (id.as_str(), host.as_str())));
+            } else if let Some(ask) = routed {
+                controllers.bind_assistant_route(snapshot, ask.requester.session().unwrap_or_default(),
+                    &ask.target_cutex_session_id, ask.project_id.as_deref().unwrap_or_default(), evidence.as_ref())?;
+            }
+            let deleted = crate::agent_management::pending_forget::pending();
+            let edit = |state: &mut AskState| {
+                super::pause_admission::reconcile_with_deleted(state, snapshot, &deleted);
                 run(state, snapshot, &controllers, &host)
-            })
+            };
+            match draft_queue {
+                Some(queue) => store.try_admission_draft(queue, edit),
+                None => store.try_with_state(edit),
+            }.map(Option::unwrap_or_default)
                 .map_err(|e| AskError::new("persistence_unavailable", format!("admission store: {e:#}")))
         }).map(|result|result.unwrap_or_default()).map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -1453,6 +1619,61 @@ enum RoutingAdmission {
     Pass,
     Waiting,
     Ended,
+}
+
+// The approval state is durable. The retry deadline is local to
+// Management, so checking an unchanged review does not rewrite AskStore.
+struct RoutingWaitRetry {
+    approval_id: String,
+    approval_revision: u64,
+    resume_since: String,
+    retry_at: DateTime<Utc>,
+}
+
+static ROUTING_WAIT_RETRIES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, RoutingWaitRetry>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn waiting_routing_approval<'a>(
+    state: &'a AskState,
+    ask: &AskRecord,
+) -> Option<&'a super::routing_policy::RoutingApproval> {
+    let approval = state.routing.approvals.get(ask.routing_approval_id.as_ref()?)?;
+    (matches!(approval.state, super::routing_policy::ApprovalState::Denied | super::routing_policy::ApprovalState::Pending)
+        && state.routing.policies.get(&approval.project_id).map_or(0, |policy| policy.revision)
+            == approval.policy_revision)
+        .then_some(approval)
+}
+
+fn admission_deferred(state: &AskState, ask: &AskRecord, now: DateTime<Utc>) -> bool {
+    if let Some(deadline) = crate::workflows::asks_bridge::capacity_deadline(ask) {
+        return super::parse_time(deadline).is_none_or(|at| now < at);
+    }
+    if !ask.resume_pending() {
+        return false;
+    }
+    let Some(approval) = waiting_routing_approval(state, ask) else { return false };
+    let Some(resume) = &ask.resume else { return false };
+    ROUTING_WAIT_RETRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&ask.ask_id).is_some_and(|retry| {
+            retry.approval_id == approval.id && retry.approval_revision == approval.revision
+                && retry.resume_since == resume.since
+                && now < retry.retry_at
+        })
+}
+
+fn defer_routing_wait(state: &AskState, ask_id: &str, now: DateTime<Utc>) {
+    let Some(ask) = state.asks.get(ask_id).filter(|ask| ask.resume_pending()) else { return };
+    let Some(approval) = waiting_routing_approval(state, ask) else { return };
+    let Some(resume) = &ask.resume else { return };
+    let mut retries = ROUTING_WAIT_RETRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    retries.retain(|_, retry| retry.retry_at > now);
+    retries.insert(ask_id.into(), RoutingWaitRetry {
+        approval_id: approval.id.clone(),
+        approval_revision: approval.revision,
+        resume_since: resume.since.clone(),
+        retry_at: now + chrono::Duration::seconds(30),
+    });
 }
 
 #[cfg(test)]
@@ -1468,13 +1689,32 @@ fn routing_admission_in(
     if super::lineage::check_admission(state,host,ask_id).is_err(){return RoutingAdmission::Waiting;}
     let Some(ask) = state.asks.get(ask_id) else { return RoutingAdmission::Waiting };
     if snapshot.agent_by_session(&ask.target_cutex_session_id).is_some_and(|a|a.retired_at.is_some()) {return RoutingAdmission::Waiting;}
+    if ask.member_request_policy && ask.remote.is_none() {
+        let requester = if ask.attempts.is_empty() {
+            ask.requester.session().map(str::to_owned)
+        } else if ask.resume_pending() && ask.resume.as_ref().is_some_and(|resume|
+            resume.reason == ResumeReason::Reopened && resume.by == Some(ResumeBy::Requester)) {
+            ask.controller().ok().flatten()
+        } else { None };
+        if let Some(requester) = requester {
+            if let Err(error) = crate::member_requests::reject_director_delegation(
+                snapshot, &requester, &ask.target_cutex_session_id,
+            ) {
+                if super::admission_failure::end(state, ask_id, &error, now) { return RoutingAdmission::Ended; }
+                return RoutingAdmission::Waiting;
+            }
+        }
+    }
     // Production requires this for historical project asks too. Their missing
     // lineage remains unknown; it never manufactures reviewer-grant evidence.
     if !required && !has_routing(ask) { return RoutingAdmission::Pass; }
     match super::routing_policy::integration::check_admission(state, snapshot, ask_id,
         host, consume, now,controllers) {
         Ok(super::routing_policy::RouteVerdict::Pass(_)) => RoutingAdmission::Pass,
-        Ok(super::routing_policy::RouteVerdict::ApprovalRequired) => RoutingAdmission::Waiting,
+        Ok(super::routing_policy::RouteVerdict::ApprovalRequired) => {
+            defer_routing_wait(state, ask_id, now);
+            RoutingAdmission::Waiting
+        }
         Err(error) => {
             if super::admission_failure::end(state, ask_id, &error, now) {
                 RoutingAdmission::Ended
@@ -1485,7 +1725,10 @@ fn routing_admission_in(
                 if state.asks.get(ask_id).is_some_and(|ask| !ask.is_open()) {
                     RoutingAdmission::Ended
                 } else {
-                    eprintln!("asks: routing admission of {ask_id} deferred: {}", error.code);
+                    if error.code == super::routing_policy::RoutingError::ApprovalDenied.code() {
+                        defer_routing_wait(state, ask_id, now);
+                    }
+                    eprintln!("delegation: routing admission of {ask_id} deferred: {}", error.code);
                     RoutingAdmission::Waiting
                 }
             }
@@ -1540,16 +1783,18 @@ pub fn continuations_of(state: &AskState, target: &str) -> Vec<AskRecord> {
 }
 
 /// Compute the eligible head without modifying the store.
-fn target_plan(state: &AskState, target: &str, status: &TargetStatus) -> Option<(Vec<AskRecord>, Option<String>)> {
+fn target_plan(state: &AskState, target: &str, status: &TargetStatus, now: DateTime<Utc>) -> Option<(Vec<AskRecord>, Option<String>)> {
     let queued: Vec<AskRecord> = status.admission.as_ref()?.items.iter()
         .filter(|item| item.kind == "ask")
         .filter_map(|item| state.asks.get(&item.id))
+        .filter(|ask| !admission_deferred(state, ask, now))
         .map(|ask| (**ask).clone())
         .collect();
     // Recompute runtime holds without changing records until the final reason
     // is known, so an unchanged tick does not create transient revisions.
     let eligible = |ask: &AskRecord| {
         (ask.execution == ExecutionState::Queued || ask.resume_pending())
+            && !admission_deferred(state, ask, now)
             && runtime_hold(state, target, status, ask).is_none()
     };
     let continuation = continuations_of(state, target).into_iter().find(&eligible);
@@ -1566,7 +1811,17 @@ fn target_plan(state: &AskState, target: &str, status: &TargetStatus) -> Option<
 fn ridealongs_first(state: &AskState, target: &str, status: &TargetStatus, ask_id: &str) -> bool {
     !state.asks.get(ask_id).is_some_and(|ask| ask.resume_pending())
         && !crate::management::v2::admission::owner_priority(target)
-        && status.admission.as_ref().is_some_and(|order| order.next_step.iter().any(|item| item.eligible))
+        && status.admission.as_ref().is_some_and(|order| priority_input(target, order).is_some())
+}
+
+/// The eligible ride-along an idle head waits for. An input whose idle
+/// delivery stall was bypassed (`delivery_stall`) stays pending but no
+/// longer holds back the queue.
+pub(crate) fn priority_input<'a>(
+    target: &str, order: &'a crate::management::v2::admission::AdmissionSnapshot,
+) -> Option<&'a crate::management::v2::admission::AdmissionNextStep> {
+    order.next_step.iter().find(|item| item.eligible
+        && !crate::management::v2::delivery_stall::bypassed(target, &item.id))
 }
 
 fn planned_hold(state: &AskState, target: &str, status: &TargetStatus, ask: &AskRecord, selected: Option<&str>, now: DateTime<Utc>) -> Option<Hold> {
@@ -1593,7 +1848,7 @@ fn target_wait_reason(state: &AskState, target: &str, status: &TargetStatus, ask
 }
 
 fn plan_target(state: &mut AskState, target: &str, status: &TargetStatus, now: DateTime<Utc>) -> Option<String> {
-    let (queued, selected) = target_plan(state, target, status)?;
+    let (queued, selected) = target_plan(state, target, status, now)?;
     for ask in &queued {
         if ask.execution == ExecutionState::PendingReview {
             continue;
@@ -1612,7 +1867,7 @@ fn plan_target(state: &mut AskState, target: &str, status: &TargetStatus, now: D
         }
     }
     selected.filter(|id| !ridealongs_first(state, target, status, id)
-        && state.asks.get(id).is_some_and(|ask| ask_eligible(state, target, ask)))
+        && state.asks.get(id).is_some_and(|ask| ask_eligible(state, target, ask, now)))
 }
 
 /// Admit one ask: revalidate boundary and gate, render, take the lease with
@@ -1660,7 +1915,7 @@ fn admit(
     }
     // Boundary at admission: a link revoked while queued fails the ask.
     if let Some(requester) = controller.as_deref() {
-        if !directory.may_delegate(requester, target) {
+        if !ask.assistant_project_route && !directory.may_delegate(requester, target) {
             store.with_state(|state| fail_ask(state, ask_id, "recipient_outside_boundary", now))?;
             report.failed.push(ask_id.to_string());
             return Ok(());
@@ -1720,11 +1975,14 @@ fn admit(
     let settings = world.documents();
     let budget = status.receiver_limit.budget(settings.margin_percent);
     let message_id = new_id("cutex-ask-msg");
+    let delegation_source_v1 = ask.requester.session().is_none()
+        && runtime.supports_delegation_source(target, status.runtime_generation);
+    let source = choose_submission_source(ask.requester.session(), delegation_source_v1);
     let label = requester_label(directory, &ask);
     let target_label = ask.target_name.clone().unwrap_or_else(|| target.to_string());
     let mut brief_artifact = ask.body.text_artifact.clone();
     let readers: Vec<String> = ask.requester.session().into_iter().chain([target]).map(str::to_string).collect();
-    let fitted = fit_level(&budget, &message_id, ask.requester.session(), render::ASK_EVENT, render_floor(&ask, attempt_n), &mut |level| {
+    let fitted = fit_level_with_source(&budget, &message_id, &source, render::ASK_EVENT, render_floor(&ask, attempt_n), &mut |level| {
         if level >= 2 && brief_artifact.is_none() {
             brief_artifact =
                 Some(store.put_artifact(ask.body.text.as_bytes(), "text/markdown; charset=utf-8", &readers, Some(ask_id), now)?);
@@ -1752,16 +2010,25 @@ fn admit(
     let target_info = directory.get(target);
     // Take the lease and write the attempt before the native submit.
     let mut timing = ControlTrace::new(ControlPath::AsksDispatch);
-    timing.stage(ControlStage::StoreWrite);
     let queue = store.queue_repository()?;
+    timing.stage(ControlStage::StoreRead);
+    report.queue_projections += 1;
+    let Some(plan) = timing.dispatch_step("prepareAdmission", || {
+        let snapshot = store.shared()?;
+        queue.prepare_scheduler_admission(target, &snapshot, status.online)
+    })? else { return Ok(()); };
     let routing_required = has_routing(&ask) || (world.route_legacy_project_asks() && ask.project_id.is_some());
-    let taken = match with_admission_state(world, store, |state, authority, controllers, host| {
-        report.queue_projections += 1;
-        let at_head = queue.admission_with_state(target, state).ok()
+    timing.stage(ControlStage::StoreWrite);
+    // A one-use capability approval may already have been consumed by
+    // gate::check. Never discard that attempt after the final edit.
+    let draft_queue = (!gate.admitted_with_approval).then_some(&queue);
+    let taken = match timing.dispatch_step("commitAdmission", || with_ask_admission_state(world, store, Some(&ask), draft_queue, |state, authority, controllers, host| {
+        let at_head = Some(&plan.snapshot)
+            .filter(|_| queue.scheduler_admission_is_current(target, state, status.online, &plan))
             .filter(|order| state.asks.get(ask_id).is_some_and(|ask| ask.resume_pending())
                 || crate::management::v2::admission::owner_priority(target)
-                || !order.next_step.iter().any(|item| item.eligible))
-            .and_then(|order| admissible_head(state, target, &order).cloned())
+                || priority_input(target, order).is_none())
+            .and_then(|order| admissible_head(state, target, order, now))
             .is_some_and(|item| item.kind == "ask" && item.id == ask_id);
         if !at_head || state.pauses.contains_key(target) || super::agent_pause::is_paused(state, target) || state.leases.contains_key(target)
             || state.asks.get(ask_id).is_none_or(|ask| ask.execution != ExecutionState::Queued)
@@ -1786,6 +2053,7 @@ fn admit(
             ask.gate = Some(gate.clone());
             ask.admission_failure = None;
             let mut record = AttemptRecord::submitting(attempt_n, message_id.clone(), status.runtime_generation, now_rfc3339(now));
+            record.delegation_source_v1 = delegation_source_v1;
             record.admission_occurrence=ask.admission_occurrence;
             record.event_artifact = Some(event_artifact.clone());
             record.view = Some(ask_view.clone());
@@ -1800,7 +2068,7 @@ fn admit(
             ask.hold = None;
         });
         true
-    }) {
+    })) {
         Ok(taken) => taken,
         Err(error) => {
             timing.status(500);
@@ -1809,9 +2077,13 @@ fn admit(
     };
     if !taken {
         timing.status(409);
+        // Name the refused commit in the scan diagnostics (waitCounts). It
+        // does not stop the next tick from trying again.
+        report.waits.entry(target.to_string()).or_insert_with(|| "admissionRefused".into());
         return Ok(());
     }
     let submission = Submission {
+        delegation_source_v1,
         message_id: message_id.clone(),
         source_agent: ask.requester.session().map(str::to_string),
         event_type: render::ASK_EVENT,
@@ -1905,6 +2177,9 @@ fn admit_continuation(
     let settings = world.documents();
     let budget = status.receiver_limit.budget(settings.margin_percent);
     let message_id = new_id("cutex-ask-msg");
+    let delegation_source_v1 = ask.requester.session().is_none()
+        && runtime.supports_delegation_source(target, status.runtime_generation);
+    let source = choose_submission_source(ask.requester.session(), delegation_source_v1);
     let label = requester_label(directory, ask);
     let target_label = ask.target_name.clone().unwrap_or_else(|| target.to_string());
     let mut brief_artifact = ask.body.text_artifact.clone();
@@ -1913,8 +2188,9 @@ fn admit_continuation(
     // artifact of the delegation; the handler gets a preview and an explicit
     // pointer to it (never a silently cut note).
     let mut note_artifact: Option<String> = None;
+    let mut private_result = false;
     let private_task = super::continuation::runtime::private_task_text(ask, resume.from_attempt);
-    let fitted = fit_level(&budget, &message_id, ask.requester.session(), render::ASK_EVENT, render_floor(ask, attempt_n), &mut |level| {
+    let fitted = fit_level_with_source(&budget, &message_id, &source, render::ASK_EVENT, render_floor(ask, attempt_n), &mut |level| {
         if level >= 1 && brief_artifact.is_none() && ask.body.text.len() > 200 {
             brief_artifact =
                 Some(store.put_artifact(ask.body.text.as_bytes(), "text/markdown; charset=utf-8", &readers, Some(ask_id), now)?);
@@ -1937,6 +2213,10 @@ fn admit_continuation(
                 note_artifact: note_artifact.as_deref(),
             },
         );
+        if let Some(result) = super::continuation::external::private_result(ask, resume.from_attempt, level) {
+            private_result = true;
+            rendered.push_str(&result);
+        }
         if let Some(task) = private_task {
             rendered.push_str("\n[Claude Task result for the handler]\n");
             rendered.push_str(task);
@@ -1952,7 +2232,7 @@ fn admit_continuation(
             return Ok(());
         }
     };
-    let event_artifact = if private_task.is_some() {
+    let event_artifact = if private_task.is_some() || private_result {
         store.put_artifact(text.as_bytes(), "text/plain; charset=utf-8", &[target.to_string()], None, now)?
     } else {
         store.put_artifact(text.as_bytes(), "text/plain; charset=utf-8", &[], Some(ask_id), now)?
@@ -1975,16 +2255,22 @@ fn admit_continuation(
     let continuation_controller=ask.controller().ok();
     let continuation_permitted=super::continuation::runtime::admission_permission(world,Some(directory),ask);
     let mut timing = ControlTrace::new(ControlPath::AsksDispatch);
-    timing.stage(ControlStage::StoreWrite);
     let queue = store.queue_repository()?;
+    timing.stage(ControlStage::StoreRead);
+    report.queue_projections += 1;
+    let Some(plan) = timing.dispatch_step("prepareAdmission", || {
+        let snapshot = store.shared()?;
+        queue.prepare_scheduler_admission(target, &snapshot, status.online)
+    })? else { return Ok(()); };
     let routing_required = has_routing(ask) || (world.route_legacy_project_asks() && ask.project_id.is_some());
-    let taken = match with_admission_state(world, store, |state, authority, controllers, host| {
-        report.queue_projections += 1;
-        let at_head = queue.admission_with_state(target, state).ok()
+    timing.stage(ControlStage::StoreWrite);
+    let taken = match timing.dispatch_step("commitAdmission", || with_ask_admission_state(world, store, Some(ask), Some(&queue), |state, authority, controllers, host| {
+        let at_head = Some(&plan.snapshot)
+            .filter(|_| queue.scheduler_admission_is_current(target, state, status.online, &plan))
             .filter(|order| state.asks.get(ask_id).is_some_and(|ask| ask.resume_pending())
                 || crate::management::v2::admission::owner_priority(target)
-                || !order.next_step.iter().any(|item| item.eligible))
-            .and_then(|order| admissible_head(state, target, &order).cloned())
+                || priority_input(target, order).is_none())
+            .and_then(|order| admissible_head(state, target, order, now))
             .is_some_and(|item| item.kind == "ask" && item.id == ask_id);
         if !at_head || state.pauses.contains_key(target) || super::agent_pause::is_paused(state, target) || state.leases.contains_key(target) || state.asks.get(ask_id).is_none_or(|ask| !ask.resume_pending()) {
             return false;
@@ -2040,6 +2326,7 @@ fn admit_continuation(
         );
         state.update_ask(ask_id, now, |ask| {
             let mut record = AttemptRecord::submitting(attempt_n, message_id.clone(), status.runtime_generation, now_rfc3339(now));
+            record.delegation_source_v1 = delegation_source_v1;
             record.admission_occurrence=ask.admission_occurrence;
             record.event_artifact = Some(event_artifact.clone());
             record.view = Some(view.clone());
@@ -2056,7 +2343,7 @@ fn admit_continuation(
             ask.hold = None;
         });
         true
-    }) {
+    })) {
         Ok(taken) => taken,
         Err(error) => {
             timing.status(500);
@@ -2065,9 +2352,13 @@ fn admit_continuation(
     };
     if !taken {
         timing.status(409);
+        // Name the refused commit in the scan diagnostics (waitCounts). It
+        // does not stop the next tick from trying again.
+        report.waits.entry(target.to_string()).or_insert_with(|| "admissionRefused".into());
         return Ok(());
     }
     let submission = Submission {
+        delegation_source_v1,
         message_id: message_id.clone(),
         source_agent: ask.requester.session().map(str::to_string),
         event_type: render::ASK_EVENT,
@@ -2127,13 +2418,7 @@ fn admit_continuation(
 /// runs a new one (restart), its gate state is unknown again, so the pause
 /// ends and the next delivery probes the gate (and pauses again if it is
 /// still closed).
-fn end_stale_runtime_gates(runtime: &dyn AskRuntime, store: &AskStore, now: DateTime<Utc>) -> anyhow::Result<()> {
-    let gated: Vec<(String, Option<u64>)> = store.inspect(|state| {
-        state.pauses.values()
-            .filter(|pause| pause.origin.as_deref() == Some(super::control::ORIGIN_RUNTIME_GATE))
-            .map(|pause| (pause.cutex_session_id.clone(), pause.runtime_generation))
-            .collect()
-    })?;
+fn end_stale_runtime_gates(runtime: &dyn AskRuntime, store: &AskStore, gated: Vec<(String, Option<u64>)>, now: DateTime<Utc>) -> anyhow::Result<()> {
     for (session, generation) in gated {
         let status = runtime.target_status(&session);
         if status.online && generation != Some(status.runtime_generation) {
@@ -2149,11 +2434,11 @@ fn end_stale_runtime_gates(runtime: &dyn AskRuntime, store: &AskStore, now: Date
 /// A failed command stays queued for the next tick unless it can never
 /// succeed (missing records).
 pub fn run_commands(runtime: &dyn AskRuntime, store: &AskStore, now: DateTime<Utc>) -> anyhow::Result<()> {
-    let commands = store.shared()?.commands.clone();
+    let commands = store.runtime_commands()?;
     let mut settled = std::collections::BTreeSet::new();
     let flush = |settled: &mut std::collections::BTreeSet<String>| -> anyhow::Result<()> {
         if !settled.is_empty() {
-            store.with_state(|state| state.commands.retain(|item| !settled.contains(&item.command_id)))?;
+            store.settle_runtime_commands(settled)?;
             settled.clear();
         }
         Ok(())
@@ -2180,8 +2465,8 @@ pub fn compaction_reminder_text(ask: &AskRecord) -> String {
     let mut text = format!(
         "[delegation reminder] Your context was just compacted. You are handling delegation {} '{}' from {}; the brief is:\n",
         crate::short_ids::display(&ask.ask_id),
-        ask.title,
-        ask.requester.label()
+        crate::agent_bus::delivery::sender_header_field(&ask.title),
+        render::requester_header(ask, &ask.requester.label())
     );
     if let Some(attempt) = ask.current_attempt() {
         text.push_str(&render::continuation_hint(ask, attempt.n));
@@ -2199,7 +2484,7 @@ pub fn compaction_reminder_text(ask: &AskRecord) -> String {
         let read = |cursor| delegation_read_call(&ask.ask_id, artifact, cursor);
         let from = match ask.requester.session() {
             Some(session) => sender_label(Some(&ask.requester.label()), "agent", session),
-            None => "the owner".to_string(),
+            None => render::requester_header(ask, &ask.requester.label()),
         };
         let stored_as = match artifact {
             Some(artifact) => format!("{} (delegation {})", crate::short_ids::display(artifact), crate::short_ids::display(&ask.ask_id)),
@@ -2286,8 +2571,8 @@ pub fn event_compaction_reminder_text(state: &AskState, event: &EventOutboxRecor
 /// Fit a reminder (a header line plus list lines) to the receiver: drop
 /// list lines from the end, saying so, until it fits. `None`: not even the
 /// first line fits.
-pub fn fit_note(budget: &crate::app_server::external_input::size::Budget, message_id: &str, event_type: &str, text: &str) -> Option<String> {
-    let source = submission_source(None);
+pub fn fit_note(budget: &crate::app_server::external_input::size::Budget, message_id: &str, event_type: &str, text: &str, delegation_source_v1: bool) -> Option<String> {
+    let source = choose_submission_source(None, delegation_source_v1);
     let fits = |text: &str| budget.fits_text(message_id, &source, event_type, text);
     if fits(text) {
         return Some(text.to_string());
@@ -2330,8 +2615,7 @@ fn pending_attempt_reminder(state: &AskState, lease: &AdmissionLease) -> bool {
 
 /// Steer one reminder per observed compaction into a requester turn that
 /// carries an ANSWER/QUESTION event (r210 backstop for natives before r50).
-fn send_event_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, margin_percent: u8) -> anyhow::Result<()> {
-    let state = store.shared()?;
+fn send_event_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, state: &AskState, margin_percent: u8) -> anyhow::Result<()> {
     for lease in state.leases.values() {
         let LeaseHolder::Event { event_id } = &lease.holder else {
             continue;
@@ -2355,9 +2639,10 @@ fn send_event_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, m
             continue; // the turn ended: its completion releases the lease
         }
         let message_id = new_id("cutex-ask-reminder");
+        let delegation_source_v1 = runtime.supports_delegation_source(&lease.cutex_session_id, status.runtime_generation);
         let budget = status.receiver_limit.budget(margin_percent);
-        let Some(text) = fit_note(&budget, &message_id, render::REMINDER_EVENT, &event_compaction_reminder_text(&state, event)) else {
-            eprintln!("asks: compaction reminder for event {event_id} not sent: {} (even its first line)", super::EVENT_TOO_LARGE);
+        let Some(text) = fit_note(&budget, &message_id, render::REMINDER_EVENT, &event_compaction_reminder_text(state, event), delegation_source_v1) else {
+            eprintln!("delegation: compaction reminder for event {event_id} not sent: {} (even its first line)", super::EVENT_TOO_LARGE);
             let event_id = event_id.clone();
             store.with_state(|state| {
                 if let Some(event) = state.events.get_mut(&event_id) {
@@ -2367,6 +2652,7 @@ fn send_event_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, m
             continue;
         };
         let submission = Submission {
+            delegation_source_v1,
             message_id,
             source_agent: None,
             event_type: render::REMINDER_EVENT,
@@ -2388,10 +2674,10 @@ fn send_event_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, m
             continue; // try again next tick
         }
         if let SubmitOutcome::Unsupported(reason) | SubmitOutcome::Refused(reason) = &outcome {
-            eprintln!("asks: compaction reminder for event {event_id} not sent: {reason}");
+            eprintln!("delegation: compaction reminder for event {event_id} not sent: {reason}");
         }
         if let SubmitOutcome::TooLarge { .. } = &outcome {
-            eprintln!("asks: compaction reminder for event {event_id} not sent: {}", super::EVENT_TOO_LARGE);
+            eprintln!("delegation: compaction reminder for event {event_id} not sent: {}", super::EVENT_TOO_LARGE);
         }
         let event_id = event_id.clone();
         store.with_state(|state| {
@@ -2406,8 +2692,12 @@ fn send_event_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, m
 /// Steer one reminder per observed compaction into the running attempt's
 /// turn (r208 backstop: remote compaction can drop the turn's ASK item).
 fn send_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, margin_percent: u8, now: DateTime<Utc>) -> anyhow::Result<()> {
-    send_event_compaction_reminders(runtime, store, margin_percent)?;
-    let state = store.shared()?;
+    let mut state = store.shared()?;
+    if state.leases.values().any(|lease| matches!(lease.holder, LeaseHolder::Event { .. })) {
+        send_event_compaction_reminders(runtime, store, &state, margin_percent)?;
+        // Event processing may have probed the runtime or changed the store.
+        state = store.shared()?;
+    }
     for lease in state.leases.values() {
         let LeaseHolder::Ask { ask_id, attempt } = &lease.holder else {
             continue;
@@ -2423,10 +2713,11 @@ fn send_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, margin_
             continue; // the turn ended: its completion settles the attempt
         }
         let message_id = new_id("cutex-ask-reminder");
+        let delegation_source_v1 = runtime.supports_delegation_source(&lease.cutex_session_id, status.runtime_generation);
         let budget = status.receiver_limit.budget(margin_percent);
-        let text = fit_note(&budget, &message_id, render::REMINDER_EVENT, &compaction_reminder_text(ask));
+        let text = fit_note(&budget, &message_id, render::REMINDER_EVENT, &compaction_reminder_text(ask), delegation_source_v1);
         let Some(text) = text else {
-            eprintln!("asks: compaction reminder for {ask_id} not sent: {} (even its first line)", super::EVENT_TOO_LARGE);
+            eprintln!("delegation: compaction reminder for {ask_id} not sent: {} (even its first line)", super::EVENT_TOO_LARGE);
             let (ask_id, attempt) = (ask_id.clone(), *attempt);
             store.with_state(|state| {
                 state.update_ask(&ask_id, now, |ask| {
@@ -2438,6 +2729,7 @@ fn send_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, margin_
             continue;
         };
         let submission = Submission {
+            delegation_source_v1,
             message_id,
             source_agent: None,
             event_type: render::REMINDER_EVENT,
@@ -2457,10 +2749,10 @@ fn send_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, margin_
             continue; // try again next tick
         }
         if let SubmitOutcome::Unsupported(reason) | SubmitOutcome::Refused(reason) = &outcome {
-            eprintln!("asks: compaction reminder for {ask_id} not sent: {reason}");
+            eprintln!("delegation: compaction reminder for {ask_id} not sent: {reason}");
         }
         if let SubmitOutcome::TooLarge { .. } = &outcome {
-            eprintln!("asks: compaction reminder for {ask_id} not sent: {}", super::EVENT_TOO_LARGE);
+            eprintln!("delegation: compaction reminder for {ask_id} not sent: {}", super::EVENT_TOO_LARGE);
         }
         let sent = matches!(outcome, SubmitOutcome::Started { .. } | SubmitOutcome::Uncertain(_));
         let (ask_id, attempt) = (ask_id.clone(), *attempt);
@@ -2534,7 +2826,7 @@ fn record_scan_diagnostics(report: &TickReport, now: DateTime<Utc>, elapsed: std
         "events":report.events.len(),"admitted":report.admitted.len(),
         "waitCounts":counts(&report.waits),"resultWaitCounts":counts(&report.result_waits),
         "queueCapacityTargets":report.queue_capacity_targets});
-    if std::env::var_os("CUTEX_SCHEDULER_DIAGNOSTICS").is_some_and(|value| value == "1") {
+    if crate::config::env::var_os("CUTEX_SCHEDULER_DIAGNOSTICS").is_some_and(|value| value == "1") {
         eprintln!("cutex-scheduler-pass {row}");
     }
     let mut stats = scan_diagnostics().lock().unwrap_or_else(|e| e.into_inner());
@@ -2586,8 +2878,115 @@ fn paused_target(store: &AskStore, snapshot: &AskState, target: &str, ids: &[Str
     Ok(true)
 }
 
+// Share only negative probes before any callback. Anything that might
+// require action keeps the original ordering and fresh reads between steps.
+// Work arriving after the probe will be seen by the next scheduler pass.
+fn review_preflight(
+    world: &dyn SchedulerWorld,
+    runtime: &dyn AskRuntime,
+    store: &AskStore,
+    now: DateTime<Utc>,
+    report: &mut TickReport,
+    timing: &mut ControlTrace,
+) -> anyhow::Result<()> {
+    let gated = timing.dispatch_step("reviewProbe", || -> anyhow::Result<_> {
+        let state = store.shared()?;
+        if state.pauses.is_empty() && state.questions.is_empty()
+            && state.routing.approvals.is_empty() && !state.asks.values().any(|ask| needs_review(ask)) {
+            return Ok(None);
+        }
+        Ok(Some(state.pauses.values()
+            .filter(|pause| pause.origin.as_deref() == Some(super::control::ORIGIN_RUNTIME_GATE))
+            .map(|pause| (pause.cutex_session_id.clone(), pause.runtime_generation))
+            .collect::<Vec<_>>()))
+    })?;
+    let Some(gated) = gated else { return Ok(()) };
+    timing.dispatch_step("staleRuntimeGates", || end_stale_runtime_gates(runtime, store, gated, now))?;
+    // Questions fall through to the owner after the timeout or when the
+    // requester is offline (§5.9).
+    timing.dispatch_step("questionFallthrough", || {
+        fall_through_questions(store, |requester| !runtime.target_status(requester).online, now)
+    })?;
+    timing.dispatch_step("pendingReview", || review_pending(world, store, report, now))?;
+    timing.dispatch_step("routingNotices", || {
+        let (pending, sweep) = store.inspect(|s| (
+            s.routing.approvals.values().any(|a|a.state==super::routing_policy::ApprovalState::Pending),
+            super::routing_policy::settlement::needs_sweep(s),
+        ))?;
+        if pending {
+            if sweep {
+                // An unreadable archive must not block other scheduler work.
+                if let Err(error) = store.sweep_closed_reviews() {
+                    eprintln!("delegation: deferred closed routing review reconciliation: {error:#}");
+                }
+            }
+            let notices=with_admission_state(world,store,|state,authority,controllers,host|
+                super::routing_policy::notifications::pending(state,authority,host,controllers))?;
+            super::routing_policy::notifications::publish(store.dir(),notices);
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+#[path = "scheduler_busy_queue.rs"]
+pub(crate) mod busy_queue;
+
 /// One bounded scheduler pass; recovery and results run on every pass.
 pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskStore, now: DateTime<Utc>) -> anyhow::Result<TickReport> {
+    tick_with_wake_retry(world, runtime, store, &mut WakeRetry::default(), now)
+}
+
+/// A per-driver backoff for unchanged refusals. It only defers probing an
+/// offline target again and is never evidence for allowing a wake.
+#[derive(Default)]
+/// Refusals are rechecked within eight seconds even when no key field
+/// changes. Reviewed launches and profile-only changes may use that window.
+pub struct WakeRetry {
+    entries: std::collections::BTreeMap<String, WakeRefusal>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WakeRetryKey {
+    asks: Vec<(String, u64)>,
+    roster_revision: Option<u64>,
+    runtime_generation: u64,
+    reconnectable: bool,
+    owner_offline: bool,
+    paused: bool,
+    archived: bool,
+}
+
+struct WakeRefusal {
+    key: WakeRetryKey,
+    reason: &'static str,
+    checked_at: DateTime<Utc>,
+    retry_secs: i64,
+}
+
+impl WakeRetry {
+    fn deferred(&self, target: &str, key: &WakeRetryKey, now: DateTime<Utc>) -> Option<&'static str> {
+        let entry = self.entries.get(target)?;
+        let age = now - entry.checked_at;
+        (&entry.key == key && age >= chrono::Duration::zero()
+            && age < chrono::Duration::seconds(entry.retry_secs)).then_some(entry.reason)
+    }
+
+    fn refused(&mut self, target: &str, key: WakeRetryKey, reason: &'static str, now: DateTime<Utc>) {
+        let retry_secs = self.entries.get(target)
+            .filter(|entry| entry.key == key && entry.reason == reason && now >= entry.checked_at)
+            .map_or(2, |entry| (entry.retry_secs * 2).min(8));
+        self.entries.insert(target.into(), WakeRefusal { key, reason, checked_at: now, retry_secs });
+    }
+}
+
+pub fn tick_with_wake_retry(
+    world: &dyn SchedulerWorld,
+    runtime: &dyn AskRuntime,
+    store: &AskStore,
+    wake_retry: &mut WakeRetry,
+    now: DateTime<Utc>,
+) -> anyhow::Result<TickReport> {
     // A scheduler pass is not an HTTP request, so status intentionally stays
     // unset. AsksDispatch traces below carry logical outcome classes.
     let started = std::time::Instant::now();
@@ -2596,31 +2995,22 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
     timing.stage(ControlStage::Dispatch);
     timing.dispatch_step("commands", || run_commands(runtime, store, now))?;
     timing.dispatch_step("pauseNotices", || super::project_pause_notice::deliver(runtime, store))?;
-    timing.dispatch_step("staleRuntimeGates", || end_stale_runtime_gates(runtime, store, now))?;
-    // Questions fall through to the owner after the timeout or when the
-    // requester is offline (§5.9).
-    timing.dispatch_step("questionFallthrough", || {
-        fall_through_questions(store, |requester| !runtime.target_status(requester).online, now)
-    })?;
-    timing.dispatch_step("pendingReview", || review_pending(world, store, &mut report, now))?;
-    timing.dispatch_step("routingNotices", || {
-        if store.inspect(|s| s.routing.approvals.values().any(|a|a.state==super::routing_policy::ApprovalState::Pending))? {
-            let notices=with_admission_state(world,store,|state,authority,controllers,host|
-                super::routing_policy::notifications::pending(state,authority,host,controllers))?;
-            super::routing_policy::notifications::publish(store.dir(),notices);
-        }
-        Ok::<_, anyhow::Error>(())
-    })?;
+    review_preflight(world, runtime, store, now, &mut report, &mut timing)?;
     timing.stage(ControlStage::StoreRead);
     let state = store.shared()?;
+    let pass = busy_queue::Pass::default();
     for lease in state.leases.values() {
-        reconcile_submitting(runtime, store, lease, &mut report, now)?;
-        reconcile_bound(runtime, store, lease, &mut report, now)?;
+        let started = already_started(&state, lease);
+        if !started {
+            reconcile_submitting(runtime, store, lease, &mut report, now)?;
+        }
+        reconcile_bound_in(&pass, runtime, store, lease, &mut report, now, started)?;
     }
     // 054 §2.12: reconcile states of leases that are gone (memory only).
     super::lease_reconcile::retain(store.dir(), |session| state.leases.contains_key(session));
-    report.interrupted.extend(super::stop_settlement::reconcile(world, store, now)?);
-    settle_unreachable_stops(world, runtime, store, &mut report, now)?;
+    let mut retirement = None;
+    report.interrupted.extend(super::stop_settlement::reconcile_pass(world, store, now, &mut retirement)?);
+    settle_unreachable_stops(world, retirement, store, &mut report, now)?;
     if store.inspect(|s|s.deliveries.values().any(|d|super::terminal_notices::needs_retirement(s,d)))? {
         // Lifecycle fence -> directory/controller facts -> AskStore. A busy
         // fence or failed directory read preserves the unclaimed item.
@@ -2668,21 +3058,24 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
     let results_first = !pending_delivery_ids.is_empty()
         || pending.leases.values().any(|lease| matches!(lease.holder, LeaseHolder::Event { .. }))
         || !pending.next_step_leases.is_empty();
-    if results_first {
+    let state = if results_first {
         timing.stage(ControlStage::Fanout);
         super::returns::admit_events(world, runtime, store, &mut report, now)?;
-    }
-    timing.stage(ControlStage::StoreRead);
-    let state = store.shared()?;
+        timing.stage(ControlStage::StoreRead);
+        store.shared()?
+    } else {
+        // Retain the same allocation for the later freshness check.
+        std::sync::Arc::clone(&pending)
+    };
     let mut by_target = std::collections::BTreeMap::<String, Vec<String>>::new();
-    for ask in state.asks.values().filter(|ask| ask.remote.is_none()
-        && (ask.execution == ExecutionState::Queued || ask.resume_pending())) {
-        by_target.entry(ask.target_cutex_session_id.clone()).or_default().push(ask.ask_id.clone());
-    }
     let mut waiting_counts = std::collections::BTreeMap::<&str, usize>::new();
-    for ask in state.asks.values().filter(|ask| ask.remote.is_none()
-        && matches!(ask.execution, ExecutionState::Queued | ExecutionState::PendingReview)) {
-        *waiting_counts.entry(&ask.target_cutex_session_id).or_default() += 1;
+    for ask in state.asks.values().filter(|ask| ask.remote.is_none()) {
+        if ask.execution == ExecutionState::Queued || ask.resume_pending() {
+            by_target.entry(ask.target_cutex_session_id.clone()).or_default().push(ask.ask_id.clone());
+        }
+        if matches!(ask.execution, ExecutionState::Queued | ExecutionState::PendingReview) {
+            *waiting_counts.entry(&ask.target_cutex_session_id).or_default() += 1;
+        }
     }
     report.queue_capacity_targets = waiting_counts.values().filter(|count| **count >= super::MAX_QUEUED_PER_TARGET).count();
     let mut targets: Vec<String> = by_target.keys().cloned().collect();
@@ -2708,16 +3101,19 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
     let directory = if targets.is_empty() { None } else { world.directory().ok() };
     let admission_host = super::routing_policy::integration::local_host_id();
     let mut provenance = None;
+    wake_retry.entries.retain(|target, _| targets.binary_search(target).is_ok());
     if let Some(last) = scan_cursor(store, None) {
         let start = targets.partition_point(|target| target <= &last);
         let len = targets.len();
         if len > 0 { targets.rotate_left(start % len); }
     }
+    let mut input_queue = None;
+    let queue_head = std::cell::OnceCell::new();
     for (index, target) in targets.iter().cloned().enumerate() {
         // Newly actionable results preempt the bulk scan after the current
         // target. Existing coalescing/policy waits do not preempt repeatedly.
         // Never reconcile an uncertain result receipt twice in one tick.
-        if report.targets_scanned > 0 && report.targets_scanned < TARGETS_PER_TICK
+        let mut target_snapshot = if report.targets_scanned > 0 && report.targets_scanned < TARGETS_PER_TICK
             && !state.pauses.contains_key(&target) {
             let current = store.shared()?;
             let fresh = !std::sync::Arc::ptr_eq(&current, &pending)
@@ -2729,14 +3125,17 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
                 report.targets_deferred += targets[index..].iter().filter(|target| !state.pauses.contains_key(*target)).count();
                 break;
             }
-        }
+            Some(current)
+        } else {
+            None
+        };
         report.targets_considered += 1;
         let Some(directory) = directory.as_ref() else {
             break;
         };
         let unavailable = if directory.get(&target).is_none_or(|info| info.archived) {
             Some("recipient_archived")
-        } else if crate::personal_assistants::boundaries::is_assistant_session(&target)? {
+        } else if pass.assistant(&target)? {
             Some(crate::personal_assistants::boundaries::REQUEST_REQUIRED)
         } else { None };
         if let Some(reason) = unavailable {
@@ -2777,6 +3176,7 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
                 state.asks.get(id).is_some_and(|ask| ask.is_open()
                     && (ask.execution == ExecutionState::Queued || ask.resume_pending()))))?;
             if !pending { continue; } // No runtime probe/reconnect solely for work just ended.
+            target_snapshot = None; // Routing above may have committed new state.
         }
         if paused_target(store, &state, &target, &by_target[&target], now)? {
             report.paused_targets_skipped += 1;
@@ -2786,6 +3186,13 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
             } else if pause.stop_hold { "ownerStop" } else { "delegationPaused" }.into());
             continue;
         }
+        if by_target[&target].iter().all(|id|
+            state.asks.get(id).is_some_and(|ask| admission_deferred(&state, ask, now))) {
+            let capacity = by_target[&target].iter().any(|id| state.asks.get(id)
+                .is_some_and(|ask| crate::workflows::asks_bridge::capacity_deadline(ask).is_some()));
+            report.waits.insert(target, if capacity { "modelCapacity" } else { "routingApproval" }.into());
+            continue;
+        }
         if report.targets_scanned >= TARGETS_PER_TICK {
             report.targets_deferred += 1;
             continue;
@@ -2793,35 +3200,70 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
         scan_cursor(store, Some(&target));
         report.targets_scanned += 1;
         timing.stage(ControlStage::ContextRead);
-        let mut status = runtime.target_status(&target);
-        let queue = store.queue_repository()?;
+        let live = state.leases.get(&target).filter(|lease| pass.active(runtime, lease));
+        let mut status = match live {
+            Some(lease) => TargetStatus { online: true, runtime_generation: lease.runtime_generation,
+                active_turn_id: lease.turn_id.clone(), ..TargetStatus::default() },
+            None => runtime.target_status(&target),
+        };
+        let queue = match input_queue.as_ref() {
+            Some(queue) => queue,
+            None => input_queue.insert(store.queue_repository()?),
+        };
         timing.stage(ControlStage::StoreRead);
-        let snapshot = store.shared()?;
+        // Result preemption and admission preparation can use the same
+        // committed view. Any later hold change or dispatch revalidates live state.
+        let snapshot = match target_snapshot {
+            Some(snapshot) => snapshot,
+            None => store.shared()?,
+        };
+        // Observe lease/runtime changes every pass. Only an already established
+        // wait can omit projection; this path never selects or submits an item.
+        let watch = match busy_queue::observe(&target, &by_target[&target], &state, &snapshot, &status,
+            || *queue_head.get_or_init(|| queue.scheduler_queue_head().ok())) {
+            busy_queue::Check::Waiting => {
+                report.waits.insert(target, "targetBusy".into());
+                continue;
+            }
+            busy_queue::Check::Project(watch) => watch,
+        };
+        // A turn-only probe may keep waiting, but only full current runtime
+        // status may feed planning, holds, dispatch or a reconnect.
+        if live.is_some() { status = runtime.target_status(&target); }
         report.queue_projections += 1;
-        status.admission = Some(if status.online {
-            queue.admission_with_state(&target, &snapshot)?
-        } else {
-            queue.numbered_admission_with_state(&target, &snapshot)?
-        });
-        let (planned, selected) = target_plan(&snapshot, &target, &status).unwrap_or_default();
+        let Some(plan) = timing.dispatch_step("prepareTargetAdmission", || {
+            queue.prepare_scheduler_admission(&target, &snapshot, status.online)
+        })? else { continue; };
+        status.admission = Some(plan.snapshot.clone());
+        let (planned, selected) = target_plan(&snapshot, &target, &status, now).unwrap_or_default();
         let changed = planned.iter().filter(|ask| ask.execution != ExecutionState::PendingReview).any(|ask| {
             let hold = planned_hold(&snapshot, &target, &status, ask, selected.as_deref(), now);
             ask.hold != hold || (ask.options.if_busy == IfBusy::Fail && hold.is_some())
         });
+        if !changed && selected.is_none() && planned.len() == by_target[&target].len() {
+            if let Some(watch) = watch { watch.confirm(&target); }
+        }
         let head = if changed {
-            report.queue_projections += 1;
             timing.stage(ControlStage::StoreWrite);
-            store.with_state(|state| -> anyhow::Result<_> {
-                status.admission = Some(if status.online {
-                    queue.admission_with_state(&target, state)?
-                } else {
-                    queue.numbered_admission_with_state(&target, state)?
-                });
-                Ok(plan_target(state, &target, &status, now))
-            })??
+            timing.dispatch_step("commitTargetAdmission", || store.try_with_state(|state| {
+                queue.scheduler_admission_is_current(&target, state, status.online, &plan)
+                    .then(|| plan_target(state, &target, &status, now))
+                    .flatten()
+            }))?.flatten()
         } else {
             selected.clone().filter(|id| !ridealongs_first(&snapshot, &target, &status, id))
         };
+        if let Some(ask) = selected.as_ref().and_then(|id| snapshot.asks.get(id)) {
+            let candidate = IdleHead {
+                generation: status.runtime_generation,
+                ask_id: ask.ask_id.clone(),
+                revision: ask.revision,
+                priority_input: priority_input(&target, &plan.snapshot).map(|row| row.id.clone()),
+            };
+            if candidate.current(&snapshot, &target, now) {
+                report.idle_heads.insert(target.clone(), candidate);
+            }
+        }
         if let Some(ask_id) = head {
             timing.stage(ControlStage::Dispatch);
             timing.dispatch_step("admit", || {
@@ -2840,13 +3282,13 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
             if !status.online && status.reconnectable {
                 timing.stage(ControlStage::Dispatch);
                 if let Err(error) = timing.dispatch_step("reconnect", || runtime.reconnect(&target)) {
-                    eprintln!("asks: reconnect of {target} failed: {error:#}");
+                    eprintln!("delegation: reconnect of {target} failed: {error:#}");
                 }
                 continue;
             }
             timing.stage(ControlStage::Dispatch);
             timing.dispatch_step("wake", || {
-                maybe_wake(world, runtime, store, directory, &target, &status, &mut provenance, &mut report, now)
+                maybe_wake(world, runtime, store, directory, &target, &status, &targets, &mut provenance, wake_retry, &mut report, now)
             })?;
         }
     }
@@ -2868,7 +3310,7 @@ fn reserve_auto_wake(
     let expected_controller=head.controller().ok();
     if expected_controller.is_none() {return Ok(false);}
     let routing_required=has_routing(head)||(world.route_legacy_project_asks()&&head.project_id.is_some());
-    with_admission_state(world,store,|state,authority,controllers,host| {
+    with_ask_admission_state(world,store,Some(head),None,|state,authority,controllers,host| {
         let Some(current)=state.asks.get(&head.ask_id) else {return false};
         if current.revision!=head.revision || current.target_cutex_session_id!=target
             || !(current.execution==ExecutionState::Queued||current.resume_pending())
@@ -2899,76 +3341,92 @@ fn maybe_wake(
     directory: &Directory,
     target: &str,
     status: &TargetStatus,
+    targets: &[String],
     provenance: &mut Option<std::collections::BTreeMap<String, super::children::Provenance>>,
+    wake_retry: &mut WakeRetry,
     report: &mut TickReport,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
     if status.online || status.blocked.is_some() {
+        wake_retry.entries.remove(target);
         return Ok(());
     }
-    let state = store.snapshot()?;
+    // Read again after admission, which may have changed the holds. Borrow
+    // candidates from this immutable view. Reservation still checks live state.
+    let state = store.shared()?;
+    if super::wake::recently_woken(&state, target, now) {
+        return Ok(());
+    }
     // Waiting asks in admission order. The first ask whose requester may
     // start the target decides (2026-10-14 e2e: an owner's or a peer's ask
     // at the head, which may not start an explicit-launch worker, must not
     // keep its Director's later delegation from the reviewed relaunch that
     // `agent_delegate` already promised it); otherwise the head's reason.
-    let waiting: Vec<AskRecord> = status
-        .admission
-        .as_ref()
-        .map(|admission| {
-            admission
-                .items
-                .iter()
-                .filter(|item| item.kind == "ask")
-                .filter_map(|item| state.asks.get(&item.id))
-                .filter(|ask| ask.execution == ExecutionState::Queued || ask.resume_pending())
-                .filter(|ask| matches!(ask.hold, Some(Hold::Blocked { by: BlockedReason::RuntimeDown | BlockedReason::Budget })))
-                .map(|ask| (**ask).clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    // The head itself must be waiting for the runtime (as before).
-    let head_waits = status
-        .admission
-        .as_ref()
-        .and_then(|admission| admission.items.iter().find(|item| item.kind == "ask"))
-        .is_some_and(|item| waiting.first().is_some_and(|ask| ask.ask_id == item.id));
-    if !head_waits || super::wake::recently_woken(&state, target, now) {
+    let Some(admission) = &status.admission else { return Ok(()) };
+    let mut items = admission.items.iter().filter(|item| item.kind == "ask");
+    let Some(first) = items.next() else { return Ok(()) };
+    let waiting = |item: &crate::management::v2::admission::AdmissionItem| {
+        let ask = &**state.asks.get(&item.id)?;
+        ((ask.execution == ExecutionState::Queued || ask.resume_pending())
+            && matches!(ask.hold, Some(Hold::Blocked { by: BlockedReason::RuntimeDown | BlockedReason::Budget })))
+            .then_some(ask)
+    };
+    // A stale or non-waiting head cannot be bypassed by a later item.
+    let Some(first_ask) = waiting(first) else { return Ok(()) };
+    if first_ask.ask_id != first.id {
         return Ok(());
     }
-    let provenance = provenance.get_or_insert_with(|| super::children::provenance(&world.agent_facts()));
     let archived = directory.get(target).is_none_or(|info| info.archived);
+    let key = WakeRetryKey {
+        asks: std::iter::once(first_ask).chain(items.clone().filter_map(waiting))
+            .map(|ask| (ask.ask_id.clone(), ask.revision)).collect(),
+        roster_revision: directory.roster_revision(),
+        runtime_generation: status.runtime_generation,
+        reconnectable: status.reconnectable,
+        owner_offline: state.owner_offline.contains(target),
+        paused: state.pauses.contains_key(target) || super::agent_pause::is_paused(&state, target),
+        archived,
+    };
+    if let Some(reason) = wake_retry.deferred(target, &key, now) {
+        report.waits.insert(target.into(), reason.into());
+        return Ok(());
+    }
+    let provenance = provenance.get_or_insert_with(|| super::children::provenance(&world.wake_facts(targets)));
     let limits = world.limits();
     let decide = |ask: &AskRecord| {
         super::wake::decide(&state, provenance, ask, archived, limits.agent_started_online_per_domain, &|session| {
             state.presence.get(session).is_some_and(|presence| presence.online)
         })
     };
-    let (head, decision) = waiting
-        .iter()
-        .map(|ask| (ask, decide(ask)))
-        .find(|(_, decision)| !matches!(decision, super::wake::WakeDecision::Never(_)))
-        .unwrap_or_else(|| (&waiting[0], decide(&waiting[0])));
-    let head = head.clone();
+    let first_decision = decide(first_ask);
+    let alternative = if matches!(first_decision, super::wake::WakeDecision::Never(_)) {
+        items.filter_map(waiting)
+            .map(|ask| (ask, decide(ask)))
+            .find(|(_, decision)| !matches!(decision, super::wake::WakeDecision::Never(_)))
+    } else { None };
+    let (head, decision) = alternative.unwrap_or((first_ask, first_decision));
+    if !matches!(decision, super::wake::WakeDecision::Never(_)) {
+        wake_retry.entries.remove(target);
+    }
     match decision {
         super::wake::WakeDecision::Wake { domain } => {
-            if !reserve_auto_wake(world,store,target,&head,&domain,limits.agent_started_online_per_domain,now)? {return Ok(());}
+            if !reserve_auto_wake(world,store,target,head,&domain,limits.agent_started_online_per_domain,now)? {return Ok(());}
             report.waits.insert(target.into(), "runtimeStarting".into());
             if let Err(error) = runtime.wake(target) {
                 store.with_state(|state| super::wake::finish_wake(state,target,&super::now_rfc3339(now)))?;
-                eprintln!("asks: auto-wake of {target} failed: {error:#}");
+                eprintln!("delegation: auto-wake of {target} failed: {error:#}");
             }
         }
         super::wake::WakeDecision::RelaunchReviewed { domain, requester } => {
-            if !reserve_auto_wake(world,store,target,&head,&domain,limits.agent_started_online_per_domain,now)? {return Ok(());}
+            if !reserve_auto_wake(world,store,target,head,&domain,limits.agent_started_online_per_domain,now)? {return Ok(());}
             report.waits.insert(target.into(), "reviewedRelaunch".into());
             if let Err(error) = runtime.relaunch_reviewed(target, &requester, &head.ask_id) {
                 store.with_state(|state| super::wake::finish_wake(state,target,&super::now_rfc3339(now)))?;
-                eprintln!("asks: reviewed relaunch of {target} for {requester} failed: {error:#}");
+                eprintln!("delegation: reviewed relaunch of {target} for {requester} failed: {error:#}");
             }
         }
         super::wake::WakeDecision::ManagedOnline { domain, requester } => {
-            if !reserve_auto_wake(world,store,target,&head,&domain,limits.agent_started_online_per_domain,now)? {return Ok(());}
+            if !reserve_auto_wake(world,store,target,head,&domain,limits.agent_started_online_per_domain,now)? {return Ok(());}
             report.waits.insert(target.into(), "managedOnline".into());
             let context = crate::agent_management::AutomaticManagedOnline {
                 ask_id: head.ask_id.clone(), target: target.into(), controller: requester,
@@ -2976,7 +3434,7 @@ fn maybe_wake(
             };
             if let Err(error) = runtime.managed_online(context.clone()) {
                 store.with_state(|state| super::wake::finish_wake(state,target,&context.reserved_at))?;
-                eprintln!("asks: automatic managed online of {target} failed: {error:#}");
+                eprintln!("delegation: automatic managed online of {target} failed: {error:#}");
             }
         }
         super::wake::WakeDecision::OverBudget { domain } => {
@@ -2985,17 +3443,24 @@ fn maybe_wake(
         }
         super::wake::WakeDecision::Never(reason) => {
             report.waits.insert(target.into(), reason.into());
-            // The owner paused it (and is told by the pause) or archived it
-            // (the tick fails those asks); other real refusals explain the
-            // explicit owner/authorized-manager start options.
+            // The owner paused its delegations or the whole agent (the owner or
+            // its Director, who know; the delegation starts on resume, and an
+            // online action would not help) or archived it (the tick fails those
+            // asks); other real refusals explain the explicit
+            // owner/authorized-manager start options.
             let known = state.owner_action.get(target);
             let all_known = state
                 .waiting_for_target(target)
                 .iter()
                 .filter(|ask| ask.execution == ExecutionState::Queued)
                 .all(|ask| known.is_some_and(|known| known.contains(&ask.ask_id)));
-            if !all_known && !matches!(reason, "ownerPaused" | "archived") {
+            if !all_known && !matches!(reason, "ownerPaused" | "agentPaused" | "archived") {
                 store.with_state(|state| super::wake::record_owner_action(state, target, reason, None, now))?;
+            }
+            if matches!(reason, "ownerStartRequired" | "ownerStopped" | "policy" | "handoverPending") {
+                wake_retry.refused(target, key, reason, now);
+            } else {
+                wake_retry.entries.remove(target);
             }
         }
     }
@@ -3018,6 +3483,74 @@ pub fn describe_target(state: &AskState, target: &str) -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_wake_refusal_backs_off_and_authority_updates_retry_now() {
+        let start = Utc::now();
+        let seconds = |count| start + chrono::Duration::seconds(count);
+        let key = WakeRetryKey {
+            asks: vec![("ask-1".into(), 1)], roster_revision: Some(4), runtime_generation: 1,
+            reconnectable: false, owner_offline: true, paused: false, archived: false,
+        };
+        let mut retry = WakeRetry::default();
+        retry.refused("target", key.clone(), "ownerStopped", start);
+        assert_eq!(retry.deferred("target", &key, seconds(1)), Some("ownerStopped"));
+        assert_eq!(retry.deferred("target", &key, seconds(2)), None);
+        retry.refused("target", key.clone(), "ownerStopped", seconds(2));
+        assert_eq!(retry.deferred("target", &key, seconds(5)), Some("ownerStopped"));
+        retry.refused("target", key.clone(), "ownerStopped", seconds(6));
+        assert_eq!(retry.deferred("target", &key, seconds(13)), Some("ownerStopped"));
+        assert_eq!(retry.deferred("target", &key, seconds(14)), None);
+        for changed in [
+            WakeRetryKey { owner_offline: false, ..key.clone() },
+            WakeRetryKey { roster_revision: Some(5), ..key.clone() },
+            WakeRetryKey { runtime_generation: 2, ..key.clone() },
+            WakeRetryKey { asks: vec![("ask-1".into(), 2)], ..key.clone() },
+        ] {
+            assert_eq!(retry.deferred("target", &changed, seconds(7)), None);
+        }
+    }
+
+    #[test]
+    fn stopped_session_does_not_automatically_flush_its_owner_queue_head() {
+        use crate::management::v2::admission::AdmissionItem;
+        let (store, _path) = temp_store("stop-asks-resume");
+        let session = format!("cutex.stop-resume-{}", uuid::Uuid::new_v4());
+        let now = Utc::now();
+        let ask_id = store.with_state(|state| {
+            let mut request = new_ask("after-stop", "queued after the owner's message");
+            request.target_cutex_session_id = session.clone();
+            state.create_ask(request, now).unwrap().0.ask_id
+        }).unwrap();
+        let mut admission = AdmissionSnapshot::default();
+        admission.items.push(AdmissionItem {
+            kind: "owner".into(),
+            id: "next".into(),
+            position: 1,
+            enqueued_at: Utc::now().to_rfc3339(),
+            state: "waiting".into(),
+            hold: None,
+            delivery_kind: None,
+            label: None,
+            included_notes: Vec::new(),
+        });
+        admission.items.push(AdmissionItem {
+            kind: "ask".into(), id: ask_id.clone(), position: 2, ..admission.items[0].clone()
+        });
+        store.with_state(|state| {
+            assert!(owner_may_flush(state, &session, &admission, Some("next")));
+            crate::asks::control::hold_queue_for_exact_interrupt(state, &session, now);
+            assert!(!owner_may_flush(state, &session, &admission, Some("next")));
+        }).unwrap();
+        crate::management::v2::admission::take_change(&session);
+        crate::asks::control::owner_resume_in_store(&store, &session, now).unwrap();
+        assert!(crate::management::v2::admission::take_change(&session), "asks resume must wake the idle queue");
+        store.inspect(|state| {
+            assert!(owner_may_flush(state, &session, &admission, Some("next")));
+            admission.items.remove(0);
+            assert_eq!(admissible_head(state, &session, &admission, now).map(|head| head.id.as_str()), Some(ask_id.as_str()));
+        }).unwrap();
+    }
     use crate::agent_management::envelope::SandboxLevel;
     use crate::asks::directory::tests::directory;
     use crate::asks::gate::tests::{inputs, party};
@@ -3030,6 +3563,7 @@ pub(crate) mod tests {
         use crate::asks::continuation::{self as c,Actor,AttemptIdentity,DeclareRequest,Guards};
         let (world,dir)=world("routing-other-continuation");
         let (store,store_dir)=temp_store("routing-other-continuation");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime=FakeRuntime::idle(&[TARGET]);let now=Utc::now();
         let (waiting,queued)=store.with_state(|state| {
             let waiting=state.create_ask(new_ask("timer-review","waiting review"),now).unwrap().0.ask_id;
@@ -3054,10 +3588,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn late_lease_writer_defers_dispatch_and_rechecks_pause() {
+        let (world, root) = world("late-lease");
+        let (store, dir) = temp_store("late-lease");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
+        let runtime = FakeRuntime::idle(&[TARGET]);
+        let now = Utc::now();
+        let id = store.with_state(|s| s.create_ask(new_ask("lease", "work"), now).unwrap().0.ask_id).unwrap();
+        let attempt = || {
+            let mut report = TickReport::default();
+            admit(&world, &runtime, &store, &world.directory, TARGET, &runtime.target_status(TARGET), &id, &mut report, now)?;
+            Ok::<_, anyhow::Error>(report)
+        };
+        for owner in [false, true] {
+            let report = store.with_late_lease_writer(owner, attempt);
+            assert!(report.admitted.is_empty());
+            assert!(runtime.submitted.borrow().is_empty());
+            let state = store.shared().unwrap();
+            assert!(state.leases.is_empty() && state.asks[&id].attempts.is_empty());
+        }
+        store.with_state(|s| super::super::control::runtime_gate_pause(s, TARGET, 1, now)).unwrap();
+        assert!(attempt().unwrap().admitted.is_empty());
+        assert!(runtime.submitted.borrow().is_empty());
+        assert!(store.with_state(|s| super::super::control::runtime_gate_opened(s, TARGET, None, "turnStarted", now)).unwrap());
+        assert_eq!(attempt().unwrap().admitted, [id.clone()]);
+        assert_eq!(runtime.submitted.borrow().len(), 1);
+        let state = store.shared().unwrap();
+        assert_eq!(state.asks[&id].attempts.len(), 1);
+        assert_eq!(state.leases.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn final_admission_always_defers_on_lifecycle_even_without_visible_routing_or_pause() {
-        let _home=crate::profiles::lifecycle::tests::TestHome::new();
         let (world,root)=world("admission-try-all");
         let (store,store_root)=temp_store("admission-try-all");
+        let _instance = crate::asks::store::tests::private_authority(&store_root);
         let roster=crate::agent_management::AgentManagementStore::open_default().unwrap();
         let fence=roster.lock_mutations().unwrap();
         let before=store.snapshot().unwrap();
@@ -3075,9 +3642,9 @@ pub(crate) mod tests {
     #[test]
     fn final_auto_wake_sees_a_pause_committed_after_the_planning_snapshot() {
         use crate::asks::{project_control as control,routing_policy::{integration as route,RoutingActor}};
-        let _home=crate::profiles::lifecycle::tests::TestHome::new();
         let (world,root)=world("wake-final-pause");
         let (store,store_root)=temp_store("wake-final-pause");
+        let _instance = crate::asks::store::tests::private_authority(&store_root);
         let now=Utc::now();
         let host=route::local_host_id();
         let head=store.with_state(|s|s.create_ask(new_ask("wake-final-pause","queued work"),now).unwrap().0).unwrap();
@@ -3178,6 +3745,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn idle_review_and_reminders_each_read_once_then_observe_a_new_question() {
+        let (world, root) = world("review-probe");
+        let (store, dir) = temp_store("review-probe");
+        let now = Utc::now();
+        let runtime = FakeRuntime::default();
+        let id = store.with_state(|state| {
+            state.create_ask(new_ask("review-probe", "question"), now).unwrap().0.ask_id
+        }).unwrap();
+        let mut timing = ControlTrace::new(ControlPath::AsksAdmission);
+        let mut report = TickReport::default();
+        let reads = &crate::asks::store::TEST_SHARED_READS;
+        let before = reads.get();
+        review_preflight(&world, &runtime, &store, now, &mut report, &mut timing).unwrap();
+        assert_eq!(reads.get() - before, 1);
+        send_compaction_reminders(&runtime, &store, 10, now).unwrap();
+        assert_eq!(reads.get() - before, 2);
+        store.with_state(|state| {
+            state.questions.insert("q".into(), pending_question("q", &id, now));
+        }).unwrap();
+        review_preflight(&world, &runtime, &store, now, &mut report, &mut timing).unwrap();
+        assert!(store.inspect(|state| state.questions["q"].routed_to_owner_at.is_some()).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn question_status_probes_release_store_lock_and_deduplicate_requesters() {
         let (store, dir) = temp_store("question-status-lock");
         let now = Utc::now();
@@ -3260,6 +3853,7 @@ pub(crate) mod tests {
         pub facts: Vec<crate::asks::children::AgentFacts>,
         /// Artifact tools run on this host (temporary store, fixed paths).
         pub artifacts: Option<std::rc::Rc<crate::artifacts::host::tests::TestHost>>,
+        document_dir: std::path::PathBuf,
     }
 
     impl SchedulerWorld for FakeWorld {
@@ -3270,6 +3864,9 @@ pub(crate) mod tests {
         fn result_coalescing(&self) -> crate::config::result_coalescing::ResultCoalescing { self.result_settings }
         fn directory(&self) -> Result<Directory, AskError> {
             Ok(self.directory.clone())
+        }
+        fn all_unretired(&self, targets: &[&str]) -> bool {
+            targets.iter().all(|id| self.directory.get(id).is_some_and(|agent| !agent.archived))
         }
         fn gate_inputs(&self, requester: Option<&str>, _target: &str) -> Result<GateInputs, AskError> {
             GATE_CALLS.with(|calls| calls.borrow_mut().push(requester.map(str::to_string)));
@@ -3286,7 +3883,7 @@ pub(crate) mod tests {
             self.facts.clone()
         }
         fn document_store(&self) -> Option<crate::documents::DocumentStore> {
-            Some(crate::documents::DocumentStore::at(std::env::temp_dir().join("cutex-asks-fake-documents")))
+            Some(crate::documents::DocumentStore::at(&self.document_dir))
         }
         fn artifact_host(&self) -> Option<&dyn crate::artifacts::host::ArtifactHost> {
             self.artifacts.as_deref().map(|host| host as &dyn crate::artifacts::host::ArtifactHost)
@@ -3309,6 +3906,7 @@ pub(crate) mod tests {
         pub resumes: RefCell<Vec<String>>,
         pub responses: RefCell<Vec<(String, Value, Value)>>,
         pub turns: RefCell<BTreeMap<String, Value>>,
+        pub history_backend: std::cell::Cell<Option<crate::session::model::CutexSessionRuntimeBackend>>,
         pub wakes: RefCell<Vec<String>>,
         /// `(target, requester)` of reviewed relaunches.
         pub relaunches: RefCell<Vec<(String, String)>>,
@@ -3339,6 +3937,7 @@ pub(crate) mod tests {
             let runtime = Self::default();
             runtime.reminder_fence.set(true);
             runtime.stop_answer.set(true);
+            runtime.history_backend.set(Some(crate::session::model::CutexSessionRuntimeBackend::Host));
             for session in sessions {
                 runtime.status.borrow_mut().insert(
                     session.to_string(),
@@ -3471,6 +4070,9 @@ pub(crate) mod tests {
             if let Some(hook) = self.read_turn_hook.borrow_mut().take() { hook(); }
             self.turns.borrow().get(turn_id).cloned()
         }
+        fn read_turn_for_reconciliation(&self, session: &str, turn_id: &str) -> Option<ReconciliationTurn> {
+            self.read_turn(session, turn_id).map(|turn| ReconciliationTurn { turn, backend: self.history_backend.get() })
+        }
         fn respond_question(&self, session: &str, _generation: u64, _response_id: &str, request_id: &Value, response: QuestionResponse<'_>) -> RespondOutcome {
             self.responses.borrow_mut().push((session.to_string(), request_id.clone(), json!({"answers":response.answers})));
             RespondOutcome::Submitted
@@ -3501,6 +4103,7 @@ pub(crate) mod tests {
         // The retired requester is outside the target's boundary now; the new Director is inside.
         world.directory = directory(&[(REQUESTER, "Eva", Some("beta")), (NEW, "AlphaProfile", Some("alpha")), (TARGET, "Kimi", Some("alpha"))]);
         let (store, store_dir) = temp_store("handover-admit");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -3553,8 +4156,18 @@ pub(crate) mod tests {
             approvals: ApprovalStore::at(dir.join("approvals.json")),
             facts: Vec::new(),
             artifacts: None,
+            document_dir: dir.join("documents"),
         };
         (world, dir)
+    }
+
+    #[test]
+    fn fake_worlds_with_the_same_label_have_private_documents() {
+        let (first, first_root) = world("document-isolation");
+        let (second, second_root) = world("document-isolation");
+        assert_ne!(first_root, second_root);
+        assert_eq!(first.document_store().unwrap().dir(), first_root.join("documents"));
+        assert_eq!(second.document_store().unwrap().dir(), second_root.join("documents"));
     }
 
     /// Finish the running turn of `session` in the fake runtime and in the
@@ -3571,6 +4184,7 @@ pub(crate) mod tests {
     fn fifo_one_ask_per_turn_with_owner_input_first() {
         let (world, dir) = world("fifo");
         let (store, store_dir) = temp_store("fifo");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         runtime.set(TARGET, |status| {
             status.active_turn_id = Some("owner-turn".into());
@@ -3703,8 +4317,12 @@ pub(crate) mod tests {
 
     #[test]
     fn ridealongs_coalesce_before_numbered_owner_and_ask_turns() {
+        if crate::asks::store::tests::run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("mixed-admission");
         let (store, store_dir) = temp_store("mixed-admission");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let queue = store.queue_repository().unwrap();
         let owner_a = queued_owner(&store, "owner-a");
@@ -3747,6 +4365,7 @@ pub(crate) mod tests {
         for to_tail in [true, false] {
             let (world, dir) = world("admission-active-move");
             let (store, store_dir) = temp_store("admission-active-move");
+            let _instance = crate::asks::store::tests::private_authority(&store_dir);
             let runtime = FakeRuntime::idle(&[TARGET]);
             let now = Utc::now();
             let first = store.with_state(|state| state.create_ask(new_ask("A", "A"), now).unwrap().0.ask_id).unwrap();
@@ -3793,13 +4412,14 @@ pub(crate) mod tests {
     fn paused_asks_do_not_block_owner_and_resume_keeps_order() {
         let (world, dir) = world("admission-pause-move");
         let (store, store_dir) = temp_store("admission-pause-move");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let first = store.with_state(|state| state.create_ask(new_ask("first", "first"), now).unwrap().0.ask_id).unwrap();
         let owner = queued_owner(&store, "owner");
         let second = store.with_state(|state| state.create_ask(new_ask("second", "second"), now).unwrap().0.ask_id).unwrap();
         store.with_state(|state| {
-            state.pauses.insert(TARGET.into(), AdmissionPause { stop_answer_authorized: false,
+            state.pauses.insert(TARGET.into(), AdmissionPause { pause_id: None, stop_answer_authorized: false,
                 cutex_session_id: TARGET.into(), by: PausedBy::Owner,
                 since: now_rfc3339(now), origin: Some("ownerPause".into()), stop_hold: false, runtime_generation: None,
             });
@@ -3822,6 +4442,7 @@ pub(crate) mod tests {
     fn pending_review_is_excluded_and_does_not_block_later_ask() {
         let (world, dir) = world("pending-review-order");
         let (store, store_dir) = temp_store("pending-review-order");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let (first, second) = store.with_state(|state| {
@@ -3849,6 +4470,7 @@ pub(crate) mod tests {
     fn paused_owner_does_not_block_ask_and_auto_skips_held_asks() {
         let (world, dir) = world("paused-owner");
         let (store, store_dir) = temp_store("paused-owner");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let queue = store.queue_repository().unwrap();
         let owner = queued_owner(&store, "paused-owner");
@@ -3871,9 +4493,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn denied_continuation_yields_capacity_and_rechecks_when_evidence_changes() {
+        use crate::asks::routing_policy::{ActorKind, ApprovalState, RoutingActorAudit, RoutingApproval, RoutingRef};
+        let mut state = AskState::default();
+        let now = Utc::now();
+        let id = state.create_ask(new_ask("denied-continuation", "resume"), now).unwrap().0.ask_id;
+        let approval_id = "routing-approval-test";
+        let ask = state.asks.get_mut(&id).unwrap();
+        ask.execution = ExecutionState::Running;
+        ask.resume = Some(ResumeRecord { reason: ResumeReason::Resumed, since: now_rfc3339(now),
+            from_attempt: 0, jobs: Vec::new(), by: Some(ResumeBy::Owner), note: None });
+        ask.routing_approval_id = Some(approval_id.into());
+        let policy_revision = state.routing.policy("fixture").revision;
+        state.routing.approvals.insert(approval_id.into(), RoutingApproval {
+            id: approval_id.into(), project_id: "fixture".into(),
+            delegation_ref: RoutingRef::new("fixture", id.clone()).unwrap(),
+            request_digest: "fixture-digest".into(), policy_revision,
+            authority_epoch: 1, revision: 2, state: ApprovalState::Denied,
+            requested_by: RoutingActorAudit { kind: ActorKind::Owner, host_id: None,
+                session_id: None, name: None, redacted: false },
+            decided_by: None, decision_authority: None, decision_note: Some("already complete".into()),
+            created_at: now, decided_at: Some(now),
+        });
+        defer_routing_wait(&state, &id, now);
+        assert!(!ask_eligible(&state, TARGET, &state.asks[&id], now));
+        assert!(state.asks[&id].resume_pending());
+        assert_eq!(crate::asks::view::requester_view(&state, &state.asks[&id])["reviewDenialReason"], "already complete");
+        assert!(ask_eligible(&state, TARGET, &state.asks[&id], now + chrono::Duration::seconds(30)));
+        state.routing.approvals.get_mut(approval_id).unwrap().state = ApprovalState::Approved;
+        assert!(ask_eligible(&state, TARGET, &state.asks[&id], now));
+    }
+
+    #[test]
     fn woken_continuation_precedes_earlier_owner_and_new_ask() {
         let (world, dir) = world("continuation-priority");
         let (store, store_dir) = temp_store("continuation-priority");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let queue = store.queue_repository().unwrap();
         let owner = queued_owner(&store, "owner");
@@ -3901,6 +4556,19 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(store_dir);
     }
 
+    pub(crate) fn plan_idle_with_bus(
+        state: &mut AskState, target: &str,
+        next_step: Vec<crate::management::v2::admission::AdmissionNextStep>,
+    ) -> Option<String> {
+        let mut admission = crate::management::v2::admission::AdmissionSnapshot::default();
+        admission.items = crate::management::v2::admission::ask_items(state, target);
+        admission.next_step = next_step;
+        let status = TargetStatus {
+            online: true, exclusive_admission: true, admission: Some(admission), ..Default::default()
+        };
+        plan_target(state, target, &status, Utc::now())
+    }
+
     #[test]
     fn idle_fail_fast_ask_waits_for_ridealong_without_becoming_busy() {
         let (store, dir) = temp_store("idle-fail-ridealong");
@@ -3915,15 +4583,28 @@ pub(crate) mod tests {
             id: "pending-bus".into(), delivery_kind: "bus".into(), label: None,
             enqueued_at: now.to_rfc3339(), timing: "afterTurn".into(), next_step_at: None, wait_reason: None, held: None, ask_id: None,
             from: None, from_host: None, from_peer_instance_id: None, from_cutex_session_id: None, preview: None, eligible: true, settlement: None,
+            delivery_stall: None,
         });
         status.admission = Some(admission);
         assert_eq!(store.with_state(|state| plan_target(state, TARGET, &status, now)).unwrap(), None);
         let state = store.snapshot().unwrap();
         assert_eq!(state.asks[&ask].execution, ExecutionState::Queued);
         assert_eq!(state.asks[&ask].hold, None);
-        let (_, selected) = target_plan(&state, TARGET, &status).unwrap();
+        let (_, selected) = target_plan(&state, TARGET, &status, now).unwrap();
         assert_eq!(selected.as_deref(), Some(ask.as_str()));
         assert_eq!(target_wait_reason(&state, TARGET, &status, &state.asks[&ask], selected.as_deref(), now).as_deref(), Some("resultPriority"));
+        let head = IdleHead {
+            generation: status.runtime_generation, ask_id: ask.clone(),
+            revision: state.asks[&ask].revision, priority_input: Some("task".into()),
+        };
+        assert!(head.current(&state, TARGET, now));
+        assert!(!head.current(&state, "cutex.different-recipient", now));
+        let mut paused = state.clone();
+        super::super::control::owner_pause(&mut paused, TARGET, now);
+        assert!(!head.current(&paused, TARGET, now));
+        let mut changed = head.clone();
+        changed.revision += 1;
+        assert!(!changed.current(&state, TARGET, now));
         status.admission.as_mut().unwrap().next_step.clear();
         assert_eq!(target_wait_reason(&state, TARGET, &status, &state.asks[&ask], selected.as_deref(), now), None);
         assert_eq!(store.with_state(|state| plan_target(state, TARGET, &status, now)).unwrap(), Some(ask));
@@ -3934,6 +4615,7 @@ pub(crate) mod tests {
     fn busy_refusal_requeues_and_missing_n1_holds_or_fails_fast() {
         let (world, dir) = world("busy");
         let (store, store_dir) = temp_store("busy");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -3973,6 +4655,7 @@ pub(crate) mod tests {
     fn uncertain_submit_reconciles_by_message_id() {
         let (world, dir) = world("uncertain");
         let (store, store_dir) = temp_store("uncertain");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -4005,6 +4688,7 @@ pub(crate) mod tests {
     fn too_large_submit_renders_deeper_then_fails_and_is_never_retried() {
         let (world, dir) = world("too-large");
         let (store, store_dir) = temp_store("too-large");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", &"long brief line\n".repeat(400)), now).unwrap().0.ask_id).unwrap();
@@ -4102,6 +4786,7 @@ pub(crate) mod tests {
     fn refused_attempt_retry_reuses_its_consumed_approval() {
         let (world, dir) = world("refused-approval");
         let (store, store_dir) = temp_store("refused-approval");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         // The target can do more than the requester: delivery is gated.
@@ -4149,6 +4834,7 @@ pub(crate) mod tests {
                 let label = format!("{reason}-{continuation}");
                 let (world, dir) = world(&label);
                 let (store, store_dir) = temp_store(&label);
+                let _instance = crate::asks::store::tests::private_authority(&store_dir);
                 let runtime = FakeRuntime::idle(&[TARGET]);
                 let now = crate::asks::parse_time(&now_rfc3339(Utc::now())).unwrap();
                 let ask = store.with_state(|state| {
@@ -4230,6 +4916,7 @@ pub(crate) mod tests {
     fn runtime_gate_pause_holds_asks_and_lets_the_owner_go_first() {
         let (world, dir) = world("gate-pause");
         let (store, store_dir) = temp_store("gate-pause");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = crate::asks::parse_time(&now_rfc3339(Utc::now())).unwrap();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -4279,6 +4966,7 @@ pub(crate) mod tests {
         use super::super::control::{owner_pause, quota_reset_reopen, ORIGIN_RUNTIME_GATE, PAUSE_CHANGED_EVENT};
         let (world, dir) = world("quota-gate");
         let (store, store_dir) = temp_store("quota-gate");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = crate::asks::parse_time(&now_rfc3339(Utc::now())).unwrap();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -4315,6 +5003,7 @@ pub(crate) mod tests {
     fn runtime_gate_pause_ends_with_a_new_runtime_generation() {
         let (world, dir) = world("gate-restart");
         let (store, store_dir) = temp_store("gate-restart");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = crate::asks::parse_time(&now_rfc3339(Utc::now())).unwrap();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -4344,6 +5033,7 @@ pub(crate) mod tests {
     fn native_busy_retry_preserves_owner_pause_and_unknown_acceptance() {
         let (world, dir) = world("busy-unknown");
         let (store, store_dir) = temp_store("busy-unknown");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = crate::asks::parse_time(&now_rfc3339(Utc::now())).unwrap();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -4351,7 +5041,7 @@ pub(crate) mod tests {
         tick(&world, &runtime, &store, now).unwrap();
         // An owner's real pause still overrides the advisory native hold.
         store.with_state(|state| {
-            state.pauses.insert(TARGET.into(), AdmissionPause { stop_answer_authorized: false,
+            state.pauses.insert(TARGET.into(), AdmissionPause { pause_id: None, stop_answer_authorized: false,
                 cutex_session_id: TARGET.into(), by: PausedBy::Owner,
                 since: now_rfc3339(now), origin: Some("ownerStop".into()), stop_hold: true, runtime_generation: None,
             });
@@ -4383,6 +5073,7 @@ pub(crate) mod tests {
     fn failed_submits_back_off_and_fail_after_the_limit() {
         let (world, dir) = world("submit-retry");
         let (store, store_dir) = temp_store("submit-retry");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let mut now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -4430,6 +5121,7 @@ pub(crate) mod tests {
     fn submitting_attempt_of_a_restarted_runtime_ends_interrupted() {
         let (world, dir) = world("submit-restart");
         let (store, store_dir) = temp_store("submit-restart");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -4461,6 +5153,7 @@ pub(crate) mod tests {
     fn failed_status_queries_back_off_then_end_outcome_unknown() {
         let (world, dir) = world("status-retry");
         let (store, store_dir) = temp_store("status-retry");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         // Millisecond precision, like the stored `notBefore`.
         let now = crate::asks::parse_time(&now_rfc3339(Utc::now())).unwrap();
@@ -4504,6 +5197,7 @@ pub(crate) mod tests {
         let (world, dir) = world("review");
         world.inputs.borrow_mut().requester = Some(party(REQUESTER, SandboxLevel::ReadOnly, &[], "chatgpt"));
         let (store, store_dir) = temp_store("review");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("g", "x"), now).unwrap().0.ask_id).unwrap();
@@ -4518,7 +5212,7 @@ pub(crate) mod tests {
         world.approvals.decide(&approval, true, None, now).unwrap();
         // Owner pause holds even an approved ask.
         store.with_state(|state| {
-            state.pauses.insert(TARGET.into(), AdmissionPause { stop_answer_authorized: false, cutex_session_id: TARGET.into(), by: PausedBy::Owner, since: "t".into(), origin: None, stop_hold: false, runtime_generation: None })
+            state.pauses.insert(TARGET.into(), AdmissionPause { pause_id: None, stop_answer_authorized: false, cutex_session_id: TARGET.into(), by: PausedBy::Owner, since: "t".into(), origin: None, stop_hold: false, runtime_generation: None })
         }).unwrap();
         tick(&world, &runtime, &store, now).unwrap();
         let state = store.snapshot().unwrap();
@@ -4537,7 +5231,7 @@ pub(crate) mod tests {
             [(REQUESTER.to_string(), "alpha".to_string()), (TARGET.to_string(), "beta".to_string())].into(),
             Default::default(),
         );
-        let world2 = FakeWorld { result_settings: Default::default(), directory: outside, inputs: RefCell::new(world.inputs.borrow().clone()), approvals: ApprovalStore::at(dir.join("a2.json")), facts: Vec::new(), artifacts: None };
+        let world2 = FakeWorld { result_settings: Default::default(), directory: outside, inputs: RefCell::new(world.inputs.borrow().clone()), approvals: ApprovalStore::at(dir.join("a2.json")), facts: Vec::new(), artifacts: None, document_dir: world.document_dir.clone() };
         world2.inputs.borrow_mut().requester = Some(party(REQUESTER, SandboxLevel::FullAccess, &[], "chatgpt"));
         let revoked = store.with_state(|state| state.create_ask(new_ask("r", "x"), now).unwrap().0.ask_id).unwrap();
         assert_eq!(tick(&world2, &runtime, &store, now).unwrap().failed, vec![revoked.clone()]);
@@ -4553,6 +5247,7 @@ pub(crate) mod tests {
         let (world, dir) = world("offline");
         world.inputs.borrow_mut().requester = Some(party(REQUESTER, SandboxLevel::ReadOnly, &[], "chatgpt"));
         let (store, store_dir) = temp_store("offline");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::default();
         let now = Utc::now();
         let mut owner = new_ask("o", "from the owner");
@@ -4575,9 +5270,13 @@ pub(crate) mod tests {
 
     #[test]
     fn missed_event_completion_releases_lease_without_redelivery() {
+        if crate::asks::store::tests::run_with_private_hot_cache() {
+            return;
+        }
         for restarted in [false, true] {
             let (world, dir) = world("missed-event-end");
             let (store, store_dir) = temp_store("missed-event-end");
+            let _instance = crate::asks::store::tests::private_authority(&store_dir);
             let runtime = FakeRuntime::idle(&[TARGET]);
             let now = Utc::now();
             let delivery = queued_answer(&store, "missed-answer", now);
@@ -4738,6 +5437,7 @@ pub(crate) mod tests {
     fn restart_and_held_reconciliation() {
         let (world, dir) = world("recover");
         let (store, store_dir) = temp_store("recover");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let later = now + chrono::Duration::seconds(BOUND_SETTLE_SECS + 1);
@@ -4755,7 +5455,7 @@ pub(crate) mod tests {
             status.runtime_generation = 2;
         });
         let report = tick(&world, &runtime, &store, now).unwrap();
-        assert_eq!(report.interrupted, vec![first.clone()]);
+        assert!(report.interrupted.is_empty(), "verified completion is not an interruption");
         let state = store.snapshot().unwrap();
         assert_eq!(state.asks[&first].execution, ExecutionState::Answered);
         assert!(state.leases.is_empty());
@@ -4815,6 +5515,39 @@ pub(crate) mod tests {
         assert!(matches!(busy_hold("pending_obligation"), Hold::TargetBusy { .. }));
     }
 
+    #[test]
+    fn stale_wake_head_cannot_be_skipped_and_reads_do_not_copy_the_store() {
+        let (world, dir) = world("stale-wake-head");
+        let (store, store_dir) = temp_store("stale-wake-head");
+        let runtime = FakeRuntime::default();
+        let now = Utc::now();
+        let second = store.with_state(|state| {
+            let id = state.create_ask(new_ask("second", "work"), now).unwrap().0.ask_id;
+            state.update_ask(&id, now, |ask| {
+                ask.hold = Some(Hold::Blocked { by: BlockedReason::RuntimeDown });
+            });
+            id
+        }).unwrap();
+        let mut admission = AdmissionSnapshot::default();
+        for id in ["already-removed".to_string(), second] {
+            admission.items.push(crate::management::v2::admission::AdmissionItem {
+                kind: "ask".into(), id, position: admission.items.len() as u64 + 1,
+                enqueued_at: now_rfc3339(now), state: "waiting".into(), hold: None,
+                delivery_kind: None, label: None, included_notes: Vec::new(),
+            });
+        }
+        let status = TargetStatus { admission: Some(admission), ..Default::default() };
+        let mut provenance = None;
+        let before = crate::asks::store::whole_state_copies_on_this_thread();
+        maybe_wake(&world, &runtime, &store, &world.directory, TARGET, &status, &[TARGET.into()],
+            &mut provenance, &mut WakeRetry::default(), &mut TickReport::default(), now).unwrap();
+        assert_eq!(crate::asks::store::whole_state_copies_on_this_thread(), before);
+        assert!(provenance.is_none(), "a stale head must stop before policy or RPC");
+        assert!(runtime.wakes.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(store_dir);
+    }
+
     /// Acceptance §12.3 item 10 (part): an ask to an offline same-project
     /// peer wakes it once (retried after the retry window); an owner-stopped
     /// target is not woken.
@@ -4826,6 +5559,7 @@ pub(crate) mod tests {
             crate::asks::children::AgentFacts { cutex_session_id: TARGET.into(), project: Some("alpha".into()), ..Default::default() },
         ];
         let (store, store_dir) = temp_store("wake");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::default();
         let now = Utc::now();
         store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap()).unwrap();
@@ -4857,6 +5591,7 @@ pub(crate) mod tests {
             managed_online_by:vec![REQUESTER.into()], ..Default::default()
         }));
         let (store, store_dir) = temp_store("managed-upgrade-batch");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::default();
         let now = Utc::now();
         store.with_state(|state|for (i,target) in targets.iter().enumerate() {
@@ -4882,6 +5617,57 @@ pub(crate) mod tests {
         let _=std::fs::remove_dir_all(store_dir);
     }
 
+    #[test]
+    fn wake_refusal_skips_policy_reads_and_owner_release_wakes_in_same_pass() {
+        let (mut world, dir) = world("wake-refusal-integration");
+        world.facts = vec![
+            crate::asks::children::AgentFacts { cutex_session_id: REQUESTER.into(), project: Some("alpha".into()), ..Default::default() },
+            crate::asks::children::AgentFacts { cutex_session_id: TARGET.into(), project: Some("alpha".into()), ..Default::default() },
+        ];
+        let (store, store_dir) = temp_store("wake-refusal-integration");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
+        let runtime = FakeRuntime::default();
+        let now = Utc::now();
+        let ask_id = store.with_state(|state| {
+            let id = state.create_ask(new_ask("wake-refusal-integration", "work"), now).unwrap().0.ask_id;
+            state.update_ask(&id, now, |ask| {
+                ask.hold = Some(Hold::Blocked { by: BlockedReason::RuntimeDown });
+            });
+            super::super::wake::note_owner_runtime_action(state, TARGET, true);
+            id
+        }).unwrap();
+        let status = TargetStatus {
+            admission: Some(AdmissionSnapshot {
+                items: vec![crate::management::v2::admission::AdmissionItem {
+                    kind: "ask".into(), id: ask_id, position: 1, enqueued_at: now_rfc3339(now),
+                    state: "waiting".into(), hold: None, delivery_kind: None, label: None,
+                    included_notes: Vec::new(),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut wake_retry = WakeRetry::default();
+        let mut check = |now| {
+            let mut provenance = None;
+            let mut report = TickReport::default();
+            maybe_wake(&world, &runtime, &store, &world.directory, TARGET, &status, &[TARGET.into()],
+                &mut provenance, &mut wake_retry, &mut report, now).unwrap();
+            (provenance.is_some(), report.waits.remove(TARGET).unwrap())
+        };
+        assert_eq!(check(now), (true, "ownerStopped".into()));
+        let during_backoff = now + chrono::Duration::seconds(1);
+        assert_eq!(check(during_backoff), (false, "ownerStopped".into()));
+        assert!(runtime.wakes.borrow().is_empty());
+
+        store.with_state(|state| super::super::wake::note_owner_runtime_action(state, TARGET, false)).unwrap();
+        assert_eq!(check(during_backoff), (true, "runtimeStarting".into()));
+        assert_eq!(runtime.wakes.borrow().as_slice(), [TARGET]);
+        assert!(!wake_retry.entries.contains_key(TARGET));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(store_dir);
+    }
+
     /// Owner approval 2026-10-14: the Director's delegation starts its
     /// project's offline explicit-launch worker again on the owner's reviewed
     /// launch (reviewed relaunch, never a plain wake), records it for the
@@ -4900,6 +5686,7 @@ pub(crate) mod tests {
             },
         ];
         let (store, store_dir) = temp_store("reviewed-relaunch");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::default();
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -4936,6 +5723,7 @@ pub(crate) mod tests {
             crate::asks::children::AgentFacts { cutex_session_id: TARGET.into(), project: Some("alpha".into()), explicit_launch: true, ..Default::default() },
         ];
         let (store, store_dir) = temp_store("owner-action-coalesce");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::default();
         let now = Utc::now();
         let actionable = |store: &AskStore| {
@@ -5001,6 +5789,7 @@ pub(crate) mod tests {
             },
         ];
         let (store, store_dir) = temp_store("reviewed-relaunch-head");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::default();
         let now = Utc::now();
         let mut owner = new_ask("owner", "owner work");
@@ -5030,6 +5819,7 @@ pub(crate) mod tests {
             crate::asks::children::AgentFacts { cutex_session_id: TARGET.into(), project: Some("alpha".into()), ..Default::default() },
         ];
         let (store, store_dir) = temp_store("reconnect");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::default();
         runtime.set(TARGET, |status| status.reconnectable = true);
         let now = Utc::now();
@@ -5063,7 +5853,39 @@ pub(crate) mod tests {
     /// `blockedOwnerAction` item once, delivered as an event when it is idle,
     /// and the owner one notice.
     #[test]
+    fn a_paused_offline_target_wakes_nobody_and_asks_the_owner_for_nothing() {
+        // delegation-21edbd: the whole-agent pause is not a failed wake; the Director is not woken with online advice
+        // and the owner gets no ownerActionRequired. After resume the usual offline rules apply.
+        let (mut world, dir) = world("paused-offline");
+        world.facts = vec![
+            crate::asks::children::AgentFacts { cutex_session_id: REQUESTER.into(), project: Some("alpha".into()), ..Default::default() },
+            crate::asks::children::AgentFacts { cutex_session_id: TARGET.into(), project: Some("alpha".into()), explicit_launch: true, ..Default::default() },
+        ];
+        let (store, store_dir) = temp_store("paused-offline");
+        let runtime = FakeRuntime::idle(&[REQUESTER]);
+        let now = Utc::now();
+        store.with_state(|state| { crate::asks::agent_pause::pause(state, TARGET, "owner", None, now); }).unwrap();
+        store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap()).unwrap();
+        let report = tick(&world, &runtime, &store, now).unwrap();
+        assert!(report.events.is_empty(), "the requester is not woken");
+        let state = store.snapshot().unwrap();
+        assert!(state.owner_action.is_empty());
+        assert!(!state.deliveries.values().any(|d| d.ref_id == crate::asks::delivery::BLOCKED_OWNER_ACTION));
+        assert!(!state.notices.iter().any(|n| n.method == crate::asks::wake::OWNER_ACTION_EVENT));
+        // Resumed: an explicit-launch target needs the owner as before.
+        store.with_state(|state| { crate::asks::agent_pause::resume(state, TARGET); }).unwrap();
+        tick(&world, &runtime, &store, now).unwrap();
+        let state = store.snapshot().unwrap();
+        assert_eq!(state.notices.iter().filter(|n| n.method == crate::asks::wake::OWNER_ACTION_EVENT).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
     fn owner_action_needed_wakes_the_requester_once() {
+        if crate::asks::store::tests::run_with_private_hot_cache() {
+            return;
+        }
         let (mut world, dir) = world("owner-action");
         world.facts = vec![
             crate::asks::children::AgentFacts { cutex_session_id: REQUESTER.into(), project: Some("alpha".into()), ..Default::default() },
@@ -5075,6 +5897,7 @@ pub(crate) mod tests {
             },
         ];
         let (store, store_dir) = temp_store("owner-action");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[REQUESTER]);
         let now = Utc::now();
         let mut passive = new_ask("a", "x");
@@ -5123,8 +5946,12 @@ pub(crate) mod tests {
     /// as an event when it is idle.
     #[test]
     fn owner_stop_of_an_ask_turn_wakes_the_requester() {
+        if crate::asks::store::tests::run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("owner-stop");
         let (store, store_dir) = temp_store("owner-stop");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         let mut passive = new_ask("a", "x");
@@ -5165,6 +5992,7 @@ pub(crate) mod tests {
     fn compaction_mid_attempt_flags_the_answer_and_reminds_once() {
         let (world, dir) = world("compaction");
         let (store, store_dir) = temp_store("compaction");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "Review the parser"), now).unwrap().0.ask_id).unwrap();
@@ -5207,6 +6035,7 @@ pub(crate) mod tests {
     fn compaction_reminder_never_starts_a_turn_on_an_idle_agent() {
         let (world, dir) = world("compaction-idle");
         let (store, store_dir) = temp_store("compaction-idle");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "Review the parser"), now).unwrap().0.ask_id).unwrap();
@@ -5233,6 +6062,7 @@ pub(crate) mod tests {
     fn pending_compaction_fixture(label: &str) -> (FakeRuntime, AskStore, String, DateTime<Utc>, Vec<std::path::PathBuf>) {
         let (world, dir) = world(label);
         let (store, store_dir) = temp_store(label);
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask(label, "Only remind unfinished work"), now).unwrap().0.ask_id).unwrap();
@@ -5342,7 +6172,7 @@ pub(crate) mod tests {
         let now = Utc::now();
         store.with_state(|state| {
             state.events.insert("event".into(), EventOutboxRecord {
-                automatic_batch_id: None,
+                delegation_source_v1: false, automatic_batch_id: None,
                 held_runtime_generation: None,
                 event_id: "event".into(), cutex_session_id: REQUESTER.into(), delivery_ids: vec![], native_message_id: "message".into(),
                 event_artifact: None, turn_id: Some("event-turn".into()), acknowledged: false, created_at: now_rfc3339(now), view: None,
@@ -5375,6 +6205,7 @@ pub(crate) mod tests {
     fn abandoned_running_ask_to_an_archived_target_settles() {
         let (mut world, dir) = world("settle-archived");
         let (store, store_dir) = temp_store("settle-archived");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let mut review = new_ask("a", "x");
@@ -5426,6 +6257,7 @@ pub(crate) mod tests {
     fn offline_stop_deadline_is_absolute_and_never_fabricates_completion() {
         let (world, dir) = world("settle-offline");
         let (store, store_dir) = temp_store("settle-offline");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|s|s.create_ask(new_ask("a","x"),now).unwrap().0.ask_id).unwrap();
@@ -5450,6 +6282,7 @@ pub(crate) mod tests {
     fn offline_running_ask_without_a_stop_is_not_settled() {
         let (world, dir) = world("settle-nostop");
         let (store, store_dir) = temp_store("settle-nostop");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();

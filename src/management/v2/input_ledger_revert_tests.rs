@@ -316,12 +316,12 @@ fn claude_facts(action: &str, thread: &str, state: &str, committed: bool, remove
 
 fn sessions(root: &Path) -> Vec<SessionView> {
     vec![
-        SessionView { id: "codex-1".into(), thread_id: Some("thread-c".into()), claude_state_dir: None, codex: true },
+        SessionView { id: "codex-1".into(), thread_id: Some("thread-c".into()), claude_state_dir: None, codex: true, acp_native_session_id: None },
         SessionView { id: "claude-1".into(), thread_id: Some("thread-a".into()),
-            claude_state_dir: Some(root.join("runtime/claude/sessions/claude-1")), codex: false },
+            claude_state_dir: Some(root.join("runtime/claude/sessions/claude-1")), codex: false, acp_native_session_id: None },
         // A Claude session with the Codex thread id never takes a Codex receipt.
         SessionView { id: "claude-2".into(), thread_id: Some("thread-x".into()),
-            claude_state_dir: Some(root.join("runtime/claude/sessions/claude-2")), codex: false },
+            claude_state_dir: Some(root.join("runtime/claude/sessions/claude-2")), codex: false, acp_native_session_id: None },
     ]
 }
 
@@ -353,17 +353,51 @@ fn fixture_receipts(root: &Path) {
 fn only_completed_committed_receipts_count() {
     let root = std::env::temp_dir().join(format!("cutex-input-revert-receipts-{}", uuid::Uuid::new_v4().simple()));
     fixture_receipts(&root);
-    let found = receipts(&root.join("runtime"), &sessions(&root));
+    let found = receipts(&root.join("runtime"), &sessions(&root)).unwrap();
     assert_eq!(found, vec![
-        Receipt { session: "codex-1".into(), action_id: Some("revert-a".into()), removed: vec!["c3".into(), "c2".into()] },
-        Receipt { session: "claude-1".into(), action_id: Some("op-1".into()), removed: vec!["a2".into()] },
+        Receipt { session: "codex-1".into(), action_id: Some("revert-a".into()), removed: vec!["c3".into(), "c2".into()], acp_fence: None },
+        Receipt { session: "claude-1".into(), action_id: Some("op-1".into()), removed: vec!["a2".into()], acp_fence: None },
     ]);
     // Two Codex sessions on one thread: ambiguous, skipped.
     let mut twice = sessions(&root);
-    twice.push(SessionView { id: "codex-2".into(), thread_id: Some("thread-c".into()), claude_state_dir: None, codex: true });
+    twice.push(SessionView { id: "codex-2".into(), thread_id: Some("thread-c".into()), claude_state_dir: None, codex: true, acp_native_session_id: None });
     assert!(codex_receipt(&codex_facts("r", "thread-c", "complete", &["c1"]), &twice).is_none());
-    assert!(receipts(&root.join("absent"), &[]).is_empty());
+    assert!(receipts(&root.join("absent"), &[]).unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn acp_startup_recovery_respects_the_session_binding_and_reused_turn_ids() {
+    let f = Fixture::new();
+    let runtime = f.root.join("runtime");
+    let session = SessionView {
+        id: "acp-1".into(),
+        thread_id: Some("facade-1".into()),
+        claude_state_dir: None,
+        codex: false,
+        acp_native_session_id: Some("native-1".into()),
+    };
+    let reused_turn = "native-1:turn:3";
+    owner_to(&f, &session.id, "old-input", Some(in_context(reused_turn)));
+    let revision = f.get_in(&session.id, "old-input").rev;
+    owner_to(&f, &session.id, "new-input", Some(in_context(reused_turn)));
+    let mut receipt = json!({
+        "actionId": "revert-acp", "status": "completed", "cutexSessionId": session.id,
+        "threadId": "facade-1", "nativeSessionId": "other-native",
+        "removedTurnIds": [reused_turn], "inputLedgerTargets": { "old-input": revision }
+    });
+    let path = runtime.join("history-reverts/revert-acp/receipt.json");
+    write(&path, &receipt);
+    let bindings = &[session];
+    assert!(receipts(&runtime, bindings).unwrap().is_empty());
+
+    receipt["nativeSessionId"] = json!("native-1");
+    write(&path, &receipt);
+    let found = receipts(&runtime, bindings).unwrap();
+    assert_eq!(recover(&f.ledger, &found).unwrap(), (1, 1));
+    assert_eq!(recover(&f.ledger, &found).unwrap(), (1, 0));
+    assert_eq!(f.get_in("acp-1", "old-input").reason.as_deref(), Some(HISTORY_REVERTED));
+    assert_eq!(f.get_in("acp-1", "new-input").state, InputState::InContext);
 }
 
 #[test]
@@ -376,8 +410,8 @@ fn startup_recovery_retracts_from_codex_and_claude_receipts() {
     owner_to(&f, "claude-1", "a-kept", Some(in_context("a1")));
     owner_to(&f, "claude-1", "a-gone", Some(Next::in_context(Evidence::ContextPersisted).turn("a2")));
     let kept = [f.get_in("codex-1", "c-kept"), f.get_in("claude-1", "a-kept")];
-    let found = receipts(&f.root.join("runtime"), &sessions(&f.root));
-    let ((count, retracted), events) = il::capture_events(|| recover(&f.ledger, &found));
+    let found = receipts(&f.root.join("runtime"), &sessions(&f.root)).unwrap();
+    let ((count, retracted), events) = il::capture_events(|| recover(&f.ledger, &found).unwrap());
     assert_eq!((count, retracted), (2, 3));
     assert_eq!(events.len(), 3);
     let mut by_session: HashMap<&str, usize> = HashMap::new();
@@ -400,7 +434,30 @@ fn startup_recovery_retracts_from_codex_and_claude_receipts() {
         assert_eq!(f.get_in(&record.cutex_session_id, &record.input_id), record);
     }
     // A second start finds the same receipts and changes nothing.
-    let ((_, again), events) = il::capture_events(|| recover(&f.ledger, &found));
+    let ((_, again), events) = il::capture_events(|| recover(&f.ledger, &found).unwrap());
     assert_eq!(again, 0);
     assert!(events.is_empty());
+}
+
+#[test]
+fn startup_recovery_retries_an_unreadable_receipt_directory() {
+    let f = Fixture::new();
+    let runtime = f.root.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let blocked_directory = runtime.join("history-reverts");
+    std::fs::write(&blocked_directory, b"not a directory").unwrap();
+    owner_to(&f, "codex-1", "removed", Some(in_context("c2")));
+    let now = Instant::now();
+    let mut recovery = Recovery::start();
+    let scan = || recover(&f.ledger, &receipts(&runtime, &sessions(&f.root))?);
+    recovery.step_with(now, scan);
+    assert!(!recovery.done());
+    assert_eq!(f.get_in("codex-1", "removed").state, InputState::InContext);
+
+    std::fs::remove_file(blocked_directory).unwrap();
+    fixture_receipts(&f.root);
+    recovery.step_with(now, || panic!("retry ran before its backoff"));
+    recovery.step_with(now + std::time::Duration::from_secs(1), scan);
+    assert!(recovery.done());
+    assert_eq!(f.get_in("codex-1", "removed").reason.as_deref(), Some(HISTORY_REVERTED));
 }

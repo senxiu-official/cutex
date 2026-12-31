@@ -25,6 +25,204 @@ fn closed(state: &mut AskState, action: &str) -> String {
 }
 
 #[test]
+fn lookup_guard_allows_promotion_before_cold_match_without_losing_the_archived_row() {
+    use std::time::Duration;
+    for timed in [false, true] {
+        let (store, dir) = temp_store("lookup-cold-fence");
+        let id = store.with_state(|s| closed(s, "before-cold-read")).unwrap();
+        assert_eq!(store.archive_before(Some(cutoff()), cutoff()).unwrap().asks, 1);
+        assert!(store.shared().unwrap().asks.is_empty());
+        let writer = store.clone();
+        let key = id.clone();
+        BEFORE_COLD_MATCH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert!(writer.try_with_state(|_| ()).unwrap().is_some(), "cold match blocked an asks writer");
+                writer.promote_history(&key).unwrap();
+                writer.with_state(|s| s.asks.get_mut(&key).unwrap().title = "after promotion".into()).unwrap();
+            }));
+        });
+        let old = if timed {
+            store.lookup_snapshot_with_timeout(&[&id], Duration::ZERO).unwrap().unwrap()
+        } else {
+            store.lookup_snapshot(&[&id]).unwrap()
+        };
+        BEFORE_COLD_MATCH.with(|hook| assert!(hook.borrow().is_none()));
+        assert_eq!(old.asks.len(), 1);
+        assert_ne!(old.asks[&id].title, "after promotion");
+        assert_eq!(store.lookup_snapshot(&[&id]).unwrap().asks[&id].title, "after promotion");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn fixed_cutoff_mismatch_keeps_the_saved_policy() {
+    let (store, directory) = temp_store("fixed-archive-cutoff-mismatch");
+    store.archive_before(Some(cutoff()), cutoff()).unwrap();
+    let requested = cutoff() + chrono::Duration::days(1);
+    let error = store.archive_before_batch(Some(requested), requested).unwrap_err();
+    let conflict = error.downcast_ref::<FixedCutoffMismatch>().expect("typed cutoff mismatch");
+    assert_eq!(conflict.persisted, cutoff());
+    assert_eq!(conflict.requested, requested);
+    assert!(store.archive_before_batch(Some(cutoff()), requested).is_ok());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fixed_archive_scheduler_batches_and_preserves_complete_history() {
+    let (store, directory) = temp_store("fixed-archive-batches");
+    let mut state = AskState::default();
+    for n in 0..130 {
+        closed(&mut state, &format!("fixed-batch-{n}"));
+    }
+    store.with_state(|current| *current = state).unwrap();
+    let mut moved = 0;
+    for expected in [64, 64, 2, 0] {
+        let report = store.archive_before_incremental(cutoff()).unwrap();
+        assert_eq!(report.asks, expected);
+        moved += report.asks;
+    }
+    assert_eq!(moved, 130);
+    assert!(store.snapshot().unwrap().asks.is_empty());
+    assert_eq!(store.readonly_history_snapshot().unwrap().asks.len(), 130);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn timed_prune_and_sweep_do_not_wait_for_host_authority_during_writes() {
+    use crate::asks::store::{AskStore, BEFORE_FIXED_ARCHIVE_COMMIT};
+    use crate::documents::{DocumentSource, DocumentStore, archive::RecordArchive, sweep::{self, SweepStores}};
+    use std::sync::mpsc;
+    if crate::asks::store::tests::run_with_private_hot_cache() {
+        return;
+    }
+
+    let (_, runtime) = temp_store("fixed-archive-timer-host");
+    let store = AskStore::at_runtime(&runtime);
+    let roster = crate::agent_management::AgentManagementStore::open(runtime.join("agent-management/v1")).unwrap();
+    store.archive_before(Some(cutoff()), cutoff()).unwrap();
+    let mut state = AskState::default();
+    let archived_candidate = closed(&mut state, "timer-old-closed");
+    let active = state.create_ask(new_ask("timer-active", "stay hot"), cutoff()).unwrap().0.ask_id;
+    let initial_revision = state.asks[&active].revision;
+    store.with_state(|current| *current = state).unwrap();
+
+    let documents = DocumentStore::at(runtime.join("documents"));
+    let mut document = crate::documents::tests::new_doc("keep this Ask's document", &["cutex.a"]);
+    document.source = DocumentSource { kind: "ask".into(), id: archived_candidate.clone(), producer: "asks.brief".into() };
+    documents.put(document, 1 << 30, cutoff() - chrono::Duration::days(2)).unwrap();
+
+    let (write, requests) = mpsc::channel();
+    let (written, commits) = mpsc::channel();
+    let writing_store = store.clone();
+    let writing_ask = active.clone();
+    let writer = std::thread::spawn(move || {
+        let mut writes = 0;
+        while let Ok(()) = requests.recv() {
+            writing_store.with_state(|state| {
+                state.asks.get_mut(&writing_ask).unwrap().revision += 1;
+            }).unwrap();
+            writes += 1;
+            written.send(()).unwrap();
+        }
+        writes
+    });
+
+    let fence = roster.lock_mutations().unwrap();
+    let (done, completed) = mpsc::channel();
+    let timed_store = store.clone();
+    let timed_documents = DocumentStore::at(documents.dir());
+    let archive = RecordArchive::at(runtime.join("archive"));
+    let timer = std::thread::spawn(move || {
+        // Commit a concurrent write between planning and every attempted
+        // acquisition. The held host fence must make each batch defer.
+        BEFORE_FIXED_ARCHIVE_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                write.send(()).unwrap();
+                commits.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+        });
+        let pruned = timed_store.prune_with(None, cutoff());
+        let settings = crate::config::documents::DocumentSettings {
+            idle_reminder_days: 0, ..Default::default()
+        };
+        let report = sweep::run(&SweepStores {
+            asks: &timed_store, documents: &timed_documents, archive: &archive,
+            messages: None, owner_notify: None,
+        }, &settings, cutoff());
+        BEFORE_FIXED_ARCHIVE_COMMIT.with(|hook| { hook.borrow_mut().take(); });
+        let _ = done.send((pruned, report));
+    });
+    let returned_while_locked = completed.recv_timeout(Duration::from_secs(5));
+    drop(fence);
+    timer.join().unwrap();
+    let writes = writer.join().unwrap();
+    let (pruned, report) = returned_while_locked.expect("timed prune and sweep waited for authority");
+    pruned.unwrap();
+    assert!(writes >= 2, "both timers must attempt a batch while there are eligible asks");
+    assert_eq!(report.archived_asks, 0);
+    assert_eq!(report.deleted_documents, 0);
+    assert!(report.errors.is_empty(), "{report:?}");
+    let hot = store.snapshot().unwrap();
+    assert!(hot.asks.contains_key(&archived_candidate));
+    assert_eq!(hot.asks[&active].revision, initial_revision + writes);
+    assert_eq!(documents.all().unwrap().len(), 1);
+    assert!(documents.dir().join("sweep.log").is_file(), "sweep reached its remaining steps");
+    std::fs::remove_dir_all(runtime).unwrap();
+}
+
+#[test]
+fn full_archive_drains_while_concurrent_writes_invalidate_every_optimistic_plan() {
+    use crate::asks::store::BEFORE_FIXED_ARCHIVE_COMMIT;
+    use std::sync::mpsc;
+    if crate::asks::store::tests::run_with_private_hot_cache() {
+        return;
+    }
+
+    let (store, directory) = temp_store("fixed-archive-writer-race");
+    let mut state = AskState::default();
+    for n in 0..130 {
+        closed(&mut state, &format!("old-full-archive-{n}"));
+    }
+    let active = state.create_ask(new_ask("concurrent-active", "stay hot"), cutoff()).unwrap().0.ask_id;
+    let initial_revision = state.asks[&active].revision;
+    store.with_state(|current| *current = state).unwrap();
+
+    let (request, requests) = mpsc::channel();
+    let (done, completed) = mpsc::channel();
+    let writer_store = store.clone();
+    let writer_ask = active.clone();
+    let writer = std::thread::spawn(move || {
+        let mut count = 0;
+        while let Ok(()) = requests.recv() {
+            writer_store.with_state(|state| {
+                state.asks.get_mut(&writer_ask).unwrap().revision += 1;
+            }).unwrap();
+            count += 1;
+            done.send(()).unwrap();
+        }
+        count
+    });
+    // Every optimistic plan sees a real commit from the background writer
+    // before it can validate its generation. Only the fallback can progress.
+    BEFORE_FIXED_ARCHIVE_COMMIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            request.send(()).unwrap();
+            completed.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+    });
+    let result = store.archive_before(Some(cutoff()), cutoff());
+    BEFORE_FIXED_ARCHIVE_COMMIT.with(|hook| { hook.borrow_mut().take(); });
+    let writes = writer.join().unwrap();
+    assert_eq!(result.unwrap().asks, 130);
+    assert!(writes >= 9, "each full-archive batch must hit the conflict fallback");
+    let hot = store.snapshot().unwrap();
+    assert_eq!(hot.asks.len(), 1);
+    assert_eq!(hot.asks[&active].revision, initial_revision + writes);
+    assert_eq!(store.readonly_history_snapshot().unwrap().asks.len(), 131);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn closed_old_only_and_open_ancestry_are_protected() {
     let mut state = AskState::default();
     let old = closed(&mut state, "old");
@@ -643,6 +841,60 @@ fn explicit_wait_and_revert_still_find_cold_records() {
 }
 
 #[test]
+fn reverting_only_the_explicit_delivery_turn_flags_the_cold_ask() {
+    use crate::asks::model::{AnswerMetadata, AnswerRecord, AnswerStatus, AttemptRecord, AttemptState, DeliveryProvenance};
+    use crate::asks::store::tests::{REQUESTER, TARGET};
+
+    let (store, dir) = temp_store("archive-explicit-delivery-revert");
+    let mut state = AskState::default();
+    let id = closed(&mut state, "explicit-delivery");
+    let answer_id = "explicit-answer".to_owned();
+    let started_at = "2026-10-23T00:00:00Z";
+    let delivered_at = "2026-10-23T00:02:00Z";
+    let mut attempt = AttemptRecord::submitting(1, "message".into(), 1, started_at.into());
+    attempt.turn_id = Some("kept-handling-turn".into());
+    attempt.state = AttemptState::Answered;
+    let ask = state.asks.get_mut(&id).unwrap();
+    ask.attempts.push(attempt);
+    ask.answer_id = Some(answer_id.clone());
+    let answer = AnswerRecord {
+        answer_id: answer_id.clone(),
+        ask_id: id.clone(),
+        attempt: 1,
+        revision: 1,
+        status: AnswerStatus::Completed,
+        artifact_id: None,
+        bytes: 0,
+        metadata: AnswerMetadata {
+            turn_id: Some("kept-handling-turn".into()),
+            delivered_from: Some(DeliveryProvenance {
+                turn_id: "removed-delivery-turn".into(),
+                runtime_generation: 1,
+                at: delivered_at.into(),
+            }),
+            ..Default::default()
+        },
+        created_at: delivered_at.into(),
+        preview: None,
+    };
+    state.answers.insert(answer_id.clone(), answer);
+    store.with_state(|target| *target = state).unwrap();
+    store.archive_before(Some(cutoff()), cutoff()).unwrap();
+    assert!(store.snapshot().unwrap().asks.is_empty());
+
+    let removed = ["removed-delivery-turn".into()];
+    let mark = |session| crate::asks::lifecycle::mark_reverted_in_store(&store, session, &removed, cutoff()).unwrap();
+    assert!(mark(REQUESTER).is_empty());
+    assert_eq!(mark(TARGET), vec![id.clone()]);
+    assert!(mark(TARGET).is_empty(), "replay does not notify twice");
+    let history = store.history_snapshot().unwrap();
+    assert!(history.asks[&id].target_reverted);
+    assert_eq!(history.asks[&id].answer_id.as_deref(), Some(answer_id.as_str()));
+    assert_eq!(history.answers[&answer_id].metadata.turn_id.as_deref(), Some("kept-handling-turn"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn unanswered_question_and_active_lease_keep_closed_records_hot() {
     use crate::asks::model::*;
     let mut state = AskState::default();
@@ -738,9 +990,6 @@ fn authority_fenced_sidecar_roots_are_selective_and_release_when_settled() {
     assert_eq!(report.asks, 1);
     assert_eq!(asks.snapshot().unwrap().asks.len(), 4);
     assert!(asks.lookup_ask(&ids[4]).unwrap().is_some());
-    // An already-fenced caller must use the guard-aware entry, not recursively
-    // enter with_role_action or another mutation fence.
-    let guard = roster.lock_mutations().unwrap();
     sidecar
         .update(|state| {
             state.asks.get_mut(&ids[4]).unwrap().summary_pending = true;
@@ -748,7 +997,7 @@ fn authority_fenced_sidecar_roots_are_selective_and_release_when_settled() {
         })
         .unwrap();
     assert_eq!(
-        asks.archive_before_guarded(&guard, &sidecar, None, cutoff())
+        asks.archive_before_with_authority(&roster, &sidecar, None, cutoff())
             .unwrap()
             .asks,
         0
@@ -770,12 +1019,11 @@ fn authority_fenced_sidecar_roots_are_selective_and_release_when_settled() {
         })
         .unwrap();
     assert_eq!(
-        asks.archive_before_guarded(&guard, &sidecar, None, cutoff())
+        asks.archive_before_with_authority(&roster, &sidecar, None, cutoff())
             .unwrap()
             .asks,
         5
     );
-    drop(guard);
     assert!(asks.snapshot().unwrap().asks.is_empty());
     assert_eq!(asks.history_snapshot().unwrap().asks.len(), 5);
     assert_eq!(sidecar.snapshot().unwrap().asks.len(), 5);
@@ -1205,6 +1453,70 @@ fn rolling_pass_is_bounded_and_moves_whole_reference_components() {
 }
 
 #[test]
+fn rolling_statement_reuse_rolls_back_the_whole_batch_on_a_late_byte_mismatch() {
+    use crate::management::v2::hot_store::ask_changes;
+    let (store, dir) = temp_store("archive-reuse-rollback");
+    let path = dir.join(crate::management::v2::hot_store::DATABASE_FILE);
+    let ids = store.with_state(|s| BTreeSet::from([
+        closed_at(s, "first", "2026-10-26T00:00:00Z", None),
+        closed_at(s, "second", "2026-10-27T00:00:00Z", None),
+    ])).unwrap();
+    store.archive_before(Some(cutoff()), cutoff()).unwrap();
+    let position = ask_changes::current(&path).unwrap().unwrap();
+    let keys = ids.iter().map(|id| ("asks".to_owned(), id.clone())).collect();
+    let mut rows = super::prepare_rolling_rows(&path, &keys).unwrap();
+    let mut writer = super::prepare_rolling_writer(&path).unwrap();
+    // Valid JSON, different bytes. The first move must roll back along with
+    // the second insert when the second guarded DELETE matches no hot row.
+    rows[1].bytes.push(b' ');
+    let error = super::commit_rolling_move(&mut writer, &position, &rows, rolling_now()).unwrap_err();
+    assert!(error.to_string().contains("prepared ask archive row is missing or has changed"));
+    assert_eq!(ask_changes::current(&path).unwrap().as_ref(), Some(&position));
+    assert!(cold_ask_ids(&path).is_empty());
+    assert!(ids.iter().all(|id| store.shared().unwrap().asks.contains_key(id)));
+    rows[1].bytes.pop();
+    let report = super::commit_rolling_move(&mut writer, &position, &rows, rolling_now()).unwrap().unwrap();
+    assert_eq!((report.rows, report.asks), (2, 2));
+    assert_eq!(cold_ask_ids(&path), ids);
+    assert!(store.shared().unwrap().asks.is_empty());
+    drop(writer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rolling_revalidation_rebases_unrelated_writes_and_rejects_new_inbound_references() {
+    use crate::management::v2::hot_store::ask_changes;
+    let (store, dir) = temp_store("archive-revalidate");
+    let database = dir.join(crate::management::v2::hot_store::DATABASE_FILE);
+    let now = rolling_now();
+    let (old, unrelated) = store.with_state(|state| {
+        let old = closed_at(state, "old", "2026-10-27T00:00:00Z", None);
+        let unrelated = state.create_ask(new_ask("new", "new"), now).unwrap().0.ask_id;
+        state.notices.clear();
+        (old, unrelated)
+    }).unwrap();
+    let position = ask_changes::current(&database).unwrap().unwrap();
+    let keys = BTreeSet::from([("asks".into(), old.clone())]);
+    let rows = super::prepare_rolling_rows(&database, &keys).unwrap();
+    let mut writer = super::prepare_rolling_writer(&database).unwrap();
+    store.with_state(|state| state.asks.get_mut(&unrelated).unwrap().revision += 1).unwrap();
+    assert!(super::commit_rolling_move(&mut writer, &position, &rows, Utc::now()).unwrap().is_none());
+    drop(writer);
+    let latest = ask_changes::current(&database).unwrap().unwrap();
+    assert_ne!(position.generation, latest.generation);
+    assert_eq!(super::revalidate_rolling_move(&database, &position, &keys).unwrap(), Ok(latest));
+    store.with_state(|state| state.asks.get_mut(&unrelated).unwrap().parent_ask = Some(old.clone())).unwrap();
+    assert_eq!(super::revalidate_rolling_move(&database, &position, &keys).unwrap(), Err("new_inbound_reference"));
+    let position = ask_changes::current(&database).unwrap().unwrap();
+    store.with_state(|state| state.asks.get_mut(&old).unwrap().revision += 1).unwrap();
+    assert_eq!(super::revalidate_rolling_move(&database, &position, &keys).unwrap(), Err("selected_identity_changed"));
+    let position = ask_changes::current(&database).unwrap().unwrap();
+    store.with_state(|state| state.asks.get_mut(&unrelated).unwrap().body.text = "x".repeat(65_536)).unwrap();
+    assert_eq!(super::revalidate_rolling_move(&database, &position, &keys).unwrap(), Err("row_over_64_kib"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rolling_pass_is_safe_under_concurrent_writes() {
     let (store, dir) = temp_store("archive-rolling-concurrent");
     let path = dir.join(crate::management::v2::hot_store::DATABASE_FILE);
@@ -1251,6 +1563,12 @@ fn rolling_pass_is_safe_under_concurrent_writes() {
 
 #[test]
 fn indexed_cold_lookup_matches_the_full_identity_scan_and_is_not_rebuilt_per_lookup() {
+    // This asserts the exact count on the real process-wide cache.
+    if crate::test_support::test_runs_in_private_home(
+        "asks::archive::tests::indexed_cold_lookup_matches_the_full_identity_scan_and_is_not_rebuilt_per_lookup",
+    ) {
+        return;
+    }
     let (store, dir) = temp_store("archive-index");
     let path = dir.join(crate::management::v2::hot_store::DATABASE_FILE);
     let mut state = AskState::default();
@@ -1334,6 +1652,8 @@ fn board_day_counts_use_indexed_hot_and_cold_without_loading_old_history() {
     let counts=store.board_closed_counts(start,end).unwrap();
     assert_eq!(counts.get("alpha"),Some(&3));
     assert!(!counts.contains_key("stale-cold-project"));
+    assert!(store.prepare_project_history_indexes().unwrap());
+    assert_eq!(store.board_closed_counts(start,end).unwrap(),counts);
     let connection=Connection::open_with_flags(&path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     for (table,index,prefix) in [("hot_store_rows","asks_board_closed_time","store='asks' AND "),("asks_archive_rows","asks_archive_board_closed_time","")] {
         let sql=format!("EXPLAIN QUERY PLAN SELECT row_key FROM {table} INDEXED BY {index} WHERE {prefix}collection='asks' AND json_valid(CAST(value_json AS TEXT)) AND json_extract(CAST(value_json AS TEXT),'$.closed') IS NOT NULL AND (CASE WHEN json_extract(CAST(value_json AS TEXT),'$.closedAt') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt]*' THEN julianday(json_extract(CAST(value_json AS TEXT),'$.closedAt')) ELSE NULL END)>=julianday(?1) AND (CASE WHEN json_extract(CAST(value_json AS TEXT),'$.closedAt') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt]*' THEN julianday(json_extract(CAST(value_json AS TEXT),'$.closedAt')) ELSE NULL END)<julianday(?2)");

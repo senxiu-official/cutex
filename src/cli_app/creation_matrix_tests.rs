@@ -23,8 +23,8 @@ const CLAUDE: &str = "Claude main";
 const CLAUDE_UNSET: &str = "Claude unset";
 
 /// The documented message `create_human_agent` / `create_human_session`
-/// refuse Codex-only launch options with for Claude profiles.
-const CODEX_ONLY: &str = "sandbox, approvalPolicy, networkAccess and writableRoots are Codex-only";
+/// refuse Native-only launch options for Claude profiles.
+const CODEX_ONLY: &str = "Claude does not support approvalsReviewer, networkAccess or writableRoots";
 /// The refusal Claude profiles got from `light_new::human_configuration`
 /// before `human-agent-claude`; no owner path may answer it any more.
 const OLD_CLAUDE_REFUSAL: &str = "Claude subscription profiles are not supported";
@@ -57,6 +57,9 @@ impl Fixture {
         for file in ["src/cute_claude/__main__.py", "scripts/connect_tui.py"] {
             std::fs::write(adapter.join(file), "").unwrap();
         }
+        std::fs::write(adapter.join("src/cute_claude/features.json"),
+            r#"{"version":1,"features":{"claudePermissionModes":["default","plan","bypassPermissions"]}}"#,
+        ).unwrap();
         let binary = root.join("binary");
         std::fs::write(&binary, "").unwrap();
         let login = root.join("shared-login");
@@ -157,6 +160,290 @@ fn in_roster(id: &str) -> bool {
         .agents
         .keys()
         .any(|agent| agent.as_str() == id)
+}
+
+#[test]
+fn claude_fork_adopts_only_bound_completed_receipts_and_replays_without_an_adapter() {
+    use cutex::management::v2::request_idempotency::{
+        claude_fork_jobs::Intent, request_idempotency_repository, BeginRequest,
+    };
+    use cutex::management::v2::session_fork::{recover_pending_claude_forks, SessionForkRequest};
+    let fixture = Fixture::new();
+    let work = fixture.work();
+    fixture.set_default_profile(CLAUDE);
+    let (status, body) = root_request(
+        "POST",
+        "/v2/human/agents",
+        json!({
+            "requestId":"claude-recovery-source", "name":"Source", "cwd":work,
+            "profile":CLAUDE,"launch":{"model":"opus","reasoningEffort":"high"}
+        }),
+    );
+    let source = created_id(status, &body).unwrap();
+    let original = session_record(&source);
+    let binding = original.claude_session.as_ref().unwrap();
+    let ops = binding.state_dir.join("session-operations");
+    std::fs::create_dir_all(&ops).unwrap();
+    let new_id = || uuid::Uuid::new_v4().to_string();
+    let conn = rusqlite::Connection::open(binding.state_dir.join("state.sqlite3")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_operations(id TEXT PRIMARY KEY,thread_id TEXT,kind TEXT,state TEXT,data TEXT)",
+    )
+    .unwrap();
+    let create = |target: &str, thread: &str, action: &str| {
+        let path = binding.state_dir.parent().unwrap().join(target);
+        std::fs::create_dir(&path).unwrap();
+        let native = new_id();
+        let facts = json!({"actionId":action,"state":"completed","sourceThreadId":binding.thread_id,
+            "stateDir":path,"threadId":thread,"nativeSessionId":native,"cwd":work,
+            "forkedThroughTurnId":null,"fileCheckpointsCopied":false});
+        let child = rusqlite::Connection::open(path.join("state.sqlite3")).unwrap();
+        child
+            .execute_batch(
+                "CREATE TABLE threads(id TEXT PRIMARY KEY,cwd TEXT,model TEXT);
+            CREATE TABLE thread_properties(thread_id TEXT PRIMARY KEY,data TEXT);
+            CREATE TABLE sdk_sessions(thread_id TEXT PRIMARY KEY,session_id TEXT);
+            CREATE TABLE thread_efforts(thread_id TEXT PRIMARY KEY,effort TEXT)",
+            )
+            .unwrap();
+        child
+            .execute(
+                "INSERT INTO threads VALUES(?,?,'sonnet')",
+                rusqlite::params![thread, work],
+            )
+            .unwrap();
+        child
+            .execute(
+                "INSERT INTO thread_properties VALUES(?,?)",
+                rusqlite::params![thread, json!({"forkedFromId":binding.thread_id}).to_string()],
+            )
+            .unwrap();
+        child
+            .execute(
+                "INSERT INTO sdk_sessions VALUES(?,?)",
+                rusqlite::params![thread, native],
+            )
+            .unwrap();
+        child
+            .execute("INSERT INTO thread_efforts VALUES(?,'medium')", [thread])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO session_operations VALUES(?,?,'fork','completed',?)",
+            rusqlite::params![action, binding.thread_id, facts.to_string()],
+        )
+        .unwrap();
+        std::fs::write(ops.join(format!("{action}.json")), facts.to_string()).unwrap();
+    };
+    let route = format!("/v2/sessions/{source}/cutex/requests");
+    let call = |key: &str, params: Value| {
+        root_request(
+            "POST",
+            &route,
+            json!({"requestId":key,"method":"cutex/session/fork","params":params}),
+        )
+    };
+    let action = new_id();
+    let target = format!("cutex.{}", new_id());
+    let thread = new_id();
+    let params = json!({"recoverClaudeReceipt":action,"name":"Archive"});
+    assert_ne!(call("absent", params.clone()).0, 200);
+    create(&target, &thread, &action);
+    let file = ops.join(format!("{action}.json"));
+    let original_receipt: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for (key, value) in [
+        ("state", json!("failed")),
+        ("sourceThreadId", json!(new_id())),
+        ("nativeSessionId", json!(new_id())),
+        ("threadId", json!(new_id())),
+        ("stateDir", json!(binding.state_dir)),
+        ("forkedThroughTurnId", json!("wrong")),
+    ] {
+        let mut changed = original_receipt.clone();
+        changed[key] = value;
+        std::fs::write(&file, changed.to_string()).unwrap();
+        assert_ne!(call(&format!("wrong-{key}"), params.clone()).0, 200, "{key}");
+        assert!(cutex::session::store::shared_session_row(&target)
+            .unwrap()
+            .is_none());
+    }
+    std::fs::write(&file, original_receipt.to_string()).unwrap();
+    assert!(request_idempotency_repository()
+        .unwrap()
+        .claude_fork_job(&source)
+        .unwrap()
+        .is_none());
+    let (status, body) = call("recover", params.clone());
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["cutex"]["result"]["newCutexSessionId"], target);
+    assert_eq!(session_record(&target).model_defaults.as_deref(), Some("sonnet"));
+    assert_eq!(
+        session_record(&target).reasoning_defaults.as_deref(),
+        Some("medium")
+    );
+    assert!(in_roster(&target));
+    assert_eq!(call("recover", params.clone()).1, body);
+    assert_eq!(
+        call("duplicate-click", params).1["cutex"]["result"]["newCutexSessionId"],
+        target
+    );
+    assert_ne!(
+        call(
+            "rename-occupied",
+            json!({"recoverClaudeReceipt":action,"name":"Other"})
+        )
+        .0,
+        200
+    );
+    let pending = format!("cutex.{}", new_id());
+    let pending_thread = new_id();
+    let repo = request_idempotency_repository().unwrap();
+    let ctx = super::management_context::management_request_context();
+    // Simulate PID reuse without starting or stopping any real adapter.
+    let exited = cutex::management::v2::request_idempotency::claude_fork_jobs::AdapterIdentity {
+        pid: std::process::id(),
+        started_at: Some(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH),
+    };
+    assert!(exited.exited());
+    let intent = Intent {
+        source: source.clone(),
+        source_cwd: Some(original.cwd.clone()),
+        adapter: Some(exited),
+        source_thread: binding.thread_id.clone(),
+        source_home: binding.deployment.claude_home.clone(),
+        source_profile: original.profile.clone(),
+        target: pending.clone(),
+        thread: pending_thread.clone(),
+        target_home: binding.deployment.claude_home.clone(),
+        cwd: work.clone(),
+        name: "Pending".into(),
+        model: "sonnet".into(),
+        effort: Some("medium".into()),
+        project: None,
+        request: SessionForkRequest {
+            request_id: "lost".into(),
+            ..Default::default()
+        },
+    };
+    let lost = |i: &Intent| {
+        let key = &i.request.request_id;
+        let body = json!({"requestId":key,"method":"cutex/session/fork","params":{}});
+        let BeginRequest::Forward(claim) = repo.begin(&i.source, key, &body).unwrap() else {
+            panic!("new request")
+        };
+        repo.reserve_claude_fork(i).unwrap();
+        repo.mark_outcome_unknown(&claim).unwrap();
+    };
+    let mut orphan = intent.clone();
+    orphan.request.request_id = "orphan".into();
+    orphan.target = format!("cutex.{}", new_id());
+    let incomplete = binding.state_dir.parent().unwrap().join(&orphan.target);
+    std::fs::create_dir(&incomplete).unwrap();
+    let sentinel = incomplete.join("unfinished");
+    std::fs::write(&sentinel, b"preserve").unwrap();
+    lost(&orphan);
+    recover_pending_claude_forks(ctx).unwrap();
+    assert!(repo.claude_fork_job(&source).unwrap().is_none());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve");
+    let mut removed = orphan.clone();
+    removed.source = format!("cutex.{}", new_id());
+    removed.request.request_id = "removed-source".into();
+    lost(&removed);
+    recover_pending_claude_forks(ctx).unwrap();
+    assert!(repo.claude_fork_job(&removed.source).unwrap().is_none());
+    let mut changed = orphan.clone();
+    changed.source_cwd = Some("other-workspace".into());
+    changed.request.request_id = "changed-workspace".into();
+    lost(&changed);
+    recover_pending_claude_forks(ctx).unwrap();
+    assert!(repo.claude_fork_job(&source).unwrap().is_none());
+    let mut archived = original.clone();
+    archived.archive_state = cutex::session::model::CutexSessionArchiveState::Retired;
+    assert!(!intent.source_matches(Some(&archived)));
+    // Same dead PID, but a completed receipt wins. This second reservation
+    // also proves that the abandoned attempt no longer blocks this source.
+    lost(&intent);
+    assert_ne!(call("second-click", json!({})).0, 200);
+    create(&pending, &pending_thread, &new_id());
+    recover_pending_claude_forks(ctx).unwrap();
+    recover_pending_claude_forks(ctx).unwrap();
+    assert!(
+        in_roster(&pending),
+        "late receipt must restore the original target"
+    );
+    assert_eq!(
+        call("lost", json!({})).1["cutex"]["result"]["newCutexSessionId"],
+        pending
+    );
+    assert_eq!(
+        call("third-click", json!({})).1["cutex"]["result"]["newCutexSessionId"],
+        pending
+    );
+    assert_eq!(
+        session_record(&source).claude_session.as_ref().unwrap().thread_id,
+        binding.thread_id
+    );
+    let path = cutex::session::store::cutex_sessions_path().unwrap();
+    cutex::session::store::with_locked_session_rows(&path, |rows| {
+        assert!(rows.remove_session(&pending).is_some());
+        rows.commit().map(drop)
+    }).unwrap();
+    let (status, result) = call("post-delete", json!({}));
+    // No working adapter exists in this fixture. The request must reach
+    // adapter preparation rather than returning a stale child or cache error.
+    assert_ne!(status, 200, "{result}");
+    assert_eq!(result["error"]["code"], "session_fork_failed", "{result}");
+    assert!(!result.to_string().contains("previous fork"), "{result}");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve");
+}
+
+#[test]
+fn managed_worktree_claude_creation_binds_the_private_worktree() {
+    let fixture = Fixture::new();
+    let work = fixture.work();
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(&work).args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            git.creation_flags(0x08000000);
+        }
+        let result = git.output().unwrap();
+        assert!(result.status.success(), "{:?}", result);
+        String::from_utf8(result.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(std::path::Path::new(&work).join("tracked.txt"), "committed").unwrap();
+    git(&["add", "tracked.txt"]);
+    git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "first"]);
+    let sha = git(&["rev-parse", "HEAD"]);
+    let request = |label| json!({
+        "requestId": format!("worktree-{label}"),
+        "name": format!("Worktree {label}"),
+        "cwd": work,
+        "profile": CLAUDE,
+        "worktree": { "baseSha": sha },
+    });
+    let (status, body) = root_request("POST", "/v2/human/agents", request("A"));
+    let a = created_id(status, &body).unwrap();
+    let (status, body) = root_request("POST", "/v2/human/agents", request("B"));
+    let b = created_id(status, &body).unwrap();
+    let (status, body) = root_request("POST", "/v2/human/agents", request("A"));
+    assert_eq!(created_id(status, &body).unwrap(), a);
+    assert_eq!(git(&["worktree", "list", "--porcelain"]).lines()
+        .filter(|line| line.starts_with("worktree ")).count(), 3);
+    let a = session_record(&a);
+    let b = session_record(&b);
+    assert_ne!(a.cwd, b.cwd);
+    assert_ne!(a.app_server_thread_id(), b.app_server_thread_id());
+    assert_eq!(a.creation_action, Some(cutex::management::v2::managed_worktrees::creation_action(
+        cutex::management::v2::human_agents::HUMAN_AGENT_IDEMPOTENCY_SCOPE, "worktree-A")));
+    let paths = [a.cwd.as_str(), b.cwd.as_str(), &work].map(|cwd| std::path::Path::new(cwd).join("tracked.txt"));
+    std::fs::write(&paths[0], "A").unwrap();
+    assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "committed");
+    std::fs::write(&paths[1], "B").unwrap();
+    assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "A");
+    assert_eq!(std::fs::read_to_string(&paths[2]).unwrap(), "committed");
 }
 
 /// A `(status, body)` create response as an outcome: the new session ID or
@@ -333,7 +620,7 @@ fn every_creation_path_supports_or_explicitly_refuses_each_runtime_kind() {
     run(
         "human agent × Claude + Codex-only launch fields",
         Expect::Refused(CODEX_ONLY),
-        agent("claude-sandbox", Some(CLAUDE), json!({"sandbox": "read-only"})),
+        agent("claude-sandbox", Some(CLAUDE), json!({"networkAccess": false})),
     );
     let unset = run("human agent × Claude (rules unset)", Expect::Claude, agent("claude-unset", Some(CLAUDE_UNSET), Value::Null)).unwrap();
     assert_tools(&unset, (true, true), "human agent × Claude (rules unset)");
@@ -362,6 +649,39 @@ fn every_creation_path_supports_or_explicitly_refuses_each_runtime_kind() {
         Expect::Refused(CODEX_ONLY),
         session("chat-claude-sandbox", CLAUDE, json!({"writableRoots": [work.clone()]})),
     );
+    let (status, _) = root_request("PATCH", "/v2/settings", json!({
+        "newThreadDefaults": {"quickChat": {"sandbox": "read-only", "approvalPolicy": "never"}}
+    }));
+    assert_eq!(status, 200);
+    let inherited = run("Claude quick chat inherits its saved permissions", Expect::Claude,
+        session("chat-claude-inherited", CLAUDE, Value::Null)).unwrap();
+    let inherited_record = session_record(&inherited);
+    assert_eq!(inherited_record.sandbox_mode.as_deref(), Some("read-only"));
+    assert_eq!(inherited_record.approval_policy.as_deref(), Some("on-request"));
+    let inherited_claude = inherited_record.claude_session.as_ref().unwrap();
+    assert_eq!(inherited_claude.initial_permission_mode.as_deref(), Some("default"));
+    assert!(inherited_claude.write_explicit && inherited_claude.exec_explicit);
+    assert_eq!(cutex::runtime::claude::effective_tools(&inherited_record, inherited_claude).unwrap(), (false, false));
+
+    for (path, request_id) in [
+        ("/v2/human/agents", "agent-fallback-response"),
+        ("/v2/human/sessions", "chat-fallback-response"),
+    ] {
+        let mut request = json!({
+            "requestId": request_id, "profile": CLAUDE, "cwd": work,
+            "launch": {"sandbox": "read-only", "approvalPolicy": "never"}
+        });
+        if path.ends_with("/agents") {
+            request["name"] = json!("fallback-response-agent");
+        }
+        let (status, body) = root_request("POST", path, request.clone());
+        assert_eq!(status, 200, "{body}");
+        assert!(body["permissionFallback"].as_str().is_some_and(|note| note.contains("write and exec disabled")), "{body}");
+        let (retry_status, retry_body) = root_request("POST", path, request);
+        assert_eq!(retry_status, status);
+        assert_eq!(retry_body["permissionFallback"], body["permissionFallback"]);
+        assert_eq!(retry_body["cutexSessionId"], body["cutexSessionId"]);
+    }
 
     // 3. Agent-initiated agent_create (configuration check + bootstrap_native).
     let spec = |name: &str, profile: &str| cutex::agent_management::ManagedAgentSpec {
@@ -519,7 +839,7 @@ fn human_agent_without_cwd_or_project_gets_a_private_scratch_workspace() {
 
     // A validation refusal happens before allocation.
     let refused = create(json!({"requestId": "scratch-sandbox", "name": "scratch-sandbox",
-        "profile": CLAUDE, "launch": {"sandbox": "read-only"}}));
+        "profile": CLAUDE, "launch": {"networkAccess": false}}));
     assert!(refused.unwrap_err().contains(CODEX_ONLY));
     // A creation that fails (no native runtime in the test home) removes its
     // untouched scratch directory.
@@ -536,4 +856,102 @@ fn human_agent_without_cwd_or_project_gets_a_private_scratch_workspace() {
         std::path::Path::new(&fixture.work()).canonicalize().unwrap()
     );
     assert_eq!(entries().len(), 1);
+}
+
+#[test]
+fn storage_directories_manage_creation_and_preserve_promoted_quick_chat_cwd() {
+    use std::path::Path;
+
+    let fixture = Fixture::new();
+    let home = fixture.home.root();
+    let (status, settings) = root_request(
+        "PATCH",
+        "/v2/storage/default-directories",
+        json!({"expectedRevision": 0, "changes": {
+            "runtimeTempRoot": home.join("stock-temp"),
+            "quickChatRoot": home.join("quick-chat"),
+            "temporaryProjectRoot": home.join("scratch"),
+        }}),
+    );
+    assert_eq!(status, 200, "{settings}");
+    let temp_id = settings["directories"]["runtimeTempRoot"]["rootId"].as_str().unwrap();
+    let create = |route, body| {
+        let (status, value) = root_request("POST", route, body);
+        session_record(&created_id(status, &value).unwrap())
+    };
+    let chat = create("/v2/human/sessions", json!({"requestId":"external-quick-chat","profile":CLAUDE}));
+    let scratch = create("/v2/human/agents", json!({"requestId":"external-scratch","name":"external-scratch","profile":CLAUDE}));
+    for (session, folder) in [(&chat, "quick-chat"), (&scratch, "scratch")] {
+        assert_eq!(Path::new(&session.cwd).parent().unwrap().canonicalize().unwrap(),
+                   home.join(folder).canonicalize().unwrap());
+        assert_eq!(session.runtime_temp_root_id.as_deref(), Some(temp_id));
+    }
+
+    let (status, next) = root_request(
+        "PATCH",
+        "/v2/storage/default-directories",
+        json!({"expectedRevision": 1, "changes": {"quickChatRoot": home.join("next-chat"), "runtimeTempRoot": null}}),
+    );
+    assert_eq!(status, 200, "{next}");
+    let newer = create("/v2/human/sessions", json!({"requestId":"next-quick-chat","profile":CLAUDE}));
+    assert_eq!(Path::new(&newer.cwd).parent().unwrap().canonicalize().unwrap(),
+               home.join("next-chat").canonicalize().unwrap());
+    assert!(newer.runtime_temp_root_id.is_none());
+    let (status, promoted) = root_request("POST", &format!("/v2/human/sessions/{}/promote", chat.cutex_session_id),
+        json!({"requestId":"promote-external-chat","expectedRevision":chat.revision,"name":"promoted-chat"}));
+    assert_eq!(status, 200, "{promoted}");
+    let promoted = session_record(&chat.cutex_session_id);
+    assert_eq!(promoted.cwd, chat.cwd);
+    assert_eq!(promoted.runtime_temp_root_id.as_deref(), Some(temp_id));
+
+    std::fs::rename(home.join("scratch"), home.join("scratch-offline")).unwrap();
+    let (status, error) = root_request("POST", "/v2/human/agents",
+        json!({"requestId":"scratch-offline","name":"scratch-offline","profile":CLAUDE}));
+    assert_eq!(status, 503, "{error}");
+    assert_eq!(error["error"]["details"]["reasonCode"], "directory_unavailable");
+    let explicit = create("/v2/human/agents", json!({
+        "requestId":"external-explicit","name":"external-explicit","profile":CLAUDE,"cwd":fixture.work()
+    }));
+    assert_eq!(Path::new(&explicit.cwd).canonicalize().unwrap(), home.join("work").canonicalize().unwrap());
+}
+
+#[test]
+fn workspace_migrations_http_lists_claude_with_a_stable_refusal() {
+    let _fixture = Fixture::new();
+    let mut config = cutex::config::store::load_codez_config_checked().unwrap();
+    config.agent_bus_enabled = false;
+    config.agent_bus_port = Some(1);
+    cutex::config::store::save_codez_config(&config).unwrap();
+    let (status, created) = root_request("POST","/v2/human/agents",
+        json!({"requestId":"offline-to-migrate","name":"offline-to-migrate","profile":CLAUDE}));
+    let id = created_id(status,&created).unwrap();
+    let before = session_record(&id);
+    std::fs::write(std::path::Path::new(&before.cwd).join("keep.txt"),b"original bytes").unwrap();
+    let (status, preview) = root_request("POST","/v2/storage/workspace-migrations/preview",json!({"sessionIds":[id]}));
+    assert_eq!(status,200,"{preview}");
+    assert_eq!(preview["items"], json!([{
+        "sessionId":id,"eligible":false,"reasonCode":"runtime_not_supported",
+    }]));
+    assert_eq!(session_record(&id).cwd, before.cwd);
+    assert_eq!(std::fs::read(std::path::Path::new(&before.cwd).join("keep.txt")).unwrap(), b"original bytes");
+}
+
+#[test]
+fn workspace_migrations_http_refuses_delete_and_fork_while_session_is_held() {
+    let _fixture = Fixture::new();
+    let (status, created) = root_request("POST", "/v2/human/agents",
+        json!({"requestId":"held-lifecycle","name":"held-lifecycle","profile":CLAUDE}));
+    let id = created_id(status, &created).unwrap();
+    let job = uuid::Uuid::new_v4();
+    cutex::session::store::with_locked_session_rows(&cutex::session::store::cutex_sessions_path().unwrap(), |rows| {
+        rows.session_mut(&id).unwrap().workspace_migration_id = Some(job);
+        rows.commit()
+    }).unwrap();
+    for (method, params) in [("cutex/session/fork", json!({})), ("cutex/session/delete", json!({"stopFirst":true}))] {
+        let (status, result) = root_request("POST", &format!("/v2/sessions/{id}/cutex/requests"),
+            json!({"requestId":uuid::Uuid::new_v4(),"method":method,"params":params}));
+        assert_eq!(status, 409, "{result}");
+        assert_eq!(result["error"]["code"], "workspace_migration_in_progress", "{result}");
+    }
+    assert_eq!(session_record(&id).workspace_migration_id, Some(job));
 }

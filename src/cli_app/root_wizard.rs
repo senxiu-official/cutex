@@ -11,7 +11,9 @@ const BOLD: &str = "\x1b[1m";
 const CYAN: &str = "\x1b[36m";
 
 pub(crate) fn print_cutex_build(output: LaunchOutput) {
-    output.line(format_args!("cutex build: {CODEZ_BUILD}"));
+    // The legacy diagnostic prefix on stderr belongs to the JSONL wrapper.
+    let label = if output.is_machine_readable() { "cutex" } else { cutex::cli::CORE_PRODUCT };
+    output.line(format_args!("{label} build: {CODEZ_BUILD}"));
 }
 
 /// `migrate`: run the one-time legacy layout move first (false for the
@@ -28,7 +30,7 @@ pub(crate) fn set_codez_codex_home(migrate: bool) -> anyhow::Result<()> {
 pub(crate) fn cmd_wizard() -> anyhow::Result<()> {
     loop {
         println!();
-        println!("{BOLD}{CYAN}cutex Wizard{RESET}");
+        println!("{BOLD}{CYAN}TethysUNE Core Wizard{RESET}");
         println!("  1. Start / resume / attach managed session");
         println!("  2. Start new throwaway session");
         println!("  3. List profiles");

@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::Context;
 
 use super::management_focus;
@@ -15,7 +16,7 @@ pub(crate) fn cmd_session_attach(name: &str, takeover: bool) -> anyhow::Result<(
     }
 
     let mut command = plan.command();
-    let exit_code = exit_code_from_status(command.status().with_context(|| {
+    let exit_code = exit_code_from_status(checked_operation!(ProcessStart, command.status()).with_context(|| {
         let mode = if takeover { " --takeover" } else { "" };
         format!(
             "Failed to start {} --attach {}{mode}",

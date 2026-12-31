@@ -1,4 +1,5 @@
 //! Opt-in stock child ownership inside the existing Management process.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{Context, ensure};
 use cutex::agent_management::{StockRuntimeExecutor, StockRuntimeReceipt};
 use cutex::app_server::runtime::AppServerRuntimeLayout;
@@ -109,7 +110,7 @@ fn online_inner(id: &str, restart: bool) -> anyhow::Result<StockRuntimeReceipt> 
     ensure!(
         receipt.stage == cutex::agent_management::StockRuntimeStage::Ready
             && receipt.error.is_none(),
-        "{}; inspect cutex human action {}",
+        "{}; inspect tethys-une-core human action {}",
         receipt.error.as_deref().unwrap_or("runtime readiness incomplete"),
         receipt.action_id.as_str()
     );
@@ -256,6 +257,46 @@ pub(super) fn launch_claim_owner_alive(
     }
 }
 
+/// Whether nothing will ever finish a Spawned launch whose child still runs:
+/// its creator exited after releasing the child (r349 EVA blackeye-tts: the
+/// runtime and its MCP outlived the creator, because a released Windows child
+/// keeps its own job handle). On Windows the creator holds the claim's
+/// publication lease from the claim until the Ready commit or the abandonment
+/// (`hold_creator_lease`, `release_child`) and the child never inherits it,
+/// so a lease this process can take again proves that no live creator holds
+/// the launch (it exited, or returned an error without recording it). Returns that lease: keep it until the orphan is
+/// stopped and the claim released, so no second creator starts meanwhile.
+/// `None` keeps the claim (a creator holds the lease, or the platform cannot
+/// tell a creator from its child). Errors are ambiguous evidence.
+pub(super) fn published_creator_gone(
+    receipt: &StockRuntimeReceipt,
+) -> anyhow::Result<Option<std::fs::File>> {
+    let publication = receipt
+        .publication
+        .as_ref()
+        .context("publication evidence missing; cannot prove the creator gone")?;
+    creator_lease_free(&receipt.claim_id, publication)
+}
+
+pub(super) fn creator_lease_free(
+    claim: &str,
+    publication: &cutex::agent_management::StockPublication,
+) -> anyhow::Result<Option<std::fs::File>> {
+    #[cfg(windows)]
+    {
+        match super::stock_publication::lease(claim, Some(publication)) {
+            Ok((_, lease)) => Ok(Some(lease)),
+            Err(error) if format!("{error:#}").contains("publication_busy") => Ok(None),
+            Err(error) => Err(error.context("launch creator lease evidence is ambiguous")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (claim, publication);
+        Ok(None)
+    }
+}
+
 /// Only proven process absence permits automatic offline reconciliation.
 /// Access errors, PID reuse and identity mismatches remain errors.
 pub(super) fn stock_runtime_has_exited(
@@ -338,9 +379,7 @@ pub(super) fn reconnect_ready_runtime(
 ) -> anyhow::Result<StockRuntimeReceipt> {
     let (receipt, binding) = reconnect_preflight(record, sessions)?;
     super::app_server_runtime::verify_exact_live_runtime_claim(record, binding)?;
-    cutex::agent_bus::ready_reconnect::ReadyReconnect::during(record, || {
-        reconnect_verified(record, receipt)
-    })
+    reconnect_verified(record, receipt)
 }
 
 /// r273.1 (B1): [`reconnect_ready_runtime`] for a lifecycle entry that holds
@@ -433,6 +472,15 @@ fn reconnect_verified(
     record: &CutexSessionRecord,
     receipt: &StockRuntimeReceipt,
 ) -> anyhow::Result<StockRuntimeReceipt> {
+    cutex::agent_bus::ready_reconnect::ReadyReconnect::during(record, || {
+        connect_ready_runtime_and_refresh_bus(record, receipt)
+    })
+}
+
+fn connect_ready_runtime_and_refresh_bus(
+    record: &CutexSessionRecord,
+    receipt: &StockRuntimeReceipt,
+) -> anyhow::Result<StockRuntimeReceipt> {
     if let Err(error)=StockExecutor::default().connect(record, receipt) {
         if cutex::personal_assistants::write_check::is_verification_failure(&error) {
             let outcome=super::native_stop::stop_and_commit(record,true)?;
@@ -440,18 +488,42 @@ fn reconnect_verified(
         }
         return Err(error);
     }
+    let manager = super::app_server_runtime::runtime_manager();
+    let session = &record.cutex_session_id;
+    let bridge_matches = |status: &cutex::app_server::bus_bridge::AppServerAgentBusBridgeStatus| {
+        status.running && status.registered && status.runtime_agent_id == receipt.runtime_agent_id
+            && status.thread_id == receipt.review.contract.native_id
+    };
+    if manager.agent_bus_status(session)?.as_ref().is_some_and(bridge_matches) {
+        // Re-read the Bus before refreshing a registration already witnessed
+        // by the Ready receipt. A restarted Bus can still require a write.
+        let already_registered = cutex::agent_management::verify_claim_outside_host_fence(
+            "read back Ready runtime registration",
+            || live_runtime_claim(session),
+            || {
+                let config = cutex::config::store::load_codez_config();
+                let live = super::management_lifecycle::try_live_agents_for_management_identity(
+                    &config, &receipt.review.contract.native_id, Some(&receipt.runtime_agent_id),
+                );
+                let Some(binding) = receipt.binding.as_ref() else { return Ok(false); };
+                Ok(live.is_ok_and(|agents| matches!(agents.as_slice(), [agent]
+                    if agent.id == receipt.runtime_agent_id && agent.pid == binding.pid
+                        && agent.cutex_session_id.as_deref().is_none_or(|id| id == session.as_str()))))
+            },
+        )?;
+        if already_registered {
+            return Ok(receipt.clone());
+        }
+    }
     // A blocking bus call (with retries): outside the fence, claim compared after.
     let status = cutex::agent_management::verify_claim_outside_host_fence(
         "agent bus registration refresh",
-        || live_runtime_claim(&record.cutex_session_id),
-        || super::app_server_runtime::runtime_manager().refresh_agent_bus_registration(&record.cutex_session_id),
+        || live_runtime_claim(session),
+        || manager.refresh_agent_bus_registration(session),
     )?
     .context("reconnected runtime has no Agent Bus bridge")?;
     ensure!(
-        status.running
-            && status.registered
-            && status.runtime_agent_id == receipt.runtime_agent_id
-            && status.thread_id == receipt.review.contract.native_id,
+        bridge_matches(&status),
         "reconnected runtime bridge is not registered for the expected occurrence"
     );
     Ok(receipt.clone())
@@ -462,6 +534,8 @@ pub(super) struct StockExecutor {
     pub(super) readiness_failure: Option<cutex::schedules::runtime::RuntimeOnlineFailure>,
     child: Option<super::stock_publication::GatedChild>,
     publication: Option<(cutex::agent_management::StockPublication, std::fs::File)>,
+    startup_permit: Option<cutex::app_server::startup::NativeStartupPermit<'static>>,
+    startup_deadline: Option<std::time::Instant>,
     #[cfg(target_os = "linux")]
     scope: Option<cutex::runtime::process_scope::LinuxRuntimeScope>,
 }
@@ -474,6 +548,9 @@ impl StockExecutor {
         log: &std::path::Path,
         secret: Option<&cutex::launch::selected_profile::ApiKey>,
     ) -> anyhow::Result<u32> {
+        self.try_reserve_startup()?;
+        let permit = self.startup_permit.take().expect("Native startup capacity reserved");
+        let deadline = std::time::Instant::now() + cutex::app_server::startup::NATIVE_STARTUP_TIMEOUT;
         self.child = Some(super::stock_publication::spawn_with_secret(
             launch,
             cwd,
@@ -481,7 +558,25 @@ impl StockExecutor {
             &self.publication.as_ref().context("publication lease missing")?.1,
             secret,
         )?);
+        self.startup_permit = Some(permit);
+        self.startup_deadline = Some(deadline);
         Ok(self.child.as_ref().expect("spawned owned child").id())
+    }
+
+    /// Let the committed child run (`connect_runtime`). A Linux or macOS child
+    /// inherited the publication lease, so the creator's copy goes. A Windows
+    /// child never holds it: the creator keeps it until the Ready commit or
+    /// the abandonment (`cleanup_owned`, or this executor's drop), because
+    /// launch-claim cleanup reads a free lease as "no live creator" (review
+    /// 038912ca P1-1: releasing it here let cleanup stop a launch that was
+    /// still coming online).
+    fn release_child(&mut self) -> anyhow::Result<()> {
+        if let Some(child) = &mut self.child {
+            child.release()?;
+            #[cfg(not(windows))]
+            self.publication.take();
+        }
+        Ok(())
     }
 }
 impl Drop for StockExecutor {
@@ -570,10 +665,10 @@ pub(super) fn clean_launch(
     }
 
     #[cfg(feature = "stock-launch-test-hook")]
-    if std::env::var("CUTEX_STOCK_TEST_GUARDED_NATIVE").as_deref() == Ok("1") {
+    if cutex::config::env::var("CUTEX_STOCK_TEST_GUARDED_NATIVE").as_deref() == Ok("1") {
         // Explicit S7/S6f same-host-UID fixture only. Default builds have no
         // inherited preload/endpoint authority. This is not OS isolation.
-        let private = std::path::PathBuf::from(std::env::var("CUTEX_TEST_PRIVATE_HOME")?);
+        let private = std::path::PathBuf::from(cutex::config::env::var("CUTEX_TEST_PRIVATE_HOME")?);
         ensure!(
             private.is_absolute()
                 && private == std::path::PathBuf::from(std::env::var("HOME")?)
@@ -604,6 +699,10 @@ pub(super) fn clean_launch(
     #[cfg(not(windows))]
     {
         launch = launch.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    // Tool shells inherit this: no .NET first run writing to the owner's user PATH (child_defaults).
+    for (key, value) in cutex::launch::child_defaults::agent_child_env_defaults() {
+        launch = launch.env(key, value);
     }
     Ok(launch
         .env(
@@ -671,15 +770,26 @@ pub(super) fn configured(
         "unsupported stock provider key"
     );
     if let Some(projection) = &profile.selected_projection {
+        if owner {
+            launch = cutex::launch::native_features::profile_owner(launch);
+        }
         let projection = cutex::profiles::model_variants::projection_for_runtime(projection, bundle, native_home)?;
+        let image_budget = if let Some(api) = &projection.api {
+            cutex::launch::selected_profile::ProviderImageBudget::of_profile(
+                &profile.profile_id, &api.provider_id,
+            )?
+        } else {
+            Default::default()
+        };
         launch = launch.args(if let Some(home) = migration_home {
             projection.migrated_native_args(
                 owner,
                 &cutex::config::paths::host_codex_home_dir()?,
                 home,
+                image_budget,
             )?
         } else {
-            projection.native_args(owner)?
+            projection.native_args(owner, image_budget)?
         });
         // Not in the reviewed projection (launch receipts persist it; older
         // releases refuse unknown keys there): read at spawn.
@@ -721,7 +831,7 @@ pub(super) fn configured(
     // review, light creation, history). Selected-profile settings carry no
     // `features` table, so this is a pin, not a default.
     let launch = launch.args(cutex::launch::native_features::instant_interrupt_off_args());
-    option(launch, "analytics.enabled", false)
+    Ok(launch.args(cutex::launch::native_features::privacy_args()))
 }
 
 /// An agent home's `config.toml` is a copy of the shared home's and can carry
@@ -798,7 +908,7 @@ pub(super) fn bootstrap_native(
     existing: Option<&str>,
 ) -> Result<String, cutex::agent_management::LifecycleFailure> {
     use cutex::agent_management::LifecycleFailure;
-    use cutex::app_server::client::{AppServerClient, AppServerClientOptions, AppServerEndpoint};
+    use cutex::app_server::client::AppServerEndpoint;
     let review = permit.review();
     let mut known = existing.map(str::to_owned);
     let mut spawned = false;
@@ -829,6 +939,7 @@ pub(super) fn bootstrap_native(
             cutex::launch::stock::bootstrap_configuration(spec)? == review.configuration,
             "bootstrap config changed before spawn"
         );
+        let _permit = cutex::app_server::startup::reserve_native_startup()?;
         let directory = launch_tmpdir(std::env::var("TMPDIR").ok().as_deref())?.join(format!(
             "cb-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -918,10 +1029,17 @@ pub(super) fn bootstrap_native(
                 let _ = self.0.wait();
             }
         }
+        let deadline = std::time::Instant::now() + cutex::app_server::startup::NATIVE_STARTUP_TIMEOUT;
+        let preparation_deadline = if existing.is_none() {
+            deadline - super::light_new::THREAD_START_MINIMUM
+        } else {
+            deadline
+        };
+        let mut timing = super::light_new::CreateTiming::new("reviewed_bootstrap");
         #[cfg(unix)]
-        let _owned = Owned(command.spawn()?);
+        let mut owned = Owned(checked_operation!(ProcessStart, command.spawn())?);
         #[cfg(windows)]
-        let _owned = {
+        let mut owned = {
             let lease = std::fs::File::create(directory.join("bootstrap.lock"))?;
             let secret = review
                 .configuration
@@ -940,20 +1058,34 @@ pub(super) fn bootstrap_native(
             child.start_ephemeral()?;
             child
         };
-        spawned = true;
+        timing.phase("spawn");
         #[cfg(unix)]
         let endpoint = AppServerEndpoint::UnixSocket {
             socket_path: socket,
         };
         #[cfg(windows)]
         let endpoint = layout.endpoint();
-        let client = AppServerClient::connect(AppServerClientOptions::new(endpoint))?;
-        let handle = client.handle();
+        let client = super::light_new::connect_owned_native(endpoint, preparation_deadline, || {
+            #[cfg(unix)]
+            if let Some(status) = owned.0.try_wait()? {
+                anyhow::bail!("reviewed native creator exited before readiness: {status}");
+            }
+            #[cfg(windows)]
+            ensure!(!owned.try_wait()?, "reviewed native creator exited before readiness");
+            Ok(())
+        })?;
+        let handle = client.handle().with_startup_deadline(Some(deadline));
+        timing.phase("listener+connect+initialize");
+        if existing.is_none() {
+            super::light_new::require_thread_start_window(preparation_deadline)?;
+        }
+        spawned = true;
         let response = if let Some(native) = existing {
             handle.request("thread/resume", serde_json::json!({"threadId":native,"cwd":spec.cwd,"approvalPolicy":review.configuration.approval}))?
         } else {
             handle.request("thread/start", serde_json::json!({"cwd":spec.cwd,"approvalPolicy":review.configuration.approval,"ephemeral":false,"historyMode":"paginated"}))?
         };
+        timing.phase("thread/start or resume");
         let native = response["thread"]["id"]
             .as_str()
             .context("bootstrap response missing native ID")?
@@ -990,13 +1122,19 @@ pub(super) fn bootstrap_native(
                 && ack["thread"]["turns"].as_array().is_some_and(Vec::is_empty),
             "neutral bootstrap persistence ACK mismatch"
         );
+        timing.phase("persistence acknowledgement");
         Ok(native)
     };
-    operation().map_err(|error| LifecycleFailure {
-        code: "reviewed_native_bootstrap_failed".into(),
-        detail: error.to_string(),
-        outcome_unknown: spawned || known.is_some(),
-        known_native_session_id: known,
+    operation().map_err(|error| {
+        if error.is::<cutex::app_server::startup::NativeStartupCapacity>() {
+            return super::agent_management::native_start_busy_failure(&error);
+        }
+        LifecycleFailure {
+            code: "reviewed_native_bootstrap_failed".into(),
+            detail: error.to_string(),
+            outcome_unknown: spawned || known.is_some(),
+            known_native_session_id: known,
+        }
     })
 }
 
@@ -1012,6 +1150,13 @@ pub(super) fn bootstrap_native(
 }
 
 impl StockRuntimeExecutor for StockExecutor {
+    fn try_reserve_startup(&mut self) -> Result<(), cutex::app_server::startup::NativeStartupCapacity> {
+        if self.startup_permit.is_none() {
+            self.startup_permit = Some(cutex::app_server::startup::reserve_native_startup()?);
+        }
+        Ok(())
+    }
+
     fn published_owner_absent(&mut self, receipt: &StockRuntimeReceipt) -> anyhow::Result<bool> {
         let binding = receipt
             .binding
@@ -1128,6 +1273,7 @@ impl StockRuntimeExecutor for StockExecutor {
         Ok(result)
     }
     fn stop(&mut self, record: &CutexSessionRecord) -> anyhow::Result<()> {
+        ensure!(!cutex::session::same_service_switch_blocks_stop(&record.cutex_session_id)?, "same-service account switch pending");
         let outcome = super::native_stop::stop_and_commit(record, true)?;
         ensure!(
             outcome.stopped,
@@ -1142,6 +1288,7 @@ impl StockRuntimeExecutor for StockExecutor {
         bundle: &StockBundle,
         receipt: &StockRuntimeReceipt,
     ) -> anyhow::Result<CutexAppServerRuntimeBinding> {
+        ensure!(!cutex::session::same_service_switch_blocks_mutation(&record.cutex_session_id)?, "same-service account switch pending");
         let config = cutex::config::store::load_codez_config_checked()?;
         ensure!(
             config.agent_bus_enabled,
@@ -1232,7 +1379,7 @@ impl StockRuntimeExecutor for StockExecutor {
             "CUTEX_AGENT_BUS_TOKEN",
         ];
         #[cfg(feature = "stock-launch-test-hook")]
-        if std::env::var("CUTEX_STOCK_TEST_GUARDED_NATIVE").as_deref() == Ok("1") {
+        if cutex::config::env::var("CUTEX_STOCK_TEST_GUARDED_NATIVE").as_deref() == Ok("1") {
             mcp_env.extend(["LD_PRELOAD", "S4_TEST_ALLOWED_PORTS"]);
         }
         // Explicit normal PAs use this cutex release's facade, as Claude does.
@@ -1276,6 +1423,11 @@ impl StockRuntimeExecutor for StockExecutor {
         launch = cutex::launch::thread_retention::apply(
             launch, bundle, &receipt.review.contract.native_home,
         )?;
+        if let Some(boundary) = cutex::session::materialize_native_same_service_boundary(
+            &record.cutex_session_id, &receipt.review.contract, &bundle.executable, profile,
+        )? {
+            launch = launch.env(cutex::session::NATIVE_BOUNDARY_ENV, boundary);
+        }
         // Design 034: opt-in stable Responses prompt cache key per host +
         // workspace, only after the exact native advertises support; never
         // refuses the launch (no support / failed probe = no key).
@@ -1292,7 +1444,7 @@ impl StockRuntimeExecutor for StockExecutor {
         let ambient = std::env::var("TMPDIR").ok();
         let default_tmp = use_occurrence_tmp(ambient.as_deref());
         let directories = cutex::management::v2::stock_temp::register(
-            &runtime_dir, receipt, default_tmp, bundle.common_ingress(),
+            &runtime_dir, receipt, default_tmp, bundle.common_ingress(), record.runtime_temp_root_id.as_deref(),
         )?;
         if let Some(path) = directories.shell.as_ref() {
             let path = path.to_str().context("stock shell temporary path must be UTF-8")?;
@@ -1303,6 +1455,9 @@ impl StockRuntimeExecutor for StockExecutor {
         let mut args = layout.app_server_args();
         if bundle.common_ingress() {
             // The accepted artifact is the direct app-server, not the stock CLI.
+            // Close before thread/resume can continue an active goal. Old
+            // pins ignore the environment variable and retain their gates.
+            launch = launch.env("CUTEX_START_AUTOMATIC_TURNS_HELD", "1");
             args.remove(0);
             let directory = directories.scratch.as_ref().context("stock ingress scratch missing")?;
             let ingress = ExternalInputBinding::from_review(receipt);
@@ -1410,6 +1565,18 @@ impl StockRuntimeExecutor for StockExecutor {
             self.scope.take();
         }
         self.publication.take();
+        self.startup_permit.take();
+        Ok(())
+    }
+    fn hold_creator_lease(&mut self, receipt: &StockRuntimeReceipt) -> anyhow::Result<()> {
+        // Linux and macOS children inherit the lease, so it cannot tell a
+        // creator from its child there; Windows children never hold it.
+        #[cfg(windows)]
+        if receipt.publication.is_some() {
+            self.publication(receipt)?;
+        }
+        #[cfg(not(windows))]
+        let _ = receipt;
         Ok(())
     }
     fn retain_owner(&mut self) {
@@ -1419,11 +1586,73 @@ impl StockRuntimeExecutor for StockExecutor {
             let _ = std::thread::Builder::new()
                 .name("stock-child-reaper".into())
                 .spawn(move || {
-                    let _ = child.wait();
+                    let _ = checked_operation!(ProcessWait, child.wait());
                 });
         }
+        self.startup_permit.take();
     }
 }
+
+fn receiver_permissions_match(
+    settings: &serde_json::Value,
+    expected: &cutex::launch::stock::StockConfiguration,
+    rejoining: bool,
+    runtime_workspace_roots: Option<&serde_json::Value>,
+) -> anyhow::Result<bool> {
+    let profile = settings.pointer("/activePermissionProfile/id").and_then(serde_json::Value::as_str);
+    let approval_matches = settings["approvalPolicy"].as_str() == Some(expected.approval.as_str());
+    let reviewer_matches = expected.approvals_reviewer.as_deref().is_none_or(|reviewer| {
+        settings["approvalsReviewer"].as_str()
+            .and_then(cutex::config::new_thread::canonical_approvals_reviewer) == Some(reviewer)
+    });
+    if !approval_matches || !reviewer_matches { return Ok(false); }
+    let expected_profile = expected.permission_profile_id()?;
+    if !rejoining {
+        return Ok(profile == Some(expected_profile));
+    }
+    if profile.is_some_and(|id| id != expected_profile) {
+        return Ok(false);
+    }
+    // The owner settings API also accepts the legacy sandboxPolicy shape.
+    // Before reconnecting its receiver, compare the live policy's effective
+    // network access and roots as well as its mode.
+    let policy = &settings["sandboxPolicy"];
+    Ok(match expected.sandbox.as_str() {
+        "read-only" => policy["type"] == "readOnly" && policy["networkAccess"] == false,
+        "danger-full-access" => policy["type"] == "dangerFullAccess",
+        "workspace-write" => {
+            let normalize = cutex::session::metadata::normalize_session_cwd;
+            let cwd = settings["cwd"].as_str().map(normalize);
+            let actual = policy["writableRoots"].as_array().and_then(|roots| {
+                roots.iter().map(serde_json::Value::as_str)
+                    .map(|root| root.map(normalize))
+                    .collect::<Option<std::collections::BTreeSet<_>>>()
+            });
+            let mut roots: std::collections::BTreeSet<_> =
+                expected.writable_roots.iter().map(|root| normalize(root)).collect();
+            if let Some(cwd) = cwd.as_ref() { roots.remove(cwd); }
+            // Native includes runtime workspace roots such as project memory
+            // in its legacy writableRoots projection. Ignore those automatic
+            // additions, while still requiring every explicitly saved root.
+            let runtime_roots: std::collections::BTreeSet<_> = runtime_workspace_roots
+                .and_then(serde_json::Value::as_array)
+                .into_iter().flatten().filter_map(serde_json::Value::as_str)
+                .map(normalize).collect();
+            policy["type"] == "workspaceWrite"
+                && policy["networkAccess"] == expected.network_access
+                && actual.is_some_and(|mut actual| {
+                    if let Some(cwd) = cwd.as_ref() { actual.remove(cwd); }
+                    actual.retain(|root| roots.contains(root) || !runtime_roots.contains(root));
+                    actual == roots
+                })
+        }
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+#[path = "stock_permission_readback_tests.rs"]
+mod permission_readback_tests;
 
 impl StockExecutor {
     fn connect_runtime(
@@ -1431,41 +1660,47 @@ impl StockExecutor {
         record: &CutexSessionRecord,
         receipt: &StockRuntimeReceipt,
     ) -> anyhow::Result<()> {
+        let mut timing = super::light_new::CreateTiming::new("stock_readiness");
         let binding = receipt.binding.as_ref().context("stock binding missing")?;
         let bundle = StockBundle::load_running(&receipt.review.contract)?;
+        let rejoining = bundle.soon_ingress()
+            && receipt.stage == cutex::agent_management::StockRuntimeStage::Ready;
         if bundle.common_ingress() {
             cutex::management::v2::stock_temp::ingress_directory(
                 std::path::Path::new(&binding.runtime_dir), receipt,
             )?;
         }
-        if let Some(child) = &mut self.child {
-            child.release()?;
-            self.publication.take();
-        }
+        self.release_child()?;
         // Native exec is permitted only after the binding/receipt commit. The
         // existing manager connect below validates the actual native endpoint.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            // The endpoint first (a loopback connect); the process verification
-            // (session store + bundle reload) only once it answers, not every round.
-            if AppServerRuntimeLayout::from_binding(binding)?.endpoint_ready()
-                && verify_stock_process(record, binding).is_ok()
-            {
-                break;
-            }
+        timing.phase("release owner");
+        let startup_deadline = (receipt.stage != cutex::agent_management::StockRuntimeStage::Ready)
+            .then(|| self.startup_deadline.unwrap_or_else(|| {
+                std::time::Instant::now() + cutex::app_server::startup::NATIVE_STARTUP_TIMEOUT
+            }));
+        let listen_until = startup_deadline.unwrap_or_else(|| {
+            std::time::Instant::now() + std::time::Duration::from_secs(15)
+        });
+        let endpoint = AppServerRuntimeLayout::from_binding(binding)?.endpoint();
+        let expected_start = chrono::DateTime::parse_from_rfc3339(&binding.started_at)?;
+        cutex::app_server::startup::wait_for_native_listener(&endpoint, listen_until, || {
             if let Some(child) = &mut self.child {
                 ensure!(
                     !child.try_wait()?,
                     "published stock child exited before readiness"
                 );
+            } else {
+                ensure!(cutex::platform::process::process_is_running(binding.pid), "published stock owner exited");
+                let actual = cutex::platform::process::process_started_at(binding.pid)?;
+                #[cfg(windows)]
+                ensure!(actual.timestamp_millis() == expected_start.timestamp_millis(), "stock PID generation changed");
+                #[cfg(not(windows))]
+                ensure!(actual.timestamp() == expected_start.timestamp(), "stock PID generation changed");
             }
-            if std::time::Instant::now() >= until {
-                return Err(anyhow::Error::new(
-                    cutex::schedules::runtime::RuntimeOnlineFailure::ConnectionTimeout,
-                ).context("published stock owner not ready; retry exact action, no fallback"));
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(10));
-        }
+            Ok(())
+        }).context("published stock owner not ready")?;
+        verify_stock_process(record, binding)?;
+        timing.phase("listener+owner verification");
         let manager = super::app_server_runtime::runtime_manager();
         if let Some(status) = manager
             .status(&record.cutex_session_id)?
@@ -1478,11 +1713,11 @@ impl StockExecutor {
             );
             cutex::agent_management::verify_claim_outside_host_fence(
                 "Personal Assistant loaded hook verification",||live_runtime_claim(&record.cutex_session_id),|| {
-                    cutex::personal_assistants::write_check::verify_loaded_native_hook(record,&status.thread_id,&manager.handle_for_generation(&record.cutex_session_id,receipt.expected_generation)?)
+                    cutex::personal_assistants::write_check::verify_loaded_native_hook(record,&status.thread_id,&manager.handle_for_generation(&record.cutex_session_id,receipt.expected_generation)?.with_startup_deadline(startup_deadline))
                 })?;
         } else {
             let cfg = &receipt.review.configuration;
-            manager.connect_binding(
+            manager.connect_binding_with_startup_deadline(
                 &record.cutex_session_id,
                 binding,
                 {
@@ -1494,25 +1729,24 @@ impl StockExecutor {
                         initial_turns_page: Some(serde_json::json!({
                             "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"
                         })),
-                        model: Some(cfg.model.clone()),
-                        model_provider: Some(cfg.model_provider.clone()),
-                        service_tier: cutex::app_server::runtime::session_service_tier(record),
-                        cwd: Some(
-                            cutex::session::reviewed_registration::occurrence_launch_cwd(receipt)?
-                                .into(),
-                        ),
-                        approval_policy: Some(serde_json::json!(cfg.approval)),
-                        // The coherent CLI requires the receiver's named profile.
-                        // A legacy per-resume sandbox override erases that identity
-                        // even when its read-only projection appears equivalent.
-                        sandbox: (!bundle.soon_ingress()).then(|| cfg.sandbox.clone()),
-                        // A thread persisted with a built-in profile would
-                        // otherwise keep it over the launch default; select the
-                        // extras profile explicitly (defined by the launch args).
-                        permissions: (bundle.soon_ingress() && cfg.has_workspace_extras())
-                            .then(|| cutex::launch::stock::CUTEX_WORKSPACE_PERMISSION_PROFILE.to_string()),
                         ..Default::default()
                     };
+                    if !rejoining {
+                        resume.model = Some(cfg.model.clone());
+                        resume.model_provider = Some(cfg.model_provider.clone());
+                        resume.service_tier = cutex::app_server::runtime::session_service_tier(record);
+                        resume.cwd = Some(cutex::session::reviewed_registration::occurrence_launch_cwd(receipt)?.into());
+                        resume.approval_policy = Some(serde_json::json!(cfg.approval));
+                        if bundle.soon_ingress() {
+                            // Native prefers persisted permissions to the process
+                            // default. Explicitly select the reviewed profile even
+                            // when it is a built-in without workspace extras.
+                            resume.permissions = Some(cfg.permission_profile_id()?.to_owned());
+                            resume.approvals_reviewer = cfg.approvals_reviewer.clone();
+                        } else {
+                            resume.sandbox = Some(cfg.sandbox.clone());
+                        }
+                    }
                     // `# Cutex`, project memory + file-citation instructions
                     // (and memory dir as a runtime workspace root for project
                     // members).
@@ -1524,8 +1758,10 @@ impl StockExecutor {
                 },
                 receipt.expected_generation,
                 "host",
+                startup_deadline,
             )?;
         }
+        timing.phase("app-server connect+resume");
         // r290 P9: close the bound tool gate before bridge/Ready publication.
         // Runtime IO remains outside the registered host fence; compare the
         // exact durable occurrence again before continuing readiness.
@@ -1534,21 +1770,40 @@ impl StockExecutor {
             || live_runtime_claim(&record.cutex_session_id),
             || super::tool_gate::prepare_before_publish(
                 &record.cutex_session_id, &receipt.review.contract.native_id,
-                receipt.expected_generation, &manager.handle(&record.cutex_session_id)?, false),
+                receipt.expected_generation, &manager.handle(&record.cutex_session_id)?.with_startup_deadline(startup_deadline), false),
         )?;
         if bundle.soon_ingress() {
             let status = manager
                 .status(&record.cutex_session_id)?
                 .context("receiver settings unavailable")?;
             let settings = status.thread_settings.context("receiver settings absent")?;
+            let mut expected = receipt.review.configuration.clone();
+            if rejoining {
+                // A Ready receipt describes the launch, not subsequent
+                // owner edits. Read the current generation's saved settings
+                // without pushing the historical policy back into Native.
+                let current = cutex::session::store::shared_session_row(&record.cutex_session_id)?
+                    .context("receiver record unavailable")?;
+                ensure!(
+                    current.runtime_generation == receipt.expected_generation
+                        && current.app_server_runtime.as_ref() == Some(binding),
+                    "receiver changed during permission readback"
+                );
+                let (sandbox, approval) =
+                    cutex::runtime::args::effective_runtime_permission_defaults(&current);
+                if let Some(sandbox) = sandbox { expected.sandbox = sandbox; }
+                if let Some(approval) = approval { expected.approval = approval; }
+                expected.approvals_reviewer = current.approvals_reviewer.clone().or(expected.approvals_reviewer);
+                expected.network_access = current.sandbox_network_access.unwrap_or(false);
+                expected.writable_roots.clone_from(&current.sandbox_writable_roots);
+            }
             ensure!(
-                settings
-                    .pointer("/activePermissionProfile/id")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(receipt.review.configuration.permission_profile_id()?),
-                "existing thread active permission profile mismatches reviewed receiver; explicit controller correction required"
+                receiver_permissions_match(&settings, &expected, rejoining, status.runtime_workspace_roots.as_ref())?,
+                anyhow::Error::new(cutex::schedules::runtime::RuntimeOnlineFailure::PermissionProfileMismatch)
+                    .context("thread permissions differ from the approved settings; review the agent's permissions and start its runtime manually")
             );
         }
+        timing.phase("tool gate+permission readback");
         if manager
             .agent_bus_bridge_status(&record.cutex_session_id)?
             .is_none_or(|status| !status.running)
@@ -1584,7 +1839,7 @@ impl StockExecutor {
             {
                 static DENIED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
-                if std::env::var("CUTEX_STOCK_TEST_REGISTER_DENY_ACTION")
+                if cutex::config::env::var("CUTEX_STOCK_TEST_REGISTER_DENY_ACTION")
                     .ok()
                     .as_deref()
                     == Some(receipt.action_id.as_str())
@@ -1600,20 +1855,21 @@ impl StockExecutor {
             cutex::agent_management::verify_claim_outside_host_fence(
                 "agent bus bridge start",
                 || live_runtime_claim(&record.cutex_session_id),
-                || manager.start_agent_bus_bridge(
-                    &record.cutex_session_id,
-                    Arc::new(cutex::agent_bus::client::AgentBusHttpClient::from_config(
-                        &config,
-                    )),
-                    options,
-                ),
+                || cutex::app_server::startup::with_registration_deadline(startup_deadline, || {
+                    manager.start_agent_bus_bridge(
+                        &record.cutex_session_id,
+                        Arc::new(cutex::agent_bus::client::AgentBusHttpClient::from_config(&config)),
+                        options,
+                    )
+                }),
             )?;
         }
+        timing.phase("Agent Bus registration");
         #[cfg(feature = "stock-launch-test-hook")]
         {
             static INJECTED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
-            if std::env::var("CUTEX_STOCK_TEST_LOST_READY_ACTION")
+            if cutex::config::env::var("CUTEX_STOCK_TEST_LOST_READY_ACTION")
                 .ok()
                 .as_deref()
                 == Some(receipt.action_id.as_str())
@@ -1847,8 +2103,11 @@ pub(super) fn attach_status(id: &str) -> anyhow::Result<std::process::ExitStatus
         None => &frontend.executable,
     };
     let actual_cwd = cutex::session::reviewed_registration::occurrence_launch_cwd(ready)?;
+    let frontend = cutex::management::v2::storage_directories::with_temp_root(
+        record.runtime_temp_root_id.clone(), || clean_launch(&cli.path, &contract.native_home),
+    )?;
     let launch = foreground_terminal(
-        clean_launch(&cli.path, &contract.native_home)?,
+        frontend,
         std::env::vars(),
         cutex::config::store::load_codez_config_checked()?.terminal_truecolor,
     )
@@ -1976,8 +2235,8 @@ fn foreground_status_inner(
         }
         let _ = done_tx.send(());
     });
-    let status = child.wait()?;
-    let _ = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+    let status = checked_operation!(ProcessWait, child.wait())?;
+    let _ = checked_operation!(ThreadWait, done_rx.recv_timeout(std::time::Duration::from_secs(1)));
     let diagnostic = tail
         .lock()
         .map(|tail| {
@@ -2055,6 +2314,21 @@ mod facade_env_tests {
         assert!(url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.path() == "/");
         assert!(url.query().is_none() && url.username().is_empty() && url.password().is_none());
         assert_eq!(url.port(), Some(25070));
+    }
+}
+
+#[cfg(test)]
+mod child_env_defaults_tests {
+    /// Agent tool shells inherit the native's environment: no .NET first run writing to the owner's user PATH.
+    #[test]
+    fn native_launch_environment_turns_off_dotnet_first_run_writes() {
+        let _home = crate::cli_app::test_home::IsolatedTestHome::new("stock-dotnet-defaults").unwrap();
+        let home = std::path::PathBuf::from(cutex::config::env::var("CUTEX_TEST_PRIVATE_HOME").unwrap());
+        let launch = super::clean_launch(std::path::Path::new("native"), &home).unwrap();
+        for (key, value) in cutex::launch::child_defaults::agent_child_env_defaults() {
+            assert_eq!(launch.envs.iter().filter(|(k, _)| k == &key).count(), 1, "{key}");
+            assert!(launch.envs.contains(&(key.clone(), value)), "{key}");
+        }
     }
 }
 
@@ -2162,14 +2436,19 @@ mod ingress_guard_tests {
     fn foreground_tmpdir_defaults_without_shell_export_and_honors_override() {
         let home = crate::cli_app::test_home::IsolatedTestHome::new("stock-tmp").unwrap();
         let tmp = super::launch_tmpdir(None).unwrap();
-        assert_eq!(tmp, home.root().join(".cutex/runtime/stock-tmp"));
+        assert_eq!(tmp, home.root().join(".tethys-une/runtime/stock-tmp"));
         assert!(tmp.is_dir());
         assert_eq!(super::launch_tmpdir(Some("")).unwrap(), tmp);
         assert_eq!(
             super::launch_tmpdir(Some("/custom/tmp")).unwrap(),
             std::path::PathBuf::from("/custom/tmp")
         );
-        // An agent shell of another cutex home exports that home's stock-tmp.
+        // An agent shell may export another instance's stock-tmp under
+        // either default directory name.
+        assert_eq!(
+            super::launch_tmpdir(Some("/other/home/.tethys-une/runtime/stock-tmp")).unwrap(),
+            tmp
+        );
         assert_eq!(
             super::launch_tmpdir(Some("/other/home/.cutex/runtime/stock-tmp")).unwrap(),
             tmp
@@ -2213,7 +2492,7 @@ mod windows_environment_tests {
     fn windows_launch_preserves_os_environment_and_can_run_a_child() {
         let _home = crate::cli_app::test_home::IsolatedTestHome::new("windows-launch-env").unwrap();
         let program = std::path::PathBuf::from(std::env::var("COMSPEC").unwrap());
-        let home = std::path::PathBuf::from(std::env::var("CUTEX_TEST_PRIVATE_HOME").unwrap());
+        let home = std::path::PathBuf::from(cutex::config::env::var("CUTEX_TEST_PRIVATE_HOME").unwrap());
         let launch = clean_launch(&program, &home)
             .unwrap()
             .args(["/d", "/c", "exit", "0"]);
@@ -2353,7 +2632,7 @@ impl StartupTiming {
         Self {
             started: now,
             previous: now,
-            enabled: std::env::var_os("CUTEX_STARTUP_TIMING").is_some_and(|v| v == "1"),
+            enabled: cutex::config::env::var_os("CUTEX_STARTUP_TIMING").is_some_and(|v| v == "1"),
         }
     }
     fn mark(&mut self, stage: &str) {
@@ -2366,5 +2645,93 @@ impl StartupTiming {
             );
         }
         self.previous = now;
+    }
+}
+
+/// Review 038912ca P1-1: a fresh launch let go of its publication lease when it
+/// released the child, so launch-claim cleanup took a launch that was still
+/// coming online for an orphan and stopped it. Real executor path: claim lease,
+/// gated child, `release_child` (what `connect_runtime` runs), then the
+/// production cleanup while the creator is alive, released and not Ready.
+#[cfg(all(test, windows))]
+mod creator_lease_tests {
+    use super::*;
+    use cutex::agent_management::{ExplicitLaunchActionReceipt, StockRuntimeExecutor};
+    use cutex::session::model::{CutexAppServerTransport, CutexSessionRecord};
+
+    #[test]
+    fn cleanup_keeps_a_released_launch_whose_creator_is_still_alive() {
+        let home = crate::cli_app::test_home::IsolatedTestHome::new("creator-lease").expect("isolated test home");
+        let native = uuid::Uuid::new_v4().to_string();
+        let key = format!("cutex.{native}");
+        let claim = uuid::Uuid::new_v4().to_string();
+        let mut receipt: StockRuntimeReceipt = serde_json::from_value(serde_json::json!({
+            "action_id":"creator-lease-start", "stage":"spawned", "claim_id":claim, "runtime_agent_id":"stock.creator-lease",
+            "expected_generation":1, "binding":null, "publication":null, "error":null, "updated_at":"2026-12-26T00:00:00Z",
+            "review":{
+                "subject":{"cutex_session_id":key,"formal_name":"Creator lease","durable_sha256":"a".repeat(64),"authority_sha256":"b".repeat(64),"current_project_id":null,"revision":0,"runtime_generation":0},
+                "contract":{"version":2,"native_id":native,"native_home":home.root(),"bundle_manifest":home.root().join("manifest"),"bundle_sha256":"c".repeat(64)},
+                "configuration":{"profile_name":"alpha","profile_id":"private-profile","inherited":false,"profile_sha256":"c".repeat(64),"account_sha256":"d".repeat(64),"model":"private-model","reasoning":null,"model_provider":"private","provider":{"name":"private","base_url":"http://127.0.0.1:1/v1","wire_api":"responses","requires_openai_auth":false,"supports_websockets":false},"sandbox":"read-only","approval":"on-request"},"restart":false
+            }
+        })).unwrap();
+        // The creator: claim lease, gated child, then the release connect_runtime does.
+        let mut creator = StockExecutor::default();
+        let publication = creator.publication(&receipt).unwrap();
+        receipt.publication = Some(publication.clone());
+        let launch = LaunchCommand::new(format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", std::env::var("SystemRoot").unwrap()))
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"])
+            .env("SystemRoot", std::env::var("SystemRoot").unwrap());
+        let pid = creator.stage_owned_child(&launch, home.root().to_str().unwrap(), &home.root().join("child.log"), None).unwrap();
+        creator.release_child().unwrap();
+        let started_at = cutex::platform::process::process_started_at(pid).unwrap().to_rfc3339();
+        let binding = cutex::session::model::CutexAppServerRuntimeBinding {
+            transport: CutexAppServerTransport::LoopbackWebSocket,
+            endpoint: "ws://127.0.0.1:9".into(),
+            pid,
+            runtime_dir: home.root().join("runtime").display().to_string(),
+            launched_profile: None,
+            launched_profile_id: None,
+            launch_profile_source: None,
+            linux_scope: false,
+            auth_token_path: None,
+            diagnostic_journal_path: home.root().join("journal.jsonl").display().to_string(),
+            schema_version: "test".into(),
+            schema_sha256: "a".repeat(64),
+            started_at,
+        };
+        receipt.binding = Some(binding.clone());
+        // The store a launch commits before readiness: claim, binding, Spawned receipt.
+        let mut record = CutexSessionRecord::new(key.clone(), Some(native.clone()), "private".into(),
+            home.root().display().to_string(), None).unwrap();
+        record.host_id = cutex::platform::host::current_host_name();
+        record.app_server_launch_claim_id = Some(claim.clone());
+        record.app_server_runtime = Some(binding);
+        record.runtime_pid = Some(pid);
+        let mut store = cutex::session::store::load_cutex_session_store().unwrap();
+        store.sessions.insert(key.clone(), record);
+        store.explicit_launch_receipts.insert(receipt.action_id.to_string(), ExplicitLaunchActionReceipt::Runtime(receipt.clone()));
+        cutex::session::store::save_cutex_session_store(&store).unwrap();
+
+        // Cleanup during readiness: still in progress, nothing stopped.
+        let error = super::super::management_context::clear_dead_launch_claim_once(&key).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("launch_in_progress") && !text.contains("inconclusive"), "{text}");
+        assert!(cutex::platform::process::process_is_running(pid));
+        let kept = cutex::session::store::load_cutex_session_store().unwrap();
+        assert_eq!(kept.sessions[&key].app_server_launch_claim_id.as_deref(), Some(claim.as_str()));
+        assert!(published_creator_gone(&receipt).unwrap().is_none(), "the live creator holds its lease");
+
+        // The creator gone (its executor dropped, child kept): now the lease proves it.
+        creator.retain_owner();
+        drop(creator);
+        let held = published_creator_gone(&receipt).unwrap().expect("free once the creator is gone");
+        assert!(cutex::platform::process::process_is_running(pid));
+        super::super::stock_publication::stop_published_job(&publication, None).unwrap();
+        drop(held);
+        let mut store = cutex::session::store::load_cutex_session_store().unwrap();
+        store.sessions.remove(&key);
+        store.explicit_launch_receipts.remove(receipt.action_id.as_str());
+        cutex::session::store::save_cutex_session_store(&store).unwrap();
+        let _ = std::fs::remove_file(&publication.path);
     }
 }

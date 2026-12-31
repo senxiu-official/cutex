@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -53,6 +54,10 @@ use super::app_server_user_input;
 use cutex::management::v2::server_requests as app_server_pending_requests;
 
 static APP_SERVER_RUNTIME_MANAGER: OnceLock<AppServerRuntimeManager> = OnceLock::new();
+
+pub(super) fn turn_running_hint(session: &str) -> Option<bool> {
+    APP_SERVER_RUNTIME_MANAGER.get().and_then(|manager| manager.turn_running_hint(session))
+}
 static APP_SERVER_BACKGROUND_DIAGNOSTICS: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn suppress_background_diagnostics() {
@@ -457,7 +462,7 @@ pub(crate) fn runtime_manager() -> &'static AppServerRuntimeManager {
             {
                 if emit_background_diagnostics {
                     eprintln!(
-                        "\x1b[33mwarning:\x1b[0m failed to start Cutex activity projector: {error:#}"
+                        "\x1b[33mwarning:\x1b[0m failed to start TethysUNE Core activity projector: {error:#}"
                     );
                 }
             }
@@ -472,7 +477,18 @@ pub(crate) fn connect_runtime(
     binding: &CutexAppServerRuntimeBinding,
     runtime_agent_id: &str,
 ) -> anyhow::Result<AppServerRuntimeConnectResult> {
-    connect_runtime_with_model_provider(config, record, binding, runtime_agent_id, None)
+    let connect = || connect_runtime_with_model_provider(config, record, binding, runtime_agent_id, None);
+    if record.dsh_session.is_none() {
+        return connect();
+    }
+    cutex::agent_management::verify_claim_outside_host_fence(
+        "connect the ACP runtime",
+        || {
+            anyhow::ensure!(persisted_runtime_ownership_matches(record)?, "ACP occurrence changed before connection");
+            Ok(())
+        },
+        connect,
+    )
 }
 
 pub(crate) fn connect_runtime_with_model_provider(
@@ -487,6 +503,10 @@ pub(crate) fn connect_runtime_with_model_provider(
             "cannot connect a runtime for retired cutex session {}",
             record.cutex_session_id
         );
+    }
+    if cutex::app_server::runtime::is_acp_daemon_binding(binding) {
+        anyhow::ensure!(binding_endpoint_is_owned_by_process(binding, binding.pid)?,
+            "acp_daemon_endpoint_owner_mismatch");
     }
     let manager = runtime_manager();
     let mut resume =
@@ -648,7 +668,22 @@ pub(crate) fn recover_persisted_runtime_for_lifecycle(
                 .app_server_runtime
                 .as_ref()
                 .context("runtime reconnect claim omitted its app-server binding")?;
-            verify_exact_live_runtime_claim(expected, binding)?;
+            let had_fence = cutex::agent_management::host_fence_registered();
+            cutex::agent_management::verify_claim_outside_host_fence(
+                "verify persisted runtime endpoint",
+                || {
+                    anyhow::ensure!(
+                        persisted_runtime_ownership_matches(expected)?,
+                        "durable runtime ownership changed before reconnect"
+                    );
+                    Ok(())
+                },
+                || verify_exact_live_runtime_claim(expected, binding),
+            )?;
+            anyhow::ensure!(
+                !had_fence || cutex::agent_management::host_fence_registered(),
+                "could not reacquire authority before reconnecting a persisted runtime"
+            );
             let already_connected = runtime_manager()
                 .status(&expected.cutex_session_id)?
                 .is_some_and(|status| status.connected);
@@ -833,7 +868,7 @@ fn verify_exact_live_runtime_claim_with_probe(
             );
         }
         if attempt < attempts {
-            std::thread::sleep(retry_delay);
+            checked_operation!(RetrySleep, std::thread::sleep(retry_delay));
         }
     }
     validate_exact_live_runtime_claim_evidence(record, binding, initial_process_started_at, false)
@@ -882,6 +917,17 @@ fn binding_endpoint_is_owned_by_process(
     binding: &CutexAppServerRuntimeBinding,
     pid: u32,
 ) -> anyhow::Result<bool> {
+    if cutex::app_server::runtime::is_acp_daemon_binding(binding) {
+        if binding.pid != pid || !cutex::app_server::runtime::owns_acp_daemon_transport(binding) {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        return linux_acp_listener_is_owned_by_process(&binding.endpoint, pid);
+        #[cfg(windows)]
+        return windows_loopback_listener_is_owned_by_process(&binding.endpoint, pid);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        return Ok(false);
+    }
     let layout = AppServerRuntimeLayout::from_binding(binding)?;
     if !layout.endpoint_ready() {
         return Ok(false);
@@ -918,6 +964,29 @@ fn binding_endpoint_is_owned_by_process(
             )
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_acp_listener_is_owned_by_process(endpoint: &str, pid: u32) -> anyhow::Result<bool> {
+    let port: u16 = endpoint.strip_prefix("ws://127.0.0.1:")
+        .context("ACP listener is not explicit IPv4 loopback")?.parse()?;
+    let address = format!("0100007F:{port:04X}");
+    let tcp = fs::read_to_string(format!("/proc/{pid}/net/tcp"))?;
+    let listeners: std::collections::HashSet<_> = tcp.lines().skip(1).filter_map(|row| {
+        let mut fields = row.split_whitespace();
+        let local = fields.nth(1)?;
+        let state = fields.nth(1)?;
+        let inode = fields.nth(5)?;
+        (local == address && state == "0A").then(|| format!("socket:[{inode}]"))
+    }).collect();
+    for fd in fs::read_dir(format!("/proc/{pid}/fd"))? {
+        let fd = fd?;
+        if fs::read_link(fd.path()).ok().and_then(|path| path.into_os_string().into_string().ok())
+            .is_some_and(|target| listeners.contains(&target)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// macOS has no `/proc/net/unix` or descriptor links: the kernel-backed peer
@@ -1281,6 +1350,26 @@ pub(crate) fn clear_stale_persisted_runtime(expected: &CutexSessionRecord) -> an
     )
 }
 
+pub(super) fn retire_orphaned_acp(
+    record: &CutexSessionRecord,
+    binding: &CutexAppServerRuntimeBinding,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(cutex::app_server::runtime::is_acp_daemon_binding(binding)
+        && record.app_server_runtime.as_ref() == Some(binding), "ACP occurrence changed");
+    let claim = || {
+        anyhow::ensure!(persisted_runtime_ownership_matches(record)?, "ACP occurrence changed");
+        cutex::app_server::runtime::require_unclaimed_acp_transport(binding)?;
+        Ok(())
+    };
+    claim()?;
+    cutex::agent_management::verify_claim_outside_host_fence("retire previous daemon ACP scope", claim, || {
+        let result = terminate_managed_agent_scope(&record.cutex_session_id, true)?;
+        anyhow::ensure!(result.stopped, "previous ACP scope remained active");
+        Ok(())
+    })?;
+    clear_stale_persisted_runtime(record)
+}
+
 pub(crate) fn persisted_runtime_ownership_matches(
     expected: &CutexSessionRecord,
 ) -> anyhow::Result<bool> {
@@ -1341,12 +1430,12 @@ fn clear_stale_persisted_runtime_if_dead(
     {
         anyhow::bail!("runtime process became live during stale cleanup: {pid}");
     }
-    if let Some(binding) = current.app_server_runtime.as_ref() {
-        let layout = AppServerRuntimeLayout::from_binding(binding)
-            .context("failed to reconstruct stale app-server endpoint")?;
+    let private_acp = current.app_server_runtime.as_ref()
+        .filter(|binding| cutex::app_server::runtime::is_acp_daemon_binding(binding));
+    if let Some(binding) = current.app_server_runtime.as_ref().filter(|_| private_acp.is_none()) {
         // An endpoint of a previous boot that answers now (a reused loopback
         // port or socket path) belongs to another process.
-        if !previous_boot && binding_endpoint_is_reachable(&layout)? {
+        if !previous_boot && binding_endpoint_is_reachable(binding)? {
             anyhow::bail!(
                 "stale app-server endpoint remains reachable during cleanup: {}",
                 binding.endpoint
@@ -1355,16 +1444,29 @@ fn clear_stale_persisted_runtime_if_dead(
         cleanup_runtime_binding_files(binding)?;
     }
     clear_cutex_session_runtime_record(&mut store, &key, true)?;
-    persist_cutex_session_store_and_im_record(&store, &key)
+    persist_cutex_session_store_and_im_record(&store, &key)?;
+    if let Some(binding) = private_acp {
+        if let Err(error) = cleanup_runtime_binding_files(binding) {
+            eprintln!("ACP stale binding files could not be removed ({key}): {error:#}");
+        }
+    }
+    Ok(())
 }
 
-fn binding_endpoint_is_reachable(layout: &AppServerRuntimeLayout) -> anyhow::Result<bool> {
-    match layout.endpoint() {
+fn binding_endpoint_is_reachable(binding: &CutexAppServerRuntimeBinding) -> anyhow::Result<bool> {
+    match binding.transport {
         #[cfg(unix)]
-        AppServerEndpoint::UnixSocket { socket_path } => {
+        CutexAppServerTransport::UnixSocket => {
+            let layout = AppServerRuntimeLayout::from_binding(binding)
+                .context("failed to reconstruct stale app-server endpoint")?;
+            let AppServerEndpoint::UnixSocket { socket_path } = layout.endpoint() else { unreachable!() };
             Ok(std::os::unix::net::UnixStream::connect(socket_path).is_ok())
         }
-        AppServerEndpoint::LoopbackWebSocket { .. } => Ok(layout.endpoint_ready()),
+        #[cfg(not(unix))]
+        CutexAppServerTransport::UnixSocket => anyhow::bail!("Unix socket runtime cannot run on this platform"),
+        CutexAppServerTransport::LoopbackWebSocket => {
+            Ok(cutex::app_server::runtime::loopback_listener_is_reachable(&binding.endpoint))
+        }
     }
 }
 
@@ -1439,42 +1541,89 @@ pub(crate) fn clear_dead_runtimes_at_startup(
     budget: Duration,
 ) -> anyhow::Result<AppServerAdoptionSummary> {
     let started = std::time::Instant::now();
-    let store = load_cutex_session_store()?;
+    let store = cutex::session::store::load_cutex_session_store_shared()?;
+    clear_dead_from_snapshot(&store, current_host, || started.elapsed() >= budget, scan_directory)
+}
+
+type ScanDirectory = Arc<cutex::agent_management::AgentManagementSnapshot>;
+
+fn scan_directory() -> anyhow::Result<Option<ScanDirectory>> {
+    cutex::agent_management::AgentManagementStore::open_default()?.try_runtime_scan_directory()
+}
+
+fn clear_dead_from_snapshot(
+    store: &cutex::session::model::CutexSessionStore,
+    current_host: &str,
+    expired: impl Fn() -> bool,
+    mut authority: impl FnMut() -> anyhow::Result<Option<ScanDirectory>>,
+) -> anyhow::Result<AppServerAdoptionSummary> {
+    use cutex::agent_management::agent_execution_blocked_in;
+    use cutex::session::boot_fence;
     let mut summary = AppServerAdoptionSummary::default();
-    let candidates = cutex::session::boot_fence::with_host_probe(|host| {
-        store
-            .sessions
-            .values()
-            .filter(|record| {
-                !cutex::agent_management::agent_execution_blocked(&record)
-                    && record.claude_session.is_none()
-                    && cutex_session_host_is_local(&record.host_id, current_host)
-                    && (record.app_server_runtime.is_some()
-                        || record.runtime_pid.is_some()
-                        || record.alden_pid.is_some())
-            })
-            .filter(|record| {
-                // Explicit launches: only a proven-gone binding. Others: a
-                // proven-gone binding or (legacy, no binding) dead PIDs.
-                cutex::session::boot_fence::binding_is_proven_gone(record, host)
-                    || (record.explicit_launch.is_none()
-                        && record.app_server_runtime.is_none()
-                        && ![record.runtime_pid, record.alden_pid]
-                            .into_iter()
-                            .flatten()
-                            .any(|pid| cutex::session::boot_fence::occurrence_pid_is_live_with(record, pid, host)))
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    });
-    drop(store);
-    for record in candidates {
-        if started.elapsed() >= budget {
-            summary.skipped = summary.skipped.saturating_add(1);
+    let mut candidates = Vec::new();
+    let mut directory = None;
+    boot_fence::with_host_probe(|host| -> anyhow::Result<()> {
+        for (index, record) in store.sessions.values().enumerate() {
+            if expired() {
+                summary.skipped += store.sessions.len() - index;
+                break;
+            }
+            if record.is_retired() || record.claude_session.is_some()
+                || !cutex_session_host_is_local(&record.host_id, current_host)
+                || (record.app_server_runtime.is_none()
+                    && record.runtime_pid.is_none() && record.alden_pid.is_none())
+            {
+                continue;
+            }
+            if directory.is_none() {
+                directory = authority()?;
+            }
+            let Some(snapshot) = &directory else {
+                summary.skipped += store.sessions.len() - index;
+                break;
+            };
+            if agent_execution_blocked_in(snapshot, record) {
+                continue;
+            }
+            if record.app_server_runtime.as_ref().is_some_and(cutex::app_server::runtime::is_acp_daemon_binding)
+                || boot_fence::binding_is_proven_gone(record, host)
+                || (record.explicit_launch.is_none() && record.app_server_runtime.is_none()
+                    && ![record.runtime_pid, record.alden_pid].into_iter().flatten()
+                        .any(|pid| boot_fence::occurrence_pid_is_live_with(record, pid, host)))
+            {
+                candidates.push(record);
+            }
+        }
+        Ok(())
+    })?;
+    let count = candidates.len();
+    for (index, record) in candidates.into_iter().enumerate() {
+        // The discovery snapshot cannot authorize a stop. Recheck retirement
+        // and defer on contention. Commit paths still verify the occurrence.
+        if expired() {
+            summary.skipped += count - index;
+            break;
+        }
+        let Some(current) = authority()? else {
+            summary.skipped += count - index;
+            break;
+        };
+        if agent_execution_blocked_in(&current, record) || expired() {
+            summary.skipped += 1;
+            continue;
+        }
+        if let Some(binding) = record.app_server_runtime.as_ref().filter(|binding| {
+            cutex::app_server::runtime::is_acp_daemon_binding(binding)
+                && !cutex::app_server::runtime::owns_acp_daemon_transport(binding)
+        }) {
+            match retire_orphaned_acp(record, binding) {
+                Ok(()) => summary.cleared_stale = summary.cleared_stale.saturating_add(1),
+                Err(error) => summary.failures.push(format!("{}: failed to clear previous ACP binding: {error:#}", record.cutex_session_id)),
+            }
             continue;
         }
         if record.explicit_launch.is_some() {
-            match super::native_stop::stop_and_commit(&record, false) {
+            match super::native_stop::stop_and_commit(record, false) {
                 Ok(outcome) if outcome.stopped => {
                     summary.cleared_stale = summary.cleared_stale.saturating_add(1)
                 }
@@ -1489,11 +1638,9 @@ pub(crate) fn clear_dead_runtimes_at_startup(
             }
             continue;
         }
-        let live = |pid: u32| cutex::session::boot_fence::occurrence_pid_is_live(&record, pid);
-        match classify_persisted_runtime_adoption(&record, current_host, live) {
-            PersistedRuntimeAdoptionAction::Recover(
-                PersistedRuntimeRecoveryAction::ClearStaleAndLaunch,
-            ) => match clear_stale_persisted_runtime(&record) {
+        let live = |pid: u32| cutex::session::boot_fence::occurrence_pid_is_live(record, pid);
+        match classify_local_persisted_runtime_recovery(record, live) {
+            PersistedRuntimeRecoveryAction::ClearStaleAndLaunch => match clear_stale_persisted_runtime(record) {
                 Ok(()) => summary.cleared_stale = summary.cleared_stale.saturating_add(1),
                 Err(error) => summary.failures.push(format!(
                     "{}: failed to clear stale app-server binding: {error:#}",
@@ -1664,10 +1811,10 @@ pub(crate) fn adopt_persisted_runtimes(
 /// no per-tick scan; such a reconnect happens at most once per
 /// `late_adoption::RECONNECT_INTERVAL` per occurrence.
 pub(crate) fn observe_late_runtimes(current_host: &str) {
-    use cutex::app_server::late_adoption::{adoption_candidate, connection_losses, LateAdoptionPlanner, TICK};
+    use cutex::app_server::late_adoption::{adoption_candidate_in, connection_losses, LateAdoptionPlanner, TICK};
     let mut planner = LateAdoptionPlanner::default();
     loop {
-        std::thread::sleep(TICK);
+        checked_operation!(RetrySleep, std::thread::sleep(TICK));
         // Read before the store: a loss during this plan re-plans next tick.
         let losses = connection_losses();
         let store = match cutex::session::store::load_cutex_session_store_shared() {
@@ -1677,12 +1824,16 @@ pub(crate) fn observe_late_runtimes(current_host: &str) {
         if !planner.should_plan(store.store_revision.get(), losses, std::time::Instant::now()) {
             continue;
         }
+        let Ok(Some(directory)) = scan_directory() else {
+            planner.defer_scan();
+            continue;
+        };
         let candidates = cutex::session::boot_fence::with_host_probe(|host| {
             store
                 .sessions
                 .values()
                 .filter_map(|record| {
-                    adoption_candidate(record, current_host, |record, pid| {
+                    adoption_candidate_in(&directory, record, current_host, |record, pid| {
                         cutex::session::boot_fence::occurrence_pid_is_live_with(record, pid, host)
                     })
                 })
@@ -1914,6 +2065,7 @@ mod tests {
             thread_id: "root-thread".to_string(),
             runtime_generation: 1,
             runtime_backend: "cute_alden".to_string(),
+            claude_account_id: None,
             full_text_item_terminal: false,
             launched_profile: None,
             launched_profile_id: None,
@@ -2699,6 +2851,38 @@ mod tests {
                 pid: Some(4242),
             }
         );
+    }
+
+    #[test]
+    fn startup_scan_filters_unbound_rows_and_rechecks_authority_before_cleanup() {
+        let _home = crate::cli_app::test_home::IsolatedTestHome::new("startup-scan").unwrap();
+        let host = cutex::platform::host::current_host_name();
+        let mut store = cutex::session::model::CutexSessionStore::default();
+        let make = |i| CutexSessionRecord::new_at(
+            format!("cutex.scan-{i}"), None, host.clone(), "/tmp/project".into(), None,
+            "2026-10-12T00:00:00Z".into(),
+        ).unwrap();
+        for count in [0, 100, 1000] {
+            for i in store.sessions.len()..count {
+                let record = make(i);
+                store.sessions.insert(record.cutex_session_id.clone(), record);
+            }
+            clear_dead_from_snapshot(&store, &host, || false, || panic!("unbound scan queried roster")).unwrap();
+        }
+        let mut stale = make(1000);
+        stale.runtime_pid = Some(0);
+        store.sessions.insert(stale.cutex_session_id.clone(), stale);
+        let exhausted = clear_dead_from_snapshot(&store, &host, || true, || panic!("expired scan queried roster")).unwrap();
+        assert_eq!(exhausted.skipped, 1001);
+        let mut reads = 0;
+        let deferred = clear_dead_from_snapshot(&store, &host, || false, || {
+            reads += 1;
+            if reads == 1 { scan_directory() } else { Ok(None) }
+        }).unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(deferred.skipped, 1);
+        assert_eq!(deferred.cleared_stale, 0);
+        assert!(deferred.failures.is_empty());
     }
 
     /// Management startup (before it listens): bindings of a previous boot,

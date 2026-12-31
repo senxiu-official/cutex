@@ -18,7 +18,9 @@
 //!   settle of 054 §2.10, delivery state). Its status comes from one
 //!   `thread/turns/list` page without items; unknown → `interrupted`
 //!   (outcome unknown: §2.10 checks each accepted input once);
-//! - still running: read again after 10, 20, 30, 30 … min ([`delay`]);
+//! - active: one metadata-only page, newest turn only. An exact terminal
+//!   match settles a stale active flag. Otherwise read again after 10, 20,
+//!   30, 30 … min ([`delay`]);
 //! - unreadable: same backoff; each unreadable read in a row is an unproven
 //!   lease check (§2.12 c, [`unconfirmed`]), so a lease bound to a turn
 //!   nothing can read goes `stale` and the owner may release it.
@@ -70,8 +72,8 @@ pub fn stall_after() -> Duration {
 
 #[cfg(debug_assertions)]
 fn debug_override() -> Option<Duration> {
-    let secs: u64 = std::env::var(OVERRIDE_ENV).ok()?.trim().parse().ok().filter(|secs| *secs > 0)?;
-    let (Ok(private), Ok(home)) = (std::env::var("CUTEX_TEST_PRIVATE_HOME"), std::env::var("HOME")) else {
+    let secs: u64 = crate::config::env::var(OVERRIDE_ENV).ok()?.trim().parse().ok().filter(|secs| *secs > 0)?;
+    let (Ok(private), Ok(home)) = (crate::config::env::var("CUTEX_TEST_PRIVATE_HOME"), std::env::var("HOME")) else {
         return None;
     };
     (private == home && std::path::Path::new(&private).join(".cutex-test-private-home").is_file())
@@ -206,7 +208,7 @@ pub fn is_turn_activity(event: &AppServerEvent, thread: &str, turn: &str) -> boo
         _ => return false,
     };
     let Some(params) = params else { return false };
-    if params.get("threadId").and_then(Value::as_str).is_some_and(|id| id != thread) {
+    if params["threadId"] != thread || !params["agentId"].is_null() {
         return false;
     }
     match params.get("turnId").or_else(|| params.pointer("/turn/id")).and_then(Value::as_str) {
@@ -215,15 +217,28 @@ pub fn is_turn_activity(event: &AppServerEvent, thread: &str, turn: &str) -> boo
     }
 }
 
-/// One check: the thread status, and only when it is not running the ended
-/// turn's status (one `thread/turns/list` page without items).
+/// One status read and at most one bounded page without items. Silence,
+/// an unreadable page or a different latest turn never clear an active flag.
 pub fn read(call: &mut dyn FnMut(&str, Value) -> Result<Value, String>, thread: &str, turn: &str) -> Outcome {
     let response = match call("thread/read", json!({"threadId": thread, "includeTurns": false})) {
         Ok(response) => response,
         Err(error) => return Outcome::Unreadable(error),
     };
-    match response.pointer("/thread/status/type").and_then(Value::as_str) {
-        Some("active") => Outcome::Running,
+    if response["thread"]["id"] != thread {
+        return Outcome::Unreadable("thread/read returned a different thread".into());
+    }
+    match super::work_state::thread_kind(&response["thread"]["status"]) {
+        Some("active") => {
+            let page = call("thread/turns/list", json!({
+                "threadId": thread, "cursor": null, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"
+            })).ok();
+            let Some(latest) = page.as_ref().and_then(|p| p.pointer("/data/0"))
+                .filter(|t| t["id"] == turn && matches!(t["status"].as_str(),
+                    Some("completed" | "failed" | "interrupted"))) else {
+                return Outcome::Running;
+            };
+            Outcome::Ended(terminal(turn, Some(latest)))
+        },
         Some("idle" | "notLoaded" | "systemError") => Outcome::Ended(ended_turn(call, thread, turn)),
         other => Outcome::Unreadable(format!("thread/read: thread status {other:?}")),
     }
@@ -238,6 +253,10 @@ fn ended_turn(call: &mut dyn FnMut(&str, Value) -> Result<Value, String>, thread
     let found = page.as_ref().and_then(|page| {
         page.get("data")?.as_array()?.iter().find(|listed| listed.get("id").and_then(Value::as_str) == Some(turn))
     });
+    terminal(turn, found)
+}
+
+fn terminal(turn: &str, found: Option<&Value>) -> Value {
     let status = found
         .and_then(|listed| listed.get("status"))
         .and_then(Value::as_str)
@@ -320,10 +339,7 @@ impl Watch {
         let now = Instant::now();
         if let AppServerEvent::Notification(notification) = event {
             let params = notification.params.as_ref();
-            let bound = params
-                .and_then(|params| params.get("threadId"))
-                .and_then(Value::as_str)
-                .is_none_or(|thread| thread == self.thread);
+            let bound = params.is_some_and(|p| p["threadId"] == self.thread && p["agentId"].is_null());
             let turn = params.and_then(|params| params.pointer("/turn/id")).and_then(Value::as_str);
             match notification.method.as_str() {
                 "turn/started" if bound => {
@@ -346,6 +362,15 @@ impl Watch {
             self.tracker.activity(now);
             self.clear();
         }
+    }
+
+    /// An idle watch has no background reply or turn deadline. Keep the
+    /// next status synchronization due even when the event channel is quiet.
+    pub(super) fn receive_timeout(&self, normal: Duration, now: Instant) -> Duration {
+        if self.pending.is_some() || self.tracker.turn().is_some() {
+            return normal;
+        }
+        self.next_sync.saturating_duration_since(now).max(normal)
     }
 
     /// Every worker pass. Returns a synthesized `turn/completed` to handle
@@ -459,6 +484,23 @@ mod tests {
 
     const MIN: Duration = Duration::from_secs(60);
 
+    #[test]
+    fn idle_receive_wait_keeps_status_sync_and_active_probe_cadence() {
+        let now = Instant::now();
+        let normal = Duration::from_millis(100);
+        let mut watch = Watch {
+            tracker: Tracker::new(MIN), session: String::new(), thread: String::new(),
+            generation: 1, pending: None, published: false, next_sync: now + SYNC_EVERY,
+        };
+        assert_eq!(watch.receive_timeout(normal, now), SYNC_EVERY);
+        assert_eq!(watch.receive_timeout(normal, now + SYNC_EVERY), normal);
+        watch.tracker.watch(Some("active"), now);
+        assert_eq!(watch.receive_timeout(normal, now), normal);
+        watch.tracker.watch(None, now);
+        watch.pending = Some((1, mpsc::channel().1));
+        assert_eq!(watch.receive_timeout(normal, now), normal);
+    }
+
     fn notification(method: &str, params: Value) -> AppServerEvent {
         AppServerEvent::Notification(RpcNotification { method: method.into(), params: Some(params), raw: Value::Null })
     }
@@ -552,14 +594,46 @@ mod tests {
     }
 
     #[test]
-    fn read_is_one_status_read_and_settles_with_the_listed_status() {
+    fn stale_active_settles_only_the_exact_latest_terminal_turn() {
+        let probe = |latest: Value| read(&mut |method, _| match method {
+            "thread/read" => Ok(json!({"thread":{"id":"th","status":"active"}})),
+            _ => Ok(json!({"data":[latest]})),
+        }, "th", "t");
+        for latest in [json!({"id":"t","status":"inProgress"}),
+            json!({"id":"new","status":"completed"}), Value::Null] {
+            assert_eq!(probe(latest), Outcome::Running);
+        }
+        assert_eq!(probe(json!({"id":"t","status":"completed"})),
+            Outcome::Ended(json!({"id":"t","status":"completed","items":[]})));
+        for unbound in [json!({"id":"child","status":"idle"}), json!({"status":"idle"})] {
+            assert!(matches!(read(&mut |_, _| Ok(json!({"thread":unbound})),
+                "th", "t"), Outcome::Unreadable(_)));
+        }
+    }
+
+    #[test]
+    fn b3_regression_lost_completion_with_residual_active_flag() {
+        let result = read(&mut |method, _| match method {
+            "thread/read" => Ok(json!({"thread":{"id":"th","status":{"type":"active"}}})),
+            _ => Ok(json!({"data":[{"id":"t","status":"completed"}]})),
+        }, "th", "t");
+        assert_eq!(result, Outcome::Ended(json!({"id":"t","status":"completed","items":[]})));
+    }
+
+    #[test]
+    fn read_is_one_status_read_and_one_bounded_page() {
         let mut calls = Vec::new();
         let mut running = |method: &str, params: Value| {
             calls.push((method.to_string(), params));
             Ok(json!({"thread": {"id": "th", "status": {"type": "active", "activeFlags": []}}}))
         };
         assert_eq!(read(&mut running, "th", "t"), Outcome::Running);
-        assert_eq!(calls.len(), 1);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, "thread/turns/list");
+        assert_eq!(calls[1].1["limit"], 1);
+        assert_eq!(calls[1].1["itemsView"], "notLoaded");
+        assert_eq!(calls[1].1, json!({"threadId":"th","cursor":null,"limit":1,
+            "sortDirection":"desc","itemsView":"notLoaded"}));
         assert_eq!(calls[0].0, "thread/read");
         assert_eq!(calls[0].1["includeTurns"], false, "never the history");
 
@@ -587,6 +661,9 @@ mod tests {
         assert!(is_turn_activity(&delta, "th", "t"));
         assert!(!is_turn_activity(&delta, "th", "other"));
         assert!(!is_turn_activity(&delta, "sub", "t"), "a sub-agent thread");
+        for params in [json!({"turnId":"t"}), json!({"threadId":"th","turnId":"t","agentId":"child"})] {
+            assert!(!is_turn_activity(&notification("item/started", params), "th", "t"));
+        }
         assert!(is_turn_activity(&notification("item/started", json!({"threadId": "th", "item": {}})), "th", "t"));
         assert!(!is_turn_activity(&notification("thread/status/changed", json!({"threadId": "th"})), "th", "t"));
         assert!(is_turn_activity(&notification("turn/plan/updated", json!({"threadId": "th", "turnId": "t"})), "th", "t"));

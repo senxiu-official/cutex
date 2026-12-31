@@ -4,12 +4,15 @@ use crate::schedules::runtime::REGISTRATION_BUSY_CAUSE;
 use chrono::TimeZone;
 
 fn fixture() -> (
-    crate::profiles::lifecycle::tests::TestHome,
+    (impl Drop, crate::profiles::lifecycle::tests::TestHome),
     Store,
     Schedule,
     DateTime<Utc>,
 ) {
     let home = crate::profiles::lifecycle::tests::TestHome::new();
+    let selection = crate::config::instance::scoped_test_selection(
+        crate::config::instance::Selection::Custom(home.root().join("instance")),
+    );
     let store = Store::open(home.root().join("runtime/schedules")).unwrap();
     let now = Utc.with_ymd_and_hms(2026, 11, 29, 0, 0, 0).unwrap();
     let row = store
@@ -26,7 +29,7 @@ fn fixture() -> (
             |_| Ok(()),
         )
         .unwrap();
-    (home, store, row, now + Duration::hours(1))
+    ((selection, home), store, row, now + Duration::hours(1))
 }
 
 fn bind_pa_source(store: &Store, row: &Schedule) {
@@ -42,6 +45,37 @@ fn bind_pa_source(store: &Store, row: &Schedule) {
         ],
     )
     .unwrap();
+}
+
+#[test]
+fn permission_mismatch_refuses_first_occurrence_before_alarm_and_notifies_owner() {
+    struct Mismatch;
+    impl crate::schedules::runtime::Runtime for Mismatch {
+        fn check(&mut self, _: &Run) -> anyhow::Result<()> { Ok(()) }
+        fn online(&mut self, _: &Run) -> anyhow::Result<()> {
+            Err(anyhow::Error::new(crate::schedules::runtime::RuntimeOnlineFailure::PermissionProfileMismatch)
+                .context("receiver did not adopt reviewed permissions"))
+        }
+        fn handoff(&mut self, _: &Run) -> anyhow::Result<String> {
+            panic!("mismatched permissions must not publish an alarm")
+        }
+    }
+    let (_home, store, row, now) = fixture();
+    bind_pa_source(&store, &row);
+    assert_eq!(crate::schedules::runtime::tick(&store, now, &Utc, &mut Mismatch).unwrap(), 1);
+    let saved = store.get(&row.id).unwrap();
+    let run = saved.last_run.unwrap();
+    assert_eq!((run.outcome.as_str(), run.attempts, run.transient_failures), ("refused", 1, 0));
+    assert!(run.message_id.is_none());
+    let evidence = run.submission_evidence.unwrap();
+    assert!(evidence.alarm_recorded_at.is_none() && evidence.execution_started_at.is_none());
+    let cause = "runtimeOnline:runtime_permission_profile_mismatch";
+    assert_eq!(saved.health.unwrap().last_cause.as_deref(), Some(cause));
+    let body: String = store.connection().unwrap()
+        .query_row("SELECT body FROM pa_recurring_health_notices", [], |row| row.get(0)).unwrap();
+    let notice: recurring_health::HealthNotice = serde_json::from_str(&body).unwrap();
+    assert!(notice.text().contains("Review the agent’s permissions"));
+    assert_eq!(crate::schedules::runtime::tick(&store, now + Duration::minutes(1), &Utc, &mut Mismatch).unwrap(), 0);
 }
 
 #[test]

@@ -201,7 +201,20 @@ pub fn check_child_limits(agents: &[AgentFacts], creator: &str, limits: &AskLimi
 
 /// Facts of every agent on this host (session store + Agent Management).
 pub fn load_facts() -> anyhow::Result<Vec<AgentFacts>> {
-    let snapshot = crate::memory::load_agent_management_directory().ok();
+    load_facts_with_runtime_details(|_| true)
+}
+
+/// Wake policy needs the whole ancestry graph, but only candidate recipients
+/// can require a runtime liveness check, reviewed launch, or Online grant.
+pub(super) fn load_wake_facts(targets: &[String]) -> anyhow::Result<Vec<AgentFacts>> {
+    let targets: std::collections::BTreeSet<_> = targets.iter().map(String::as_str).collect();
+    load_facts_with_runtime_details(|session| targets.contains(session))
+}
+
+fn load_facts_with_runtime_details(include_runtime: impl Fn(&str) -> bool) -> anyhow::Result<Vec<AgentFacts>> {
+    let snapshot = crate::agent_management::AgentManagementStore::open_default()
+        .ok()
+        .and_then(|store| store.directory_snapshot_shared().ok());
     let mut creator_of = BTreeMap::new();
     let mut project_of = BTreeMap::new();
     let mut directors = std::collections::BTreeSet::new();
@@ -229,8 +242,9 @@ pub fn load_facts() -> anyhow::Result<Vec<AgentFacts>> {
             .sessions
             .values()
             .map(|record| {
-                let explicit_launch = record.explicit_launch.is_some();
-                let binding_live = super::wake::runtime_binding_live(record);
+                let runtime_details = include_runtime(&record.cutex_session_id);
+                let explicit_launch = runtime_details && record.explicit_launch.is_some();
+                let binding_live = runtime_details && super::wake::runtime_binding_live(record);
                 AgentFacts {
                     cutex_session_id: record.cutex_session_id.clone(),
                     created_by: creator_of.get(&record.cutex_session_id).cloned(),
@@ -245,7 +259,7 @@ pub fn load_facts() -> anyhow::Result<Vec<AgentFacts>> {
                     reviewed_relaunch: explicit_launch
                         && !binding_live
                         && crate::agent_management::reviewed_relaunch_receipt(sessions, record).is_some(),
-                    managed_online_by: snapshot.as_ref().map(|snapshot| {
+                    managed_online_by: snapshot.as_ref().filter(|_| runtime_details).map(|snapshot| {
                         let Some(project) = project_of.get(&record.cutex_session_id) else { return Vec::new() };
                         let candidates = snapshot.projects.values()
                             .filter(|p| p.project_id.as_str() == project)

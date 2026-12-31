@@ -30,7 +30,7 @@
         "dirName": { "type": "string" },
         "description": { "type": ["string", "null"] },
         "scope": { "const": "user" },
-        "root": { "enum": ["codexHome", "agentsHome"], "description": "<CODEX_HOME>/skills or ~/.agents/skills." },
+        "root": { "enum": ["codexHome", "agentsHome", "claudeHome"], "description": "<CODEX_HOME>/skills, ~/.agents/skills, or the host's managed Claude skills root for overwritten imports." },
         "originalPath": { "type": "string", "description": "Where the entry was and where restore puts it back." },
         "skillMdPath": { "type": "string" },
         "entryKind": { "enum": ["directory", "link"], "description": "link: a symlink / junction in the root was moved, its target untouched." },

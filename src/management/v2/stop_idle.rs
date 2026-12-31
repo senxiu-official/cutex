@@ -59,6 +59,7 @@ pub struct IdleFacts {
     /// It waits for results of delegations it made (delegation_await or open asks).
     pub awaiting_delegations: usize,
     pub scheduled_alarms: usize,
+    pub scheduled_service_notices: usize,
     pub running_jobs: usize,
     pub director: bool,
     /// Only the owner can start it again (explicit launch, no reviewed relaunch).
@@ -133,6 +134,9 @@ pub fn classify(facts: &IdleFacts, now: DateTime<Utc>, min_idle_secs: u64) -> (V
     }
     if facts.scheduled_alarms > 0 {
         caution.push("scheduledAlarm");
+    }
+    if facts.scheduled_service_notices > 0 {
+        caution.push("scheduledServiceNotice");
     }
     if facts.running_jobs > 0 {
         caution.push("runningJobs");
@@ -215,23 +219,25 @@ pub fn ask_facts(state: &crate::asks::store::AskState, session: &str, facts: &mu
 pub fn alarm_count(alarms: &[crate::agent_bus::alarms::Alarm], session: &str) -> usize {
     alarms
         .iter()
-        .filter(|alarm| alarm.state == "scheduled" && (alarm.owner == session || alarm.to == session))
+        .filter(|alarm| alarm.state == "scheduled" && (alarm.owner == session || alarm.to == session)
+            && !crate::personal_assistants::crosshost_notice::is_carrier(alarm))
         .count()
 }
 
 /// Background work from a native list reply: Claude `claude/tasks/list`
-/// (`{tasks: [{status}]}`) or Codex `thread/backgroundTerminals/list`
+/// (validated observations) or Codex `thread/backgroundTerminals/list`
 /// (`{data: [...]}`); an error reply or another shape is `Unknown`.
 pub fn background_from_reply(reply: &Value) -> Background {
-    let Some(result) = reply.get("result") else {
+    use crate::app_server::background_work::{claude_inventory, BackgroundInventoryState};
+    let Some(result) = reply.get("result").filter(|_| reply.get("error").is_none()) else {
         return Background::Unknown;
     };
-    if let Some(tasks) = result.get("tasks").and_then(Value::as_array) {
-        let running = tasks
-            .iter()
-            .filter(|task| matches!(task.get("status").and_then(Value::as_str), Some("running" | "pending")))
-            .count();
-        return if running > 0 { Background::Running(running) } else { Background::None };
+    if result.get("tasks").is_some() || result.get("completeInventory").is_some() {
+        return match claude_inventory(result) {
+            (_, Some(n)) if n > 0 => Background::Running(n),
+            (BackgroundInventoryState::Complete, Some(0)) => Background::None,
+            _ => Background::Unknown,
+        };
     }
     if let Some(rows) = result.get("data").and_then(Value::as_array) {
         return if rows.is_empty() { Background::None } else { Background::Running(rows.len()) };
@@ -254,6 +260,29 @@ fn probe_background(context: ManagementRequestContext, session: &Value) -> Backg
         "params": {"threadId": thread},
     });
     match (context.forward_native_request)(id, message) {
+        Ok(reply) if claude => {
+            // Never interpret a wrong-method reply as an empty Claude list.
+            let result = &reply["result"];
+            if result.get("tasks").is_none()
+                || result.get("threadId").is_some_and(|id| id != thread)
+            {
+                return Background::Unknown;
+            }
+            let current = (context.load_runtime_status)(id).ok().flatten();
+            let Some(generation) = session.pointer("/runtime/runtimeGeneration").and_then(Value::as_u64)
+                else { return Background::Unknown };
+            let Some(status) = current else { return Background::Unknown };
+            let Some(connection) = status.background_inventory_connection_id(id, thread, generation)
+                else { return Background::Unknown };
+            if session["runtime"]["backgroundInventory"]["connectionId"] != connection.to_string() {
+                return Background::Unknown;
+            }
+            match background_from_reply(&reply) {
+                Background::None if status.background_inventory_active_tasks(id, thread, generation) != Some(0)
+                    => Background::Unknown,
+                result => result,
+            }
+        }
         Ok(reply) => background_from_reply(&reply),
         Err(_) => Background::Unknown,
     }
@@ -270,7 +299,8 @@ struct HostFacts {
 
 impl HostFacts {
     fn load() -> Self {
-        let asks = crate::asks::store::AskStore::open_default().and_then(|store| store.snapshot()).ok();
+        let asks = crate::asks::store::AskStore::open_default().and_then(|store|
+            store.overview(crate::asks::overview::Scope::Admission)).ok().map(std::sync::Arc::unwrap_or_clone);
         let alarms = crate::agent_bus::alarms::store_path()
             .and_then(|path| crate::agent_bus::alarms::read_all_at(&path))
             .unwrap_or_default();
@@ -301,6 +331,10 @@ impl HostFacts {
             facts.owner_queue = queue.1.len();
         }
         facts.scheduled_alarms = alarm_count(&self.alarms, id);
+        facts.scheduled_service_notices = self.alarms.iter().filter(|alarm| {
+            alarm.state == "scheduled" && alarm.to == id
+                && crate::personal_assistants::crosshost_notice::is_carrier(alarm)
+        }).count();
         if let Some(agent) = self.agents.get(id) {
             facts.director = agent.director;
             facts.owner_start_only = agent.explicit_launch && !agent.reviewed_relaunch;
@@ -324,13 +358,13 @@ fn runtime_started(record: &crate::session::model::CutexSessionRecord) -> Option
 }
 
 /// One listed agent.
-fn agent_json(session: &Value, facts: &IdleFacts, now: DateTime<Utc>, min_idle_secs: u64) -> Value {
+fn agent_json(session: &Value, project: Option<&str>, facts: &IdleFacts, now: DateTime<Utc>, min_idle_secs: u64) -> Value {
     let (verdict, reasons, idle_secs) = classify(facts, now, min_idle_secs);
     let backend = session.pointer("/runtime/backend").and_then(Value::as_str);
     json!({
         "cutexSessionId": session.get("cutexSessionId"),
         "name": session.get("displayName"),
-        "projectId": session.get("projectId"),
+        "projectId": project,
         "runtime": if backend == Some("claude_subscription") { "claude" } else { "codex" },
         "idleSince": facts.idle_since.map(|since| since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         "idleSecs": idle_secs,
@@ -386,12 +420,26 @@ pub fn handle_idle(stream: &mut TcpStream, request: &SimpleHttpRequest, context:
         Err(message) => return super::server::write_v2_error(stream, 400, "Bad Request", "invalid_request", &message, false, json!({})),
     };
     let project = query_param(&params, "projectId");
+    let roster = match crate::agent_management::AgentManagementStore::committed_snapshot_readonly() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("runtime idle listing: could not read project membership: {error:#}");
+            return super::server::write_v2_error(stream, 503, "Service Unavailable", "persistence_unavailable",
+                "could not read project membership", true, json!({}));
+        }
+    };
     let now = Utc::now();
     let host = HostFacts::load();
     let agents: Vec<Value> = online_sessions(context)?
         .iter()
-        .filter(|(session, _)| project.is_none_or(|project| session.get("projectId").and_then(Value::as_str) == Some(project)))
-        .map(|(session, started)| agent_json(session, &host.facts(context, session, *started), now, min_idle))
+        .filter_map(|(session, started)| {
+            let membership = session.get("cutexSessionId").and_then(Value::as_str)
+                .and_then(|id| roster.agent_by_session(id))
+                .and_then(|agent| crate::agent_management::current_project_id(&roster, agent));
+            let membership = membership.as_ref().map(|id| id.as_str());
+            project.is_none_or(|id| membership == Some(id))
+                .then(|| agent_json(session, membership, &host.facts(context, session, *started), now, min_idle))
+        })
         .collect();
     write_json_response(stream, 200, "OK", &json!({
         "now": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -572,6 +620,7 @@ mod tests {
         let cases: Vec<(IdleFacts, &str)> = vec![
             (IdleFacts { awaiting_delegations: 1, ..idle() }, "awaitingDelegations"),
             (IdleFacts { scheduled_alarms: 1, ..idle() }, "scheduledAlarm"),
+            (IdleFacts { scheduled_service_notices: 1, ..idle() }, "scheduledServiceNotice"),
             (IdleFacts { running_jobs: 1, ..idle() }, "runningJobs"),
             (IdleFacts { director: true, ..idle() }, "director"),
             (IdleFacts { background: Background::Unknown, ..idle() }, "backgroundUnknown"),
@@ -604,9 +653,33 @@ mod tests {
     }
 
     #[test]
+    fn b3_inventory_unknown_task_is_not_a_successful_empty_probe() {
+        let reply = json!({"result":{"completeInventory":true,"tasks":[
+            {"taskId":"a","taskType":"local_agent","background":true,"status":"unknown"}
+        ]}});
+        assert_eq!(background_from_reply(&reply), Background::Unknown);
+    }
+
+    #[test]
+    fn b3_inventory_malformed_task_is_not_a_successful_empty_probe() {
+        let reply = json!({"result":{"completeInventory":true,"tasks":[{}]}});
+        assert_eq!(background_from_reply(&reply), Background::Unknown);
+    }
+
+    #[test]
+    fn b3_inventory_missing_completeness_is_not_a_successful_empty_probe() {
+        assert_eq!(background_from_reply(&json!({"result":{"tasks":[]}})), Background::Unknown);
+    }
+
+    #[test]
     fn background_replies() {
-        assert_eq!(background_from_reply(&json!({"result": {"tasks": [{"status": "completed"}, {"status": "running"}]}})), Background::Running(1));
-        assert_eq!(background_from_reply(&json!({"result": {"tasks": [{"status": "completed"}]}})), Background::None);
+        let done = json!({"taskId":"a","taskType":"local_agent","status":"completed"});
+        let running = json!({"taskId":"b","taskType":"local_bash","status":"running"});
+        assert_eq!(background_from_reply(&json!({"result": {"tasks": [done,running], "completeInventory":true}})), Background::Running(1));
+        assert_eq!(background_from_reply(&json!({"result": {"tasks": [done], "completeInventory":true}})), Background::None);
+        assert_eq!(background_from_reply(&json!({"result": {"tasks": [done], "completeInventory":false}})), Background::Unknown);
+        assert_eq!(background_from_reply(&json!({"result": {"tasks": [{"status":"completed"}]}})), Background::Unknown);
+        assert_eq!(background_from_reply(&json!({"result": {"tasks": [],"completeInventory":true},"error":{}})), Background::Unknown);
         assert_eq!(background_from_reply(&json!({"result": {"data": [{"processId": "p"}]}})), Background::Running(1));
         assert_eq!(background_from_reply(&json!({"result": {"data": []}})), Background::None);
         assert_eq!(background_from_reply(&json!({"error": {"code": -32601}})), Background::Unknown);
@@ -619,6 +692,7 @@ mod tests {
             delay_seconds: None, message_id: "x".into(), state: state.into(), attempts: 0, next_attempt: 0, receipt: None,
             last_error: None, last_attempt: None,
             system_notice_data: None,
+            retirement: None,
         };
         let alarms = vec![alarm("cutex.a", "cutex.a", "scheduled"), alarm("cutex.b", "cutex.a", "scheduled"), alarm("cutex.a", "cutex.a", "queued")];
         assert_eq!(alarm_count(&alarms, "cutex.a"), 2);

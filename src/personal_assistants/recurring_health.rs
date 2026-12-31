@@ -124,6 +124,12 @@ fn cause_message(event: HealthEvent, cause: &str) -> &'static str {
         Some("registration_busy") => "会话正在完成另一项操作。 / The session is settling another operation.",
         Some("runtime_connection_timeout") => "连接运行时超时。 / The runtime connection timed out.",
         Some("runtime_start_failed") => "运行时启动失败。 / The runtime failed to start.",
+        Some("runtime_permission_profile_mismatch") => {
+            "会话权限与已批准的设置不一致。请在智能体会话中核对权限设置，并手动启动运行时。 / The thread permissions differ from the approved settings. Review the agent’s permissions and start its runtime manually."
+        }
+        Some("owner_start_required") => {
+            "当前设置需要主人启动一次。请打开智能体会话并启动运行时。 / The current settings require an owner start. Open the agent’s conversation and start its runtime."
+        }
         Some("io:PermissionDenied") => "提交权限不足。 / Submission access was denied.",
         Some("confirmation_stale" | "director_changed" | "project_outside_scope") => {
             "授权需要重新核对。 / Authorization needs review."

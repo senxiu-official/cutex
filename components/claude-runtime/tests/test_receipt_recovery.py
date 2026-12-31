@@ -1,4 +1,6 @@
+import asyncio
 import json
+import threading
 from types import SimpleNamespace
 import uuid
 
@@ -6,7 +8,7 @@ import pytest
 
 from cute_claude.receipt_recovery import recover
 from cute_claude.store import Store, dump
-from test_r8_services import envelope, install, invoke
+from test_r8_services import binding, envelope, install, invoke
 
 
 def transcript(frame, sid, *, busy=False):
@@ -63,8 +65,8 @@ def test_unproven_native_history_never_becomes_a_receipt(tmp_path, case):
     assert recover(path, 'session', {'message':frame}, mapped, {'message':{'user_uuids':{'prompt'}}}) == {}
 
 
-@pytest.mark.parametrize('mode', ['primary','busy','unoffered','duplicate','reverted','synthetic','unmapped'])
-async def test_status_recovers_only_proven_receipts_without_replaying_input(h, tmp_path, mode):
+@pytest.mark.parametrize('mode', ['primary','busy','unoffered','duplicate','reverted','synthetic','unmapped','slow','changed','deferred'])
+async def test_status_recovers_only_proven_receipts_without_replaying_input(h, tmp_path, monkeypatch, mode):
     tid = await h.thread()
     service = install(h, subscription=True)
     value = envelope(tid)
@@ -113,8 +115,40 @@ async def test_status_recovers_only_proven_receipts_without_replaying_input(h, t
     rows[3]['parentUuid'] = input_uuid
     write(path, rows)
     before = h.store.db.execute('SELECT count(*) FROM inputs').fetchone()[0]
-    first = service._status(tid, 'message', value['semanticSha256'], recover=True)
-    proven = mode in {'primary','busy'}
+    params = {**binding(tid), 'messages': [{'messageId': 'message', 'semanticSha256': value['semanticSha256']}]}
+    if mode in {'slow', 'changed', 'deferred'}:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_recover(*args):
+            entered.set()
+            release.wait(1)
+            return recover(*args)
+
+        monkeypatch.setattr('cute_claude.receipt_recovery.recover', slow_recover)
+        if mode == 'deferred':
+            assert service.capabilities()['externalInputDeferredRecovery'] == 1
+            initial = await invoke(service, h, 'status', {**params, 'deferRecovery': True})
+            assert initial['statuses'][0]['receipt'] is None
+            pending = service._deferred_receipt_task
+        else:
+            pending = asyncio.create_task(invoke(service, h, 'status', params))
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            assert not pending.done()
+            capacity = await invoke(service, h, 'batchCapacity', binding(tid))
+            assert capacity['availableMembers'] > 0
+            if mode == 'changed':
+                h.store.db.execute('UPDATE turns SET reverted=1 WHERE id=?', (carrying['turn_id'],))
+        finally:
+            release.set()
+        response = await pending
+        if mode == 'deferred':
+            response = await invoke(service, h, 'status', {**params, 'deferRecovery': True})
+        first = response['statuses'][0]
+    else:
+        first = (await invoke(service, h, 'status', params))['statuses'][0]
+    proven = mode in {'primary','busy','slow','deferred'}
     assert first['deliveryState'] == ('context_persisted' if proven else 'pending')
     if proven:
         assert first['receipt']['turnId'] == carrying['turn_id']

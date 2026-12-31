@@ -480,15 +480,16 @@ impl RecordArchive {
             matched.push(entry);
         }
         if let Some(asks)=&self.asks {
-            for (ask,archived_at) in asks.archived_asks()? {
-                // Explicit archive search only. Phase 2 will push these
-                // summaries into indexed columns instead of hydrating asks.
+            let headers=asks.overview_headers(None,true)?;
+            let archived_ids:std::collections::BTreeSet<_>=headers.iter().map(|h|h.ask_id.as_str()).collect();
+            matched.retain(|old|!archived_ids.contains(old.record_id.as_str()));
+            for ask in headers {
+                let archived_at=ask.archived_at.context("missing archive timestamp")?;
                 let id=ask.ask_id.clone();
-                matched.retain(|old|old.record_id!=id);
                 let closed=ask.closed_at.clone().context("archived ask has no close timestamp")?;
                 let entry=ArchiveEntry {record_id:id,kind:"ask".into(),month:closed.get(..7).context("invalid archived close date")?.into(),
                     title:ask.title.clone(),participants:ask.requester.session().into_iter().map(str::to_string).chain([ask.target_cutex_session_id.clone()]).collect(),
-                    closed_at:closed,archived_at,bytes:serde_json::to_vec(&ask)?.len() as u64};
+                    closed_at:closed,archived_at,bytes:ask.bytes};
                 if filter.kind.as_ref().is_some_and(|kind|kind!=&entry.kind)
                     ||filter.month.as_ref().is_some_and(|month|month!=&entry.month)
                     ||filter.involving.as_ref().is_some_and(|who|!entry.participants.contains(who))

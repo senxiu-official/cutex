@@ -7,18 +7,18 @@ The owner configures two tables, each a preset plus changed cells:
 
 1. **event → level**: every notification event has one of four levels,
    `urgent` > `needsYou` > `inform` > `record`;
-2. **level → methods**: every level has its methods: `needsYou` (counts in 需要你: needs strip, sidebar,
+2. **level → methods**: every level has its methods: `needsYou` (counts in **Needs you**: needs strip, sidebar,
    tray / taskbar badge, summary `needs[]`), `mark` (sidebar done / failed mark), `desktop` (OS
    notification), `phone` (summary `messageToOwner` + webhook `agent.message_to_owner`), `sound`, `bigAlert`.
 
 One occurrence can match several events (e.g. an `info` owner_notify message that needs a reply matches
 `ownerNotify.info` and `ownerNotify.needsReply`): the highest level wins (ties: the first listed).
 
-**Both tables default to the `default` ("Recommended") preset** (capability `notification-presets-no-legacy`,
-owner decision 2026-10-15). The former `legacy` preset of both tables ("Old behaviour", which reproduced
+**Both tables default to the `default` ("Recommended") preset** (capability `notification-presets-no-legacy`).
+The former `legacy` preset of both tables ("Old behaviour", which reproduced
 the earlier notification policy and derived the methods from `ownerNotify.delivery` / `bigAlertSound`) was removed: it is no longer
 offered, a `PATCH` naming it is refused as an unknown preset, and a stored `legacy` (or no preset) reads as
-`default`. See [Migration from legacy](#migration-from-legacy-2026-10-15).
+`default`. See [Migration from legacy](#migration-from-legacy).
 
 ## Registry (data)
 
@@ -45,6 +45,11 @@ Fixed cells (never stored, ignored in a PATCH): `urgent.needsYou = true`, `needs
 | inform | — ✓ — — — — | — ✓ ✓ — — — | ✓ ✓ ✓ ✓ — — |
 | record | — — — — — — | — — — — — — | — ✓ — — — — |
 
+A method preset can also supply event-specific defaults. The recommended preset gives a successful
+owner-started turn (`turn.owner.completed`) only the in-app mark. `effective.eventMethods` lists the complete
+method row for each event whose resolved methods differ from its level row; an explicitly saved event level
+uses the level-wide matrix instead.
+
 `ownerNotify.delivery` / `bigAlertSound` are still stored and accepted by `PATCH /v2/settings` but no longer
 drive any notification (they only fed the removed legacy methods preset).
 `effective.legacyNeedsYouRequiresChannel` is always `false` (kept for older clients).
@@ -52,7 +57,7 @@ drive any notification (they only fed the removed legacy methods preset).
 ### Events
 
 `appliedBy`: `cutex` = cutex applies the decision today; `client` = desktop / phone apply it with the resolved
-tables (after the desktop freeze). `requires`: what cutex still lacks to decide it itself.
+tables. `requires`: what cutex still lacks to decide it itself.
 
 | event | applied by | default |
 |---|---|---|
@@ -63,12 +68,16 @@ tables (after the desktop freeze). `requires`: what cutex still lacks to decide 
 | `ownerNotify.rateLimited` (replaces the level events) | cutex | record |
 | `system.quarantine` / `system.deliveryFailed` / `system.idleDelegation` / `system.other` | cutex | record |
 | `system.turnAuthFailed` (a turn failed `unauthorized` / `refresh_token_reused`; once per profile per rolling hour, capability `turn-error-surface`) | cutex | inform |
+| `system.assistantTemplateNeedsReview` (the approved scope or Director changed, once per template revision) | cutex | needsYou |
+| `system.assistantRecurringFailed` / `system.assistantRecurringRecovered` (an assistant's recurring submission failed, or recovered) | cutex | inform / inform |
+| `personalAssistant.requestPending` (a personal assistant request waits for your confirmation) | cutex | needsYou |
 | `system.safetyBlock` (a Claude Code safety check declined a command under full access; [SAFETY-GRANTS.md](SAFETY-GRANTS.md)) | cutex | needsYou |
 | `native.approval` (command / file / permissions) | cutex + client | needsYou |
 | `native.question` (requestUserInput / elicitation) | cutex + client | needsYou |
 | `ownerApproval.pending` | cutex + client | needsYou |
 | `delegation.ownerQuestion` | cutex + client | needsYou |
 | `delegation.pendingReview` | cutex + client | needsYou |
+| `delegation.continuationPaused` (a stalled or quota-paused delegation needs a resume or stop decision) | cutex | needsYou |
 | `delegation.outcomeUnknown.owner` / `.agent` | cutex + client | needsYou / record |
 | `delegation.awaitingAcceptance.owner` / `.agent` | cutex + client | needsYou / record |
 | `delegation.failed.owner` / `.agent` (need kind `delegationFailed`) | cutex + client | needsYou / record |
@@ -111,7 +120,7 @@ event of that agent / project, keeps `needsYou` / `mark`, and lowers `inform` to
 
   ```jsonc
   {
-    "contractVersion": 1, "registryVersion": 2,      // 2: legacy presets removed
+    "contractVersion": 1, "registryVersion": 3,
     "levels": [{"id", "title", "description"}], "methods": [...], "fixedCells": {"urgent": {"needsYou": true}, …},
     "eventPresets": [{"id", "title", "description", "levels": {"<eventId>": "<level>"}}],
     "methodPresets": [{"id", "title", "description", "methods": {"<level>": {"<method>": bool}}}],
@@ -119,6 +128,7 @@ event of that agent / project, keeps `needsYou` / `mark`, and lowers `inform` to
                 "level": "<effective>", "overridden": bool}],
     "settings": {"eventPreset", "eventLevels": {}, "methodPreset", "methods": {}, "projectOverrides": {}},
     "effective": {"eventPreset": "<id>|custom", "methodPreset": "<id>|custom", "eventLevels": {}, "methods": {},
+                  "eventMethods": {"<eventId>": {"<method>": bool}},
                   "legacyNeedsYouRequiresChannel": false},
     "unregisteredEventLevels": {}          // stored levels of events no module registered (kept)
   }
@@ -133,8 +143,10 @@ event of that agent / project, keeps `needsYou` / `mark`, and lowers `inform` to
   ```
 
   A preset clears that table's changed cells (before the cells of the same request) and is stored explicitly
-  (also `default`, so an older binary reads the same choice); a cell equal to the preset is not stored; `null` removes a cell; fixed cells are ignored; unknown events / levels / methods / presets →
-  400 `invalid_request`. `effective.*Preset` reports `custom` unless the table equals a preset. Applied at once.
+  (also `default`, so an older binary reads the same choice). A cell equal to the preset is normally omitted.
+  An explicit level for an event with preset-specific methods is stored even when equal, so the event uses the
+  level-wide methods. `null` removes a cell. Fixed cells are ignored. Unknown events, levels, methods or presets
+  return 400 `invalid_request`. Changes apply at once. `effective.*Preset` reports `custom` for a changed table.
 - `POST /v2/notification-levels/evaluate {events: [ids], agentId?, projectId?}` (`projectId: null` =
   independent agent) → `{level, event, actions, channels, muted, needsYou}` with the current settings (a test /
   preview helper; nothing is sent).
@@ -167,7 +179,7 @@ An event is data:
 - Owner settings for an event id that is not registered (module removed or not loaded yet) are kept and apply
   when it registers.
 
-## Migration from legacy (2026-10-15)
+## Migration from legacy
 
 One-time, at the start of `cutex management serve` (`config::notification_levels::run_legacy_migration_at`),
 marked done by `~/.cutex/archive/notification-presets-no-legacy/migration.json`:
@@ -196,7 +208,7 @@ To restore the old delivery-driven behaviour by hand, read the record: the old `
   binary.
 - After moving forward again, a `legacy` the older binary stored reads as `default` (the migration does not run a
   second time; the record exists).
-- Binaries older than `notification-levels`  ignore `config.json` `notification_levels`, drop
+- Binaries older than `notification-levels` ignore `config.json` `notification_levels`, drop
   it on their next config save and run their legacy behaviour. `ownerNotify.delivery` / `bigAlertSound` were
   never changed by this feature.
 - owner-notify records: the new fields are ignored (and dropped when it rewrites the store). The legacy reader then judges
@@ -207,9 +219,8 @@ To restore the old delivery-driven behaviour by hand, read the record: the old `
 
 ## Not done here (follow-ups)
 
-- Turn triggers (`turn-triggers`, design §3): `cutex/turn/ended` with the trigger, `unreadTurns` / `turnEnded`
+- Turn triggers (`turn-triggers`): `cutex/turn/ended` with the trigger, `unreadTurns` / `turnEnded`
   by level, `runtime.activeTurnTrigger`. Turn / runtime / job events are registered (`appliedBy: client`,
   `requires`) but cutex does not evaluate them yet.
-- Webhook turn / attention events by level (design C5) and retiring the per-session off / normal / important
-  level (Q7).
-- Desktop (D1–D6) and phone use the tables after the desktop freeze.
+- Webhook turn / attention events by level, and retiring the per-session off / normal / important level.
+- The desktop and phone applying the resolved tables.

@@ -17,13 +17,57 @@ use anyhow::Context;
 use crate::config::atomic::write_private_bytes_atomic;
 
 pub fn read_optional_text(path: &Path) -> anyhow::Result<Option<String>> {
-    if !path.exists() {
-        return Ok(None);
+    match fs::read_to_string(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Failed to read file: {}", path.display())),
     }
+}
 
-    let data = fs::read_to_string(path)
-        .with_context(|| format!("Failed to read file: {}", path.display()))?;
-    Ok(Some(data))
+/// Coordinate Cutex-owned writers of the same config, including across processes.
+pub(crate) fn lock_codex_config(path: &Path) -> anyhow::Result<fs::File> {
+    let target = replace_target(path);
+    let parent = target.parent().context("Codex config has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let lock = crate::platform::file_lock::open_private(&target.with_extension("toml.cutex-write.lock"), true)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
+pub(crate) fn audit_codex_config_write(source: &str, path: &Path) {
+    eprintln!("cutex-codex-config-write {}", serde_json::json!({
+        "source": source, "path": path.display().to_string(), "timestamp": chrono::Utc::now().to_rfc3339(),
+    }));
+}
+
+pub(crate) fn update_codex_config(
+    path: &Path,
+    source: &str,
+    merge: impl Fn(Option<&str>) -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<()> {
+    for _ in 0..4 {
+        let target = replace_target(path);
+        let _lock = lock_codex_config(&target)?;
+        let previous = read_optional_text(&target)?;
+        let next = merge(previous.as_deref())?;
+        if next == previous {
+            return Ok(());
+        }
+        let still_current = || Ok(replace_target(path) == target && read_optional_text(&target)? == previous);
+        let written = match &next {
+            Some(text) => super::atomic::write_private_bytes_if_current(&target, text.as_bytes(), still_current)?,
+            None if still_current()? => {
+                write_optional_text(path, None)?;
+                true
+            }
+            None => false,
+        };
+        if written {
+            audit_codex_config_write(source, path);
+            return Ok(());
+        }
+    }
+    anyhow::bail!("Codex configuration kept changing: {}", path.display())
 }
 
 pub fn write_optional_text(path: &Path, contents: Option<&str>) -> anyhow::Result<()> {

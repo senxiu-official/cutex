@@ -32,6 +32,8 @@
 //! Every entry point is a no-op while `management.inputLedger.enabled` is off.
 //! None of them may be called while holding the host authority fence.
 
+use crate::management::v2::control_timing::http::input::Step as InputStep;
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -65,14 +67,28 @@ pub(crate) fn dismiss(record: &InputRecord) -> Result<(), String> {
 pub(crate) fn dismiss_id(session:&str,id:&str)->Result<bool,String> {
     let fail = |error: anyhow::Error| format!("{error:#}");
     let lane = super::user_input::session_input_lock(session).map_err(fail)?;
+    // A pre-ledger ID may exist only in the held file. Do not remove that
+    // last witness and then discover the queue lane is busy.
+    let queued = dismiss_queued(session, id, &lane)?;
+    if super::owner_held::find(session, id).map_err(fail)?.is_none() {
+        return Ok(queued);
+    }
+    let held = super::owner_held::dismiss_held(session, id, &lane).map_err(fail)?;
+    Ok(held || queued)
+}
+
+fn dismiss_queued(session: &str, id: &str, lane: &super::session_coordination::OperationLane) -> Result<bool, String> {
+    let fail = |error: anyhow::Error| format!("{error:#}");
     let _lane = lane.try_lock().map_err(|_| "session input busy; durable disposition pending".to_string())?;
-    let held=super::owner_held::find(session,id).map_err(fail)?.is_some();
-    if held {super::owner_held::finish(session,id).map_err(fail)?;}
     let repository = super::user_input::user_input_repository().map_err(fail)?;
-    let native=repository.delivery(session,id).map_err(fail)?.is_some();
+    let (queued, delivery) = repository.ingress_evidence(session, id).map_err(fail)?;
+    let native = delivery.is_some();
+    if !queued {
+        return Ok(native);
+    }
     let (_, items) = repository.list(session).map_err(fail)?;
     let Some(item) = items.into_iter().find(|item| item.client_user_message_id == id) else {
-        return Ok(held||native);
+        return Ok(native);
     };
     let Some(removed) = repository.remove(session, &item.queue_id, item.revision).map_err(fail)? else {
         return Err("queue changed; durable disposition cleanup remains pending".into());
@@ -123,16 +139,29 @@ pub fn source_admission(session:&str,id:&str)->Option<SourceAdmission> {
     let strategy=match record.intent.strategy? {Strategy::Queue=>UserInputStrategy::Queue,Strategy::Interrupt=>UserInputStrategy::Interrupt,Strategy::Auto=>UserInputStrategy::Auto};
     Some(SourceAdmission{strategy,surface:record.surface,reason:record.reason})
 }
-fn remember_admission(session:&str,id:&str,next:&Next,current:Option<&InputRecord>) {
-    if !matches!(next.state,InputState::Received|InputState::Held|InputState::Waiting){return;}
-    let strategy=next.create.as_ref().and_then(|create|create.intent.strategy).or_else(||current.and_then(|record|record.intent.strategy));
-    let Some(strategy)=strategy else{return};
-    let strategy=match strategy {Strategy::Queue=>UserInputStrategy::Queue,Strategy::Interrupt=>UserInputStrategy::Interrupt,Strategy::Auto=>UserInputStrategy::Auto};
-    let facts=SourceAdmission{strategy,surface:next.surface.or_else(||current.map(|record|record.surface)).unwrap_or(Surface::NextUp),reason:next.reason.clone()};
-    if let Err(error)=super::user_input::user_input_repository().and_then(|repository|repository.remember_admission(session,id,&facts)) {
+fn remember_queue_admission(
+    session: &str, id: &str, next: &Next, current: Option<&InputRecord>,
+) -> Option<SourceAdmission> {
+    if !matches!(next.state, InputState::Received | InputState::Held | InputState::Waiting) {
+        return None;
+    }
+    let strategy = next.create.as_ref().and_then(|create| create.intent.strategy)
+        .or_else(|| current.and_then(|record| record.intent.strategy))?;
+    let strategy = match strategy {
+        Strategy::Queue => UserInputStrategy::Queue,
+        Strategy::Interrupt => UserInputStrategy::Interrupt,
+        Strategy::Auto => UserInputStrategy::Auto,
+    };
+    let facts = SourceAdmission {
+        strategy,
+        surface: next.surface.or_else(|| current.map(|record| record.surface)).unwrap_or(Surface::NextUp),
+        reason: next.reason.clone(),
+    };
+    if let Err(error) = super::user_input::user_input_repository()
+        .and_then(|repository| repository.remember_admission(session, id, &facts)) {
         eprintln!("cutex owner admission facts: {error:#}");
     }
-    if let Err(error)=super::owner_held::remember_admission(session,id,&facts) {eprintln!("cutex held admission facts: {error:#}");}
+    Some(facts)
 }
 
 // ---------------------------------------------------------------------------
@@ -145,6 +174,9 @@ pub enum Step {
     Received { surface: Surface },
     /// Held for the owner admission worker (`allowHeld`, busy host fence).
     Held,
+    /// owner-ingress-v1, older `allowHeld` client while a turn runs: held for
+    /// the ingress dispatcher (its earlier view), never reported as hostBusy.
+    HeldIngress,
     /// Queued in the Management queue (reason already mapped to §2.4).
     Waiting(&'static str),
     /// `turn/start` accepted: the input is the turn's input.
@@ -170,6 +202,7 @@ pub enum Step {
     SteerEcho { turn_id: Option<String>, item: Option<String> },
     /// Native outcome unknown (C-010 `unknown`).
     Uncertain(&'static str),
+    StopUncertain,
     /// Failed without (or with a refused) native write.
     Failed(&'static str),
     /// `cutex/userInput/queue/remove`.
@@ -228,6 +261,13 @@ pub fn plan(current: Option<&InputRecord>, step: &Step, create: Option<&NewInput
     };
     match step {
         Step::Received { .. } => {}
+        Step::HeldIngress => {
+            // This is a late projection of intake, never a request to resend.
+            // Settlement may have won since the preceding Received write.
+            if state == Received {
+                out.push(Next::held("ownerIngress"));
+            }
+        }
         Step::Held => match reopened(&mut out) {
             Received | Held => out.push(Next::held("hostBusy")),
             // A refused native call handed to the admission worker
@@ -304,6 +344,13 @@ pub fn plan(current: Option<&InputRecord>, step: &Step, create: Option<&NewInput
                 } else {
                     out.push(next);
                 }
+            }
+        }
+        Step::StopUncertain => {
+            if matches!(state, Received | Held | Waiting | Sending | Accepted | Uncertain | Failed) {
+                let mut details = current.map(|r| r.details.clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+                details["stopParking"] = json!({"retryBlocked": true, "attempt": current.map(|r| r.attempt).unwrap_or(1)});
+                out.push(Next::uncertain("outcomeUnknown").details(details));
             }
         }
         Step::Uncertain(reason) => {
@@ -560,7 +607,7 @@ pub fn lease_reason(session: &str) -> Option<&'static str> {
     if !ledger::enabled() {
         return None;
     }
-    let state = crate::asks::store::AskStore::open_default().ok()?.peek_shared().ok()??;
+    let state = crate::asks::store::AskStore::open_default().ok()?.overview_session(session).ok()?;
     state.leases.get(session).map(|lease| match &lease.holder {
         crate::asks::model::LeaseHolder::Ask { .. } => "delegationLease",
         crate::asks::model::LeaseHolder::Event { .. } => "eventLease",
@@ -607,7 +654,11 @@ fn run_bound(session: &str, client_user_message_id: &str, step: Step, create: Op
         None => plan(current.as_ref(), &step, create.as_ref()),
     };
     for next in with_item(nexts, item) {
-        remember_admission(session,client_user_message_id,&next,latest.as_ref());
+        if let Some(facts) = remember_queue_admission(session, client_user_message_id, &next, latest.as_ref()) {
+            if let Err(error) = super::owner_held::remember_admission(session, client_user_message_id, &facts) {
+                eprintln!("cutex held admission facts: {error:#}");
+            }
+        }
         match ledger::record(session, client_user_message_id, Expect::ANY, next) {
             Some(transition) => latest = Some(transition.record),
             None => break,
@@ -645,6 +696,68 @@ pub fn add_result_input(result: &mut Value, session: &str, client_user_message_i
     }
 }
 
+pub(super) fn maintenance_held(
+    session: &str,
+    params: &UserInputSubmitParams,
+    submit: &Value,
+    operation: uuid::Uuid,
+) {
+    if !ledger::enabled() {
+        return;
+    }
+    let id = &params.client_user_message_id;
+    // A rollback can project this hold as failed. Its ordinary owner retry
+    // must have the original input even though this submit never entered C-010.
+    super::input_ledger_settle::remember_owner_submit(session, id, submit);
+    let maintenance = json!({"maintenanceOperationId": operation});
+    let record = current_record(session, id).or_else(|| {
+        ledger::record(
+            session, id, Expect::NEW,
+            Next::received().create(new_input(params.strategy, &params.input))
+                .surface(Surface::NextUp)
+                .deadline(None)
+                .details(maintenance.clone()),
+        ).map(|transition| transition.record)
+    });
+    if let Some(record) = record.filter(|record| {
+        record.state == InputState::Received
+            && record.details["maintenanceOperationId"] == maintenance["maintenanceOperationId"]
+    }) {
+        ledger::record(
+            session, id, Expect { rev: Some(record.rev) },
+            Next::held("hostBusy").deadline(None).details(maintenance),
+        );
+    }
+}
+
+pub(super) enum Handoff {
+    Queued,
+    Unavailable,
+    Unknown,
+}
+
+/// This transfer is from the maintenance inbox to the ordinary queue.
+/// There is no submit context or hostBusy file to update. Even a matching
+/// client ID in that file does not belong to the maintenance dispatch fence.
+pub(super) fn maintenance_handoff(
+    session: &str, id: &str, params: &UserInputSubmitParams, result: Handoff,
+) {
+    if !ledger::enabled() {
+        return;
+    }
+    let (step, create) = match result {
+        Handoff::Queued => (Step::Waiting("agentOffline"), None),
+        Handoff::Unavailable => (Step::Failed("admission_timeout"), None),
+        Handoff::Unknown => (Step::Uncertain("outcomeUnknown"), Some(new_input(params.strategy, &params.input))),
+    };
+    let mut current = current_record(session, id);
+    for next in plan(current.as_ref(), &step, create.as_ref()) {
+        remember_queue_admission(session, id, &next, current.as_ref());
+        let Some(transition) = ledger::record(session, id, Expect::ANY, next) else { break };
+        current = Some(transition.record);
+    }
+}
+
 /// `cutex/userInput/routeAccepted` → `received` (§2.9). A repeated identity
 /// (a ledger record or a C-010 delivery record exists) creates nothing.
 pub fn route_accepted(session: &str, params: &UserInputSubmitParams) {
@@ -678,6 +791,38 @@ pub fn route_accepted(session: &str, params: &UserInputSubmitParams) {
         return;
     }
     run(session, id, Step::Received { surface }, Some(create));
+}
+
+/// Owner ingress (`owner-ingress-v1`): the input is durably received before
+/// the session lane. Create its record `received` on nextUp (not in the
+/// agent's context yet); `route_accepted` then finds it and the ordinary
+/// route moves it. Same id (`clientUserMessageId`) as every owner record.
+/// Surface by §2.5 and the owner decisions: `queue` → nextUp; `auto` while a
+/// turn runs or the owner queue is paused → nextUp until read (2026-11-03);
+/// an idle unpaused `auto` → timeline (2026-11-04). The agent-pause check
+/// is not read here (it needs the AskStore lock); the route's own states follow.
+///
+/// `legacy_held` (an older `allowHeld` client): an `auto` sent while a turn
+/// runs keeps that client's view, `held{ownerIngress}` on nextUp.
+pub fn ingress_received(session: &str, params: &UserInputSubmitParams, turn_running: Option<bool>, legacy_held: bool) {
+    let id = &params.client_user_message_id;
+    if !ledger::enabled() || current_record(session, id).is_some() { return; }
+    // Stop can leave a paused queue with no active turn. Read just its
+    // session row in the mirror, after ingress has committed. Without a
+    // confirmed idle, unpaused session, wait for read evidence to move it.
+    let next_up = params.strategy == UserInputStrategy::Queue || turn_running != Some(false)
+        || !matches!(super::user_input::user_input_repository()
+            .and_then(|repository| repository.pause_state(session)), Ok(None));
+    let surface = if next_up { Surface::NextUp } else { Surface::Timeline };
+    let next = Next::received().create(new_input(params.strategy, &params.input)).surface(surface);
+    let Some(created) = ledger::record(session, id, Expect::NEW, next) else { return };
+    if created.created && created.record.state == InputState::Received
+        && legacy_held && turn_running == Some(true) && params.strategy == UserInputStrategy::Auto
+    {
+        for next in plan(Some(&created.record), &Step::HeldIngress, None) {
+            ledger::record(session, id, Expect::rev(created.record.rev), next);
+        }
+    }
 }
 
 fn take_pending(session: &str, client_user_message_id: &str) -> Option<NewInput> {
@@ -821,6 +966,22 @@ pub fn native_sending(session: &str, params: &UserInputSubmitParams, steer: bool
     run(session, id, Step::Sending { steer }, Some(new_input(params.strategy, &params.input)));
 }
 
+/// Record the occurrence selected for a reserved owner input before native IO.
+/// A later source check also requires a genuine acceptance in the same turn.
+pub fn bind_sending_generation(session: &str, input: &str, generation: u64) {
+    if !ledger::enabled() || generation == 0 {
+        return;
+    }
+    let Some(record) = current_record(session, input).filter(|record|
+        record.kind == InputKind::Owner && record.state == InputState::Sending
+            && record.runtime_generation != Some(generation)) else { return };
+    let mut next = Next { runtime_generation: Some(generation), ..Next::sending() };
+    if let Some(reason) = record.reason.as_deref() {
+        next = next.reason(reason);
+    }
+    ledger::record(session, input, Expect::rev(record.rev), next);
+}
+
 /// Native explicitly refused an input that stays queued (a flush or queue
 /// steer keeps its queue item): `sending → waiting{reason}`; without a
 /// reason, the waiting reason it had before `sending` (else
@@ -839,13 +1000,24 @@ pub fn native_refused(session: &str, client_user_message_id: &str, reason: Optio
             }
         }
     });
-    if !current_record(session, client_user_message_id).is_some_and(|record| record.state == InputState::Sending) {
-        return;
-    }
+    let Some(current) = current_record(session, client_user_message_id)
+        .filter(|record| record.state == InputState::Sending) else { return };
     let reason = reason
         .or_else(|| before.as_deref().and_then(|before| ledger::WAITING_REASONS.iter().copied().find(|known| *known == before)))
         .unwrap_or("explicitQueue");
-    run(session, client_user_message_id, Step::Waiting(reason), None);
+    queued_waiting(session, client_user_message_id, current, reason);
+}
+
+/// Flush and STEER retain the ordinary queue item. As with maintenance_handoff,
+/// a hostBusy entry with the same id belongs to a different source.
+/// A late refusal or offline observation cannot authorize a retry of unknown IO.
+fn queued_waiting(session: &str, id: &str, mut current: InputRecord, reason: &'static str) {
+    if current.state == InputState::Uncertain { return; }
+    for next in plan(Some(&current), &Step::Waiting(reason), None) {
+        remember_queue_admission(session, id, &next, Some(&current));
+        let Some(change) = ledger::record(session, id, Expect::rev(current.rev), next) else { break };
+        current = change.record;
+    }
 }
 
 /// The §2.4 waiting reason of a refusal that re-queues an owner input
@@ -889,16 +1061,30 @@ pub fn native_accepted(
     };
     // Serialized with `observe_user_item`, so an echo is either seen after
     // the acceptance or remembered before it, never lost in between.
-    let mut early = echoes();
-    let echoed = take_echo(&mut early, session, id);
-    // The echo is the native user item: its id is the record's timeline
-    // item (054 §3.2), for a turn/start input too.
-    let (item, echo_turn) = echoed.clone().unwrap_or_default();
-    run_bound(session, id, step, Some(new_input(params.strategy, &params.input)), item.as_deref());
-    if echoed.is_some() && steered {
-        let echo = if claude { Step::SteerEcho { turn_id: echo_turn, item: item.clone() } } else { Step::ClientIdEcho };
-        run_bound(session, id, echo, None, item.as_deref());
-    }
+    accept_with_echo(session, id, |echoed| {
+        // The echo is the native user item: its id is the record's timeline
+        // item (054 §3.2), for a turn/start input too.
+        let (item, echo_turn) = echoed.clone().unwrap_or_default();
+        run_bound(session, id, step, Some(new_input(params.strategy, &params.input)), item.as_deref());
+        if echoed.is_some() && steered {
+            let echo = if claude { Step::SteerEcho { turn_id: echo_turn, item: item.clone() } } else { Step::ClientIdEcho };
+            run_bound(session, id, echo, None, item.as_deref());
+        }
+    });
+}
+
+fn accept_with_echo(
+    session: &str, id: &str,
+    apply: impl FnOnce(Option<(Option<String>, Option<String>)>),
+) {
+    let mut detail = InputStep::EchoWait.enter();
+    let _pair = EchoPair::enter(session, id);
+    detail.next(InputStep::EchoPair);
+    let echoed = {
+        let mut early = echoes();
+        take_echo(&mut early, session, id)
+    };
+    apply(echoed);
 }
 
 /// The session's current runtime generation (the session record's; the
@@ -937,10 +1123,32 @@ pub fn native_failed(session: &str, client_user_message_id: &str, error: &UserIn
 /// A queued owner input whose agent is being started for it (decision 8,
 /// an offline `queue/steer`): `waiting{agentOffline}`.
 pub fn offline_waiting(session: &str, client_user_message_id: &str) {
-    run(session, client_user_message_id, Step::Waiting("agentOffline"), None);
+    if !ledger::enabled() { return; }
+    if let Some(current) = current_record(session, client_user_message_id) {
+        queued_waiting(session, client_user_message_id, current, "agentOffline");
+    }
 }
 
 /// A held input passed `owner_held::HELD_BUDGET` without admission.
+/// owner-ingress-v1: a received input the ordinary route never took fails
+/// (`admission_timeout` past its budget, else `notDelivered`); nothing was sent.
+pub fn ingress_failed(session: &str, client_user_message_id: &str, timeout: bool) {
+    run(session, client_user_message_id, Step::Failed(if timeout { "admission_timeout" } else { "notDelivered" }), None);
+}
+
+/// owner-ingress-v1: an interrupted dispatch whose C-010 record shows a
+/// native operation began (`sending` / `unknown`) is never resent; the
+/// ledger record says so at once instead of waiting for its deadline.
+pub fn ingress_uncertain(session: &str, client_user_message_id: &str, stop: bool) {
+    let step = if stop { Step::StopUncertain } else { Step::Uncertain("outcomeUnknown") };
+    run(session, client_user_message_id, step, None);
+}
+
+/// review-6 B3: a held input expired while C-010 shows a native send began.
+pub fn held_unknown(session: &str, client_user_message_id: &str) {
+    run(session, client_user_message_id, Step::Uncertain("outcomeUnknown"), None);
+}
+
 pub fn held_expired(session: &str, client_user_message_id: &str) {
     run(session, client_user_message_id, Step::Failed("admission_timeout"), None);
 }
@@ -1014,6 +1222,40 @@ fn echoes() -> MutexGuard<'static, VecDeque<Echo>> {
     ECHOES.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Only one side of a given native reply/echo pair may consult and
+/// update the ledger at a time. Neither the registry nor the bounded
+/// early-echo deque is locked across the ledger, its writer or its sink.
+/// The identity deliberately spans retries: a Native echo names just
+/// the session and client ID, not a new local attempt number.
+struct EchoPair((String, String));
+
+type ActivePairs = std::collections::HashSet<(String, String)>;
+
+impl EchoPair {
+    fn registry() -> &'static (Mutex<ActivePairs>, std::sync::Condvar) {
+        static ACTIVE: OnceLock<(Mutex<ActivePairs>, std::sync::Condvar)> = OnceLock::new();
+        ACTIVE.get_or_init(Default::default)
+    }
+
+    fn enter(session: &str, id: &str) -> Self {
+        let key = (session.to_owned(), id.to_owned());
+        let (pairs, changed) = Self::registry();
+        let guard = pairs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = changed.wait_while(guard, |set| set.contains(&key))
+            .unwrap_or_else(|e| e.into_inner());
+        active.insert(key.clone());
+        Self(key)
+    }
+}
+
+impl Drop for EchoPair {
+    fn drop(&mut self) {
+        let (pairs, changed) = Self::registry();
+        pairs.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        changed.notify_all();
+    }
+}
+
 /// The remembered echo of `id`: (its native item id, its turn), when known.
 fn take_echo(early: &mut VecDeque<Echo>, session: &str, id: &str) -> Option<(Option<String>, Option<String>)> {
     let index = early.iter().position(|(s, c, _, _)| s == session && c == id)?;
@@ -1052,7 +1294,9 @@ pub fn observe_user_item(session: &str, client_id: &str, item_id: Option<&str>, 
         return;
     }
     let item_id = item_id.filter(|item| !item.is_empty());
-    let mut early = echoes();
+    let mut detail = InputStep::EchoWait.enter();
+    let _pair = EchoPair::enter(session, client_id);
+    detail.next(InputStep::EchoPair);
     let Some(record) = current_record(session, client_id).filter(|record| record.kind == InputKind::Owner) else {
         return;
     };
@@ -1068,6 +1312,7 @@ pub fn observe_user_item(session: &str, client_id: &str, item_id: Option<&str>, 
             run_bound(session, client_id, Step::ClientIdEcho, None, item_id);
         }
         InputState::Received | InputState::Held | InputState::Waiting | InputState::Sending => {
+            let mut early = echoes();
             if !early.iter().any(|(s, c, _, _)| s == session && c == client_id) {
                 if early.len() >= MAX_EARLY_ECHOES {
                     early.pop_front();
@@ -1156,7 +1401,7 @@ pub fn handle_test_hold_fence(
     request: &crate::http::server::SimpleHttpRequest,
 ) -> anyhow::Result<()> {
     use super::server::write_v2_error;
-    if std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none_or(|home| home.is_empty()) {
+    if crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none_or(|home| home.is_empty()) {
         return write_v2_error(stream, 404, "Not Found", "not_found", "test hooks need CUTEX_TEST_PRIVATE_HOME", false, json!({}));
     }
     if request.method != "POST" {
@@ -1177,6 +1422,8 @@ pub fn handle_test_hold_fence(
         match fence {
             Ok(fence) => {
                 let _ = acquired.send(Ok(()));
+                // This private test hook deliberately creates lock contention
+                // so clients can exercise their retry and timeout paths.
                 std::thread::sleep(std::time::Duration::from_secs(seconds));
                 drop(fence);
             }
@@ -1185,7 +1432,7 @@ pub fn handle_test_hold_fence(
             }
         }
     })?;
-    match wait.recv_timeout(std::time::Duration::from_secs(30)) {
+    match checked_operation!(ThreadWait, wait.recv_timeout(std::time::Duration::from_secs(30))) {
         Ok(Ok(())) => crate::http::server::write_json_response(stream, 200, "OK", &json!({
             "held": true,
             "seconds": seconds,

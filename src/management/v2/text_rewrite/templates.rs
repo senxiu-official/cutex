@@ -506,7 +506,7 @@ mod tests {
         let path = home.root().join(FILE);
         assert!(!path.exists());
         let mut run = runner::new_run(RunKind::Apply, "r297", &plan);
-        runner::apply(&mut run, &plan, &host);
+        runner::apply(&mut run, &plan, &host).expect("apply managed fixture upgrade");
         assert_eq!(run.phase, Phase::Committed);
         let catalog =
             Catalog::open_with_predecessor(&path, || super::super::r297_predecessor(&layout))

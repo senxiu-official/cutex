@@ -79,6 +79,11 @@ fn metadata_pins_kimi_and_platforms() {
 
 #[test]
 fn layout_requires_the_pinned_kimi_and_every_adapter_file() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::kimi_runtime::tests::layout_requires_the_pinned_kimi_and_every_adapter_file",
+    ) {
+        return;
+    }
     let home = PrivateHome::new();
     let good = home.root().join("good");
     fixture_payload(&good, PINNED_KIMI_VERSION);
@@ -92,6 +97,11 @@ fn layout_requires_the_pinned_kimi_and_every_adapter_file() {
 
 #[test]
 fn probe_reports_old_node_as_needs_user_without_selecting() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::kimi_runtime::tests::probe_reports_old_node_as_needs_user_without_selecting",
+    ) {
+        return;
+    }
     let home = PrivateHome::new();
     let dir = home.root().join("payload");
     fixture_payload(&dir, PINNED_KIMI_VERSION);
@@ -108,6 +118,11 @@ fn probe_reports_old_node_as_needs_user_without_selecting() {
 
 #[test]
 fn source_install_rejects_links_and_needs_staged_packages() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::kimi_runtime::tests::source_install_rejects_links_and_needs_staged_packages",
+    ) {
+        return;
+    }
     let home = PrivateHome::new();
     let source = home.root().join("source");
     std::fs::create_dir_all(source.join("src")).unwrap();
@@ -139,6 +154,11 @@ fn source_install_rejects_links_and_needs_staged_packages() {
 /// with the host Node, then answering the Profile layer's hooks.
 #[test]
 fn real_payload_stages_selects_and_answers_profile_hooks() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::kimi_runtime::tests::real_payload_stages_selects_and_answers_profile_hooks",
+    ) {
+        return;
+    }
     let Some(install) = std::env::var_os("CUTEX_KIMI_TEST_INSTALL").map(PathBuf::from) else {
         eprintln!("skipped: CUTEX_KIMI_TEST_INSTALL not set");
         return;

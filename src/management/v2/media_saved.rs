@@ -11,7 +11,6 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub(super) const MAX_META_BYTES: u64 = 128 * 1024;
-const MAX_DESCRIPTORS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -299,29 +298,6 @@ impl MediaStore {
         );
         write_atomic(&path, &bytes)?;
         Ok(sha)
-    }
-}
-
-pub(super) fn evict_descriptors(dir: &Path) {
-    evict_descriptors_to(dir, MAX_DESCRIPTORS);
-}
-
-fn evict_descriptors_to(dir: &Path, limit: usize) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut descriptors: Vec<_> = entries
-        .filter_map(Result::ok)
-        .filter(|e| {
-            e.path().extension().is_some_and(|x| x == "json")
-                && !e.path().with_extension("bin").exists()
-        })
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    descriptors.sort();
-    let excess = descriptors.len().saturating_sub(limit);
-    for (_, path) in descriptors.into_iter().take(excess) {
-        let _ = fs::remove_file(path);
     }
 }
 

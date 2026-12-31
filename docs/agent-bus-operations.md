@@ -129,9 +129,10 @@ Runtime reads and the daemon commit are not one atomic snapshot. A receipt
 observed before close rejects it; a later receipt updates original delivery
 facts and retains the closure audit. The desktop refreshes conflicts and
 retains the same request key across uncertain-write recovery; it must not
-silently submit a new operation. It shows “关闭跟进，不代表送达或处理成功” with
-an inline confirmation, and only offers the action with the capability and
-server `canClose:true`.
+silently submit a new operation. It labels the action **End message follow-up**,
+states that delivery and processing remain unconfirmed, asks for an inline
+confirmation, and only offers the action with the capability and server
+`canClose:true`.
 
 ### Persistence and rollback compatibility
 
@@ -193,7 +194,7 @@ envelope digest and native status do not trigger another automatic RPC attempt;
 changed facts permit another observation. Actual closure/discard remains an
 explicit owner action.
 
-Kit guards may allow only the exact observation namespace/version described
+Rollback preflight checks may allow only the exact observation namespace/version described
 above. `AgentBusMessageRepository::validate_settlement_observations_read_only`
 validates that sidecar. `validate_settlement_rollback_read_only` refuses bus
 format 8/closure before rollback writes; legacy export also refuses it. Thus
@@ -214,7 +215,7 @@ Win32_Process`). The bus now takes its token, in this order:
 
 | Order | Source | Notes |
 |---|---|---|
-| 1 | `--token VALUE` | **Deprecated**, still accepted for one release; prints a warning at start. |
+| 1 | `--token VALUE` | **Deprecated**, still accepted for now; prints a warning at start. |
 | 2 | `--token-file PATH` | First non-empty line, trimmed, at least 16 characters. Regular file or a link to one (systemd `LoadCredential=`). Unix: refused if group / other have any permission bit (`chmod 600`). Windows: warns unless the file has cutex's owner-only protected DACL. |
 | 3 | `CUTEX_AGENT_BUS_SERVE_TOKEN` | Environment of the bus process; cleared from the process environment right after it is read. This is how cutex itself starts the bus (management / CLI auto-start, instance mode). |
 | 4 | `config.json` `agent_bus_token` | **The default.** The file is owner-private (0600 / owner ACL) and every client (agents, management, CLI) already reads the token from it. |
@@ -249,6 +250,29 @@ systemctl --user restart cutex-agent-bus      # agents reconnect; durable messag
 pgrep -af 'cutex agent serve' | grep -c -- '--token'    # expect 0
 curl -fsS http://127.0.0.1:24260/ && echo
 ```
+
+### Startup and instance identity
+
+`management serve` enables the Agent Bus in the selected home's configuration.
+The Management API depends on the bus for durable delivery and runtime
+registration. The `agent_bus_enabled` setting controls the optional bus
+startup on standalone runtime launches.
+
+Management reuses a listener after it proves possession of the configured
+Agent Bus credential for the same private service directory and port. The
+startup check sends a fresh challenge to loopback and keeps the bearer token
+local. `GET /` remains a liveness check for operators. It does not establish
+instance identity.
+
+- `agent_bus_port_in_use` means an unverified listener occupies the configured
+  port. Check the port selection and the process that owns it.
+- `agent_bus_unresponsive` means the home still holds the Bus lock and
+  Management could not obtain a reply at the configured port.
+- `agent_bus_identity_mismatch` means an existing Bus could not prove the
+  expected instance. Check the configured port, credential and binary version.
+
+Activate the matching Bus and Management binaries together. Start the new Bus
+first when upgrading hand-written units.
 
 ## 2. Audit log rotation
 
@@ -303,12 +327,10 @@ upgrade).
 
 ## 3. Owner discard of stuck bus messages
 
-A message is "stuck" when it stays undelivered: its durable record in
-`runtime/management-v2/agent-bus-message-state.json` is `pending` /
-`stale_held`, or a registered runtime keeps polling it without ACK. Until now
-the only way out was an offline script editing that file, and even then
-the bus kept the message in its in-memory queue until the runtime registered
-again.
+A message is "stuck" when it stays undelivered: its durable Agent Bus record
+(in `runtime/management-v2/management-state.sqlite3`) is `pending` /
+`inbox_accepted` / `stale_held`, or a registered runtime keeps polling it
+without ACK.
 
 Capability `agent-bus-stuck-messages` (Management v2, root credential incl.
 device / client tokens):
@@ -325,8 +347,8 @@ device / client tokens):
   `agentId` filters by recipient or sender session.
 - `POST /v2/agent-bus/stuck-messages/discard`
   `{messageId, reason, expectedSemanticSha256?, allowProtected?}` →
-  `{messageId, discarded: true, changed, durable: {changed, previousState,
-  state, toCutexSessionId} | null, liveWithdrawn: [{agentId}],
+  `{messageId, discarded, withdrawUnconfirmed, changed, durable: {changed, previousState,
+  state, toCutexSessionId} | {state, changed, liveOnly: true}, liveWithdrawn: [{agentId}],
   liveWithdrawError?}`.
   1. The durable record becomes terminal: `discarded` when nothing was
      submitted to the native runtime yet (the existing never-redriven
@@ -346,20 +368,23 @@ device / client tokens):
   `allowProtected: true`: check the job first), 503
   `agent_bus_state_unavailable` / `agent_bus_unavailable`.
 
-  Idempotent: a second call answers `changed: false` (when nothing was left to
-  withdraw) and retries the live withdrawal. If the bus was unreachable
-  (`liveWithdrawError`), nothing is lost: no redrive picks the record up again,
-  and the agent's bridge ACKs an owner-discarded message on its next poll
-  (Codex bridge: `suppress_native_delivery`; Claude runtime: state not
-  `pending`). A message with no durable record (`live_only`) is only withdrawn;
-  its producer may queue it again. Messages an older offline cleanup script quarantined
+  A repeated call retries the live withdrawal. `changed` records whether
+  this attempt wrote a record or removed a queue entry. A terminal durable
+  message still returns `discarded: true` if live withdrawal failed
+  (`liveWithdrawError`). Redrive excludes it and the agent's bridge ACKs it
+  on its next poll (Codex bridge: `suppress_native_delivery`; Claude runtime:
+  state outside `pending`). For a live-only message, the discard tombstone
+  suppresses future enqueues of the same stable ID. If live withdrawal fails,
+  the response gives `discarded: false, withdrawUnconfirmed: true` and retains
+  `liveWithdrawError` because the current queue removal is unconfirmed.
+  Messages an older offline cleanup script quarantined
   (`{source: human, code: stale_message_discarded}`) count as owner-discarded
   too: the bridge ACKs them and a discard answers `changed: false`.
 
 CLI (talks to the Management route; the record change and its event happen in
 the management process):
 
-```
+```text
 cutex human bus-messages list [--min-age 1h] [--agent ID] [--limit 200] [--json]
 cutex human bus-messages discard MESSAGE_ID --reason TEXT [--expected-sha256 HEX] [--allow-protected]
 ```
@@ -374,7 +399,7 @@ task/control records still require `--allow-protected`; use
 `--expected-sha256` to refuse a changed record.
 
 Older owner tools stay: `cutex human external-input analyze|release|discard`
-(pre-native `stale_held` only).
+(pre-native `stale_held` only), next to `list`, `review`, `retry` and `status`.
 
 ## Idle delegation results and owner input
 
@@ -420,8 +445,99 @@ delivery: a change applies without a restart.
 (a negative PATCH value is stored as `null`), `agentBusDefault`,
 `agentBusRange`.
 
+### Local wake chain limit
+
+When an agent uses `agent_tell` to wake the agent whose wake it read in the
+current turn, the new wake continues that pair's chain. A chain starts at 1.
+An owner action on either endpoint since the earlier wake starts the chain
+over, including when the owner adds input during an active turn. Reading a
+conversation has no effect. The daemon keeps the last owner activity in the
+existing session presence record. A Personal Assistant relaying an owner
+message via a local `agent_tell` can supply the current `ownerSource` from
+`pa_owner_instruction_read`. The daemon verifies the source against the PA's
+current turn, and the delivered tell retains the PA's sender identity.
+
+The host owner can PATCH `agentBus.wakeChainLimit` in `/v2/settings` to an
+integer from 1 to 20, or `null` for unlimited. The default is 5 and the
+capability is `agent-wake-chain-limit-v1`. Unlimited lets agents keep waking
+each other indefinitely and may consume runtime quota without owner input.
+The tool delivers a note past the limit and returns `deliveryKind: "note"`,
+`wakeDowngraded: true` and `wakeDowngradedReason: "loop_guard"`.
+The compatibility field `reason` still carries `"wake_chain_limit"`. Wakes sent
+by a Personal Assistant are not counted against this limit; messages between
+Personal Assistants use `agentBus.paWakeChainLimit` (default 50, 1 to 1000).
+
+Cross-host wakes use the receiving peer's hourly budget
+`inbound.tellWakesPerHour`. That separate budget continues across owner
+operations. The tool result and recipient message both report
+`wakeDowngradedReason: "rate_limited"` when a wake becomes a note.
+The reason is present in tool receipts, history, snapshots, and structured
+message views. Journal events keep `wakeDowngraded: true` and the existing
+`remote` identity for cross-host notes, so older hosts can replay the same journal.
+
 Log (no content), stderr of the process that runs the delivery (management
 journal): `cutex-wake-read {json}` per wake / delegation result read (`path`
 `idle_turn` | `idle_exclusive` | `turn_end` | `early_next_step`, `waitedMs`,
 `wakeBusyWaitSecs`, `producer`), and for an early read
 `cutex-wake-counterfactual {json}` at that turn's end (`wouldHaveWaitedMs`).
+
+## 5. Routine operation notices into agent conversations
+
+Three host switches in `/v2/settings` `agentBus.operationNotices` (capability
+`operation-notice-switches-v1`), all `true` by default (the earlier
+behaviour). `memberLifecycle: false` keeps ordinary member starts, stops and
+restarts out of agent conversations; `runtimeSettings: false` does the same
+for model, reasoning effort, fast mode and service tier changes. A PATCH may
+send one switch; the others keep their values. `config.json` stores only a
+switch that is off, under `agent_bus.operation_notices`.
+
+The switches are read once per drain pass and decide a batch once, when it
+forms. A batch is held back only when every fact in it is one of those routine
+kinds and its switch is off. Any other fact (a failed start, permissions, an
+account, an archive, a Deputy grant, an unverifiable older format)
+sends the whole batch as before. A held batch is finished in the same outbox
+transaction with reason `disabled_by_setting`: no recipients are frozen and
+nothing reaches the Bus. Its facts stay recorded. Batches already formed,
+frozen deliveries, retries and maintenance holds are not affected, and turning
+a switch back on does not send what was held back. Ordinary messages,
+delegations, approvals and results do not pass through this path.
+
+`serviceChanges: false` keeps service-management notices (`SERVICE_CHANGED`
+from `cutex-services`: a service's settings changed, or it was started,
+stopped, restarted, woken or removed) out of agent conversations. Each notice
+keeps its 30-second window per service; notices of one actor to one recipient
+for different services wait for each other (at most 120 s after their first
+change) and are sent as one message, `schemaVersion: 2` with
+`services: [{service, changes}]` and the merged `noticeIds` (a single
+service keeps `schemaVersion: 1`). The switch is read once per drain pass and
+decides a notice when it becomes ready: off, it is dropped instead of queued.
+The service registry keeps the change; a notice already on the Bus is never
+touched.
+
+### Rolling back service notices
+
+Drain unread merged service notices **before** reverting to a version that
+predates merged (`schemaVersion: 2`) service notices.
+
+1. Pause service edits and let pending service changes finish their merge
+   windows on the current version. Check the service notice outbox as well as
+   the inboxes.
+2. For each recipient, including director copies, have the current version
+   deliver pending `SERVICE_CHANGED` messages with `schemaVersion: 2`. Verify
+   that none remain pending. Listing messages or disabling the switch does not
+   drain them. Keep the current version running for recipients that still need
+   delivery.
+3. Save any details recipients still need, then take a stopped-instance
+   backup before switching versions. Do not delete or rewrite inbox rows.
+
+Older versions deliver only schema version 1. Reading the inbox alone leaves
+version 2 entries pending. When the old Codex bridge tries to deliver one,
+it quarantines the notice as `canonical_envelope_invalid`. The recipient
+misses the notification, but its content and audit trail remain available.
+The Claude bridge instead leaves it pending with a retryable
+`external_projection_failed` error. While the recipient stays online, the
+observer can retry indefinitely with delays of 5, 10, 20, 40, 80, 160 and
+then 300 seconds. A failed projection does not start a model turn. Other
+senders' messages can still pass, but delivery may be delayed by the
+recipient's backoff. Later notices from the same source can be held for
+ordering. Check pending and quarantined entries after upgrading.

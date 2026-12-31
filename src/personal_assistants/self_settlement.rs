@@ -1067,7 +1067,7 @@ mod tests {
                             project_id: ProjectId::new(project)?,
                             expected_authority_epoch: Some(0),
                             expected_project_revision: Some(1),
-                            operation: HumanManagementProjectMutationKind::Archive,
+                            operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
                         },
                     )?;
                     Ok(())
@@ -1107,10 +1107,11 @@ mod tests {
     fn in_private_test(module_case: &str) -> bool {
         let (_, case) = module_case.split_once("::").unwrap();
         const CHILD: &str = "CUTEX_PA_OWNER_SETTLEMENT_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::config::env::var_os(CHILD).is_none() {
             let _lock = crate::config::paths::test_home_env_lock();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", case, "--test-threads=1"])
+                .env_remove(crate::config::env::current_name(CHILD).as_ref())
                 .env(CHILD, "1")
                 .output()
                 .unwrap();

@@ -16,7 +16,7 @@ struct Manifest { version: u32, files: BTreeMap<String, Vec<PathBuf>> }
 #[test]
 #[ignore = "requires an explicitly marked release business copy"]
 fn release_data_copy_custody_validate_and_reopen() {
-    let home = PathBuf::from(std::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy"));
+    let home = PathBuf::from(crate::config::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy"));
     assert!(home.is_absolute() && home.join(".cutex-release-data-copy").is_file());
     assert_eq!(crate::config::paths::config_dir().unwrap().canonicalize().unwrap(), home.canonicalize().unwrap());
     for pass in 0..2 {

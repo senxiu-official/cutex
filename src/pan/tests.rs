@@ -511,6 +511,9 @@ struct Fixture {
     range_bad: Arc<AtomicBool>,
     profile_fail: Arc<AtomicBool>,
     slow: Arc<AtomicBool>,
+    peak_ranges: Arc<AtomicUsize>,
+    expire_link: Arc<AtomicBool>,
+    patterned: Arc<AtomicBool>,
     dir: PathBuf,
     service: Arc<Service>,
     requests: Arc<Mutex<Vec<String>>>,
@@ -532,6 +535,13 @@ impl Fixture {
         let bad = range_bad.clone();
         let slow = Arc::new(AtomicBool::new(false));
         let slow_reply = slow.clone();
+        let peak_ranges = Arc::new(AtomicUsize::new(0));
+        let peak = peak_ranges.clone();
+        let live = Arc::new(AtomicUsize::new(0));
+        let expire_link = Arc::new(AtomicBool::new(false));
+        let expire = expire_link.clone();
+        let patterned = Arc::new(AtomicBool::new(false));
+        let pattern = patterned.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
         let origin = base.clone();
@@ -632,7 +642,12 @@ impl Fixture {
                                     Some("[18446744073709551610]") => {
                                         let mut file = file;
                                         if param("dlink") == Some("1") {
-                                            file["dlink"] = json!(format!("{origin}/bytes"));
+                                            let query = if expire.swap(false, Ordering::SeqCst) {
+                                                "?fixture=expired"
+                                            } else {
+                                                ""
+                                            };
+                                            file["dlink"] = json!(format!("{origin}/bytes{query}"));
                                         }
                                         json!({"errno":0,"list":[file]})
                                     }
@@ -648,6 +663,10 @@ impl Fixture {
                                 }
                             }
                             ("/bytes", _) => {
+                                if param("fixture") == Some("expired") {
+                                    let _ = socket.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    continue;
+                                }
                                 let r = raw
                                     .lines()
                                     .find(|l| l.to_ascii_lowercase().starts_with("range:"))
@@ -663,15 +682,30 @@ impl Fixture {
                                     start
                                 };
                                 let header=format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {begin}-{end}/131072\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
-                                let _ = socket.write_all(header.as_bytes());
-                                for chunk in vec![42u8; len].chunks(1024) {
-                                    if slow_reply.load(Ordering::SeqCst) {
-                                        std::thread::sleep(Duration::from_millis(5));
+                                let slow = slow_reply.load(Ordering::SeqCst);
+                                let patterned = pattern.load(Ordering::SeqCst);
+                                let (live, peak) = (live.clone(), peak.clone());
+                                std::thread::spawn(move || {
+                                    let count = live.fetch_add(1, Ordering::SeqCst) + 1;
+                                    peak.fetch_max(count, Ordering::SeqCst);
+                                    let _ = socket.write_all(header.as_bytes());
+                                    let bytes = if patterned {
+                                        (start..=end)
+                                            .map(|offset| ((offset / 4096) % 251) as u8)
+                                            .collect()
+                                    } else {
+                                        vec![42u8; len]
+                                    };
+                                    for chunk in bytes.chunks(1024) {
+                                        if slow {
+                                            std::thread::sleep(Duration::from_millis(5));
+                                        }
+                                        if socket.write_all(chunk).is_err() {
+                                            break;
+                                        }
                                     }
-                                    if socket.write_all(chunk).is_err() {
-                                        break;
-                                    }
-                                }
+                                    live.fetch_sub(1, Ordering::SeqCst);
+                                });
                                 continue;
                             }
                             _ => {
@@ -700,6 +734,9 @@ impl Fixture {
             range_bad,
             profile_fail,
             slow,
+            peak_ranges,
+            expire_link,
+            patterned,
             dir,
             service,
             requests,
@@ -1016,6 +1053,53 @@ fn pause_resume_and_cancel_preserve_partial_and_log() {
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(f.service.task(&d.id).unwrap().state, "cancelled");
     assert!(!Path::new(&d.target_path).exists());
+}
+#[test]
+fn parallel_ranges_resume_prefix_and_refresh_expired_link_in_order() {
+    let f = Fixture::new();
+    f.connect();
+    f.slow.store(true, Ordering::SeqCst);
+    f.patterned.store(true, Ordering::SeqCst);
+    f.expire_link.store(true, Ordering::SeqCst);
+    let lock = f.service.lock("worker.lock").unwrap();
+    let task = f
+        .service
+        .start_download(
+            "parallel",
+            "/old-data/test.dat",
+            &f.target(),
+            Caller::owner(),
+        )
+        .unwrap();
+    let expected: Vec<_> = (0..131072)
+        .map(|offset| ((offset / 4096) % 251) as u8)
+        .collect();
+    let part = f
+        .dir
+        .join("out")
+        .join(format!(".cutex-pan-{}.part", task.id));
+    std::fs::write(&part, &expected[..8192]).unwrap();
+    f.service
+        .transfer_with_limits(&task.id, 2, 16 * 1024)
+        .unwrap();
+    let done = f.service.task(&task.id).unwrap();
+    assert_eq!(done.state, "completed");
+    assert_eq!(done.downloaded_bytes, expected.len() as u64);
+    assert_eq!(std::fs::read(done.target_path).unwrap(), expected);
+    assert!(!part.exists());
+    assert_eq!(f.peak_ranges.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        f.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| {
+                path.starts_with("/rest/2.0/xpan/multimedia?") && path.contains("&dlink=1")
+            })
+            .count(),
+        2
+    );
+    drop(lock);
 }
 #[test]
 fn range_mismatch_does_not_publish_and_unsafe_targets_fail() {

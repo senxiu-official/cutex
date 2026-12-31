@@ -33,6 +33,8 @@ use super::{new_id, now_rfc3339};
 pub use super::owner_carries::{reserve_owner_results, release_owner_results, set_owner_hold, OwnerResultBundle};
 
 const NATIVE_HELD_PREFIX: &str = "nativeHeld:";
+/// Held when the runtime generation that received it was replaced.
+pub(crate) const REPLACED_GENERATION: &str = "runtimeGenerationChanged";
 pub fn native_held(delivery: &DeliveryRecord) -> Option<&str> {
     delivery.settled_by.as_deref().and_then(|by|by.strip_prefix(NATIVE_HELD_PREFIX))
 }
@@ -53,6 +55,16 @@ fn record_native_held(state: &mut AskState, session: &str, event_id: &str, reaso
     remove_event_lease(state,session,event_id);
 }
 
+/// A replaced generation's result that its durable receipt settled keeps
+/// no lease of that generation.
+pub(crate) fn release_settled_replaced_leases(state: &mut AskState, session: &str, events: &[String]) {
+    for id in events {
+        if state.events.get(id).is_some_and(|event| event.cutex_session_id == session && event.acknowledged) {
+            remove_event_lease(state, session, id);
+        }
+    }
+}
+
 pub(crate) fn hold_replaced_automatic_results(
     state: &mut AskState, session: &str, verified_events: &[String], generation: u64, now: DateTime<Utc>,
 ) {
@@ -62,14 +74,24 @@ pub(crate) fn hold_replaced_automatic_results(
         ) {
             continue;
         }
-        record_native_held(state, session, id, "runtimeGenerationChanged", now);
+        record_native_held(state, session, id, REPLACED_GENERATION, now);
         if let Some(event) = state.events.get_mut(id) {
             event.held_runtime_generation = Some(generation);
         }
     }
 }
 
-fn reconcile_native_held(runtime:&dyn AskRuntime,store:&AskStore,now:DateTime<Utc>)->anyhow::Result<()> {
+/// Every member of this automatic batch result was held because its runtime
+/// generation was replaced (`hold_replaced_automatic_results`).
+fn retired_with_generation(state: &AskState, event: &EventOutboxRecord) -> bool {
+    event.automatic_batch_id.is_some() && !event.delivery_ids.is_empty()
+        && event.delivery_ids.iter().all(|id| state.deliveries.get(id).is_some_and(|delivery|
+            delivery.state == DeliveryState::QueuedAsEvent && delivery.event_id.as_deref() == Some(event.event_id.as_str())
+                && native_held(delivery) == Some(REPLACED_GENERATION)
+                && super::ledger::delivery_session(state, delivery) == event.cutex_session_id))
+}
+
+fn reconcile_native_held(runtime:&dyn AskRuntime,store:&AskStore,now:DateTime<Utc>)->anyhow::Result<std::sync::Arc<AskState>> {
     type Key=(std::path::PathBuf,String);
     static QUERIES:OnceLock<Mutex<std::collections::BTreeMap<Key,DateTime<Utc>>>>=OnceLock::new();
     let queries=QUERIES.get_or_init(||Mutex::new(Default::default()));
@@ -84,6 +106,7 @@ fn reconcile_native_held(runtime:&dyn AskRuntime,store:&AskStore,now:DateTime<Ut
         let last=queries.lock().map_err(|_|anyhow::anyhow!("held receipt throttle poisoned"))?.get(&key).copied();
         if last.is_none_or(|at|now-at>=chrono::Duration::seconds(30)) {due.push((last,event.event_id.clone()));}
     }
+    if due.is_empty() {return Ok(snapshot);}
     due.sort();
     for (_,id) in due.into_iter().take(4) {
         let event=&snapshot.events[&id];let session=&event.cutex_session_id;
@@ -95,14 +118,26 @@ fn reconcile_native_held(runtime:&dyn AskRuntime,store:&AskStore,now:DateTime<Ut
         }
         let generation=event.held_runtime_generation.unwrap();
         let target=runtime.target_status(session);
-        if !target.online || target.runtime_generation!=generation {continue;}
+        if !target.online {continue;}
+        // A result retired with its replaced generation: the current runtime
+        // cannot attest to the old key, the adapter's durable store can.
+        let replaced=target.runtime_generation>generation && retired_with_generation(&snapshot,event);
+        if target.runtime_generation!=generation && !replaced {continue;}
         let Some(text)=event.event_artifact.as_deref().and_then(|id|store.read_artifact(id,None).ok().flatten())
-            .map(|(_,bytes)|String::from_utf8_lossy(&bytes).into_owned()) else{break;};
+            .map(|(_,bytes)|String::from_utf8_lossy(&bytes).into_owned()) else{if replaced {continue;} break;};
         let submission=event_submission(&snapshot,event,text);
-        let turn=match runtime.message_status(session,generation,&submission) {
-            NativeMessageStatus::Persisted{turn_id} | NativeMessageStatus::Held{turn_id:Some(turn_id),..}=>turn_id,
-            NativeMessageStatus::Unavailable(_)=>break,
-            _=>continue,
+        let turn=if replaced {
+            match crate::management::v2::automatic_input::durable_receipts::retired_result_turn(event,&submission,target.runtime_generation) {
+                Ok(Some(turn))=>turn,
+                // No verified receipt: it stays held, never resubmitted.
+                _=>continue,
+            }
+        } else {
+            match runtime.message_status(session,generation,&submission) {
+                NativeMessageStatus::Persisted{turn_id} | NativeMessageStatus::Held{turn_id:Some(turn_id),..}=>turn_id,
+                NativeMessageStatus::Unavailable(_)=>break,
+                _=>continue,
+            }
         };
         let keys=event_asks(&snapshot,event);let records:Vec<&str>=keys.iter().map(String::as_str).collect();
         store.with_records(&records,|state|{
@@ -110,6 +145,8 @@ fn reconcile_native_held(runtime:&dyn AskRuntime,store:&AskStore,now:DateTime<Ut
             let Some(current)=state.events.get(&id) else{return;};
             if current.acknowledged || current.native_message_id!=event.native_message_id
                 || current.held_runtime_generation!=Some(generation) {return;}
+            // The durable evidence was read for this exact frozen event.
+            if replaced && (current!=event || !retired_with_generation(state,current)) {return;}
             let members=current.delivery_ids.clone();
             if !members.iter().all(|id|state.deliveries.get(id).is_some_and(|d|
                 d.state==DeliveryState::QueuedAsEvent && d.event_id.as_deref()==Some(event.event_id.as_str()) && native_held(d).is_some())) {return;}
@@ -118,7 +155,9 @@ fn reconcile_native_held(runtime:&dyn AskRuntime,store:&AskStore,now:DateTime<Ut
             state.events.get_mut(&id).unwrap().held_runtime_generation=None;
         })?;
     }
-    Ok(())
+    // Reconciliation can mutate deliveries or leases. Only an empty due
+    // set allows reuse of the original snapshot.
+    store.shared()
 }
 
 fn answer_text(store: &AskStore, answer: &AnswerRecord) -> Option<String> {
@@ -185,6 +224,10 @@ pub fn return_item(store: &AskStore, state: &AskState, delivery: &DeliveryRecord
             }
         }
         DeliveryKind::State => ReturnItem::State {
+            stall: if super::continuation::stall::is_stall(delivery) {
+                if !super::continuation::stall::authorized(state, delivery) { return None; }
+                Some(super::continuation::stall::prompt(ask, Utc::now())?)
+            } else { None },
             decided_by: delivery.decided_by.clone(),
             notice: super::terminal_notices::for_delivery(ask,delivery),
             ask_id: ask.ask_id.clone(),
@@ -232,9 +275,10 @@ pub fn item_json(item: &ReturnItem) -> Value {
             "question_id": question_id,
             "questions": questions,
         }),
-        ReturnItem::State { ask_id, title, target, state, failure,notice,decided_by } => {
+        ReturnItem::State { ask_id, title, target, state, stall, failure,notice,decided_by } => {
             let mut value = json!({"kind":"state","ask_id":ask_id,"title":title,"target":target,"state":state});
             // r290 P7
+            if let Some(note) = stall { value["detail"] = json!(note); }
             if let Some(failure) = failure { value["handlerFailure"] = json!(failure); }
             if let Some(notice)=notice {value["notice"]=json!(notice);}
             if let Some(actor)=decided_by {value["decided_by"]=json!(actor);}
@@ -506,6 +550,11 @@ pub fn stop_answer_ready(state: &AskState, session: &str) -> bool {
 }
 
 pub fn delivery_admissible(state: &AskState, session: &str, delivery: &DeliveryRecord) -> bool {
+    !crate::management::v2::incoming_review::hide_delivery_from_automatic_view(state, session, delivery)
+        && admissible_after_review(state, session, delivery)
+}
+
+fn admissible_after_review(state: &AskState, session: &str, delivery: &DeliveryRecord) -> bool {
     native_held(delivery).is_none() && !super::agent_pause::is_paused(state, session)
         && (!state.pauses.contains_key(session)
             || (delivery.kind == DeliveryKind::Answer && stop_answer_ready(state, session)))
@@ -565,7 +614,7 @@ pub(super) fn event_asks(state: &AskState, event: &EventOutboxRecord) -> Vec<Str
 
 /// Rebuild an event's native identity from its frozen payload. Only new
 /// owner carries have an explicit type; legacy events keep their old rule.
-pub(super) fn event_submission(state: &AskState, event: &EventOutboxRecord, text: String) -> Submission {
+pub(crate) fn event_submission(state: &AskState, event: &EventOutboxRecord, text: String) -> Submission {
     let event_type = match event.view.as_ref().and_then(|view| view["data"]["ownerCarryEventType"].as_str()) {
         Some(render::ANSWER_EVENT) => render::ANSWER_EVENT,
         Some(render::QUESTION_EVENT) => render::QUESTION_EVENT,
@@ -573,6 +622,7 @@ pub(super) fn event_submission(state: &AskState, event: &EventOutboxRecord, text
         _ => render::QUESTION_EVENT,
     };
     Submission {
+        delegation_source_v1: event.delegation_source_v1,
         message_id: event.native_message_id.clone(), source_agent: None,
         event_type, text, asks: event_asks(state, event), attempt: None, view: event.view.clone(),
     }
@@ -607,9 +657,10 @@ pub fn fit_returns(
     budget: &crate::app_server::external_input::size::Budget,
     message_id: &str,
     preview_bytes: usize,
+    delegation_source_v1: bool,
 ) -> FittedReturns {
     use crate::app_server::external_input::size::canonical_item_bytes;
-    let source = super::scheduler::submission_source(None);
+    let source = super::scheduler::choose_submission_source(None, delegation_source_v1);
     let limit = Some(budget.notice_limit());
     let is_answer = |item: &ReturnItem| matches!(item, ReturnItem::Answer { .. });
     let fits = |has_answer: bool, pieces: &[String], overlength: &[String], later: usize| {
@@ -660,6 +711,27 @@ pub fn fit_returns(
     fitted
 }
 
+pub(crate) fn recipient_packet(session: &str, state: &AskState, deliveries: &[&DeliveryRecord],
+    items: &[ReturnItem], budget: &crate::app_server::external_input::size::Budget,
+    message_id: &str, preview_bytes: usize, delegation_source_v1: bool) -> FittedReturns {
+    let mut fitted = fit_returns(items, budget, message_id, preview_bytes, delegation_source_v1);
+    let facts: Vec<_> = fitted.included.iter().filter_map(|i|
+        crate::project_agendas::result_notices::fact(state, deliveries[*i])).collect();
+    let source = super::scheduler::choose_submission_source(None, delegation_source_v1);
+    let size = |text: &str| crate::app_server::external_input::size::canonical_item_bytes(
+        message_id, &source, fitted.event_type, text);
+    let note = crate::project_agendas::result_notices::result_note(session, &facts, |note| {
+        let text = format!("{}\n\n{note}", fitted.text);
+        budget.fits(size(&text), text.len())
+    });
+    if let Ok(Some(note)) = note {
+        fitted.text.push_str("\n\n");
+        fitted.text.push_str(&note);
+        fitted.item_bytes = size(&fitted.text);
+    }
+    fitted
+}
+
 /// Render one occurrence for its own position in a mixed automatic batch.
 /// The receiver's ordinary result budget and overlength rendering apply.
 pub fn prepare_automatic_result(
@@ -669,6 +741,7 @@ pub fn prepare_automatic_result(
     delivery_id: &str,
     budget: &crate::app_server::external_input::size::Budget,
     preview_bytes: usize,
+    delegation_source_v1: bool,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<(crate::management::v2::automatic_input::PreparedResult, Submission)>> {
     let Some(delivery) = state.deliveries.get(delivery_id)
@@ -677,7 +750,7 @@ pub fn prepare_automatic_result(
     let Some(item) = return_item(store, state, delivery) else { return Ok(None); };
     let items = [item];
     let message_id = new_id("cutex-ordered-result");
-    let fitted = fit_returns(&items, budget, &message_id, preview_bytes);
+    let fitted = recipient_packet(session, state, &[delivery], &items, budget, &message_id, preview_bytes, delegation_source_v1);
     if fitted.included.is_empty() {
         if !fitted.unfit.is_empty() {
             super::pause_admission::with_state_or(store, (), |current, _| {
@@ -702,12 +775,14 @@ pub fn prepare_automatic_result(
         fitted.text.as_bytes(), "text/plain; charset=utf-8", &[], None, now,
     )?;
     let prepared = crate::management::v2::automatic_input::PreparedResult {
+        delegation_source_v1,
         source: delivery.clone(),
         native_message_id: message_id.clone(),
         artifact_id,
         view: view.clone(),
     };
     let submission = Submission {
+        delegation_source_v1,
         message_id,
         source_agent: None,
         event_type: fitted.event_type,
@@ -842,6 +917,7 @@ fn detach_from_event(state: &mut AskState, event_id: &str, delivery_ids: &[Strin
 /// reconciler waits for the native consuming-turn receipt.
 pub fn stage_owner_results(
     store: &AskStore, session: &str, generation: u64,
+    delegation_source_v1: bool,
     settings: crate::config::documents::DocumentSettings,
     now: DateTime<Utc>, submit: impl FnOnce(&Submission) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
@@ -850,7 +926,7 @@ pub fn stage_owner_results(
         || state.pauses.contains_key(session) || super::agent_pause::is_paused(&state, session)
         || super::control::stop_held(&state, session) || waiting(&state, session) { return Ok(false); }
     let ids = super::delivery::in_creation_order(&state, state.deliveries.values()
-        .filter(|d| !d.passive && super::delivery::actionable(&state, d) && super::delivery::is_for(&state, d, session))
+        .filter(|d| !d.passive && !super::continuation::stall::is_stall(d) && super::delivery::actionable(&state, d) && super::delivery::is_for(&state, d, session))
         .map(|d| d.delivery_id.clone()).collect());
     let pairs: Vec<_> = ids.iter().filter_map(|id| state.deliveries.get(id))
         .filter_map(|d| return_item(store, &state, d).map(|item| (d.delivery_id.clone(), item))).collect();
@@ -859,14 +935,15 @@ pub fn stage_owner_results(
     let items: Vec<_> = pairs.iter().map(|(_, item)| item.clone()).collect();
     let budget = crate::app_server::external_input::size::ReceiverLimit::RawText(
         crate::app_server::external_input::size::TRANSPORT_TEXT_MAX as u64).budget(settings.margin_percent);
-    let fitted = fit_returns(&items, &budget, &message_id, settings.preview_bytes as usize);
+    let deliveries: Vec<_> = pairs.iter().map(|(id, _)| &state.deliveries[id]).collect();
+    let fitted = recipient_packet(session, &state, &deliveries, &items, &budget, &message_id, settings.preview_bytes as usize, delegation_source_v1);
     // Preserve overflow policy and FIFO rather than silently dropping rows.
     if !fitted.deferred.is_empty() || !fitted.unfit.is_empty() { return Ok(false); }
     let view = super::views::results_view(&items,
         &|id| state.asks.get(id).map(|ask| &**ask),
         &|id| state.answers.get(id).and_then(|a| a.preview.clone()));
     let artifact = store.put_artifact(fitted.text.as_bytes(), "text/plain; charset=utf-8", &[], None, now)?;
-    let reserved = super::pause_admission::with_state_or(store, None, |state, _| {
+    let reserved = super::pause_admission::try_result_reservation(store, |state| {
         if state.leases.contains_key(session) || state.next_step_leases.contains_key(session)
             || state.pauses.contains_key(session) || super::agent_pause::is_paused(state, session)
             || super::control::stop_held(state, session) || waiting(state, session) { return None; }
@@ -877,6 +954,7 @@ pub fn stage_owner_results(
         let event_id = super::delivery::coalesce_selected_into_event(state, session, &message_id,
             pairs.iter().map(|(id, _)| id.clone()).collect(), now)?;
         let event = state.events.get_mut(&event_id).expect("reserved event");
+        event.delegation_source_v1 = delegation_source_v1;
         event.event_artifact = Some(artifact);
         event.view = Some(view.clone());
         let asks = event_asks(state, &state.events[&event_id]);
@@ -893,7 +971,7 @@ pub fn stage_owner_results(
           return Ok(false);
       }
     // Even an indeterminate RPC retains this exact identity, never replays.
-    let submitted = submit(&Submission { message_id: message_id.clone(), source_agent: None, event_type: fitted.event_type,
+    let submitted = submit(&Submission { delegation_source_v1, message_id: message_id.clone(), source_agent: None, event_type: fitted.event_type,
         text: fitted.text, asks, attempt: None, view: Some(view) });
     // Native IO was attempted either way: `sending` until the receipt.
     let ids: Vec<String> = pairs.iter().map(|(id, _)| id.clone()).collect();
@@ -928,24 +1006,57 @@ pub(crate) fn refund_result_turn(state:&mut AskState,key:&str,now:DateTime<Utc>)
 fn unsent_event_open(store:&AskStore,session:&str,event_id:&str)->anyhow::Result<bool> {
     // This is used only before the first native submit, never to release an
     // event whose native outcome is unknown. Receipt recovery remains ungated.
-    let ids=store.project_snapshot(|state|state.events.get(event_id).map(|event|event.delivery_ids.clone()).unwrap_or_default())?;
+    let (ids, stopped) = store.project_snapshot(|state| (
+        state.events.get(event_id).map(|event| event.delivery_ids.clone()).unwrap_or_default(),
+        state.pauses.contains_key(session),
+    ))?;
     if crate::management::v2::input_disposal::check(session,ids.iter().map(String::as_str)).is_err() {return Ok(false);}
+    let held = store.project_snapshot(|state| -> anyhow::Result<bool> {
+        for id in &ids {
+            let Some(delivery) = state.deliveries.get(id) else { return Ok(true) };
+            if delivery.state != DeliveryState::QueuedAsEvent || delivery.event_id.as_deref() != Some(event_id)
+                || crate::management::v2::incoming_review::hold_proven_unsent_delivery(state, session, delivery)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })??;
+    if held {
+        // The caller retires the unsent carrier and puts untouched members
+        // back in order. The source guard retains only matched logical ids.
+        return Ok(false);
+    }
     let host=super::routing_policy::integration::local_host_id();
-    Ok(match super::pause_admission::try_with_authority(|roster|store.inspect(|state| {
-        !super::pause_admission::is_paused_in(state,roster,session)
-            && (!state.pauses.contains_key(session) || (stop_answer_ready(state,session)
-                && state.events.get(event_id).is_some_and(|event| event.delivery_ids.iter().all(|id|
-                    state.deliveries.get(id).is_some_and(|d|delivery_admissible(state,session,d)))
-                    && event.view.as_ref().and_then(|v|v["data"]["stopAnswerSince"].as_str()) == Some(state.pauses[session].since.as_str()))))
-            && state.leases.get(session).into_iter().chain(state.next_step_leases.get(session))
-                .any(|lease|matches!(&lease.holder,LeaseHolder::Event{event_id:id} if id==event_id))
-            && state.events.get(event_id).is_some_and(|e|e.delivery_ids.iter().all(|id|
-                state.deliveries.get(id).is_some_and(|d|!d.passive&&d.state==DeliveryState::QueuedAsEvent
-                    &&d.event_id.as_deref()==Some(event_id)
-                    &&super::delivery::is_for(state,d,session)
-                    &&!super::lineage::stopped_parent(state,&host,&d.ask_id)
-                    && {let mut pending=d.clone();pending.state=DeliveryState::Pending;super::delivery::actionable(state,&pending)})))
-    }))? {super::pause_admission::Admission::Ready(open)=>open,super::pause_admission::Admission::Deferred=>false})
+    let check = || store.try_authorized_snapshot(|state, roster| {
+        let Some(event) = state.events.get(event_id) else { return false };
+        // The review probe covers exactly these frozen delivery identities.
+        if event.delivery_ids != ids || super::pause_admission::is_paused_in(state, roster, session) {
+            return false;
+        }
+        if let Some(pause) = state.pauses.get(session) {
+            if !stopped || !stop_answer_ready(state, session)
+                || event.view.as_ref().and_then(|v| v["data"]["stopAnswerSince"].as_str()) != Some(pause.since.as_str())
+                || !ids.iter().all(|id| state.deliveries.get(id).is_some_and(|d| admissible_after_review(state, session, d)))
+            {
+                return false;
+            }
+        }
+        state.leases.get(session).into_iter().chain(state.next_step_leases.get(session))
+            .any(|lease| matches!(&lease.holder, LeaseHolder::Event { event_id: id } if id == event_id))
+            && ids.iter().all(|id| state.deliveries.get(id).is_some_and(|d| {
+                !d.passive && d.state == DeliveryState::QueuedAsEvent && d.delivery_id == *id
+                    && d.event_id.as_deref() == Some(event_id)
+                    && super::delivery::is_for(state, d, session)
+                    && !super::lineage::stopped_parent(state, &host, &d.ask_id)
+                    && { let mut pending = d.clone(); pending.state = DeliveryState::Pending; super::delivery::actionable(state, &pending) }
+            }))
+    }).map(|open| open == Some(true));
+    if stopped {
+        crate::management::v2::incoming_review::Store::open_default()?.with_visible_event(session, &ids, check)
+    } else {
+        check()
+    }
 }
 
 fn same_event_reservation(state: &AskState, snapshot: &AskState, lease: &AdmissionLease, event: &EventOutboxRecord) -> bool {
@@ -985,14 +1096,30 @@ pub fn admit_events(
     report: &mut TickReport,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    reconcile_native_held(runtime,store,now)?;
-    let state = store.shared()?;
-    if !state.leases.values().any(|lease| matches!(lease.holder, LeaseHolder::Event { .. }))
-        && state.next_step_leases.is_empty()
-        && super::delivery::requesters_with_pending(&state).is_empty()
-    {
-        return Ok(());
-    }
+    admit_events_in_scope(world, runtime, store, report, now, None)
+}
+
+pub(super) struct MaintenanceScope<'a> {
+    pub recipient: &'a str,
+    pub delivery_id: &'a str,
+    pub generation: u64,
+}
+
+pub(super) fn admit_events_in_scope(
+    world: &dyn SchedulerWorld,
+    runtime: &dyn AskRuntime,
+    store: &AskStore,
+    report: &mut TickReport,
+    now: DateTime<Utc>,
+    scope: Option<MaintenanceScope<'_>>,
+) -> anyhow::Result<()> {
+    let state = if scope.is_none() {
+        reconcile_native_held(runtime, store, now)?
+    } else { store.shared()? };
+    let reconcile = !state.next_step_leases.is_empty()
+        || state.leases.values().any(|lease| matches!(lease.holder, LeaseHolder::Event { .. }));
+    let pending = (!reconcile).then(||super::delivery::requesters_with_pending(&state));
+    if pending.as_ref().is_some_and(Vec::is_empty) {return Ok(());}
     let directory = world.directory().ok();
     let limits = world.limits();
     // The busy wait (a config read) only when needed.
@@ -1012,6 +1139,12 @@ pub fn admit_events(
         let Some(event) = state.events.get(event_id) else {
             continue;
         };
+        if scope.as_ref().is_some_and(|scope| {
+            lease.cutex_session_id != scope.recipient
+                || !event.delivery_ids.iter().any(|id| id == scope.delivery_id)
+        }) {
+            continue;
+        }
         if event.automatic_batch_id.is_some() {
             continue;
         }
@@ -1192,8 +1325,14 @@ pub fn admit_events(
             }
         }
     }
-    let state = store.shared()?;
-    for requester in super::delivery::requesters_with_pending(&state) {
+    let requesters = match pending {
+        Some(pending)=>pending,
+        None=>super::delivery::requesters_with_pending(&*store.shared()?),
+    };
+    for requester in requesters {
+        if scope.as_ref().is_some_and(|scope| requester != scope.recipient) {
+            continue;
+        }
         // Reserve before freezing an outbox event, not only at native submit.
         // Owner submit uses this same reentrant lane through staging/start.
         // A queued owner must not see a half-reserved result-only turn.
@@ -1216,11 +1355,14 @@ pub fn admit_events(
             continue;
         };
         let status = runtime.target_status(&requester);
-        if !status.online && status.reconnectable {
+        if scope.as_ref().is_some_and(|scope| status.runtime_generation != scope.generation) {
+            continue;
+        }
+        if !status.online && status.reconnectable && scope.is_none() {
             // A live runtime another cutex process started: reconnect (never
             // launch) and deliver on a later tick.
             if let Err(error) = runtime.reconnect(&requester) {
-                eprintln!("asks: reconnect of {requester} failed: {error:#}");
+                eprintln!("delegation: reconnect of {requester} failed: {error:#}");
             }
             continue;
         }
@@ -1229,7 +1371,7 @@ pub fn admit_events(
                 else if status.plan_mode { "planMode" } else { "runtimeUnsupported" }.into());
             continue;
         }
-        let ordered = runtime.ordered_automatic_inputs(&requester, status.runtime_generation);
+        let ordered = scope.is_none() && runtime.ordered_automatic_inputs(&requester, status.runtime_generation);
         // A Stop exception starts a separate result turn. It must never steer
         // into another input or carry QUESTION/STATE items beside that turn.
         if stop_answer_ready(&state,&requester) && status.active_turn_id.is_some() { continue; }
@@ -1280,14 +1422,14 @@ pub fn admit_events(
             if crate::management::v2::admission::owner_first(&requester)
                 && !crate::management::v2::admission::owner_priority(&requester)
             {
-                let admission = store.queue_repository()?.admission_with_state(&requester, &state)?;
+                let admission = store.queue_repository()?.numbered_admission_with_state(&requester, &state)?;
                 if admission.items.iter().find(|item| item.state == "waiting").is_some_and(|item| item.kind == "owner") {
                     report.result_waits.insert(requester.clone(), "ownerPriority".into());
                     continue;
                 }
             }
             if crate::management::v2::admission::owner_priority(&requester) {
-                let admission = store.queue_repository()?.admission_with_state(&requester, &state)?;
+                let admission = store.queue_repository()?.numbered_admission_with_state(&requester, &state)?;
                 if admission.items.iter().any(|item| item.kind == "owner" && item.state == "waiting") {
                     report.result_waits.insert(requester.clone(), "ownerPriority".into());
                     continue;
@@ -1308,6 +1450,7 @@ pub fn admit_events(
             .map(|d|d.delivery_id.clone()).collect());
         let pairs: Vec<(String, ReturnItem)> = ids
             .iter()
+            .filter(|id| scope.as_ref().is_none_or(|scope| id.as_str() == scope.delivery_id))
             .filter_map(|id| state.deliveries.get(id))
             .filter(|delivery| delivery_admissible(&state, &requester, delivery))
             .filter(|delivery| !ordered || !ordinary_automatic_result(&state, &requester, delivery))
@@ -1317,7 +1460,9 @@ pub fn admit_events(
         if all_items.is_empty() { continue; }
         let settings = world.documents();
         let budget = status.receiver_limit.budget(settings.margin_percent);
-        let fitted = fit_returns(&all_items, &budget, &message_id, settings.preview_bytes as usize);
+        let delegation_source_v1 = runtime.supports_delegation_source(&requester, status.runtime_generation);
+        let deliveries: Vec<_> = pairs.iter().map(|(id, _)| &state.deliveries[id]).collect();
+        let fitted = recipient_packet(&requester, &state, &deliveries, &all_items, &budget, &message_id, settings.preview_bytes as usize, delegation_source_v1);
         let ids_of = |indexes: &[usize]| -> Vec<String> { indexes.iter().map(|index| pairs[*index].0.clone()).collect() };
         let unfit=ids_of(&fitted.unfit);
         let items: Vec<ReturnItem> = fitted.included.iter().map(|index| all_items[*index].clone()).collect();
@@ -1351,6 +1496,7 @@ pub fn admit_events(
             if !reserve_result_turn(state,&key,&requester,limits.auto_turns_per_hour,now){budget_held=true;return None;}
             let Some(event_id)=super::delivery::coalesce_selected_into_event(state,&requester,&message_id,selected.clone(),now) else {refund_result_turn(state,&key,now);return None;};
             let event=state.events.get_mut(&event_id).expect("reserved event");
+            event.delegation_source_v1 = delegation_source_v1;
             event.event_artifact=Some(artifact.clone());event.view=Some(results_view.clone());
             let event=event.clone();
             let lease = AdmissionLease {
@@ -1375,6 +1521,7 @@ pub fn admit_events(
             continue;
         }
         let submission = Submission {
+            delegation_source_v1,
             message_id,
             source_agent: None,
             event_type,
@@ -1471,11 +1618,38 @@ pub fn admit_events(
 mod tests {
     use super::*;
     use crate::asks::scheduler::tests::{finish_turn, world, FakeRuntime};
-    use crate::asks::store::tests::{new_ask, temp_store, REQUESTER, TARGET};
+    use crate::asks::store::tests::{new_ask, run_with_private_hot_cache, temp_store, REQUESTER, TARGET};
+
+    #[test]
+    fn idle_return_tick_reads_one_snapshot() {
+        let (world, wd) = world("idle-snapshot");
+        let (store, dir) = temp_store("idle-snapshot");
+        let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
+        let reads = &crate::asks::store::TEST_SHARED_READS;
+        let before = reads.get();
+        for _ in 0..20 {
+            admit_events(
+                &world,
+                &runtime,
+                &store,
+                &mut TickReport::default(),
+                Utc::now(),
+            )
+            .unwrap();
+        }
+        assert_eq!(reads.get() - before, 20);
+        println!("20 idle event admission ticks: r339=40 shared reads now=20");
+        let _ = std::fs::remove_dir_all(wd);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn stop_answer_starts_new_turn_once_while_owner_queue_and_other_kinds_stay_held() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world,wd)=world("stop-answer");let (store,dir)=temp_store("stop-answer");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);let now=Utc::now();
         store.with_state(|s|super::super::control::owner_stop(s,REQUESTER,now)).unwrap();
         let queue=store.queue_repository().unwrap();
@@ -1514,6 +1688,7 @@ mod tests {
     fn stop_answer_respects_explicit_pauses_owner_hold_and_legacy_runtime_pin() {
         for mode in ["agent","project","asks","owner-held","old-runtime","scoped-stop","internal-interrupt","legacy-stop"] {
             let (world,wd)=world("stop-answer-hold");let (store,dir)=temp_store("stop-answer-hold");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);let now=Utc::now();
             store.with_state(|s|super::super::control::owner_stop(s,REQUESTER,now)).unwrap();
             answered(&world,&runtime,&store,now);
@@ -1548,7 +1723,11 @@ mod tests {
 
     #[test]
     fn stop_answer_native_held_replay_requires_explicit_retry() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world,wd)=world("stop-answer-native-held");let (store,dir)=temp_store("stop-answer-native-held");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);let now=Utc::now();
         store.with_state(|s|super::super::control::owner_stop(s,REQUESTER,now)).unwrap();
         answered(&world,&runtime,&store,now);
@@ -1575,8 +1754,12 @@ mod tests {
 
     #[test]
     fn stop_answer_held_receipt_reconciles_only_after_manual_release_on_original_generation() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         for mode in ["consumed","held","changed","unavailable"] {
             let (world,wd)=world("held-receipt");let (store,dir)=temp_store("held-receipt");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);let now=Utc::now();
             store.with_state(|s|super::super::control::owner_stop(s,REQUESTER,now)).unwrap();
             answered(&world,&runtime,&store,now);
@@ -1619,7 +1802,11 @@ mod tests {
 
     #[test]
     fn stop_answer_held_receipt_queries_are_bounded_and_stop_on_first_error() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world,wd)=world("held-receipt-bound");let (store,dir)=temp_store("held-receipt-bound");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);let now=Utc::now();
         store.with_state(|s|super::super::control::owner_stop(s,REQUESTER,now)).unwrap();
         for n in 0..5 {
@@ -1645,6 +1832,7 @@ mod tests {
     #[test]
     fn second_stop_at_the_same_timestamp_invalidates_an_unsent_answer_reservation() {
         let (world,wd)=world("stop-answer-fence");let (store,dir)=temp_store("stop-answer-fence");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);let now=Utc::now();
         store.with_state(|s|super::super::control::owner_stop(s,REQUESTER,now)).unwrap();
         answered(&world,&runtime,&store,now);
@@ -1658,7 +1846,7 @@ mod tests {
             s.events.get_mut(&id).unwrap().view=Some(view.clone());
             s.leases.insert(REQUESTER.into(),AdmissionLease{cutex_session_id:REQUESTER.into(),holder:LeaseHolder::Event{event_id:id},
                 native_message_id:message.into(),runtime_generation:1,turn_id:None,since:now_rfc3339(now)});
-            Submission{message_id:message.into(),source_agent:None,event_type:"ANSWER",text:"answer".into(),asks:vec![],attempt:None,view:Some(view)}
+            Submission{delegation_source_v1: false, message_id:message.into(),source_agent:None,event_type:"ANSWER",text:"answer".into(),asks:vec![],attempt:None,view:Some(view)}
         }).unwrap();
         assert!(stop_answer_submission(&store.snapshot().unwrap(),REQUESTER,1,&submission).unwrap());
         store.with_state(|s|super::super::control::owner_stop(s,REQUESTER,now)).unwrap();
@@ -1674,6 +1862,7 @@ mod tests {
         for manual in [false,true] {
             let (world,world_dir)=world("carry-source-crash");
             let (store,dir)=temp_store("carry-source-crash");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);
             let now=Utc::now();
             answered(&world,&runtime,&store,now);
@@ -1725,9 +1914,13 @@ mod tests {
 
     #[test]
     fn explicit_result_retry_retires_empty_event_and_unblocks_scheduler() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         for (next_step, sibling) in [(false,false),(true,false),(false,true),(true,true)] {
             let (world, world_dir) = world("result-retry-admission");
             let (store, dir) = temp_store("result-retry-admission");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
             let now = Utc::now();
             answered(&world, &runtime, &store, now);
@@ -1777,8 +1970,12 @@ mod tests {
 
     #[test]
     fn final_result_reservation_deferred_keeps_budget_deliveries_and_events_unchanged() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world,world_dir)=world("results-deferred-budget");
         let (store,dir)=temp_store("results-deferred-budget");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);let now=Utc::now();
         answered(&world,&runtime,&store,now);
         let before=store.snapshot().unwrap();let submitted=runtime.submitted.borrow().len();
@@ -1799,6 +1996,7 @@ mod tests {
     #[test]
     fn runtime_deferred_after_result_claim_refunds_only_its_budget_charge() {
         let (world,world_dir)=world("results-late-deferred-budget");let (store,dir)=temp_store("results-late-deferred-budget");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);let now=Utc::now();answered(&world,&runtime,&store,now);
         let before=store.snapshot().unwrap();
         runtime.outcomes.borrow_mut().push(SubmitOutcome::Busy{reason:"authority_busy".into()});
@@ -1826,6 +2024,7 @@ mod tests {
     #[test]
     fn late_parent_fence_before_final_result_claim_preserves_pending_identity_and_budget() {
         let (world,world_dir)=world("results-final-parent-fence");let (store,dir)=temp_store("results-final-parent-fence");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);let now=Utc::now();let ask=answered(&world,&runtime,&store,now);
         let before=store.snapshot().unwrap();let count=runtime.submitted.borrow().len();
         let other=store.clone();
@@ -1840,6 +2039,7 @@ mod tests {
     #[test]
     fn already_frozen_proven_absent_event_after_parent_stop_is_not_resubmitted() {
         let (world,world_dir)=world("results-frozen-parent-fence");let (store,dir)=temp_store("results-frozen-parent-fence");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let runtime=FakeRuntime::idle(&[TARGET,REQUESTER]);let now=Utc::now();let ask=answered(&world,&runtime,&store,now);
         let artifact=store.put_artifact(b"## Answer\ndone", "text/plain",&[],None,now).unwrap();
         let (event_id,ids)=store.with_state(|s|{
@@ -1848,7 +2048,13 @@ mod tests {
             s.leases.insert(REQUESTER.into(),AdmissionLease{cutex_session_id:REQUESTER.into(),holder:LeaseHolder::Event{event_id:event_id.clone()},native_message_id:"original-frozen-id".into(),runtime_generation:1,turn_id:None,since:now_rfc3339(now)});
             (event_id,ids)
         }).unwrap();
-        fence_parent(&store,&ask,now);assert!(!unsent_event_open(&store,REQUESTER,&event_id).unwrap());
+        let other = store.clone();
+        crate::asks::store::tests::after_gate_prepare(false, move || {
+            assert_eq!(crate::asks::pause_admission::try_with_authority(|_| Ok(())).unwrap(),
+                crate::asks::pause_admission::Admission::Ready(()));
+            fence_parent(&other, &ask, now);
+        });
+        assert!(!unsent_event_open(&store,REQUESTER,&event_id).unwrap());
         let count=runtime.submitted.borrow().len();
         admit_events(&world,&runtime,&store,&mut TickReport::default(),now).unwrap();
         let after=store.snapshot().unwrap();
@@ -1881,7 +2087,7 @@ mod tests {
         let long = || "a \"quoted\" line\n".repeat(400);
         let items: Vec<ReturnItem> = (0..20).map(|n| answer(n, long())).collect();
         let budget = ReceiverLimit::Default.budget(10);
-        let fitted = fit_returns(&items, &budget, "cutex-ask-event-1", 800);
+        let fitted = fit_returns(&items, &budget, "cutex-ask-event-1", 800, false);
         assert!(!fitted.included.is_empty() && !fitted.deferred.is_empty(), "{fitted:?}");
         assert!(fitted.unfit.is_empty());
         assert_eq!(fitted.included.len() + fitted.deferred.len(), 20);
@@ -1895,12 +2101,12 @@ mod tests {
         assert!(fitted.text.contains("delegation_read (cutex server) with delegation=\"delegation-0\""), "{}", fitted.text);
         assert!(fitted.text.contains("they follow in the next one"));
         // One short result fits whole at level 0.
-        let short = fit_returns(&[answer(9, "done: 42".into())], &budget, "m", 800);
+        let short = fit_returns(&[answer(9, "done: 42".into())], &budget, "m", 800, false);
         assert_eq!(short.included, vec![0]);
         assert!(short.text.contains("done: 42") && !short.text.contains("continues") && !short.text.contains("overlength in this batch"));
         // A receiver too small for even a pointer: never an event.
         let tiny = ReceiverLimit::Item(400).budget(0);
-        let none = fit_returns(&items[..1], &tiny, "m", 800);
+        let none = fit_returns(&items[..1], &tiny, "m", 800, false);
         assert_eq!((none.included.len(), none.unfit), (0, vec![0]));
     }
 
@@ -1909,8 +2115,12 @@ mod tests {
     /// acknowledged by the receipt; a waiting requester gets nothing.
     #[test]
     fn answer_event_goes_to_an_idle_requester_once() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns");
         let (store, store_dir) = temp_store("returns");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -1974,8 +2184,12 @@ mod tests {
 
     #[test]
     fn failed_owner_carry_is_uncertain_without_blocking_later_results() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, world_dir) = world("rover-failed-carry");
         let (store, dir) = temp_store("rover-failed-carry");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         answered(&world, &runtime, &store, now);
@@ -2025,6 +2239,7 @@ mod tests {
     fn failed_owner_carry_waits_for_inflight_owner_lane() {
         let (world, world_dir) = world("failed-carry-lane");
         let (store, dir) = temp_store("failed-carry-lane");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         answered(&world, &runtime, &store, now);
@@ -2057,10 +2272,14 @@ mod tests {
 
     #[test]
     fn queued_dismiss_review_siblings_become_unknown_through_production_reconcile() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         use crate::management::v2::input_ledger::{InputLedger, InputState, Expect, Next};
         for owner in [false, true] {
             let (world, world_dir) = world("dismiss-review-siblings");
             let (store, dir) = temp_store("dismiss-review-siblings");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
             let now = Utc::now();
             runtime.set(REQUESTER,|s|s.active_turn_id=Some("hold-while-producing".into()));
@@ -2137,6 +2356,12 @@ mod tests {
     #[test]
     fn queued_dismiss_review_refuses_during_exclusive_and_steer_submit() {
         use crate::management::v2::input_ledger::InputLedger;
+        // The submission and dismissal must share the real process-wide lane.
+        if crate::test_support::test_runs_in_private_home(
+            "asks::returns::tests::queued_dismiss_review_refuses_during_exclusive_and_steer_submit",
+        ) {
+            return;
+        }
         for soon in [false,true] {
             let (world,world_dir)=world("dismiss-review-inflight");
             let (store,dir)=temp_store("dismiss-review-inflight");
@@ -2191,6 +2416,7 @@ mod tests {
         for mutation in 0..4 {
             let (world, world_dir) = world("failed-carry-cas");
             let (store, dir) = temp_store("failed-carry-cas");
+            let _instance = crate::asks::store::tests::private_authority(&dir);
             let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
             let now = Utc::now();
             answered(&world, &runtime, &store, now);
@@ -2232,16 +2458,20 @@ mod tests {
 
     #[test]
     fn owner_results_are_passive_context_not_a_turn_or_an_ack() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         for uncertain in [false, true] {
             let (world, dir) = world("owner-result-note");
             let (store, store_dir) = temp_store("owner-result-note");
+            let _instance = crate::asks::store::tests::private_authority(&store_dir);
             let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
             let now = Utc::now();
             let ask = answered(&world, &runtime, &store, now);
             let queue = store.queue_repository().unwrap();
             assert!(!queue.owner_may_start(REQUESTER, None).unwrap(), "old result-first route blocks the owner");
             let message = std::cell::RefCell::new(String::new());
-            let result = stage_owner_results(&store, REQUESTER, 1, world.documents(), now, |submission| {
+            let result = stage_owner_results(&store, REQUESTER, 1, false, world.documents(), now, |submission| {
                 assert_eq!(submission.asks, [ask.clone()]);
                 assert!(submission.view.is_some());
                 let envelope = submission.envelope(&crate::launch::stock::ExternalInputBinding {
@@ -2262,7 +2492,7 @@ mod tests {
             assert!(!state.leases.contains_key(REQUESTER));
             assert!(state.next_step_leases.contains_key(REQUESTER));
             assert!(state.deliveries.values().all(|d| d.state == DeliveryState::QueuedAsEvent));
-            assert!(!stage_owner_results(&store, REQUESTER, 1, world.documents(), now,
+            assert!(!stage_owner_results(&store, REQUESTER, 1, false, world.documents(), now,
                 |_| panic!("same note must not be resent")).unwrap());
             runtime.set(REQUESTER, |status| {
                 status.active_turn_id = Some("owner-turn".into());
@@ -2283,10 +2513,14 @@ mod tests {
 
     #[test]
     fn idle_five_second_cap_batches_ids_once_after_reopen() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         use crate::asks::result_coalescing::Context;
         use crate::config::result_coalescing::ResultClass;
         let (world, dir) = world("returns-quiet-batch");
         let (store, store_dir) = temp_store("returns-quiet-batch");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         runtime.result_context.borrow_mut().insert(REQUESTER.into(), Context { class: ResultClass::ClaudeSubscription, last_activity: Some(now - chrono::Duration::seconds(1)) });
@@ -2310,11 +2544,15 @@ mod tests {
 
     #[test]
     fn idle_window_does_not_delay_failed_or_stopped_results_or_busy_completion() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         use crate::asks::result_coalescing::Context;
         use crate::config::result_coalescing::ResultClass;
         for mode in ["failed", "interrupted", "state", "question", "busy-ended", "owner-queued"] {
             let (world, dir) = world(&format!("returns-quiet-bypass-{mode}"));
             let (store, store_dir) = temp_store(&format!("returns-quiet-bypass-{mode}"));
+            let _instance = crate::asks::store::tests::private_authority(&store_dir);
             let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
             let now = Utc::now();
             runtime.result_context.borrow_mut().insert(REQUESTER.into(), Context { class: ResultClass::ClaudeSubscription, last_activity: Some(now - chrono::Duration::seconds(1)) });
@@ -2358,6 +2596,7 @@ mod tests {
         use crate::config::result_coalescing::ResultClass;
         let (world, dir) = world("returns-quiet-wait");
         let (store, store_dir) = temp_store("returns-quiet-wait");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         runtime.result_context.borrow_mut().insert(REQUESTER.into(), Context { class: ResultClass::Codex, last_activity: Some(now - chrono::Duration::seconds(1)) });
@@ -2372,12 +2611,16 @@ mod tests {
 
     #[test]
     fn busy_urgent_batch_keeps_old_wait_with_windows_on_or_off() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         use crate::asks::result_coalescing::Context;
         use crate::config::result_coalescing::ResultClass;
         for enabled in [true, false] {
             let (mut world, dir) = world(&format!("busy-urgent-{enabled}"));
             world.result_settings.claude_subscription.enabled = enabled;
             let (store, store_dir) = temp_store("busy-urgent");
+            let _instance = crate::asks::store::tests::private_authority(&store_dir);
             let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
             runtime.next_step.set(true);
             runtime.set(REQUESTER, |s| s.active_turn_id = Some("busy".into()));
@@ -2404,11 +2647,15 @@ mod tests {
 
     #[test]
     fn disabled_idle_window_delivers_success_at_once() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         use crate::asks::result_coalescing::Context;
         use crate::config::result_coalescing::ResultClass;
         let (mut world, dir) = world("disabled-idle-window");
         world.result_settings.codex.enabled = false;
         let (store, store_dir) = temp_store("disabled-idle-window");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         runtime.result_context.borrow_mut().insert(REQUESTER.into(), Context { class: ResultClass::Codex, last_activity: Some(now - chrono::Duration::seconds(1)) });
@@ -2427,8 +2674,12 @@ mod tests {
     /// old natives) keeps waiting for the turn to end.
     #[test]
     fn busy_requester_reads_results_at_its_next_step_after_the_wait() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-next-step");
         let (store, store_dir) = temp_store("returns-next-step");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         runtime.set(REQUESTER, |status| status.active_turn_id = Some("turn-busy".into()));
@@ -2503,8 +2754,12 @@ mod tests {
     /// snapshot says so too. Without `soon` it still waits for the turn end.
     #[test]
     fn review_refusal_reaches_a_busy_requester_at_its_next_step_at_once() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-refusal");
         let (store, store_dir) = temp_store("returns-refusal");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         let at = |secs: i64| now + chrono::Duration::seconds(secs);
@@ -2579,8 +2834,12 @@ mod tests {
     /// instant the loop acts.
     #[test]
     fn event_leased_requester_reads_later_results_at_its_next_step() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-leased-next-step");
         let (store, store_dir) = temp_store("returns-leased-next-step");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         runtime.next_step.set(true);
         let now = Utc::now();
@@ -2660,8 +2919,12 @@ mod tests {
     /// released when the runtime shows it read in a turn of its own.
     #[test]
     fn unread_next_step_beside_a_lease_takes_the_slot_at_turn_end() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-leased-promote");
         let (store, store_dir) = temp_store("returns-leased-promote");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         runtime.next_step.set(true);
         let now = Utc::now();
@@ -2703,8 +2966,12 @@ mod tests {
     /// release (covered with an event lease above).
     #[test]
     fn ask_leased_requester_reads_results_at_its_next_step_too() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-ask-leased");
         let (store, store_dir) = temp_store("returns-ask-leased");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         runtime.next_step.set(true);
         let now = Utc::now();
@@ -2766,6 +3033,9 @@ mod tests {
     /// running turn's lease is never touched by any of these.
     #[test]
     fn next_step_record_beside_a_lease_is_reconciled_without_touching_it() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-leased-reconcile");
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         runtime.next_step.set(true);
@@ -2774,6 +3044,7 @@ mod tests {
         // An event turn with one more result sent beside its lease.
         let setup = |label: &str| {
             let (store, store_dir) = temp_store(label);
+            let _instance = crate::asks::store::tests::private_authority(&store_dir);
             runtime.set(REQUESTER, |status| {
                 status.active_turn_id = None;
                 status.runtime_generation = 1;
@@ -2860,6 +3131,7 @@ mod tests {
     fn result_ridealong_names_its_ask() {
         let (world, dir) = world("returns-ridealong-ask-id");
         let (store, store_dir) = temp_store("returns-ridealong-ask-id");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         runtime.set(REQUESTER, |status| status.active_turn_id = Some("turn-busy".into()));
         let ask = answered(&world, &runtime, &store, Utc::now());
@@ -2911,8 +3183,12 @@ mod tests {
     /// once more; one that was read is never sent again.
     #[test]
     fn lost_next_step_results_are_sent_again_once() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-next-step-lost");
         let (store, store_dir) = temp_store("returns-next-step-lost");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         runtime.next_step.set(true);
         let now = Utc::now();
@@ -2951,8 +3227,12 @@ mod tests {
 
     #[test]
     fn durable_next_step_results_keep_their_identity_across_restart_and_unknown_status() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-durable-next-step");
         let (store, store_dir) = temp_store("returns-durable-next-step");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         runtime.next_step.set(true);
         runtime.durable_next_step.set(true);
@@ -2983,8 +3263,12 @@ mod tests {
     /// same result is never submitted again.
     #[test]
     fn held_next_step_result_releases_the_requester_lease() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-held-next-step");
         let (store, store_dir) = temp_store("returns-held-next-step");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         runtime.next_step.set(true);
         runtime.durable_next_step.set(true);
@@ -3019,8 +3303,12 @@ mod tests {
     /// starts the grace over.
     #[test]
     fn unreconcilable_next_step_event_is_settled_after_the_grace() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-unreconcilable");
         let (store, store_dir) = temp_store("returns-unreconcilable");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         runtime.next_step.set(true);
         runtime.durable_next_step.set(true);
@@ -3064,8 +3352,12 @@ mod tests {
     /// results from the wait, also when busy past the busy wait.
     #[test]
     fn idle_and_waiting_requesters_are_unchanged() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-next-step-idle");
         let (store, store_dir) = temp_store("returns-next-step-idle");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         runtime.next_step.set(true);
         let now = Utc::now();
@@ -3116,8 +3408,12 @@ mod tests {
     /// gets one `cutex/ask/deliveryFailed`.
     #[test]
     fn too_large_results_event_turns_passive_and_tells_the_owner_once() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-too-large");
         let (store, store_dir) = temp_store("returns-too-large");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         let ask = store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap().0.ask_id).unwrap();
@@ -3170,8 +3466,12 @@ mod tests {
     /// the delivered delegations and those awaiting acceptance.
     #[test]
     fn compaction_in_an_event_turn_reminds_the_requester_once() {
+        if run_with_private_hot_cache() {
+            return;
+        }
         let (world, dir) = world("returns-compaction");
         let (store, store_dir) = temp_store("returns-compaction");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
         let now = Utc::now();
         let mut reviewed = new_ask("a", "Check the counts");

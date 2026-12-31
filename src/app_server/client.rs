@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
@@ -51,6 +52,13 @@ use super::protocol::RpcNotification;
 use super::protocol::RpcResponse;
 use super::protocol::RpcResponseOutcome;
 use super::protocol::RpcServerRequest;
+
+#[cfg(test)]
+thread_local! {
+    /// Test probe: the next actor started from this thread counts its idle
+    /// wakeups (a wait that ended with no command, no frame and no deadline).
+    static TEST_IDLE_WAKES: std::cell::RefCell<Option<Arc<AtomicU64>>> = const { std::cell::RefCell::new(None) };
+}
 
 const ACTOR_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ACTIVE_SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -287,14 +295,14 @@ impl EventReceiver {
     }
 
     fn recv(&self) -> Result<AppServerEvent, mpsc::RecvError> {
-        self.receiver.recv().map(QueuedEvent::receive)
+        checked_operation!(ThreadWait, self.receiver.recv()).map(QueuedEvent::receive)
     }
     fn recv_timeout(&self, timeout: Duration) -> Result<AppServerEvent, RecvTimeoutError> {
-        self.receiver.recv_timeout(timeout).map(QueuedEvent::receive)
+        checked_operation!(ThreadWait, self.receiver.recv_timeout(timeout)).map(QueuedEvent::receive)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AppServerEndpoint {
     #[cfg(unix)]
     UnixSocket { socket_path: PathBuf },
@@ -302,6 +310,17 @@ pub enum AppServerEndpoint {
         url: String,
         bearer_token: Option<String>,
     },
+}
+
+impl std::fmt::Debug for AppServerEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(unix)]
+            Self::UnixSocket { socket_path } => f.debug_struct("UnixSocket").field("socket_path", socket_path).finish(),
+            Self::LoopbackWebSocket { url, bearer_token } => f.debug_struct("LoopbackWebSocket")
+                .field("url", url).field("authenticated", &bearer_token.is_some()).finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -313,6 +332,8 @@ pub struct AppServerClientOptions {
     pub experimental_api: bool,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
+    /// Absolute startup deadline for connect and initialize only.
+    pub startup_deadline: Option<Instant>,
     pub command_capacity: usize,
     pub event_capacity: usize,
     /// Additional `initialize` capabilities (e.g. `claudeInteractiveApprovals`
@@ -333,6 +354,7 @@ impl AppServerClientOptions {
             experimental_api: true,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            startup_deadline: None,
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             event_capacity: DEFAULT_EVENT_CAPACITY,
             extra_capabilities: serde_json::Map::new(),
@@ -443,14 +465,104 @@ pub fn with_rpc_deadline<T>(deadline: Instant, run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Commands for one connection actor. On Unix each queued command also
+/// writes a byte to the actor's wake pipe, so an idle actor sleeps in
+/// `poll(2)` on the socket and that pipe instead of polling a timeout.
+#[derive(Clone)]
+struct CommandSender {
+    tx: SyncSender<ActorCommand>,
+    #[cfg(unix)]
+    wake: Option<Arc<ActorWake>>,
+}
+
+impl From<SyncSender<ActorCommand>> for CommandSender {
+    fn from(tx: SyncSender<ActorCommand>) -> Self {
+        Self { tx, #[cfg(unix)] wake: None }
+    }
+}
+
+impl CommandSender {
+    fn send(&self, command: ActorCommand) -> Result<(), mpsc::SendError<ActorCommand>> {
+        let sent = self.tx.send(command);
+        if sent.is_ok() {
+            self.notify();
+        }
+        sent
+    }
+
+    fn try_send(&self, command: ActorCommand) -> Result<(), TrySendError<ActorCommand>> {
+        let sent = self.tx.try_send(command);
+        if sent.is_ok() {
+            self.notify();
+        }
+        sent
+    }
+
+    fn notify(&self) {
+        #[cfg(unix)]
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
+    }
+}
+
+/// The writing end of an actor's wake pipe. Dropping the last sender closes
+/// it, which wakes the actor to observe that every handle is gone.
+#[cfg(unix)]
+struct ActorWake(UnixStream);
+
+#[cfg(unix)]
+impl ActorWake {
+    fn pair() -> io::Result<(Arc<Self>, UnixStream)> {
+        let (writer, reader) = UnixStream::pair()?;
+        writer.set_nonblocking(true)?;
+        reader.set_nonblocking(true)?;
+        Ok((Arc::new(Self(writer)), reader))
+    }
+
+    fn notify(&self) {
+        // A full pipe already holds a pending wake; nothing is lost.
+        let _ = (&self.0).write(&[1]);
+    }
+}
+
+/// The actor's end of [`CommandSender`].
+struct ActorCommands {
+    rx: Receiver<ActorCommand>,
+    #[cfg(unix)]
+    wake: Option<UnixStream>,
+}
+
+impl From<Receiver<ActorCommand>> for ActorCommands {
+    fn from(rx: Receiver<ActorCommand>) -> Self {
+        Self { rx, #[cfg(unix)] wake: None }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppServerHandle {
-    request_hook: Arc<std::sync::OnceLock<Arc<dyn RequestHook>>>,
+    request_hook: Arc<RequestHooks>,
     initialize_response: Arc<std::sync::OnceLock<Value>>,
-    command_tx: SyncSender<ActorCommand>,
+    command_tx: CommandSender,
     next_id: Arc<AtomicU64>,
+    history_activity: Arc<AtomicU64>,
     default_timeout: Duration,
+    startup_deadline: Option<Instant>,
     disconnect_reason: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Clone)]
+pub struct AppServerConnectionIdentity(std::sync::Weak<AtomicU64>);
+
+impl PartialEq for AppServerConnectionIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+struct ResponseObserver {
+    callback: Box<dyn FnOnce(&RpcResponse) + Send>,
+    retain_after_timeout: Option<Duration>,
 }
 
 /// Optional controller middleware, shared by clones of a bound connection.
@@ -462,13 +574,42 @@ pub trait RequestHook: Send + Sync {
     fn observe(&self, _handle: &AppServerHandle, _event: &AppServerEvent) {}
 }
 
+#[derive(Default)]
+struct RequestHooks {
+    identity: std::sync::OnceLock<Arc<dyn RequestHook>>,
+    memory: std::sync::OnceLock<Arc<dyn RequestHook>>,
+    agendas: std::sync::OnceLock<Arc<dyn RequestHook>>,
+    owner_variables: std::sync::OnceLock<Arc<dyn RequestHook>>,
+}
+impl RequestHooks {
+    fn iter(&self)->impl Iterator<Item=&Arc<dyn RequestHook>> {
+        self.memory.get().into_iter().chain(self.agendas.get()).chain(self.identity.get()).chain(self.owner_variables.get())
+    }
+}
+
 impl AppServerHandle {
+    /// Scope a clone to startup work without changing the published runtime
+    /// handle or the timeouts of ordinary requests.
+    pub fn with_startup_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.startup_deadline = deadline;
+        self
+    }
+
     pub fn install_request_hook(&self, hook: Arc<dyn RequestHook>) {
-        let _ = self.request_hook.set(hook);
+        let _ = self.request_hook.memory.set(hook);
+    }
+    pub(crate) fn install_agenda_hook(&self,hook:Arc<dyn RequestHook>){
+        let _=self.request_hook.agendas.set(hook);
+    }
+    pub(crate) fn install_identity_hook(&self, hook: Arc<dyn RequestHook>) {
+        let _ = self.request_hook.identity.set(hook);
+    }
+    pub(crate) fn install_owner_variables_hook(&self, hook: Arc<dyn RequestHook>) {
+        let _ = self.request_hook.owner_variables.set(hook);
     }
     /// Called by the owning event consumer, not by the socket actor.
     pub fn observe_request_hook(&self, event: &AppServerEvent) {
-        if let Some(hook) = self.request_hook.get() { hook.observe(self, event); }
+        for hook in self.request_hook.iter(){hook.observe(self,event);}
     }
     /// Install a cheap, memory-only lifecycle observer on the transport actor.
     /// Receives item/started, item/completed, thread/started, claude/task/updated
@@ -494,6 +635,19 @@ impl AppServerHandle {
     /// generation is still a different connection.
     pub fn same_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.next_id, &other.next_id)
+    }
+
+    pub fn connection_identity(&self) -> AppServerConnectionIdentity {
+        AppServerConnectionIdentity(Arc::downgrade(&self.next_id))
+    }
+
+    /// Snapshot of Native writes and notifications on this connection.
+    pub fn history_activity(&self) -> u64 {
+        self.history_activity.load(Ordering::Acquire)
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        self.default_timeout
     }
 
     /// Observe the exact response before later notifications are delivered.
@@ -569,6 +723,20 @@ impl AppServerHandle {
         self.request_raw_message_with_timeout(message, self.default_timeout)
     }
 
+    /// Keep an observer after the caller deadline for at most the given grace
+    /// period. Captured resources are dropped on expiry, refusal or disconnect.
+    pub fn request_raw_message_with_late_observer(
+        &self,
+        message: Value,
+        grace: Duration,
+        observer: Box<dyn FnOnce(&RpcResponse) + Send>,
+    ) -> Result<Value, AppServerClientError> {
+        self.request_rpc_with_observer(message, self.default_timeout, Some(ResponseObserver {
+            callback: observer,
+            retain_after_timeout: Some(grace),
+        })).map(|response| response.raw)
+    }
+
     pub fn request_raw_message_with_timeout(
         &self,
         message: Value,
@@ -614,11 +782,22 @@ impl AppServerHandle {
         timeout: Duration,
         response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
     ) -> Result<RpcResponse, AppServerClientError> {
-        let hook = self.request_hook.get();
+        self.request_rpc_with_observer(message, timeout, response_observer.map(|callback| ResponseObserver {
+            callback,
+            retain_after_timeout: None,
+        }))
+    }
+
+    fn request_rpc_with_observer(
+        &self,
+        message: Value,
+        timeout: Duration,
+        response_observer: Option<ResponseObserver>,
+    ) -> Result<RpcResponse, AppServerClientError> {
         let method = message.get("method").and_then(Value::as_str).unwrap_or("").to_string();
-        if let Some(hook) = hook { hook.before(self, &message); }
+        for hook in self.request_hook.iter(){hook.before(self,&message);}
         let result = self.request_rpc_message_unhooked(message, timeout, response_observer);
-        if let Some(hook) = hook { hook.after(self, &method, &result); }
+        for hook in self.request_hook.iter(){hook.after(self,&method,&result);}
         result
     }
 
@@ -626,8 +805,14 @@ impl AppServerHandle {
         &self,
         message: Value,
         timeout: Duration,
-        response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
+        response_observer: Option<ResponseObserver>,
     ) -> Result<RpcResponse, AppServerClientError> {
+        let timeout = match self.startup_deadline {
+            Some(deadline) => timeout.min(super::startup::remaining(
+                deadline, message.get("method").and_then(Value::as_str).unwrap_or("native request"),
+            )?),
+            None => timeout,
+        };
         if timeout.is_zero() {
             return Err(AppServerClientError::InvalidOptions(
                 "app-server request timeout must be positive".to_string(),
@@ -647,7 +832,7 @@ impl AppServerHandle {
         message: Value,
         deadline: Instant,
         wait_until: Instant,
-        response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
+        response_observer: Option<ResponseObserver>,
     ) -> Result<RpcResponse, AppServerClientError> {
         let (deadline, wait_until) = RPC_DEADLINE.with(|scope| {
             scope.get().map_or((deadline, wait_until), |limit| {
@@ -673,8 +858,8 @@ impl AppServerHandle {
             response_tx,
             response_observer,
         })?;
-        response_rx
-            .recv_timeout(wait_until.saturating_duration_since(Instant::now()))
+        checked_operation!(ThreadWait, response_rx
+            .recv_timeout(wait_until.saturating_duration_since(Instant::now())))
             .map_err(|error| match error {
                 RecvTimeoutError::Timeout => AppServerClientError::Timeout {
                     method: method.clone(),
@@ -725,8 +910,8 @@ impl AppServerHandle {
             message,
             response_tx,
         })?;
-        response_rx
-            .recv_timeout(self.default_timeout + ACTOR_POLL_INTERVAL + ACTOR_POLL_INTERVAL)
+        checked_operation!(ThreadWait, response_rx
+            .recv_timeout(self.default_timeout + ACTOR_POLL_INTERVAL + ACTOR_POLL_INTERVAL))
             .map_err(|error| match error {
                 RecvTimeoutError::Timeout => AppServerClientError::Timeout {
                     method: "native server-request response write".to_string(),
@@ -795,11 +980,15 @@ struct ControlEventDrain {
 }
 
 impl ControlEventDrain {
-    fn stop(self) {
+    /// Ask the worker to stop at its next event. It keeps consuming until
+    /// then, so an actor blocked on an event send still reaches a shutdown
+    /// command; the actor's exit (its sender dropped) ends an idle worker.
+    fn request_stop(&self) {
         let _ = self.stop.try_send(());
-        // The worker owns the receiver. Drop it before shutting down the actor:
-        // an actor blocked on event send cannot process a shutdown command.
-        let _ = self.worker.join();
+    }
+
+    fn join(self) {
+        let _ = checked_operation!(ThreadWait, self.worker.join());
     }
 }
 
@@ -838,8 +1027,21 @@ impl AppServerClient {
                 "app-server connect and request timeouts must be positive".to_string(),
             ));
         }
-        let socket = connect_websocket(&options.endpoint, options.connect_timeout)?;
+        let connect_timeout = match options.startup_deadline {
+            Some(deadline) => super::startup::remaining(deadline, "native connect")?,
+            None => options.connect_timeout,
+        };
+        let socket = connect_websocket(&options.endpoint, connect_timeout)?;
         let (command_tx, command_rx) = mpsc::sync_channel(options.command_capacity);
+        #[cfg(unix)]
+        let (wake, wake_rx) = ActorWake::pair()
+            .map_err(|error| AppServerClientError::Connect(format!("actor wake: {error}")))?;
+        #[cfg(unix)]
+        let command_tx = CommandSender { tx: command_tx, wake: Some(wake) };
+        #[cfg(unix)]
+        let command_rx = ActorCommands { rx: command_rx, wake: Some(wake_rx) };
+        #[cfg(not(unix))]
+        let (command_tx, command_rx) = (CommandSender::from(command_tx), ActorCommands::from(command_rx));
         let (mut event_tx, event_rx) = event_channel(options.event_capacity, native_event_metrics());
         // Owner bootstrap (initialize, resume and active-turn recovery) may
         // require RPC replies before its event loop can consume native events.
@@ -850,13 +1052,21 @@ impl AppServerClient {
         event_tx.notification_filter = notification_filter;
         let disconnect_reason = Arc::new(Mutex::new(None));
         let actor_disconnect_reason = disconnect_reason.clone();
-        let actor = thread::spawn(move || run_actor(socket, command_rx, event_tx, actor_disconnect_reason, MAX_PENDING_REQUESTS));
+        let history_activity = Arc::<AtomicU64>::default();
+        let actor_activity = history_activity.clone();
+        #[cfg(test)]
+        let idle_wakes = TEST_IDLE_WAKES.with(|probe| probe.borrow_mut().take());
+        #[cfg(not(test))]
+        let idle_wakes = None;
+        let actor = thread::spawn(move || run_actor(socket, command_rx, event_tx, actor_disconnect_reason, actor_activity, MAX_PENDING_REQUESTS, idle_wakes));
         let handle = AppServerHandle {
             initialize_response: Default::default(),
             request_hook: Default::default(),
             command_tx,
             next_id: Arc::new(AtomicU64::new(1)),
+            history_activity,
             default_timeout: options.request_timeout,
+            startup_deadline: None,
             disconnect_reason,
         };
         // Own both threads before any fallible initialization. Error cleanup uses
@@ -880,7 +1090,7 @@ impl AppServerClient {
             "optOutNotificationMethods".to_string(),
             json!(options.opt_out_notification_methods),
         );
-        client.initialize_response = client.handle.request(
+        client.initialize_response = client.handle.clone().with_startup_deadline(options.startup_deadline).request(
             "initialize",
             json!({
                 "clientInfo": {
@@ -892,6 +1102,9 @@ impl AppServerClient {
             }),
         )?;
         let _ = client.handle.initialize_response.set(client.initialize_response.clone());
+        if let Some(deadline) = options.startup_deadline {
+            super::startup::remaining(deadline, "native initialized")?;
+        }
         client.handle.notify("initialized", None)?;
         Ok(client)
     }
@@ -916,15 +1129,17 @@ impl AppServerClient {
         let (stop, stopped) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("cutex-control-events".into())
+            // Blocks on the next event: no timer. It ends with the actor
+            // (its Disconnected event or the dropped sender), or after a stop
+            // request at the next event (a producer that never stops).
             .spawn(move || loop {
+                match checked_operation!(ThreadWait, receiver.recv()) {
+                    Ok(AppServerEvent::Disconnected { .. }) | Err(_) => break,
+                    Ok(_) => {}
+                }
                 match stopped.try_recv() {
                     Ok(()) | Err(TryRecvError::Disconnected) => break,
                     Err(TryRecvError::Empty) => {}
-                }
-                match receiver.recv_timeout(ACTOR_POLL_INTERVAL) {
-                    Ok(AppServerEvent::Disconnected { .. })
-                    | Err(RecvTimeoutError::Disconnected) => break,
-                    Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 }
             })
             .map_err(|error| AppServerClientError::Connect(format!("control event worker: {error}")))?;
@@ -941,7 +1156,7 @@ impl AppServerClient {
     }
 
     pub fn recv_event(&self) -> Result<AppServerEvent, AppServerClientError> {
-        self.event_receiver()?.recv().map_err(|_| {
+        checked_operation!(ThreadWait, self.event_receiver()?.recv()).map_err(|_| {
             AppServerClientError::Disconnected("app-server event stream closed".to_string())
         })
     }
@@ -950,7 +1165,7 @@ impl AppServerClient {
         &self,
         timeout: Duration,
     ) -> Result<Option<AppServerEvent>, AppServerClientError> {
-        match self.event_receiver()?.recv_timeout(timeout) {
+        match checked_operation!(ThreadWait, self.event_receiver()?.recv_timeout(timeout)) {
             Ok(event) => Ok(Some(event)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(AppServerClientError::Disconnected(
@@ -967,14 +1182,18 @@ impl Drop for AppServerClient {
         // The actor may be blocked applying lossless event backpressure. Drop
         // its receiver before joining so shutdown can always unblock the send.
         drop(self.event_rx.take());
-        if let Some(drain) = self.control_drain.take() {
-            drain.stop();
+        let drain = self.control_drain.take();
+        if let Some(drain) = &drain {
+            drain.request_stop();
         }
         let _ = self.handle.shutdown();
+        if let Some(drain) = drain {
+            drain.join();
+        }
         #[cfg(feature = "stock-launch-test-hook")]
         super::private_restart_phase("client.drop.actor_join.begin");
         if let Some(actor) = self.actor.take() {
-            let _ = actor.join();
+            let _ = checked_operation!(ThreadWait, actor.join());
         }
         #[cfg(feature = "stock-launch-test-hook")]
         super::private_restart_phase("client.drop.end");
@@ -985,9 +1204,11 @@ impl Drop for AppServerClient {
 pub(crate) fn saturated_event_client_for_test() -> (AppServerClient, Receiver<()>) {
     let (command_tx, command_rx) = mpsc::sync_channel(1);
     let handle = AppServerHandle {
-        command_tx,
+        command_tx: command_tx.into(),
         next_id: Arc::new(AtomicU64::new(1)),
+        history_activity: Default::default(),
         default_timeout: Duration::from_secs(1),
+        startup_deadline: None,
         disconnect_reason: Arc::new(Mutex::new(None)),
         initialize_response: Default::default(),
         request_hook: Default::default(),
@@ -1031,7 +1252,7 @@ enum ActorCommand {
         message: Value,
         deadline: Instant,
         response_tx: SyncSender<Result<RpcResponse, AppServerClientError>>,
-        response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
+        response_observer: Option<ResponseObserver>,
     },
     Send(Value),
     Write {
@@ -1045,7 +1266,7 @@ struct PendingRequest {
     method: String,
     deadline: Instant,
     response_tx: SyncSender<Result<RpcResponse, AppServerClientError>>,
-    response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
+    response_observer: Option<ResponseObserver>,
     timed_out: bool,
 }
 
@@ -1093,6 +1314,15 @@ impl ConnectionStream {
                 read_timeout.set(timeout);
                 Ok(())
             }
+        }
+    }
+
+    #[cfg(unix)]
+    fn raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        match self {
+            Self::Unix(stream) => stream.as_raw_fd(),
+            Self::Tcp { stream } => stream.as_raw_fd(),
         }
     }
 
@@ -1299,7 +1529,7 @@ fn connect_stream(
             let addresses = loopback_websocket_addresses(url)?;
             let mut last_error = None;
             for address in addresses {
-                match TcpStream::connect_timeout(&address, timeout) {
+                match checked_operation!(Http, TcpStream::connect_timeout(&address, timeout)) {
                     Ok(stream) => {
                         return Ok((
                             ConnectionStream::tcp(stream),
@@ -1372,16 +1602,24 @@ fn non_loopback_endpoint_error() -> AppServerClientError {
 
 fn run_actor(
     mut socket: WebSocket<ConnectionStream>,
-    command_rx: Receiver<ActorCommand>,
+    commands: ActorCommands,
     event_tx: EventSender,
     connection_failure: Arc<Mutex<Option<String>>>,
+    history_activity: Arc<AtomicU64>,
     max_pending_requests: usize,
+    idle_wakes: Option<Arc<AtomicU64>>,
 ) {
     let mut pending = HashMap::<RpcRequestIdKey, PendingRequest>::new();
     let mut notification_observer: Option<Box<dyn Fn(&AppServerEvent) + Send>> = None;
     let mut queued_command = None;
     let mut socket_read_timeout = IDLE_SOCKET_PROBE_TIMEOUT;
+    let command_rx = &commands.rx;
+    #[cfg(unix)]
+    let readiness = commands.wake.as_ref();
+    #[cfg(not(unix))]
+    let readiness: Option<&()> = None;
     let disconnect_reason = 'actor: loop {
+        let mut drained = false;
         for _ in 0..MAX_COMMANDS_PER_TICK {
             let command = match queued_command.take() {
                 Some(command) => Ok(command),
@@ -1423,6 +1661,11 @@ fn run_actor(
                         let _ = response_tx.try_send(Err(AppServerClientError::Backpressure("pending requests")));
                         continue;
                     }
+                    // Reads used to build or inspect history are not writes.
+                    // Unfamiliar methods invalidate conservatively.
+                    if !matches!(method.as_str(), "thread/read" | "thread/turns/list" | "thread/items/list") {
+                        history_activity.fetch_add(1, Ordering::AcqRel);
+                    }
                     pending.insert(
                         request_id,
                         PendingRequest {
@@ -1438,6 +1681,7 @@ fn run_actor(
                     }
                 }
                 Ok(ActorCommand::Send(message)) => {
+                    history_activity.fetch_add(1, Ordering::AcqRel);
                     if let Err(error) = send_json(&mut socket, &message) {
                         break 'actor error.to_string();
                     }
@@ -1445,18 +1689,24 @@ fn run_actor(
                 Ok(ActorCommand::Write {
                     message,
                     response_tx,
-                }) => match send_json(&mut socket, &message) {
-                    Ok(()) => {
-                        let _ = response_tx.try_send(Ok(()));
+                }) => {
+                    history_activity.fetch_add(1, Ordering::AcqRel);
+                    match send_json(&mut socket, &message) {
+                        Ok(()) => {
+                            let _ = response_tx.try_send(Ok(()));
+                        }
+                        Err(error) => {
+                            let reason = error.to_string();
+                            let _ = response_tx.try_send(Err(error));
+                            break 'actor reason;
+                        }
                     }
-                    Err(error) => {
-                        let reason = error.to_string();
-                        let _ = response_tx.try_send(Err(error));
-                        break 'actor reason;
-                    }
-                },
+                }
                 Ok(ActorCommand::Shutdown) => break 'actor "client shutdown".to_string(),
-                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => {
+                    drained = true;
+                    break;
+                }
                 Err(TryRecvError::Disconnected) => {
                     break 'actor "all app-server handles were dropped".to_string();
                 }
@@ -1464,7 +1714,9 @@ fn run_actor(
         }
 
         expire_pending_requests(&mut pending);
-        let desired_read_timeout = if pending.values().all(|request| request.timed_out) {
+        // With readiness waits the socket read only collects what is already
+        // there; the wait itself happens in poll(2) below.
+        let desired_read_timeout = if readiness.is_some() || pending.values().all(|request| request.timed_out) {
             IDLE_SOCKET_PROBE_TIMEOUT
         } else {
             ACTIVE_SOCKET_POLL_INTERVAL
@@ -1526,11 +1778,12 @@ fn run_actor(
                             continue;
                         };
                         if let Some(observer) = pending_request.response_observer.take() {
-                            observer(&response);
+                            (observer.callback)(&response);
                         }
                         let _ = pending_request.response_tx.try_send(Ok(response));
                     }
                     Ok(InboundMessage::Notification(notification)) => {
+                        history_activity.fetch_add(1, Ordering::AcqRel);
                         if event_tx.notification_filter.is_some_and(|method| method != notification.method) {
                             continue;
                         }
@@ -1596,10 +1849,31 @@ fn run_actor(
             }
             Err(error) => break 'actor error.to_string(),
         };
+        #[cfg(unix)]
+        if let Some(wake) = readiness {
+            // Sleep until the runtime writes, a caller queues a command (or
+            // drops the last handle), or the next pending deadline is due.
+            if !socket_activity && drained {
+                match wait_readable(socket.get_ref(), wake, next_pending_due(&pending)) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Some(counter) = &idle_wakes {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(error) => break 'actor error.to_string(),
+                }
+            }
+            continue;
+        }
         if pending.values().all(|request| request.timed_out) && !socket_activity {
-            match command_rx.recv_timeout(ACTOR_POLL_INTERVAL) {
+            match checked_operation!(ThreadWait, command_rx.recv_timeout(ACTOR_POLL_INTERVAL)) {
                 Ok(command) => queued_command = Some(command),
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(counter) = &idle_wakes {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => {
                     break 'actor "all app-server handles were dropped".to_string();
                 }
@@ -1636,8 +1910,70 @@ fn send_json(
         .map_err(|error| AppServerClientError::Transport(error.to_string()))
 }
 
+/// When the actor must next run [`expire_pending_requests`]: the earliest
+/// deadline of a request still awaited, or the end of a late-reply grace.
+fn next_pending_due(pending: &HashMap<RpcRequestIdKey, PendingRequest>) -> Option<Instant> {
+    pending
+        .values()
+        .filter_map(|request| {
+            if !request.timed_out {
+                Some(request.deadline)
+            } else {
+                request.response_observer.as_ref()
+                    .and_then(|observer| observer.retain_after_timeout)
+                    .map(|grace| request.deadline + grace)
+            }
+        })
+        .min()
+}
+
+/// Wait until the app-server socket or the wake pipe is readable, or `due`.
+/// Returns false only when `due` passed with nothing ready. A wake drains the
+/// pipe; its end-of-file (every handle dropped) stays readable until the
+/// actor observes the disconnected command channel.
+#[cfg(unix)]
+fn wait_readable(stream: &ConnectionStream, wake: &UnixStream, due: Option<Instant>) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let timeout = match due {
+        None => -1,
+        Some(due) => {
+            let remaining = due.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            // Round up so the deadline has passed when poll returns.
+            i32::try_from(remaining.as_millis().saturating_add(1)).unwrap_or(i32::MAX)
+        }
+    };
+    let mut fds = [
+        libc::pollfd { fd: stream.raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    // SAFETY: two valid pollfd entries owned by this frame.
+    let ready = checked_operation!(ThreadWait, unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) });
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::Interrupted { Ok(true) } else { Err(error) };
+    }
+    if fds[1].revents != 0 {
+        let mut buffer = [0u8; 64];
+        while matches!((&*wake).read(&mut buffer), Ok(read) if read > 0) {}
+    }
+    Ok(ready > 0)
+}
+
 fn expire_pending_requests(pending: &mut HashMap<RpcRequestIdKey, PendingRequest>) {
     let now = Instant::now();
+    pending.retain(|_, request| {
+        let expired = request.timed_out
+            && request.response_observer.as_ref()
+                .and_then(|observer| observer.retain_after_timeout)
+                .is_some_and(|grace| now.saturating_duration_since(request.deadline) >= grace);
+        if expired {
+            eprintln!("app-server {} late response observer expired", request.method);
+        }
+        !expired
+    });
     let expired = pending
         .iter()
         .filter_map(|(id, request)| {
@@ -1669,6 +2005,99 @@ fn emit_event(event_tx: &EventSender, event: AppServerEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::test_support::short_socket_test_directory;
+
+    #[test]
+    fn member_startup_deadline_applies_to_a_clone_without_changing_the_runtime_handle() {
+        let (command_tx, commands) = mpsc::sync_channel(1);
+        let handle = AppServerHandle {
+            initialize_response: Default::default(),
+            request_hook: Default::default(),
+            command_tx: command_tx.into(),
+            next_id: Arc::new(AtomicU64::new(1)),
+            history_activity: Default::default(),
+            default_timeout: Duration::from_secs(1),
+            startup_deadline: None,
+            disconnect_reason: Arc::new(Mutex::new(None)),
+        };
+        let startup = handle.clone().with_startup_deadline(Some(Instant::now()));
+        assert!(matches!(
+            startup.request("thread/resume", json!({})),
+            Err(AppServerClientError::Timeout { method }) if method == "thread/resume"
+        ));
+        assert!(matches!(commands.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let worker = thread::spawn(move || {
+            let _command = commands.recv_timeout(Duration::from_secs(1)).unwrap();
+        });
+        let _ = handle.request("thread/read", json!({}));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "private loopback startup comparison with a delayed handshake and two CPU workers"]
+    fn member_startup_delayed_native_handshake_under_cpu_load() {
+        struct Load {
+            stop: Arc<std::sync::atomic::AtomicBool>,
+            workers: Vec<JoinHandle<()>>,
+        }
+        impl Drop for Load {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                for worker in self.workers.drain(..) {
+                    worker.join().unwrap();
+                }
+            }
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let workers = (0..2).map(|_| {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let sum = (0..8192).fold(0u64, u64::wrapping_add);
+                    std::hint::black_box(sum);
+                }
+            })
+        }).collect();
+        let _load = Load { stop, workers };
+        const DELAY: Duration = Duration::from_secs(17);
+        for startup in [false, true] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let fixture = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                thread::sleep(DELAY);
+                let socket = tungstenite::accept(stream);
+                if !startup {
+                    return;
+                }
+                let mut socket = socket.unwrap();
+                let initialize: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(initialize["method"], "initialize");
+                socket.send(Message::Text(json!({"id":initialize["id"],"result":{}}).to_string().into())).unwrap();
+                let initialized: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(initialized["method"], "initialized");
+            });
+            let mut options = AppServerClientOptions::new(AppServerEndpoint::LoopbackWebSocket {
+                url: format!("ws://{address}"),
+                bearer_token: None,
+            });
+            let started = Instant::now();
+            options.startup_deadline = startup.then_some(started + super::super::startup::NATIVE_STARTUP_TIMEOUT);
+            let client = AppServerClient::connect(options);
+            let elapsed = started.elapsed();
+            eprintln!("native startup fixture startup_budget={startup} elapsed_ms={} connected={}", elapsed.as_millis(), client.is_ok());
+            if startup {
+                assert!(client.is_ok(), "startup connection failed after {elapsed:?}");
+                assert!(elapsed >= DELAY && elapsed < super::super::startup::NATIVE_STARTUP_TIMEOUT);
+            } else {
+                assert!(client.is_err());
+                assert!(elapsed < DELAY);
+            }
+            fixture.join().unwrap();
+        }
+    }
 
     #[test]
     fn pending_observers_are_bounded_without_losing_late_replies() {
@@ -1708,9 +2137,11 @@ mod tests {
         let (event_tx, event_rx) = event_channel(4, Arc::new(EventQueueMetrics::default()));
         let disconnect_reason = Arc::new(Mutex::new(None));
         let actor_reason = disconnect_reason.clone();
-        let actor = thread::spawn(move || run_actor(socket, command_rx, event_tx, actor_reason, 2));
-        let handle = AppServerHandle { command_tx, request_hook:Default::default(), initialize_response:Default::default(),
-            next_id:Arc::new(AtomicU64::new(1)), default_timeout:Duration::from_secs(1), disconnect_reason };
+        let history_activity = Arc::<AtomicU64>::default();
+        let actor_activity = history_activity.clone();
+        let actor = thread::spawn(move || run_actor(socket, command_rx.into(), event_tx, actor_reason, actor_activity, 2, None));
+        let handle = AppServerHandle { command_tx: command_tx.into(), request_hook:Default::default(), initialize_response:Default::default(),
+            next_id:Arc::new(AtomicU64::new(1)), history_activity, default_timeout:Duration::from_secs(1), startup_deadline:None, disconnect_reason };
         let (observed_tx, observed_rx) = mpsc::sync_channel(2);
         for id in 1..=2 {
             let observed = observed_tx.clone();
@@ -2036,8 +2467,10 @@ mod tests {
         wait_for_pending_send(&metrics);
         let mut client = AppServerClient {
             handle: AppServerHandle {
-                command_tx, next_id: Arc::new(AtomicU64::new(1)),
+                command_tx: command_tx.into(), next_id: Arc::new(AtomicU64::new(1)),
+                history_activity: Default::default(),
                 default_timeout: Duration::from_secs(1),
+                startup_deadline: None,
                 disconnect_reason: Arc::new(Mutex::new(None)),
                 initialize_response: Default::default(),
                 request_hook: Default::default(),
@@ -2068,8 +2501,10 @@ mod tests {
         });
         let mut client = AppServerClient {
             handle: AppServerHandle {
-                command_tx, next_id: Arc::new(AtomicU64::new(1)),
+                command_tx: command_tx.into(), next_id: Arc::new(AtomicU64::new(1)),
+                history_activity: Default::default(),
                 default_timeout: Duration::from_secs(1),
+                startup_deadline: None,
                 disconnect_reason: Arc::new(Mutex::new(None)),
                 initialize_response: Default::default(),
                 request_hook: Default::default(),
@@ -2492,9 +2927,11 @@ mod tests {
     fn handle_rejects_empty_methods_and_request_id_exhaustion() {
         let (command_tx, _command_rx) = mpsc::sync_channel(1);
         let handle = AppServerHandle {
-            command_tx,
+            command_tx: command_tx.into(),
             next_id: Arc::new(AtomicU64::new(u64::MAX)),
+            history_activity: Default::default(),
             default_timeout: Duration::from_secs(1),
+            startup_deadline: None,
             disconnect_reason: Arc::new(Mutex::new(None)),
             initialize_response: Default::default(),
             request_hook: Default::default(),
@@ -2515,9 +2952,11 @@ mod tests {
     fn expired_receipt_probe_does_not_enqueue_native_request() {
         let (command_tx, commands) = mpsc::sync_channel(1);
         let handle = AppServerHandle {
-            command_tx,
+            command_tx: command_tx.into(),
             next_id: Arc::new(AtomicU64::new(1)),
+            history_activity: Default::default(),
             default_timeout: Duration::from_secs(30),
+            startup_deadline: None,
             disconnect_reason: Arc::new(Mutex::new(None)),
             initialize_response: Default::default(),
             request_hook: Default::default(),
@@ -2534,9 +2973,11 @@ mod tests {
     fn rpc_scope_bounds_the_actor_deadline_and_caller_wait() {
         let (command_tx, commands) = mpsc::sync_channel(1);
         let handle = AppServerHandle {
-            command_tx,
+            command_tx: command_tx.into(),
             next_id: Arc::new(AtomicU64::new(1)),
+            history_activity: Default::default(),
             default_timeout: Duration::from_secs(30),
+            startup_deadline: None,
             disconnect_reason: Arc::new(Mutex::new(None)),
             initialize_response: Default::default(),
             request_hook: Default::default(),
@@ -2595,11 +3036,7 @@ mod tests {
         use std::fs;
         use std::os::unix::net::UnixListener;
 
-        let directory = std::env::temp_dir().join(format!(
-            "cutex-app-server-client-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&directory).expect("create test directory");
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let server = thread::spawn(move || {
@@ -2691,11 +3128,7 @@ mod tests {
         use std::fs;
         use std::os::unix::net::UnixListener;
 
-        let directory = std::env::temp_dir().join(format!(
-            "cutex-app-server-concurrent-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&directory).expect("create test directory");
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let server = thread::spawn(move || {
@@ -2783,11 +3216,7 @@ mod tests {
         use std::fs;
         use std::os::unix::net::UnixListener;
 
-        let directory = std::env::temp_dir().join(format!(
-            "cutex-app-server-raw-request-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&directory).expect("create test directory");
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let (duplicate_seen_tx, duplicate_seen_rx) = mpsc::sync_channel(1);
@@ -2915,11 +3344,7 @@ mod tests {
 
         const EVENT_COUNT: usize = 16;
 
-        let directory = std::env::temp_dir().join(format!(
-            "cutex-as-backpressure-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        ));
-        fs::create_dir(&directory).expect("create test directory");
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let server = thread::spawn(move || {
@@ -2986,11 +3411,7 @@ mod tests {
         use std::fs;
         use std::os::unix::net::UnixListener;
 
-        let directory = std::env::temp_dir().join(format!(
-            "cutex-app-server-timeout-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&directory).expect("create test directory");
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let server = thread::spawn(move || {
@@ -3058,5 +3479,77 @@ mod tests {
                     .into(),
             ))
             .expect("write websocket");
+    }
+
+    /// r355 D: an idle connection sleeps until the runtime writes or a caller
+    /// sends; an inbound frame is handled at once, not at the next poll tick.
+    #[cfg(unix)]
+    #[test]
+    fn idle_actor_waits_on_readiness_and_handles_frames_immediately() {
+        use std::fs;
+        use std::os::unix::net::UnixListener;
+
+        let directory = short_socket_test_directory();
+        let socket_path = directory.join("app-server.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind test socket");
+        let (sent_tx, sent_rx) = mpsc::channel::<Instant>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept client");
+            let mut socket = tungstenite::accept(stream).expect("accept websocket");
+            initialize_test_connection(&mut socket);
+            // Requests while idle are answered; the client sees each reply.
+            for _ in 0..3 {
+                let request = read_json(&mut socket);
+                write_json(&mut socket, json!({"id": request["id"].clone(), "result": {"ok": true}}));
+            }
+            for n in 0..11 {
+                go_rx.recv().expect("next notification");
+                sent_tx.send(Instant::now()).expect("send time");
+                write_json(&mut socket, json!({"method": "test/notice", "params": {"n": n}}));
+            }
+            go_rx.recv().ok();
+        });
+        let counter = Arc::new(AtomicU64::new(0));
+        TEST_IDLE_WAKES.with(|probe| *probe.borrow_mut() = Some(counter.clone()));
+        let client = AppServerClient::connect(AppServerClientOptions::new(AppServerEndpoint::UnixSocket {
+            socket_path: socket_path.clone(),
+        }))
+        .expect("connect client");
+        // Idle: no frame, no command, no pending deadline.
+        let before = counter.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(1000));
+        let idle = counter.load(Ordering::Relaxed) - before;
+        assert!(idle <= 2, "an idle actor woke {idle} times in one second");
+        // Requests sent while idle are written at once.
+        for _ in 0..3 {
+            let started = Instant::now();
+            client.handle().request("test/echo", json!({})).expect("reply");
+            assert!(started.elapsed() < Duration::from_millis(500));
+        }
+        // Inbound notifications on an idle connection are not held for a tick.
+        let mut latencies = Vec::new();
+        for _ in 0..11 {
+            thread::sleep(Duration::from_millis(20));
+            go_tx.send(()).expect("go");
+            let sent = sent_rx.recv().expect("sent time");
+            loop {
+                match client.recv_event_timeout(Duration::from_secs(2)).expect("event stream") {
+                    Some(AppServerEvent::Notification(note)) if note.method == "test/notice" => break,
+                    Some(_) => continue,
+                    None => panic!("notification not delivered"),
+                }
+            }
+            latencies.push(sent.elapsed());
+        }
+        latencies.sort();
+        assert!(latencies[5] < Duration::from_millis(10), "median inbound latency {:?}", latencies[5]);
+        go_tx.send(()).ok();
+        let closing = Instant::now();
+        drop(client);
+        assert!(closing.elapsed() < Duration::from_secs(1), "shutdown took {:?}", closing.elapsed());
+        server.join().expect("server thread");
+        let _ = fs::remove_file(socket_path);
+        fs::remove_dir(directory).expect("remove test directory");
     }
 }

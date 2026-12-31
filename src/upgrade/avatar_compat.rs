@@ -23,6 +23,24 @@ const LEGACY: &str = "cutex-sessions.json";
 /// All supported r256/r252/public-0.1.5 targets predate this contract; do not
 /// hide this behind the older profile-link gate (which only runs below r256).
 pub fn preflight(home: &Path) -> Result<()> {
+    validate_home(home)?;
+    profiles(home)?;
+    creator_actions(home)?;
+    match checked_session_source(home, SessionRead::Stopped)? {
+        SessionSource::Sqlite(db) => sessions_sqlite(db)?,
+        SessionSource::Legacy(bytes) => {
+            let mut parser = serde_json::Deserializer::from_slice(&bytes);
+            LegacyStore.deserialize(&mut parser).map_err(|_| anyhow!("avatar rollback legacy sessions are incompatible, malformed, or require their SQLite database"))?;
+            parser
+                .end()
+                .map_err(|_| anyhow!("avatar rollback legacy sessions are malformed"))?;
+        }
+        SessionSource::Empty => {}
+    }
+    Ok(())
+}
+
+fn validate_home(home: &Path) -> Result<()> {
     ensure!(
         home.is_absolute(),
         "avatar rollback preflight requires an absolute existing home"
@@ -35,8 +53,29 @@ pub fn preflight(home: &Path) -> Result<()> {
             "avatar rollback home boundary is not a plain directory"
         );
     }
-    profiles(home)?;
-    creator_actions(home)?;
+    Ok(())
+}
+
+pub(crate) enum SessionSource {
+    Sqlite(Connection),
+    Legacy(Vec<u8>),
+    Empty,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SessionRead {
+    LivePreflight,
+    Stopped,
+}
+
+/// Never migrate the store, seed a missing database, follow links, or ignore
+/// a live WAL. Only the advisory check can wait for a WAL publication.
+pub(crate) fn session_source(home: &Path, mode: SessionRead) -> Result<SessionSource> {
+    validate_home(home)?;
+    checked_session_source(home, mode)
+}
+
+fn checked_session_source(home: &Path, mode: SessionRead) -> Result<SessionSource> {
     let database = file(home.join(DATABASE).as_path())?;
     // Check the logical JSON boundary even when SQLite is authoritative, but
     // never parse stale JSON/backups if the database exists.
@@ -52,27 +91,24 @@ pub fn preflight(home: &Path) -> Result<()> {
         let immutable = match (wal.as_ref(), shm.as_ref()) {
             (None, None) => true,
             (Some(wal), Some(shm)) => {
-                validate_wal(home, wal.len(), shm.len())?;
+                let boundary = validate_wal(home, wal.len(), shm.len())?;
+                check_wal_boundary(mode, boundary, || recheck_wal(home))?;
                 false
             }
             _ => bail!("avatar rollback requires complete existing WAL/shared-memory boundaries"),
         };
-        sessions_sqlite(home, immutable)?;
+        open_sessions(home, immutable).map(SessionSource::Sqlite)
     } else {
         ensure!(
             wal.is_none() && shm.is_none() && journal.is_none(),
             "avatar rollback found session sidecars without a database"
         );
         if legacy.is_some() {
-            let bytes = read(home.join(LEGACY).as_path(), LEGACY_MAX)?;
-            let mut parser = serde_json::Deserializer::from_slice(&bytes);
-            LegacyStore.deserialize(&mut parser).map_err(|_| anyhow!("avatar rollback legacy sessions are incompatible, malformed, or require their SQLite database"))?;
-            parser
-                .end()
-                .map_err(|_| anyhow!("avatar rollback legacy sessions are malformed"))?;
+            read(home.join(LEGACY).as_path(), LEGACY_MAX).map(SessionSource::Legacy)
+        } else {
+            Ok(SessionSource::Empty)
         }
     }
-    Ok(())
 }
 
 fn linked(metadata: &fs::Metadata) -> bool {
@@ -225,7 +261,47 @@ fn creator_actions(home: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_wal(home: &Path, wal_bytes: u64, shm_bytes: u64) -> Result<()> {
+enum WalBoundary {
+    Ready,
+    Changing(&'static str),
+}
+
+// Only retry the raw boundary probe. No SQLite connection, read transaction
+// or file handle is held while waiting. At most 30 ms of requested sleeps.
+fn check_wal_boundary(
+    mode: SessionRead,
+    mut boundary: WalBoundary,
+    mut recheck: impl FnMut() -> Result<WalBoundary>,
+) -> Result<()> {
+    let mut delays = [2, 4, 8, 16].into_iter();
+    while let WalBoundary::Changing(reason) = boundary {
+        let (SessionRead::LivePreflight, Some(ms)) = (mode, delays.next()) else {
+            bail!("{reason}");
+        };
+        std::thread::sleep(Duration::from_millis(ms));
+        boundary = recheck()?;
+    }
+    Ok(())
+}
+
+// Never downgrade to an immutable, legacy or empty view if the pair disappears.
+fn recheck_wal(home: &Path) -> Result<WalBoundary> {
+    validate_home(home)?;
+    ensure!(
+        file(&home.join(DATABASE))?.is_some()
+            && file(&home.join(format!("{DATABASE}-journal")))?.is_none(),
+        "session database boundary changed during preflight"
+    );
+    let _ = file(&home.join(LEGACY))?;
+    let wal = file(&home.join(format!("{DATABASE}-wal")))?;
+    let shm = file(&home.join(format!("{DATABASE}-shm")))?;
+    match (wal, shm) {
+        (Some(w), Some(s)) => validate_wal(home, w.len(), s.len()),
+        _ => bail!("session WAL boundary changed during preflight"),
+    }
+}
+
+fn validate_wal(home: &Path, wal_bytes: u64, shm_bytes: u64) -> Result<WalBoundary> {
     ensure!(
         shm_bytes >= 32 * 1024,
         "avatar rollback shared-memory header is incomplete"
@@ -234,14 +310,17 @@ fn validate_wal(home: &Path, wal_bytes: u64, shm_bytes: u64) -> Result<()> {
     open(&home.join(format!("{DATABASE}-shm")))?
         .read_exact(&mut shared)
         .map_err(|_| anyhow!("avatar rollback shared-memory header is unreadable"))?;
+    if shared[..48] != shared[48..96] {
+        return Ok(WalBoundary::Changing(
+            "avatar rollback shared-memory header is invalid or not quiescent",
+        ));
+    }
     ensure!(
-        shared[0..48] == shared[48..96]
-            && shared[12] == 1
-            && u32::from_ne_bytes(shared[0..4].try_into().unwrap()) == 3_007_000,
+        shared[12] == 1 && u32::from_ne_bytes(shared[0..4].try_into().unwrap()) == 3_007_000,
         "avatar rollback shared-memory header is invalid or not quiescent"
     );
     if wal_bytes == 0 {
-        return Ok(());
+        return Ok(WalBoundary::Ready);
     }
     ensure!(wal_bytes >= 32, "avatar rollback WAL header is incomplete");
     let mut header = [0u8; 32];
@@ -254,18 +333,20 @@ fn validate_wal(home: &Path, wal_bytes: u64, shm_bytes: u64) -> Result<()> {
         (magic == 0x377f0682 || magic == 0x377f0683)
             && u32::from_be_bytes(header[4..8].try_into().unwrap()) == 3_007_000
             && (512..=65536).contains(&page)
-            && page.is_power_of_two()
-            && (wal_bytes - 32) % (24 + u64::from(page)) == 0,
+            && page.is_power_of_two(),
         "avatar rollback WAL shape is invalid"
     );
+    if (wal_bytes - 32) % (24 + u64::from(page)) != 0 {
+        return Ok(WalBoundary::Changing("avatar rollback WAL shape is invalid"));
+    }
     ensure!(
         shared[32..40] == header[16..24],
         "avatar rollback shared-memory header is invalid or not quiescent"
     );
-    Ok(())
+    Ok(WalBoundary::Ready)
 }
 
-fn sessions_sqlite(home: &Path, immutable: bool) -> Result<()> {
+fn open_sessions(home: &Path, immutable: bool) -> Result<Connection> {
     let mut url = url::Url::from_file_path(home.join(DATABASE))
         .map_err(|_| anyhow!("avatar rollback database path cannot be inspected"))?;
     url.set_query(Some(if immutable {
@@ -275,7 +356,7 @@ fn sessions_sqlite(home: &Path, immutable: bool) -> Result<()> {
     }));
     // Immutable is ONLY for proven absent wal/shm/journal, under stopped-writer
     // custody. A real WAL always uses a normal read-only consistent transaction.
-    let mut db = Connection::open_with_flags(
+    let db = Connection::open_with_flags(
         url.as_str(),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
@@ -290,6 +371,10 @@ fn sessions_sqlite(home: &Path, immutable: bool) -> Result<()> {
         .map_err(|_| anyhow!("avatar rollback database setup failed"))?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")
         .map_err(|_| anyhow!("avatar rollback database setup failed"))?;
+    Ok(db)
+}
+
+fn sessions_sqlite(mut db: Connection) -> Result<()> {
     let transaction = db
         .transaction()
         .map_err(|_| anyhow!("avatar rollback database snapshot failed"))?;
@@ -765,6 +850,65 @@ mod tests {
         assert_eq!(snapshot(&home.0, true), before);
         drop(db);
     }
+    #[test]
+    fn live_preflight_rechecks_partial_wal_frames_but_stopped_reads_fail_immediately() {
+        let home = Home::new();
+        let _writer = database(&home.0, &record(None, false), true);
+        let len = |suffix: &str| {
+            fs::metadata(home.0.join(format!("{DATABASE}-{suffix}")))
+                .unwrap()
+                .len()
+        };
+        // Replay a stale length sampled while the writer was appending. Do
+        // not alter the live WAL or race the scheduler in this test.
+        let partial = || validate_wal(&home.0, len("wal") - 1, len("shm")).unwrap();
+        let before = snapshot(&home.0, true);
+        assert!(check_wal_boundary(SessionRead::Stopped, partial(), || panic!("retry")).is_err());
+        let mut attempts = 0;
+        check_wal_boundary(SessionRead::LivePreflight, partial(), || {
+            attempts += 1;
+            recheck_wal(&home.0)
+        })
+        .unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(snapshot(&home.0, true), before);
+    }
+
+    #[test]
+    fn inconsistent_shm_is_bounded_and_cannot_fall_back_to_an_empty_or_immutable_view() {
+        let home = Home::new();
+        let mut shared = vec![0; 32768];
+        shared[..4].copy_from_slice(&3_007_000u32.to_ne_bytes());
+        shared[12] = 1; // only the first header copy has been published
+        fs::write(home.0.join(DATABASE), b"unopened").unwrap();
+        fs::write(home.0.join(format!("{DATABASE}-wal")), b"").unwrap();
+        fs::write(home.0.join(format!("{DATABASE}-shm")), &shared).unwrap();
+        let before = snapshot(&home.0, false);
+        let initial = recheck_wal(&home.0).unwrap();
+        let mut attempts = 0;
+        assert!(check_wal_boundary(SessionRead::LivePreflight, initial, || {
+            attempts += 1;
+            recheck_wal(&home.0)
+        })
+        .is_err());
+        assert_eq!(attempts, 4);
+        assert_eq!(snapshot(&home.0, false), before);
+
+        // The same initial observation can settle, or lose the pair entirely.
+        let settling = recheck_wal(&home.0).unwrap();
+        let initial = recheck_wal(&home.0).unwrap();
+        shared.copy_within(..48, 48);
+        fs::write(home.0.join(format!("{DATABASE}-shm")), &shared).unwrap();
+        check_wal_boundary(SessionRead::LivePreflight, settling, || recheck_wal(&home.0)).unwrap();
+        fs::remove_file(home.0.join(format!("{DATABASE}-wal"))).unwrap();
+        fs::remove_file(home.0.join(format!("{DATABASE}-shm"))).unwrap();
+        assert!(check_wal_boundary(SessionRead::LivePreflight, initial, || {
+            recheck_wal(&home.0)
+        })
+        .is_err());
+        assert_eq!(fs::read_dir(&home.0).unwrap().count(), 1);
+    }
+
     #[test]
     fn incomplete_or_linked_wal_boundaries_fail_before_sqlite_opens() {
         let home = Home::new();

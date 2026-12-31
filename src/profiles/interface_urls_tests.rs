@@ -7,6 +7,35 @@ use super::*;
 use crate::profiles::lifecycle::{self, NewProfile, NewProfileKind};
 use crate::profiles::providers::find_preset;
 
+#[test]
+fn display_only_gateway_paths_are_never_runtime_addresses() {
+    for path in ["/v1/test-path", "/test-path/v1", "/test-path", "/v1/%74est-path", "/test-path/../v1"] {
+        let raw = format!("https://test-user:test-pass@relay.example:9443{path}?test-key#test-value");
+        let display = public_base_url(&raw).unwrap();
+        assert!(!display.contains("test-"));
+        assert!(display_echo(Some(&raw), &display).unwrap());
+    }
+    assert_eq!(public_base_url("https://relay.example/test-path/../v1").unwrap(), "https://relay.example/v1");
+    assert_eq!(public_base_url("https://relay.example/v1/x").unwrap(), "https://relay.example/...");
+    assert!(display_echo(None, "https://relay.example/...").is_err());
+    assert!(display_echo(Some("https://other.example/custom"), "https://relay.example/...").is_err());
+    assert!(public_base_url("file:///test-path").is_none());
+    assert!(public_base_url("bad data").is_none());
+}
+
+#[test]
+fn interface_display_echo_preserves_the_stored_relay_path() {
+    let _home = lifecycle::tests::TestHome::new();
+    let mut account = create("dsh", NewProfileKind::Dsh, None, None);
+    let raw = "https://relay.example/private-fixture/anthropic";
+    apply_patch(&mut account, &patch("deepseekNative", Some(raw))).unwrap();
+    let view = rows(&account);
+    let shown = view[0]["baseUrl"].as_str().unwrap();
+    assert_eq!(shown, "https://relay.example/...");
+    apply_patch(&mut account, &patch("deepseekNative", Some(shown))).unwrap();
+    assert_eq!(require(&account, InterfaceKind::DeepseekNative).unwrap().as_deref(), Some(raw));
+}
+
 fn create(name: &str, kind: NewProfileKind, preset: Option<&str>, base_url: Option<&str>) -> StoredAccount {
     lifecycle::create_profile(&NewProfile {
         name: name.into(),
@@ -162,6 +191,10 @@ fn other_profiles_have_their_own_interfaces_and_no_stored_address() {
     assert_eq!(rows(&custom).len(), 1, "custom providers have no Kimi / DSH interface");
 
     let chatgpt = create("gpt", NewProfileKind::Chatgpt, None, None);
+    for detail in [false, true] {
+        let item = crate::profiles::settings_api::profile_item(&chatgpt, &Default::default(), detail);
+        assert_eq!(item["baseUrl"], "https://chatgpt.com/backend-api/codex");
+    }
     assert_eq!(rows(&chatgpt), [json!({"kind":"chatgptLogin","baseUrl":null,"baseUrlDefault":null,"official":true,"relayAccepted":false})]);
     let claude = create("claude", NewProfileKind::Claude, None, None);
     assert_eq!(rows(&claude)[0]["kind"], "claudeSubscription");
@@ -248,4 +281,40 @@ fn anthropic_official_classification_keeps_regions_and_rejects_other_endpoints()
     }
     assert_eq!(official_base_urls("anthropic", kind), [ANTHROPIC_BASE_URL]);
     assert_eq!(official_base_urls("DeepSeek", kind), [DEEPSEEK_ANTHROPIC_BASE_URL]);
+}
+
+#[test]
+fn public_routes_require_the_matching_endpoint() {
+    for address in [
+        "https://chatgpt.com/backend-api/codex",
+        "https://api.z.ai/api/paas/v4",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "https://sample.openai.azure.com/openai",
+    ] {
+        assert_eq!(public_base_url(address).as_deref(), Some(address));
+        assert!(has_hidden_path(&public_base_url(&format!("{address}/private")).unwrap()));
+    }
+    for address in [
+        "https://relay.example/private-name",
+        "https://relay.example/api/paas/v4",
+        "https://chatgpt.com.example/backend-api/codex",
+        "https://chatgpt.com:9443/backend-api/codex",
+        "http://api.z.ai/api/paas/v4",
+        "https://extra.sample.openai.azure.com/openai",
+        "https://sample.openai.azure.com.example/openai",
+        "https://relay.example/openai",
+    ] {
+        assert!(has_hidden_path(&public_base_url(address).unwrap()), "{address}");
+    }
+    assert_eq!(
+        public_base_url("https://user:password@API.Z.AI:443/api/paas/v4/?secret#private").unwrap(),
+        "https://api.z.ai/api/paas/v4/"
+    );
+    for preset in crate::profiles::providers::API_KEY_PRESETS {
+        for address in [preset.base_url, preset.anthropic_base_url()].into_iter().flatten() {
+            assert!(!has_hidden_path(&public_base_url(address).unwrap()), "{address}");
+        }
+    }
 }

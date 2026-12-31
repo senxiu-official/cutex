@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tarfile
 
-REPO = "senxiu-official/cutex"
+REPO = "senxiu-official/tethys-une-core"
 PUBLIC_KEY = "RWRH9INhAb2gACJAg/h5EBjbudos2LXj6K+5hRBEGeVLDKaKzE+FICmS"
 KEY_ID = "00A0BD016183F447"
 MANIFEST_NAME = "SIGNING-INPUTS.json"
@@ -207,14 +207,16 @@ AGY_FILES = {
 
 
 def antigravity_release(release):
-    need(release["version"] == "antigravity-r10" and release["payload"] == "bundled-v1"
+    need(release["version"] in ("antigravity-r10", "antigravity-r11") and release["payload"] == "bundled-v1"
          and type(release["yanked"]) is bool, "invalid Antigravity release")
     need(release["externalRuntime"] is None and release["externalRuntimeSha256"] is None,
          "Antigravity cannot declare an external runtime contract")
     need(isinstance(release["platforms"], dict) and set(release["platforms"]) == AGY_PLATFORMS,
          "Antigravity requires both x64 platforms")
-    need(set(release["compatible"]["allCapabilities"]) ==
-         {"component-index-v1", "antigravity-runtime-profiles"}, "invalid Antigravity capabilities")
+    required = {"component-index-v1", "antigravity-runtime-profiles"}
+    if release["version"] == "antigravity-r11":
+        required.add("runtime-setup-antigravity-v1")
+    need(set(release["compatible"]["allCapabilities"]) == required, "invalid Antigravity capabilities")
 
 
 def archive_contract(path, binding):

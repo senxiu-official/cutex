@@ -1,4 +1,5 @@
 //! The only external device authority boundary. Keys stay in request headers.
+use crate::platform::lock_accounting::checked_operation;
 use super::{
     auth,
     model::*,
@@ -275,10 +276,11 @@ fn handle_devices(
             match (request.method.as_str(), parts.as_slice()) {
                 ("POST", [_, _, _, _, _, "heartbeat"]) => {
                     let body: Heartbeat = parse(&request.body)?;
-                    relay.heartbeat_activity(
+                    relay.heartbeat_observation(
                         &binding,
                         Duration::from_millis(settings.offline_ms),
                         body.owner_activity,
+                        body.observations(),
                     )?;
                     return Ok(Some(json!({"online":true})));
                 }
@@ -362,8 +364,7 @@ fn stream_events(
     subscription: super::state::DeviceStream,
     relay: &std::sync::Arc<Relay>,
 ) -> anyhow::Result<()> {
-    stream.write_all(crate::http::server::sse_response_head().as_bytes())?;
-    stream.flush()?;
+    crate::http::server::write_sse_head(stream, crate::http::server::sse_response_head().as_bytes())?;
     let mut written = Instant::now();
     let mut watch = crate::management::listeners::RevocationWatch::for_stream(stream)?;
     loop {
@@ -372,9 +373,9 @@ fn stream_events(
         if relay.check_binding_cached(binding).is_err() {
             break;
         }
-        match subscription
+        match checked_operation!(ThreadWait, subscription
             .receiver
-            .recv_timeout(Duration::from_millis(250))
+            .recv_timeout(Duration::from_millis(250)))
         {
             Ok(value) => {
                 if relay.check_binding(binding).is_err() {
@@ -389,6 +390,7 @@ fn stream_events(
                 } else {
                     value
                 };
+                let _push = crate::management::v2::control_timing::http::push();
                 let bytes = serde_json::to_vec(&value)?;
                 anyhow::ensure!(
                     bytes.len() <= MAX_MESSAGE_BYTES,
@@ -464,7 +466,8 @@ mod tests {
             cutex_session_id:session.into(),thread_id:"018e0000-0000-7000-8000-0000b0009ae6".into(),runtime_generation:7,connected:true,
             active_turn_id:None,active_turn_observed_at:None,thread_status:None,thread_status_observed_at:None,
             thread_settings:None,thread_settings_source:None,thread_settings_complete:false,thread_settings_observed_at:None,
-            runtime_workspace_roots:None,instruction_sources:None,resume_snapshot_observed_at:None,event_method_counts:Default::default(),
+            runtime_workspace_roots:None,instruction_sources:None,resume_snapshot_observed_at:None,work:Default::default(),event_method_counts:Default::default(),
+            same_service_context_v1: false,
             initialized_user_agent:None,last_event_at:None,last_error:None,
         }));
         let mut sessions=CutexSessionStore::default();
@@ -513,7 +516,7 @@ mod tests {
             handle_user_input: |_| panic!("unused"),
             flush_user_input_queue: |_, _, _| panic!("unused"),
             steer_user_input_queue: |_, _, _| panic!("unused"),
-            interrupt_active_turn: |_, _, _| panic!("unused"),
+        interrupt_active_turn: |_, _, _, _| panic!("unused"),
             load_bootstrap_state: |_, _, _| panic!("unused"),
             load_latest_plan: |_| panic!("unused"),
             // r290 P6
@@ -668,7 +671,7 @@ mod tests {
     fn browser_binding_headers_cannot_be_missing_query_or_malformed() {
         let identity = DesktopIdentity {
             id: "root:test".into(),
-            valid: std::sync::Arc::new(|| true),
+            valid: std::sync::Arc::new(|| Ok(true)),
         };
         let mut request = SimpleHttpRequest {
             method: "POST".into(),

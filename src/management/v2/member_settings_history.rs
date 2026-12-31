@@ -81,70 +81,15 @@ pub(super) fn page<'a>(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             stream TEXT NOT NULL,cursor TEXT NOT NULL,seq INTEGER NOT NULL,byte_offset INTEGER NOT NULL);")?;
 
-    // Only readers touch this rebuildable projection. The snapshot releases
-    // journal locks before scanning, so history never holds up audit writes.
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let snapshot = repository.integration_read_snapshot()?;
-    let stored = tx.query_row(
-        "SELECT stream,cursor,seq,byte_offset FROM member_settings_checkpoint WHERE singleton=1",
-        [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,
-            row.get::<_,i64>(2)?,row.get::<_,i64>(3)?)),
-    ).optional()?;
-    let checkpoint: Option<LookupCheckpoint> = match stored {
-        Some((stream, cursor, seq, offset)) => {
-            Some((stream, cursor, u64::try_from(seq)?, u64::try_from(offset)?))
+    // A competing reader may have advanced the checkpoint or pruned the
+    // index while our journal reader ran. Retry from its committed prefix.
+    let tx = loop {
+        let Some(expected) = catch_up(&mut db, repository)? else { continue };
+        let tx = db.transaction()?;
+        if checkpoint(&tx)? == expected {
+            break tx;
         }
-        None => None,
     };
-    let checkpoint = if checkpoint.as_ref().is_some_and(|cp| {
-        cp.0 != snapshot.metadata.stream_id
-            || snapshot.metadata.latest.as_ref().is_none_or(|last| {
-                cp.2 > last.sequence || (cp.2 == last.sequence && cp.1 != last.cursor)
-            })
-    }) {
-        tx.execute("DELETE FROM member_settings_events", [])?;
-        tx.execute("DELETE FROM member_settings_checkpoint", [])?;
-        None
-    } else {
-        checkpoint
-    };
-    if let Some(earliest) = snapshot.metadata.earliest.as_ref() {
-        tx.execute(
-            "DELETE FROM member_settings_events WHERE seq < ?1",
-            [i64::try_from(earliest.sequence)?],
-        )?;
-    }
-    let mut reader = snapshot.reader(checkpoint.as_ref())?;
-    // Journal method names are fixed ASCII strings. Inspect only matching
-    // records and batch boundaries, then check the decoded method exactly.
-    while let Some((events, end)) = reader.batch_matching(128, |line| {
-        line.contains(EVENT) || line.contains(UNKNOWN_EVENT)
-    })? {
-        for event in events {
-            let Some(message) = event
-                .cutex
-                .as_ref()
-                .filter(|message| matches!(message.method.as_str(), EVENT | UNKNOWN_EVENT))
-            else {
-                continue;
-            };
-            let confirmed = message.method == EVENT;
-            let reverts = confirmed
-                .then(|| message.params["revertsEventId"].as_str())
-                .flatten();
-            tx.execute("INSERT INTO member_settings_events(session,event_id,seq,cursor,reverts,confirmed,envelope)
-                VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session,event_id) DO NOTHING",
-                params![event.cutex_session_id,event.event_id,i64::try_from(event.sequence)?,event.cursor,
-                    reverts,confirmed,serde_json::to_vec(&event)?])?;
-        }
-        tx.execute(
-            "INSERT INTO member_settings_checkpoint(singleton,stream,cursor,seq,byte_offset)
-            VALUES (1,?1,?2,?3,?4)
-            ON CONFLICT(singleton) DO UPDATE SET stream=excluded.stream,cursor=excluded.cursor,
-            seq=excluded.seq,byte_offset=excluded.byte_offset",
-            params![end.0, end.1, i64::try_from(end.2)?, i64::try_from(end.3)?],
-        )?;
-    }
     let before = match query.cursor.as_deref() {
         Some(cursor) => match tx
             .query_row(
@@ -162,7 +107,7 @@ pub(super) fn page<'a>(
         },
         None => i64::MAX,
     };
-    let mut items = {
+    let encoded = {
         let mut statement = tx.prepare("SELECT a.envelope, a.confirmed AND EXISTS(
             SELECT 1 FROM member_settings_events r WHERE r.session=a.session AND r.reverts=a.event_id
             AND r.seq>a.seq) FROM member_settings_events a
@@ -170,16 +115,12 @@ pub(super) fn page<'a>(
         let rows = statement.query_map(params![session, before, query.limit + 1], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?))
         })?;
-        rows.map(|row| {
-            let (event, reverted) = row?;
-            Ok(Item {
-                event: serde_json::from_slice(&event)?,
-                reverted,
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     tx.commit()?;
+    let mut items = encoded.into_iter().map(|(event, reverted)| {
+        Ok(Item { event: serde_json::from_slice(&event)?, reverted })
+    }).collect::<anyhow::Result<Vec<_>>>()?;
     let more = items.len() > query.limit as usize;
     items.truncate(query.limit as usize);
     let next_cursor = more.then(|| items.last().expect("nonempty page").event.cursor.clone());
@@ -188,6 +129,94 @@ pub(super) fn page<'a>(
         items,
         next_cursor,
     }))
+}
+
+fn checkpoint(db: &Connection) -> anyhow::Result<Option<LookupCheckpoint>> {
+    let stored = db.query_row(
+        "SELECT stream,cursor,seq,byte_offset FROM member_settings_checkpoint WHERE singleton=1",
+        [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,
+            row.get::<_,i64>(2)?,row.get::<_,i64>(3)?)),
+    ).optional()?;
+    let checkpoint: Option<LookupCheckpoint> = match stored {
+        Some((stream, cursor, seq, offset)) => {
+            Some((stream, cursor, u64::try_from(seq)?, u64::try_from(offset)?))
+        }
+        None => None,
+    };
+    Ok(checkpoint)
+}
+
+// Outer None means another writer won. Inner None denotes an empty journal.
+fn catch_up(
+    db: &mut Connection,
+    repository: &EventRepository,
+) -> anyhow::Result<Option<Option<LookupCheckpoint>>> {
+    let mut expected = checkpoint(db)?;
+    let snapshot = repository.integration_read_snapshot()?;
+    let reset = expected.as_ref().is_some_and(|cp| {
+        cp.0 != snapshot.metadata.stream_id
+            || snapshot.metadata.latest.as_ref().is_none_or(|last| {
+                cp.2 > last.sequence || (cp.2 == last.sequence && cp.1 != last.cursor)
+            })
+    });
+    let earliest = snapshot.metadata.earliest.as_ref()
+        .map(|e| i64::try_from(e.sequence)).transpose()?.unwrap_or(0);
+    let prune: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM member_settings_events WHERE seq < ?1)",
+        [earliest], |row| row.get(0),
+    )?;
+    let mut reader = snapshot.reader(if reset { None } else { expected.as_ref() })?;
+    let mut first = true;
+    loop {
+        // No SQLite transaction while seeking, scanning or encoding journal rows.
+        let batch = reader.batch_matching(128, |line| line.contains(EVENT) || line.contains(UNKNOWN_EVENT))?;
+        if batch.is_none() && !(first && (reset || prune)) {
+            return Ok(Some(expected));
+        }
+        let mut inserts = Vec::new();
+        let end = if let Some((events, end)) = batch {
+            for event in events {
+                let Some(message) = event.cutex.as_ref()
+                    .filter(|message| matches!(message.method.as_str(), EVENT | UNKNOWN_EVENT))
+                else { continue };
+                let confirmed = message.method == EVENT;
+                let reverts = confirmed.then(|| message.params["revertsEventId"].as_str())
+                    .flatten().map(str::to_owned);
+                let encoded = serde_json::to_vec(&event)?;
+                inserts.push((event.cutex_session_id, event.event_id, i64::try_from(event.sequence)?,
+                    event.cursor, reverts, confirmed, encoded));
+            }
+            Some(end)
+        } else { None };
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if checkpoint(&tx)? != expected { return Ok(None); }
+        if first && reset {
+            tx.execute("DELETE FROM member_settings_events", [])?;
+            tx.execute("DELETE FROM member_settings_checkpoint", [])?;
+            expected = None;
+        } else if first && prune {
+            tx.execute("DELETE FROM member_settings_events WHERE seq < ?1", [earliest])?;
+        }
+        first = false;
+        if let Some(end) = end {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO member_settings_events(session,event_id,seq,cursor,reverts,confirmed,envelope)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session,event_id) DO NOTHING",
+            )?;
+            for (session, id, seq, cursor, reverts, confirmed, encoded) in inserts {
+                insert.execute(params![session, id, seq, cursor, reverts, confirmed, encoded])?;
+            }
+            tx.execute(
+                "INSERT INTO member_settings_checkpoint(singleton,stream,cursor,seq,byte_offset)
+                VALUES (1,?1,?2,?3,?4)
+                ON CONFLICT(singleton) DO UPDATE SET stream=excluded.stream,cursor=excluded.cursor,
+                seq=excluded.seq,byte_offset=excluded.byte_offset",
+                params![end.0, end.1, i64::try_from(end.2)?, i64::try_from(end.3)?],
+            )?;
+            expected = Some(end);
+        }
+        tx.commit()?;
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +259,28 @@ mod tests {
             }),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn concurrent_catchup_and_warm_reads_do_not_require_a_writer() {
+        let root = std::env::temp_dir().join(format!("member-history-{}", uuid::Uuid::new_v4()));
+        let repo = EventRepository::open(&root, "test").unwrap();
+        let member = "cutex.parallel";
+        let query = Query { limit: 10, cursor: None };
+        for _ in 0..129 { audit(&repo, member, EVENT, None); }
+        let latest = audit(&repo, member, EVENT, None);
+        std::thread::scope(|scope| {
+            let read = || page(&repo, member, &query).unwrap().unwrap().items[0].event.clone();
+            let other = scope.spawn(read);
+            assert_eq!(read(), latest);
+            assert_eq!(other.join().unwrap(), latest);
+        });
+        // A reserved writer allows readers but blocks any BEGIN IMMEDIATE.
+        let mut db = Connection::open(root.join("member-settings-index.sqlite3")).unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        assert_eq!(page(&repo, member, &query).unwrap().unwrap().items[0].event, latest);
+        let count: i64 = tx.query_row("SELECT count(*) FROM member_settings_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 130);
     }
 
     #[test]

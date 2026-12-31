@@ -22,6 +22,17 @@ pub struct WorkflowStore {
     connection: Mutex<Connection>,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepSource {
+    pub run_id: String,
+    pub name: String,
+    pub project_id: Option<String>,
+    pub step_key: String,
+    pub call_index: u64,
+    pub label: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RunFilter {
     /// Some(true) = open runs only, Some(false) = finished only.
@@ -174,6 +185,21 @@ impl WorkflowStore {
         Ok(found.is_some())
     }
 
+    pub fn active_step_source(&self, session_id: &str) -> anyhow::Result<Option<StepSource>> {
+        Ok(self.db().query_row(
+            "SELECT run.run_id, json_extract(run.data, '$.name'), run.project_id,
+                    step.step_key, step.call_index, json_extract(step.data, '$.label')
+             FROM workflow_step step JOIN workflow_run run ON run.run_id=step.run_id
+             WHERE step.session_id=?1 AND step.state IN ('starting','running')
+               AND run.state='running' LIMIT 1",
+            [session_id],
+            |row| Ok(StepSource {
+                run_id: row.get(0)?, name: row.get(1)?, project_id: row.get(2)?,
+                step_key: row.get(3)?, call_index: u64::from(row.get::<_, u32>(4)?), label: row.get(5)?,
+            }),
+        ).optional()?)
+    }
+
     /// Save a run (revision + 1). Returns the saved record.
     pub fn save_run(&self, run: &mut RunRecord) -> anyhow::Result<()> {
         run.revision += 1;
@@ -225,6 +251,28 @@ impl WorkflowStore {
         )?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    pub(super) fn pending_notices(&self, before: i64) -> anyhow::Result<(i64, Vec<String>)> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT seq, run_id, author_session IS NOT NULL
+                AND state NOT IN ('pendingApproval','running','stopping')
+                AND json_extract(data, '$.notified') = 0
+                AND json_type(data, '$.pendingNoticeAttempts') = 'integer'
+             FROM workflow_run WHERE seq < ?1 ORDER BY seq DESC LIMIT 32",
+        )?;
+        let mut rows = statement.query([before])?;
+        let mut cursor = i64::MAX;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            cursor = row.get(0)?;
+            if row.get::<_, Option<bool>>(2)? == Some(true) {
+                pending.push(row.get(1)?);
+                if pending.len() == 4 { break; }
+            }
+        }
+        Ok((cursor, pending))
     }
 
     pub fn save_step(&self, step: &StepRecord) -> anyhow::Result<()> {
@@ -314,8 +362,12 @@ mod tests {
             seq,
             name: "n".into(),
             description: "d".into(),
+            reason: None,
+            initiated: None,
             phases: vec![],
             author: Author::Agent { cutex_session_id: "cutex.a".into(), name: None },
+            step_permissions: None,
+            plan_approval: None,
             project_id: None,
             cwd: "/tmp".into(),
             script_sha256: "0".repeat(64),
@@ -324,6 +376,8 @@ mod tests {
             limits: Limits::default(),
             default_profile: None,
             step_profiles: vec![],
+            account_ids: Default::default(),
+            account_intent: None,
             models: vec![],
             approval_id: None,
             state: RunState::Running,
@@ -341,8 +395,30 @@ mod tests {
             ended_at: None,
             start_action_id: None,
             notified: false,
+            pending_notice_attempts: None,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn pending_notices_advance_past_failures_and_restart_at_newest() {
+        let dir = tempfile_dir("pending-notices");
+        let store = WorkflowStore::open(&dir).unwrap();
+        for index in 1..=40 {
+            let mut run = sample_run(&format!("wr-{index}"), index);
+            run.pending_notice_attempts = Some(1);
+            if index != 3 { run.state = RunState::Completed; }
+            run.notified = (4..=35).contains(&index);
+            if index == 2 { run.author = Author::Owner; }
+            store.insert_run(&run).unwrap();
+        }
+        let (before, recent) = store.pending_notices(i64::MAX).unwrap();
+        assert_eq!(recent, ["wr-40", "wr-39", "wr-38", "wr-37"]);
+        let (before, next) = store.pending_notices(before).unwrap();
+        assert_eq!(next, ["wr-36"]);
+        let (before, oldest) = store.pending_notices(before).unwrap();
+        assert_eq!(oldest, ["wr-1"]);
+        assert_eq!(store.pending_notices(before).unwrap(), (i64::MAX, vec![]));
     }
 
     #[test]
@@ -392,7 +468,21 @@ mod tests {
             ended_at: None,
         };
         store.save_step(&step).unwrap();
-        assert_eq!(store.steps("wr-1").unwrap(), vec![step]);
+        assert_eq!(store.steps("wr-1").unwrap(), vec![step.clone()]);
+        let mut step = step;
+        step.state = StepState::Running;
+        step.session_id = Some("cutex.hidden".into());
+        step.label = Some("Check".into());
+        store.save_step(&step).unwrap();
+        assert!(store.active_step_source("cutex.hidden").unwrap().is_none());
+        run.state = RunState::Running;
+        store.save_run(&mut run).unwrap();
+        let source = store.active_step_source("cutex.hidden").unwrap().unwrap();
+        assert_eq!((source.run_id.as_str(), source.step_key.as_str(), source.label.as_deref()), ("wr-1", "k#1", Some("Check")));
+        assert!(store.active_step_source("cutex.other").unwrap().is_none());
+        step.state = StepState::Done;
+        store.save_step(&step).unwrap();
+        assert!(store.active_step_source("cutex.hidden").unwrap().is_none());
         store.delete_run("wr-1").unwrap();
         assert!(store.run("wr-1").unwrap().is_none());
         let _ = std::fs::remove_dir_all(dir);

@@ -7,6 +7,7 @@ use serde_json::{json,Value};
 pub enum ResumeContinuationBlocker {
     NotPending,
     NoApprovalAuthority,
+    RemoteUnsupported,
     HandlerUnavailable,
     GenerationMismatch,
     HandlerOffline,
@@ -167,24 +168,42 @@ impl TreeSnapshot {
                 crate::asks::model::Requester::Owner=>json!({"kind":"owner"}),
                 crate::asks::model::Requester::Peer{..}=>json!({"kind":"redacted","reason":"crossHostIdentityUnverified"}),
             };
-            let continuation=ask.bounded_continuation.current.as_ref().map(|c|{
-                let visible_wait=match &c.declaration.wake{
-                    Some(crate::asks::continuation::WakeCondition::Children{children,..})=>children.iter().all(|child|
-                        child.kind==crate::asks::continuation::ChildKind::Delegation&&DelegationRef::new(host,&child.id).is_ok_and(|r|scope.access(&r).visible)),
-                    _=>true,
+            use crate::asks::continuation::{view, ChildKind, WakeCondition};
+            let summary = view::summary(state, ask);
+            let shadow = ask.remote.is_some() && summary.is_some();
+            let can_resume = !shadow && own_access.resume_continuation;
+            let blocker = if shadow {
+                Some(ResumeContinuationBlocker::RemoteUnsupported)
+            } else {
+                (!can_resume).then(|| own_access.resume_continuation_blocker
+                    .unwrap_or(ResumeContinuationBlocker::NoApprovalAuthority))
+            };
+            let continuation = summary.map(|mut value| {
+                value["canResume"] = json!(can_resume);
+                value["resumeBlockedReason"] = json!(blocker);
+                value["approval"] = match blocker {
+                    Some(ResumeContinuationBlocker::RemoteUnsupported
+                        | ResumeContinuationBlocker::NoApprovalAuthority) => Value::Null,
+                    _ => json!(own_access.continuation_approval),
                 };
-                json!({
-                "state":c.state,"revision":c.revision,"budgetEpoch":c.budget_epoch,
-                "roundNumber":c.round_number,"startedAt":c.started_at,
-                "nextWakeAt":(c.state!=crate::asks::continuation::Phase::Paused).then_some(c.next_wake_at).flatten(),
-                "limitReason":c.limit_reason,"cancelReason":c.cancel_reason,
-                "reconciling":c.reconciling,"blockedReason":crate::asks::continuation::runtime::waiting_blocker(ask),
-                "approval":own_access.continuation_approval,
-                "emptyWakes":c.empty_wakes,"stallThreshold":crate::asks::continuation::STALL_WAKES,
-                "legacyLimitMigratedAt":ask.bounded_continuation.legacy_limit_migrated_at,
-                "waitingFor":if visible_wait{serde_json::to_value(&c.declaration.wake).unwrap()}else{Value::Null},
-                "sourceAttemptId":own_access.read_attempts.then_some(&c.declaration.source.attempt_id),
-            })});
+                if let Some(c) = ask.bounded_continuation.current.as_ref().filter(|_| !shadow) {
+                    let visible = match &c.declaration.wake {
+                        Some(WakeCondition::Children { children, .. }) => children.iter().all(|child|
+                            child.kind == ChildKind::Delegation && DelegationRef::new(host, &child.id)
+                                .is_ok_and(|r| scope.access(&r).visible)),
+                        _ => true,
+                    };
+                    value["roundNumber"] = json!(c.round_number);
+                    value["startedAt"] = json!(c.started_at);
+                    value["cancelReason"] = json!(c.cancel_reason);
+                    value["reconciling"] = json!(c.reconciling);
+                    value["blockedReason"] = json!(crate::asks::continuation::runtime::waiting_blocker(ask));
+                    value["legacyLimitMigratedAt"] = json!(ask.bounded_continuation.legacy_limit_migrated_at);
+                    value["waitingFor"] = view::waiting_for(c, visible);
+                    value["sourceAttemptId"] = json!(own_access.read_attempts.then_some(&c.declaration.source.attempt_id));
+                }
+                value
+            });
             let stop=lineage.stop_fences.get(&reference_key(&reference)).map(|f|{
                 let key=format!("{}\u{1f}{}",f.requested_by,f.action_id);
                 let result=state.actions.get(&key).and_then(|a|a.result.as_ref());
@@ -208,9 +227,8 @@ impl TreeSnapshot {
                 "parentAttemptId":parent_attempt,"redactedParent":parent.state=="redacted",
                 "lineageState":if verified {"verified"} else {"legacyUnknown"},
                 "allowedActions":{"readAttempts":own_access.read_attempts,"stop":own_access.stop,"stopSelf":own_access.stop,
-                    "stopJobs":own_access.stop&&own_access.stop_jobs,"declareContinuation":false,"resumeContinuation":own_access.resume_continuation,
-                    "resumeContinuationBlockedReason":(!own_access.resume_continuation).then(|| own_access.resume_continuation_blocker
-                        .unwrap_or(ResumeContinuationBlocker::NoApprovalAuthority))},
+                    "stopJobs":own_access.stop&&own_access.stop_jobs,"declareContinuation":false,"resumeContinuation":can_resume,
+                    "resumeContinuationBlockedReason":blocker},
             });
             let details=json!({
                 "closed":ask.closed,"createdAt":ask.created_at,"updatedAt":ask.updated_at,"revision":ask.revision,

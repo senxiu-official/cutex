@@ -113,15 +113,21 @@ pub fn unpack_tar_gz_file(archive: &Path, dest: &Path) -> anyhow::Result<Vec<Ent
     unpack_tar_gz(std::io::BufReader::new(file), dest)
 }
 
+/// Apply the caller's checked free-space limit as well as the archive limit.
+pub(crate) fn unpack_tar_gz_file_with_budget(archive: &Path, dest: &Path, budget: u64) -> anyhow::Result<Vec<Entry>> {
+    let file = std::fs::File::open(archive).with_context(|| format!("open {}", archive.display()))?;
+    unpack_tar_inner(flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file)), dest, false, budget.min(MAX_TOTAL_BYTES))
+}
+
 /// Like [`unpack_tar_gz_file`], but materialise safe file links as regular files. This is reserved
 /// for the pinned python-build-standalone payload: component/release archives still refuse links.
 pub fn unpack_tar_gz_materialized_links_file(archive: &Path, dest: &Path) -> anyhow::Result<Vec<Entry>> {
     let file = std::fs::File::open(archive).with_context(|| format!("open {}", archive.display()))?;
-    unpack_tar_inner(flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file)), dest, true)
+    unpack_tar_inner(flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file)), dest, true, MAX_TOTAL_BYTES)
 }
 
 pub fn unpack_tar(mut reader: impl Read, dest: &Path) -> anyhow::Result<Vec<Entry>> {
-    unpack_tar_inner(&mut reader, dest, false)
+    unpack_tar_inner(&mut reader, dest, false, MAX_TOTAL_BYTES)
 }
 
 fn link_target(path: &str, link: &str, hard: bool) -> anyhow::Result<String> {
@@ -140,7 +146,7 @@ fn link_target(path: &str, link: &str, hard: bool) -> anyhow::Result<String> {
     sanitize(&parts.join("/"))
 }
 
-fn unpack_tar_inner(mut reader: impl Read, dest: &Path, materialize_links: bool) -> anyhow::Result<Vec<Entry>> {
+fn unpack_tar_inner(mut reader: impl Read, dest: &Path, materialize_links: bool, max_bytes: u64) -> anyhow::Result<Vec<Entry>> {
     std::fs::create_dir_all(dest)?;
     let mut entries = Vec::new();
     let mut pending_links: Vec<(String, String, bool)> = Vec::new();
@@ -191,6 +197,10 @@ fn unpack_tar_inner(mut reader: impl Read, dest: &Path, materialize_links: bool)
             b'0' | 0 | b'7' => {
                 total = total.checked_add(size).context("archive size overflow")?;
                 ensure!(total <= MAX_TOTAL_BYTES, "archive expands beyond the size limit");
+                if total > max_bytes {
+                    return Err(super::stage::upgrade_error(409, "disk_space_insufficient",
+                        "archive expands beyond the available disk space budget"));
+                }
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -338,6 +348,24 @@ pub(crate) mod writer {
 mod tests {
     use super::writer::{tar_gz, Item};
     use super::*;
+
+    #[test]
+    fn unpack_respects_the_available_disk_budget() {
+        let root = temp();
+        std::fs::create_dir(&root).unwrap();
+        let archive = root.join("payload.tar.gz");
+        std::fs::write(&archive, writer::tar_gz(&[writer::Item::File {
+            path: "payload", data: b"four", mode: 0o644,
+        }])).unwrap();
+        let blocked = root.join("blocked");
+        let error = unpack_tar_gz_file_with_budget(&archive, &blocked, 3).unwrap_err();
+        assert_eq!(error.downcast_ref::<crate::upgrade::stage::UpgradeError>().unwrap().code, "disk_space_insufficient");
+        assert!(!blocked.join("payload").exists());
+        let fits = root.join("fits");
+        unpack_tar_gz_file_with_budget(&archive, &fits, 4).unwrap();
+        assert_eq!(std::fs::read(fits.join("payload")).unwrap(), b"four");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn temp() -> PathBuf {
         std::env::temp_dir().join(format!("cutex-archive-{}", uuid::Uuid::new_v4().simple()))

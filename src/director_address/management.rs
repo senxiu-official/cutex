@@ -913,6 +913,11 @@ impl ManagementHook {
     }
 
     pub fn recover(&self, snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
+        self.recover_state(snapshot)?;
+        self.dispatch_handovers(snapshot)
+    }
+
+    fn recover_state(&self, snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
         let mut failure = None;
         self.store
             .update(&mut |ext| match recover(ext, snapshot) {
@@ -923,14 +928,18 @@ impl ManagementHook {
                 }
             })
             .map_err(store_error)?;
-        failure.map_or(Ok(()), Err)?;
-        self.dispatch_handovers(snapshot)
+        failure.map_or(Ok(()), Err)
     }
 
     /// Runs the core handover for every finalized, still-current Director
     /// change not yet dispatched, OUTSIDE the management lock, then records
     /// it. A failure leaves it for the next finalize / recovery.
     pub(crate) fn dispatch_handovers(&self, snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
+        self.dispatch_recovery_events()?;
+        self.dispatch_handover_work(snapshot)
+    }
+
+    fn dispatch_handover_work(&self, snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
         let ext = self.store.read().map_err(store_error)?;
         // Still the seat holder this change installed (compared by session,
         // so a later same-Director epoch refresh does not strand it).
@@ -961,26 +970,6 @@ impl ManagementHook {
                     && later.old_director.is_some()
             })
         };
-        for t in ext.transitions.values().filter(|t| {
-            t.state == TransitionState::Finalized && !t.event_emitted && is_director_change(t)
-        }) {
-            if let Err(error) = (self.event)(t) {
-                eprintln!("director-address event for {} deferred: {error:#}", t.change_id);
-                continue;
-            }
-            let id = t.change_id.clone();
-            self.store
-                .update(&mut |ext| {
-                    Ok(match ext.transitions.get_mut(&id) {
-                        Some(record) if !record.event_emitted => {
-                            record.event_emitted = true;
-                            true
-                        }
-                        _ => false,
-                    })
-                })
-                .map_err(store_error)?;
-        }
         for t in due {
             // §6.4: the policy decides who may act. Only a change with a
             // trustworthy old AND new Director goes to the successor's review
@@ -1031,13 +1020,53 @@ impl ManagementHook {
         }
         Ok(())
     }
+
+    fn dispatch_recovery_events(&self) -> Result<(), AgentManagementError> {
+        let ext = self.store.read().map_err(store_error)?;
+        for t in ext.transitions.values().filter(|t| {
+            t.state == TransitionState::Finalized && !t.event_emitted && is_director_change(t)
+        }) {
+            if let Err(error) = (self.event)(t) {
+                eprintln!("director-address event for {} deferred: {error:#}", t.change_id);
+                continue;
+            }
+            self.store.update(&mut |ext| {
+                Ok(match ext.transitions.get_mut(&t.change_id) {
+                    Some(record) if !record.event_emitted => {
+                        record.event_emitted = true;
+                        true
+                    }
+                    _ => false,
+                })
+            }).map_err(store_error)?;
+        }
+        Ok(())
+    }
 }
 
 impl AuthorityTransitionHook for ManagementHook {
     fn recovery_uses_directory(&self) -> bool {true}
 
     fn recover(&self, snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
-        ManagementHook::recover(self, snapshot)
+        self.recover_state(snapshot)?;
+        self.dispatch_handover_work(snapshot)
+    }
+
+    fn recovery_pending(&self, snapshot: &AgentManagementSnapshot) -> Result<bool, AgentManagementError> {
+        let ext = self.store.read().map_err(store_error)?;
+        Ok(ext.transitions.values().any(|t| {
+            t.state == TransitionState::Prepared || t.state == TransitionState::Finalized
+                && !t.handover_dispatched
+                && ((t.handover != HandoverPolicy::None && is_director_change(t)) || is_seating(t))
+        }) || snapshot.projects.iter().any(|(project, authority)| {
+            let accounted = ext.accounted_epochs.get(project).copied();
+            accounted.map_or(true, |epoch| epoch < authority.authority_epoch)
+                && !ext.transitions.values().any(|t| &t.project_id == project && t.new_epoch == authority.authority_epoch)
+        }))
+    }
+
+    fn finish_recovery(&self) -> Result<(), AgentManagementError> {
+        self.dispatch_recovery_events()
     }
 
     /// Fail closed: without a durable intent the authority never moves. A
@@ -1084,7 +1113,9 @@ impl AuthorityTransitionHook for ManagementHook {
             })
             .map_err(store_error)?;
         failure.map_or(Ok(()), Err)?;
-        self.dispatch_handovers(snapshot)
+        // The roster caller still holds authority. The event remains pending
+        // until post-commit publication or the periodic recovery worker.
+        self.dispatch_handover_work(snapshot)
     }
 
     fn finalize(
@@ -1103,7 +1134,7 @@ impl AuthorityTransitionHook for ManagementHook {
             })
             .map_err(store_error)?;
         failure.map_or(Ok(()), Err)?;
-        self.dispatch_handovers(snapshot)
+        self.dispatch_handover_work(snapshot)
     }
 }
 
@@ -1119,25 +1150,28 @@ pub fn pending_notices(ext: &ManagementExtension, recipient: &CutexSessionId) ->
         .collect()
 }
 
-/// Whether a pending notice is still deliverable: the recipient is an active
-/// member of the project now (a member who left is not told). The text is
-/// built from the CURRENT authority so an A -> B -> C catch-up never says
-/// "now B" after C took office.
+#[cfg(test)]
 pub fn notice_text(notice: &NoticeRecord, snapshot: &AgentManagementSnapshot) -> Option<String> {
     let current = snapshot.projects.get(&notice.project_id)?;
+    notice_recipient_is_member(notice, snapshot, current)
+        .then(|| render_notice_text(notice, snapshot, current))
+}
+
+fn notice_recipient_is_member(notice: &NoticeRecord, snapshot: &AgentManagementSnapshot, current: &ProjectAuthority) -> bool {
     // The current Director is told even without a ManagedAgentRecord (a
     // Director bound directly by the owner), unless its record is retired.
-    let member = match snapshot.agents.get(&notice.recipient) {
+    match snapshot.agents.get(&notice.recipient) {
         Some(a) => {
             a.retired_at.is_none()
                 && (current_project_id(snapshot, a).as_ref() == Some(&notice.project_id)
                     || a.cutex_session_id == current.authorized_director_session)
         }
         None => notice.recipient == current.authorized_director_session,
-    };
-    if !member {
-        return None;
     }
+}
+
+/// Use the current authority for catch-up notices, including after A → B → C.
+fn render_notice_text(notice: &NoticeRecord, snapshot: &AgentManagementSnapshot, current: &ProjectAuthority) -> String {
     let name = |id: &CutexSessionId| {
         snapshot
             .agents
@@ -1166,7 +1200,7 @@ pub fn notice_text(notice: &NoticeRecord, snapshot: &AgentManagementSnapshot) ->
         text.push_str(&format!(" {} earlier change(s) are included in this summary.", notice.chain.len() + usize::from(moved_on)));
     }
     text.push_str(" Address the Director as `director`; nothing to do unless you have open project work. This is information, not a task.");
-    Some(text)
+    text
 }
 
 pub fn mark_notice(ext: &mut ManagementExtension, key: &str, state: NoticeState) -> bool {
@@ -1702,6 +1736,7 @@ impl ExtensionStateStore for ManagementStore {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::config::instance::{scoped_test_selection, Selection};
     use crate::agent_management::{
         AgentActionRecord, AgentManagementPhaseEvent, AgentManagementProvider, AgentManagementReceiptSchema,
         AgentManagementSchema, CurrentProjectMembership, ManagedAgentRecord, ManagedAgentSpec,
@@ -1939,6 +1974,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn offline_notices_do_not_render_and_resume_in_the_original_order() {
+        let mut before = roster("a", 1, false);
+        for i in 0..512 {
+            let id = format!("offline-{i:04}");
+            before.agents.insert(sid(&id), agent(&id, Some("p1"), false));
+        }
+        let mut after = before.clone();
+        set_authority(&mut after, "b", 2);
+        let mut ext = ManagementExtension::default();
+        change(&mut ext, &before, &after, &intent("to-b-offline", Some(("a", 1)), ("b", 2)));
+        after.agents.get_mut(&sid("m2")).unwrap().retired_at = Some(ts());
+        let retired_key = notice_key(&pid("p1"), 2, &sid("m2"));
+
+        let before_tick = ext.clone();
+        for _ in 0..3 {
+            let ((due, gone), work) = crate::store::metrics::measure(|| {
+                pending_notice_dispatches(&ext, &after, |_| false, |_, _, _| {
+                    panic!("rendering an offline notice repeats configuration and short-ID reads");
+                })
+            });
+            assert!(due.is_empty());
+            assert_eq!(gone, [retired_key.clone()], "retired membership is still checked while offline");
+            assert_eq!(work.sql_statements, 0);
+        }
+        assert_eq!(ext, before_tick, "a skipped notice stays pending");
+
+        let online = BTreeSet::from([sid("offline-0511"), sid("m1"), sid("offline-0001")]);
+        let expected: Vec<_> = ext.notices.values().filter(|n| online.contains(&n.recipient)).collect();
+        let mut renders = 0;
+        let (due, _) = pending_notice_dispatches(&ext, &after, |id| online.contains(id), |notice, roster, authority| {
+            renders += 1;
+            render_notice_text(notice, roster, authority)
+        });
+        assert_eq!(renders, online.len());
+        assert_eq!(due.len(), expected.len());
+        for (dispatch, notice) in due.iter().zip(&expected) {
+            assert_eq!(dispatch.target, notice.recipient);
+            assert_eq!(dispatch.external_message_id, notice_external_id(&notice.key));
+            assert_eq!(Some(dispatch.text.as_str()), notice_text(notice, &after).as_deref());
+        }
+
+        let delivered = expected[0].key.clone();
+        mark_notice(&mut ext, &delivered, NoticeState::Delivered);
+        let (remaining, _) = pending_notice_dispatches(&ext, &after, |id| online.contains(id), render_notice_text);
+        assert_eq!(remaining.len(), renders - 1);
+        assert!(remaining.iter().all(|dispatch| dispatch.external_message_id != notice_external_id(&delivered)));
+    }
+
+    #[test]
     fn finalize_after_the_authority_moved_on_is_superseded_without_notices() {
         let s1 = roster("a", 1, false);
         let mut s3 = s1.clone();
@@ -2009,6 +2093,7 @@ pub(crate) mod tests {
             authorized_director_session: sid(director),
             expected_authorized_director_session: expected.map(|e| sid(e.0)),
             expected_authority_epoch: expected.map(|e| e.1),
+            workspace_root: expected.is_none().then(|| std::env::temp_dir().to_string_lossy().into_owned()),
         })
     }
 
@@ -2339,6 +2424,7 @@ pub(crate) mod tests {
     #[test]
     fn a_finalized_change_emits_its_ui_event_once_and_retries_a_failed_append() {
         let root = provider_root("event");
+        let _instance = scoped_test_selection(Selection::Custom(root.clone()));
         let store: Arc<dyn ExtensionStateStore> = Arc::new(ManagementStore::at(root.join("director-address")));
         let events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
         let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2436,9 +2522,70 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn owner_rotation_publishes_through_real_journal_outside_authority() {
+        use crate::management::control_plane::HumanManagementProjectMutationKind as K;
+        use crate::management::v2::integration_events::append_project_director_changed_at;
+        use crate::management::v2::repository::{EventRepository, ReplayQuery};
+
+        let root = provider_root("owner-event-journal");
+        let _instance = scoped_test_selection(Selection::Custom(root.clone()));
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let journal = Arc::new(EventRepository::open(
+            root.join("events"),
+            crate::platform::host::current_host_name(),
+        ).unwrap());
+        let sink = Arc::clone(&journal);
+        let (store, mut hook, _) = recording_hook(&root);
+        Arc::get_mut(&mut hook).unwrap().event = Arc::new(move |transition| {
+            append_project_director_changed_at(
+                &sink,
+                event_owner(transition).as_str(),
+                &transition.change_id,
+                director_changed_params(transition),
+            )
+        });
+        let provider = owner_provider(&root, hook);
+        run_owner(&provider, &owner_mutation("create", None, K::CreateProject {
+            presentation: crate::agent_management::ProjectPresentationInput {
+                display_name: "P1".into(),
+                badge_label: "P".into(),
+                color: crate::agent_management::ProjectPaletteColor::Green,
+                icon: None,
+            },
+            workspace_root: Some(workspace.to_str().unwrap().into()),
+            director_cutex_session_id: Some(sid("a")),
+            create_workspace_root: false,
+        })).unwrap();
+        let rotate = owner_mutation("rotate", Some(1), K::RotateDirector {
+            successor_cutex_session_id: sid("b"),
+        });
+        run_owner(&provider, &rotate).unwrap();
+        run_owner(&provider, &rotate).unwrap();
+        provider.recover_authority_hook().unwrap();
+
+        let id = change_id(&pid("p1"), &aid("rotate"));
+        assert!(store.read().unwrap().transitions[&id].event_emitted);
+        let metadata = journal.stream_metadata().unwrap();
+        let page = journal.page(ReplayQuery {
+            stream_id: Some(metadata.stream_id),
+            after: None,
+            limit: 10,
+            cutex_session_id: Some("cutex.b".into()),
+        }).unwrap();
+        assert_eq!(page.events.len(), 1);
+        let event = page.events[0].cutex.as_ref().unwrap();
+        assert_eq!(event.method, DIRECTOR_CHANGED_METHOD);
+        assert_eq!(event.params["changeId"], id);
+    }
+
+    #[test]
     fn owner_rotate_and_clear_go_through_the_hook_with_notices_events_and_owner_only_scope() {
         use crate::management::control_plane::HumanManagementProjectMutationKind as K;
         let root = provider_root("owner");
+        let _instance = scoped_test_selection(Selection::Custom(root.clone()));
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
         let (store, hook, calls) = recording_hook(&root);
         let provider = owner_provider(&root, hook);
         run_owner(&provider, &owner_mutation("create", None, K::CreateProject {
@@ -2448,7 +2595,7 @@ pub(crate) mod tests {
                 color: crate::agent_management::ProjectPaletteColor::Green,
                 icon: None,
             },
-            workspace_root: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
             director_cutex_session_id: Some(sid("a")),
             create_workspace_root: false,
         }))
@@ -2487,13 +2634,13 @@ pub(crate) mod tests {
             vec![
                 // initial seating: owner-only scope (no stamped work: a no-op)
                 "owner-scope p1 None->Some(\"cutex.a\")".to_string(),
-                "event Some(\"cutex.a\")->Some(\"cutex.b\") cleared=false".into(),
                 "handover p1 cutex.a->cutex.b trusted=false".into(),
-                "event Some(\"cutex.b\")->None cleared=true".into(),
+                "event Some(\"cutex.a\")->Some(\"cutex.b\") cleared=false".into(),
                 "owner-scope p1 Some(\"cutex.b\")->None".into(),
+                "event Some(\"cutex.b\")->None cleared=true".into(),
                 // assignment after the clear retargets the clear's owner rows
-                "event None->Some(\"cutex.c\") cleared=false".into(),
                 "owner-scope p1 None->Some(\"cutex.c\")".into(),
+                "event None->Some(\"cutex.c\") cleared=false".into(),
             ]
         );
         // a refused owner mutation prepares nothing durable
@@ -2505,6 +2652,9 @@ pub(crate) mod tests {
     fn an_owner_mutation_intent_is_settled_by_recovery_from_the_durable_mutation_record() {
         use crate::management::control_plane::HumanManagementProjectMutationKind as K;
         let root = provider_root("owner-recover");
+        let _instance = scoped_test_selection(Selection::Custom(root.clone()));
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
         let (store, hook, _) = recording_hook(&root);
         let provider = owner_provider(&root, hook.clone());
         run_owner(&provider, &owner_mutation("create", None, K::CreateProject {
@@ -2514,7 +2664,7 @@ pub(crate) mod tests {
                 color: crate::agent_management::ProjectPaletteColor::Green,
                 icon: None,
             },
-            workspace_root: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
             director_cutex_session_id: Some(sid("a")),
             create_workspace_root: false,
         }))
@@ -2611,6 +2761,7 @@ pub(crate) mod tests {
     #[test]
     fn a_newer_sidecar_version_refuses_director_changes_without_touching_it() {
         let root = provider_root("newer");
+        let _instance = scoped_test_selection(Selection::Custom(root.clone()));
         let (store, hook, _) = recording_hook(&root);
         let provider = AgentManagementProvider::open(root.join("am")).unwrap().with_authority_hook(hook);
         bind(&provider, "init", "a", None).unwrap();
@@ -2836,10 +2987,45 @@ fn source_start(source_message_id: &str, target: &CutexSessionId) -> anyhow::Res
     Ok(Some((canonical.content, outcome)))
 }
 
+fn pending_notice_dispatches(
+    ext: &ManagementExtension,
+    roster: &AgentManagementSnapshot,
+    mut runtime_available: impl FnMut(&CutexSessionId) -> bool,
+    mut render: impl FnMut(&NoticeRecord, &AgentManagementSnapshot, &ProjectAuthority) -> String,
+) -> (Vec<DirectorDispatch>, Vec<String>) {
+    let mut due = Vec::new();
+    let mut gone = Vec::new();
+    for notice in ext.notices.values().filter(|notice| notice.state == NoticeState::Pending) {
+        let Some(authority) = roster.projects.get(&notice.project_id) else { continue };
+        if !notice_recipient_is_member(notice, roster, authority) {
+            gone.push(notice.key.clone());
+            continue;
+        }
+        // Keep offline members' notices pending. Rendering consults display
+        // settings and the short-ID index, so do it only for a dispatchable recipient.
+        if runtime_available(&notice.recipient) {
+            due.push(DirectorDispatch {
+                principal: crate::agent_bus::identity::agent_management_system_principal(),
+                metadata: AgentManagementMessageMetadata {
+                    schema: crate::agent_management::AgentManagementSchema::V1,
+                    requested_by_director: authority.authorized_director_session.clone(),
+                    requested_by_operator: None,
+                },
+                target: notice.recipient.clone(),
+                text: render(notice, roster, authority),
+                external_message_id: notice_external_id(&notice.key),
+                kind: DispatchKind::Notice { key: notice.key.clone() },
+            });
+        }
+    }
+    (due, gone)
+}
+
 /// Everything due now: approved adoptions whose authority still holds (an
 /// adoption whose epoch moved is marked Stale and its review reopened) and
-/// pending notices whose recipient is still a member (others superseded).
-pub fn pending_dispatches() -> anyhow::Result<Vec<DirectorDispatch>> {
+/// pending notices for members with a runtime. Offline members keep their
+/// notice; a recipient who left is superseded.
+pub fn pending_dispatches(runtime_available: impl FnMut(&CutexSessionId) -> bool) -> anyhow::Result<Vec<DirectorDispatch>> {
     let store = default_store_or_file()?;
     let ext = store.read()?;
     let actions = ext.adoptions.values().filter(|r| may_submit(r)).map(|r|r.source_action_id.clone()).collect::<Vec<_>>();
@@ -2847,7 +3033,6 @@ pub fn pending_dispatches() -> anyhow::Result<Vec<DirectorDispatch>> {
     let mut out = Vec::new();
     let mut stale = Vec::new();
     let mut reconcile = Vec::new();
-    let mut gone = Vec::new();
     for receipt in ext.adoptions.values().filter(|r| may_submit(r)) {
         // Dispatch fence: the source must still be quarantined and provably
         // undelivered right now. Discarded, missing, or possibly in the
@@ -2878,24 +3063,8 @@ pub fn pending_dispatches() -> anyhow::Result<Vec<DirectorDispatch>> {
             Err(why) => eprintln!("director-address adoption {} not sent: {why}", receipt.adoption_id),
         }
     }
-    for notice in ext.notices.values().filter(|n| n.state == NoticeState::Pending) {
-        let Some(authority) = roster.projects.get(&notice.project_id) else { continue };
-        match notice_text(notice, &roster) {
-            Some(text) => out.push(DirectorDispatch {
-                principal: crate::agent_bus::identity::agent_management_system_principal(),
-                metadata: AgentManagementMessageMetadata {
-                    schema: crate::agent_management::AgentManagementSchema::V1,
-                    requested_by_director: authority.authorized_director_session.clone(),
-                    requested_by_operator: None,
-                },
-                target: notice.recipient.clone(),
-                text,
-                external_message_id: notice_external_id(&notice.key),
-                kind: DispatchKind::Notice { key: notice.key.clone() },
-            }),
-            None => gone.push(notice.key.clone()),
-        }
-    }
+    let (notices, gone) = pending_notice_dispatches(&ext, &roster, runtime_available, render_notice_text);
+    out.extend(notices);
     // Reconcile sent / unknown adoptions from the bus record of exactly
     // their message id: never a resend, a missing record stays unknown.
     let mut settled = Vec::new();
@@ -2999,14 +3168,15 @@ pub fn validate_director_notice(
     if notice.recipient.as_str() != owner {
         return Err("notice_recipient_conflict");
     }
-    if notice.state == NoticeState::Superseded || notice_text(notice, roster).is_none() {
+    let authority = roster.projects.get(&notice.project_id).ok_or("notice_not_deliverable")?;
+    if notice.state == NoticeState::Superseded || !notice_recipient_is_member(notice, roster, authority) {
         return Err("notice_not_deliverable");
     }
     // The canonical text was frozen at queue time: once ANOTHER Director
     // holds the seat it would name the wrong one, and the newer notice covers
     // it. A same-Director epoch refresh queues no notice, so it must not
     // suppress this one (compare sessions, not epochs).
-    if roster.projects.get(&notice.project_id).map(|a| &a.authorized_director_session) != Some(&notice.new_director) {
+    if authority.authorized_director_session != notice.new_director {
         return Err("notice_superseded");
     }
     Ok(())

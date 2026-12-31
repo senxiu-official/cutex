@@ -291,7 +291,11 @@ fn nextup_registered_producer_constructor_set_is_closed() {
         ["timeline", "nextUp", "pendingNotes", "none"]
     );
     let controls: BTreeSet<_> = [
-        "src/services/change_notice.rs::queued",
+        "src/services/change_notice.rs::queued_with",
+        // Existing r356 producers: batched changes, artifact updates and reviewed replay.
+        "src/agent_bus/operation_notice_delivery.rs::envelope",
+        "src/artifacts/store/version_notices.rs::enqueue",
+        "src/management/v2/incoming_review/replay.rs::drain_replays",
         "src/agent_bus/claude_task.rs::send_request",
         "src/agent_bus/client.rs::agent_message_send_request",
         "src/agent_bus/client.rs::peer_tell_send_request",
@@ -331,6 +335,10 @@ fn nextup_registered_producer_constructor_set_is_closed() {
         "src/asks/ledger.rs::results_jobs",
         "src/management/v2/agent_bus_state.rs::ledger_input",
         "src/management/v2/input_ledger_bus.rs::tell_refused",
+        "src/management/v2/input_ledger_owner.rs::ingress_received",
+        "src/management/v2/input_ledger_owner.rs::maintenance_held",
+        "src/management/v2/input_ledger_owner.rs::maintenance_handoff",
+        "src/management/v2/mention_grants.rs::submit",
         "src/management/v2/input_ledger_owner.rs::native_accepted",
         "src/management/v2/input_ledger_owner.rs::native_sending",
         "src/management/v2/input_ledger_owner.rs::native_unknown",

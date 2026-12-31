@@ -1,5 +1,6 @@
 //! Exact integration identities: growing durable evidence, bounded resident working set.
-//! Caller holds the v1 cross-process lock, including during migration and append.
+//! The v1 lock serializes publication, authority reads and append. A cold
+//! opener may prepare a private, unpublished migration before taking it.
 
 use std::{
     fmt, fs,
@@ -8,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use crate::platform::file_stamp::FileStamp;
 use anyhow::Context;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -53,19 +55,244 @@ pub(super) enum Identity {
     Committed,
 }
 
-impl Ledger {
-    pub(super) fn open(root: &Path) -> anyhow::Result<Self> {
-        let path = root.join(DATABASE);
-        // Do not manufacture a new DB from an r257 marker after deletion/loss.
-        let existed = path.try_exists()?;
-        if !existed {
-            let _file = create_private(&path)?;
+// Existing databases change in place while waiting for the fence. Compare
+// their file identity only. An unpublished draft must also match its stamp.
+#[derive(PartialEq, Eq)]
+struct FileId {
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(windows)]
+    native: crate::platform::private_fs::FileIdentity,
+    created: Option<std::time::SystemTime>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    id: FileId,
+    stamp: FileStamp,
+}
+
+impl Snapshot {
+    fn from_file(file: &fs::File) -> anyhow::Result<Self> {
+        let meta = file.metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            anyhow::ensure!(
+                meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "redirected integration ledger file"
+            );
+            Ok(Self {
+                id: FileId {
+                    native: crate::platform::private_fs::identity(file)?,
+                    created: meta.created().ok(),
+                },
+                stamp: FileStamp::from_metadata(&meta)
+                    .context("unexpected integration ledger file type")?,
+            })
         }
-        let mut connection = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        #[cfg(not(windows))]
+        Self::from_metadata(&meta)
+    }
+
+    #[cfg(not(windows))]
+    fn from_metadata(meta: &fs::Metadata) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            id: FileId {
+                #[cfg(unix)]
+                inode: (meta.dev(), meta.ino()),
+                created: meta.created().ok(),
+            },
+            stamp: FileStamp::from_metadata(meta)
+                .context("unexpected integration ledger file type")?,
+        })
+    }
+}
+
+struct Draft {
+    path: std::path::PathBuf,
+    original: FileId,
+    completed: Option<FileStamp>,
+    legacy: Option<Snapshot>,
+}
+
+impl Draft {
+    fn matches(&self, current: &Snapshot) -> bool {
+        current.id == self.original
+            && self
+                .completed
+                .as_ref()
+                .is_none_or(|stamp| stamp == &current.stamp)
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        // Do not unlink a replacement at the randomly chosen path.
+        if let Ok(Some(current)) = inspect(&self.path, true) {
+            if self.matches(&current) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+pub(super) struct Prepared {
+    existing: Option<FileId>,
+    draft: Option<Draft>,
+}
+
+#[cfg(windows)]
+fn inspect(path: &Path, _private: bool) -> anyhow::Result<Option<Snapshot>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    // Capture the volume, 128-bit file ID and timestamps from one short-lived
+    // handle. Creation time alone can survive a copy or NTFS name tunneling.
+    let file = match fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Some(Snapshot::from_file(&file)?))
+}
+
+#[cfg(not(windows))]
+fn inspect(path: &Path, private: bool) -> anyhow::Result<Option<Snapshot>> {
+    // Never open a raw descriptor on a live SQLite inode on Unix. Closing
+    // even a separate descriptor would release the process's SQLite locks.
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        anyhow::ensure!(
+            meta.uid() == uid && meta.mode() & 0o7777 == 0o600 && meta.nlink() == 1,
+            "expected a private, single-link integration database"
+        );
+    }
+    Ok(Some(Snapshot::from_metadata(&meta)?))
+}
+
+pub(super) fn prepare(root: &Path) -> anyhow::Result<Prepared> {
+    if let Some(current) = inspect(&root.join(DATABASE), true)? {
+        return Ok(Prepared {
+            existing: Some(current.id),
+            draft: None,
+        });
+    }
+    #[cfg(test)]
+    super::LOOKUP_LOCK_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
+    let legacy = inspect(&root.join(LEGACY), false)?;
+    let tmp = root.join(format!(".integration-init-{}", uuid::Uuid::new_v4()));
+    // No descriptor to this inode may survive publication. On Unix even
+    // closing an unrelated raw fd would release SQLite process locks.
+    let file = create_private(&tmp)?;
+    let mut draft = Draft {
+        path: tmp,
+        original: Snapshot::from_file(&file)?.id,
+        completed: None,
+        legacy,
+    };
+    drop(file);
+    let (db, _) = Ledger::load(root, &draft.path)?;
+    db.close().map_err(|(_, e)| e)?;
+    let current = inspect(&draft.path, true)?.context("integration draft disappeared")?;
+    anyhow::ensure!(current.id == draft.original, "integration draft replaced");
+    draft.completed = Some(current.stamp);
+    Ok(Prepared {
+        existing: None,
+        draft: Some(draft),
+    })
+}
+
+impl Ledger {
+    #[cfg(test)]
+    pub(super) fn open(root: &Path) -> anyhow::Result<Self> {
+        Self::open_prepared(root, &prepare(root))
+    }
+
+    pub(super) fn open_prepared(
+        root: &Path,
+        prepared: &anyhow::Result<Prepared>,
+    ) -> anyhow::Result<Self> {
+        let path = root.join(DATABASE);
+        let legacy = root.join(LEGACY);
+        let (connection, marker) = if let Some(current) = inspect(&path, true)? {
+            if let Some(expected) = prepared.as_ref().ok().and_then(|p| p.existing.as_ref()) {
+                anyhow::ensure!(&current.id == expected, "integration database replaced");
+            }
+            // A competing first opener wins. Validate the actual schema,
+            // seal and marker, even when our own preparation failed.
+            Self::load(root, &path)?
+        } else {
+            let ready = prepared
+                .as_ref()
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?
+                .draft
+                .as_ref()
+                .context("integration dedupe database disappeared")?;
+            anyhow::ensure!(
+                inspect(&legacy, false)? == ready.legacy,
+                "integration dedupe legacy state changed during preparation"
+            );
+            anyhow::ensure!(
+                ready.completed.is_some()
+                    && inspect(&ready.path, true)?.is_some_and(|current| ready.matches(&current)),
+                "integration dedupe draft changed during preparation"
+            );
+            #[cfg(unix)]
+            crate::platform::sqlite_file::publish_new(&ready.path, &path)?;
+            #[cfg(not(unix))]
+            {
+                fs::hard_link(&ready.path, &path)?;
+                fs::remove_file(&ready.path)?;
+            }
+            let installed = inspect(&path, true)?.context("integration database disappeared")?;
+            anyhow::ensure!(
+                installed.id == ready.original,
+                "integration publication replaced"
+            );
+            (Self::connect(&path)?, false)
+        };
+        // A crash before the marker leaves an unsealed, fully imported
+        // database. Reopening replays the v1 identities idempotently.
+        if !marker {
+            crate::config::atomic::write_private_bytes_atomic(&legacy, MARKER)?;
+        }
+        connection.execute("UPDATE metadata SET sealed=1 WHERE id=1 AND sealed=0", [])?;
+        Ok(Self(connection))
+    }
+
+    fn connect(path: &Path) -> anyhow::Result<Connection> {
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        connection.busy_timeout(Duration::from_secs(5))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch(
+            "PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; \
+             PRAGMA synchronous=FULL;",
+        )?;
+        Ok(db)
+    }
+
+    fn load(root: &Path, path: &Path) -> anyhow::Result<(Connection, bool)> {
+        let mut connection = Self::connect(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let app: i64 = connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
         let initialize = version == 0 && app == 0;
@@ -81,10 +308,7 @@ impl Ledger {
                 "unrecognized integration dedupe database cannot be initialized"
             );
         }
-        connection.execute_batch(
-            "PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; \
-             PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE;",
-        )?;
+        connection.execute_batch("PRAGMA journal_mode=DELETE;")?;
         let transaction = connection.transaction()?;
         if initialize {
             transaction.execute_batch(
@@ -99,6 +323,7 @@ impl Ledger {
         let sealed: bool =
             transaction.query_row("SELECT sealed FROM metadata WHERE id=1", [], |r| r.get(0))?;
         let legacy = root.join(LEGACY);
+        inspect(&legacy, false)?;
         let marker = match fs::File::open(&legacy) {
             Ok(file) => {
                 let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
@@ -141,14 +366,7 @@ impl Ledger {
                 connection.execute_batch(&format!("ALTER TABLE integration_lookup_checkpoint ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))?;
             }
         }
-        // A v2 marker intentionally makes r256 fail closed until an explicit
-        // downgrade export. First persist the DB, then the marker, then permit
-        // new appends. Reimporting v1 after an interrupted migration is safe.
-        if !marker {
-            crate::config::atomic::write_private_bytes_atomic(&legacy, MARKER)?;
-        }
-        connection.execute("UPDATE metadata SET sealed=1 WHERE id=1 AND sealed=0", [])?;
-        Ok(Self(connection))
+        Ok((connection, marker))
     }
 
     pub(super) fn identity(&self, key: &str) -> anyhow::Result<Option<Identity>> {
@@ -379,8 +597,12 @@ impl<'de> Visitor<'de> for Keys<'_> {
 }
 
 fn read_only(root: &Path) -> anyhow::Result<Connection> {
-    let connection =
-        Connection::open_with_flags(root.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let path = root.join(DATABASE);
+    inspect(&path, true)?.context("integration dedupe database missing")?;
+    let connection = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     connection.busy_timeout(Duration::from_secs(2))?;
     connection
         .execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
@@ -570,7 +792,7 @@ fn replace_export(root: &Path, source: &str, target: &str) -> anyhow::Result<()>
 mod tests {
     use super::*;
 
-    fn root(label: &str) -> std::path::PathBuf {
+    pub(super) fn root(label: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
             "cutex-integration-ledger-{label}-{}",
             uuid::Uuid::new_v4()
@@ -771,3 +993,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "integration_bootstrap_tests.rs"]
+mod bootstrap_tests;

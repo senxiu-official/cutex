@@ -1,4 +1,5 @@
 //! One-shot, read-only official-profile usage refresh for the Profiles workspace.
+use cutex::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
@@ -224,7 +225,7 @@ fn get_json(
     for (name, value) in headers {
         request = request.header(*name, value.as_str());
     }
-    let mut response = request.call().map_err(|error| {
+    let mut response = checked_operation!(Http, request.call()).map_err(|error| {
         if let Some(message) = cutex::config::proxy_outbound::proxy_error_message(&error) {
             return anyhow::anyhow!("official usage endpoint unavailable: {message}");
         }

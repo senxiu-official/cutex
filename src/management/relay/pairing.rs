@@ -262,7 +262,11 @@ fn predecessor(store: &Store, user: &str, key_hash: &str, previous: Option<&str>
         .find(|id| of_user(id) && devices.iter().any(|t| &t.token_id == id && t.kind == KIND_DEVICE)))
 }
 pub(super) fn create(store: &Store, b: &Value) -> anyhow::Result<Value> {
-    create_with_urls(store, b, crate::management::listeners::pairing_urls())
+    let include_tailnet = match b.get("includeTailnet") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| err(400, "relay_invalid_request"))?,
+    };
+    create_with_urls(store, b, crate::management::listeners::mobile_pairing_urls(include_tailnet))
 }
 fn create_with_urls(store: &Store, b: &Value, direct: Vec<String>) -> anyhow::Result<Value> {
     store.locked(||{
@@ -712,9 +716,7 @@ mod tests {
     }
     impl Fixture {
         fn new(scope: &str) -> Self {
-            let root = crate::config::paths::home_dir()
-                .unwrap()
-                .join(format!("qr-{}", uuid::Uuid::new_v4()));
+            let root = std::env::temp_dir().join(format!("qr-{}", uuid::Uuid::new_v4()));
             let store = Store::at(
                 root.join("relay"),
                 ClientTokenStore::at(root.join("tokens")),
@@ -1002,6 +1004,7 @@ mod tests {
         assert_eq!(requested["payload"]["caMode"], "fetch");
         assert!(requested["payload"].get("caDer").is_none());
         assert!(create(&f.store, &json!({"caMode":"unknown"})).is_err());
+        assert!(create(&f.store, &json!({"includeTailnet":"true"})).is_err());
     }
     #[test]
     fn bootstrap_hash_only_first_handshake_fetches_ca_without_trust_all() {
@@ -1245,6 +1248,11 @@ mod tests {
     }
     #[test]
     fn bootstrap_challenge_and_connection_budgets_are_separate() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::relay::pairing::tests::bootstrap_challenge_and_connection_budgets_are_separate",
+        ) {
+            return;
+        }
         let _f = Fixture::new("full");
         let mut permits = vec![];
         for _ in 0..8 {
@@ -1288,6 +1296,7 @@ mod tests {
                     "management::relay::pairing::tests::bootstrap_recovery_child",
                     "--test-threads=1",
                 ])
+                .env_remove("TETHYS_UNE_QR_RECOVERY_ROOT")
                 .env("CUTEX_QR_RECOVERY_ROOT", &f.root)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -1316,6 +1325,12 @@ mod tests {
     }
     #[test]
     fn bootstrap_real_slow_handshake_flood_preserves_work_and_local_admission() {
+        // This test needs all eight bootstrap permits, including those used by switch tests.
+        if crate::test_support::test_runs_in_private_home(
+            "management::relay::pairing::tests::bootstrap_real_slow_handshake_flood_preserves_work_and_local_admission",
+        ) {
+            return;
+        }
         use std::sync::atomic::AtomicUsize;
         let f = Fixture::new("full");
         let applied = f.apply();
@@ -1412,7 +1427,7 @@ mod tests {
     }
     #[test]
     fn bootstrap_recovery_child() {
-        let Some(root) = std::env::var_os("CUTEX_QR_RECOVERY_ROOT") else {
+        let Some(root) = crate::config::env::var_os("CUTEX_QR_RECOVERY_ROOT") else {
             return;
         };
         let root = PathBuf::from(root);
@@ -1426,9 +1441,7 @@ mod tests {
     #[test]
     fn bootstrap_direct_only_and_cross_route_use_the_same_request_and_code() {
         let mut f = Fixture::new("read");
-        let root = crate::config::paths::home_dir()
-            .unwrap()
-            .join(format!("qr-direct-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("qr-direct-{}", uuid::Uuid::new_v4()));
         f.store = Store::at(
             root.join("relay"),
             ClientTokenStore::at(root.join("tokens")),

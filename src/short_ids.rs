@@ -369,6 +369,35 @@ pub(crate) fn session_index() -> anyhow::Result<std::sync::Arc<Index>> {
     Ok(index)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FENCED_DISPLAY_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Rendering needs ID uniqueness only. Keep the name-bearing lookup index
+/// separate and never hold the display cache across database access.
+pub(crate) fn display_index_at(path: &std::path::Path) -> anyhow::Result<std::sync::Arc<Index>> {
+    #[cfg(test)]
+    if crate::agent_management::host_fence_registered() {
+        FENCED_DISPLAY_READS.with(|reads| reads.set(reads.get() + 1));
+    }
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Cache = Option<(std::path::PathBuf, crate::store::ChangeCursor, Arc<Index>)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let lock = || CACHE.get_or_init(Default::default).lock()
+        .map_err(|_| anyhow::anyhow!("short-ID display cache poisoned"));
+    let cached = lock()?.as_ref().filter(|(db, _, _)| db == path).cloned();
+    let known = cached.as_ref().map(|(_, cursor, _)| cursor);
+    match crate::session::store::display_ids_at(path, known)? {
+        None => Ok(cached.expect("unchanged cursor requires an existing display index").2),
+        Some((cursor, ids)) => {
+            let index = Arc::new(Index::new(ids.into_iter().map(Entry::id)));
+            *lock()? = Some((path.to_owned(), cursor, index.clone()));
+            Ok(index)
+        }
+    }
+}
+
 pub fn display(id: &str) -> String {
     let settings = settings();
     if settings.display == Display::Full {
@@ -376,7 +405,8 @@ pub fn display(id: &str) -> String {
     }
     let index = match Kind::of(id) {
         Some(Kind::Session) => {
-            return session_index()
+            return crate::session::store::cutex_sessions_path()
+                .and_then(|path| display_index_at(&path))
                 .map(|index| index.short(id, settings.minimum()))
                 .unwrap_or_else(|_| id.into())
         }
@@ -386,17 +416,8 @@ pub fn display(id: &str) -> String {
                 .unwrap_or_else(|_| id.into())
         }
         Some(_) => crate::asks::store::AskStore::open_default()
-            .and_then(|store| store.display_snapshot())
-            .map(|state| {
-                Index::new(
-                    state
-                        .asks
-                        .keys()
-                        .chain(state.questions.keys())
-                        .chain(state.artifacts.keys())
-                        .map(|id| Entry::id(id.clone())),
-                )
-            }),
+            .and_then(|store| store.overview_ids())
+            .map(|ids| Index::new(ids.into_iter().map(Entry::id))),
         None => return id.into(),
     };
     index
@@ -480,6 +501,8 @@ pub fn render_value(value: &mut Value, index: &Index, settings: Settings) {
                         | "answers"
                         | "preview"
                         | "title"
+                        | "scope"
+                        | "targetScope"
                         | "name"
                         | "note"
                         | "questions"

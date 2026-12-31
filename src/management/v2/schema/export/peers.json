@@ -145,7 +145,8 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 100000,
-              "default": 60
+              "default": 60,
+              "description": "Hourly ask limit. Inbound agent_tell uses the same setting separately for each sender on the authenticated peer. Wake limits are independent."
             },
             "accept": {
               "type": "boolean",
@@ -162,7 +163,7 @@
               "minimum": 1,
               "maximum": 100000,
               "default": 60,
-              "description": "Wakes from this peer per hour; beyond it a wake is delivered as a note (wakeDowngraded, reason rate_limited). Absent from older daemons (= 60)."
+              "description": "Wakes per sender on this peer in a rolling hour. At the limit the message is delivered as a note with wakeDowngraded, reason rate_limited and wakeRateLimit. Older daemons default to 60."
             },
             "assumedCaps": {
               "$ref": "#/$defs/caps",
@@ -218,6 +219,12 @@
           "type": "string",
           "pattern": "^ci-[a-fA-F0-9]{32}$"
         },
+        "ownHostUndo": {
+          "$ref": "#/$defs/ownHostUndo"
+        },
+        "ownHostLastRevert": {
+          "$ref": "#/$defs/ownHostLastRevert"
+        },
         "label": {
           "type": "string",
           "pattern": "^[a-z0-9-]{1,32}$"
@@ -234,6 +241,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "relayUrl": {
+          "type": "string",
+          "description": "Optional first-choice HTTP relay on a literal loopback address."
         },
         "enabled": {
           "type": "boolean"
@@ -525,6 +536,61 @@
         }
       }
     },
+    "ownHostUndoField": {
+      "enum": ["exports", "accept", "review", "assumedCaps", "tellWake", "visibility"]
+    },
+    "ownHostUndo": {
+      "type": "object",
+      "required": ["epoch", "undoId", "fields", "appliedAt"],
+      "properties": {
+        "epoch": { "type": "string", "description": "Empty for an ordinary pairing." },
+        "undoId": { "type": "string", "format": "uuid" },
+        "fields": { "type": "array", "items": { "$ref": "#/$defs/ownHostUndoField" } },
+        "appliedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ownHostLastRevert": {
+      "type": "object",
+      "description": "The latest completed restore attempt for this peer and epoch. A newer ownHostUndo may coexist.",
+      "required": ["epoch", "undoId", "complete", "restoredAt"],
+      "properties": {
+        "epoch": { "type": "string" },
+        "undoId": { "type": "string", "format": "uuid" },
+        "complete": { "type": "boolean" },
+        "restoredAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "revertOwnHostRequest": {
+      "description": "POST /v2/peers/{peerId}/revert-own-host. Capability peer-own-host-revert.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["epoch", "undoId", "actionId"],
+      "properties": {
+        "epoch": { "type": "string" },
+        "undoId": { "type": "string", "format": "uuid" },
+        "actionId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" }
+      }
+    },
+    "revertOwnHostResponse": {
+      "type": "object",
+      "required": ["peer", "revert"],
+      "properties": {
+        "peer": { "$ref": "#/$defs/peer" },
+        "revert": {
+          "type": "object",
+          "required": ["epoch", "fields", "complete"],
+          "properties": {
+            "epoch": { "type": "string" },
+            "fields": {
+              "type": "object",
+              "propertyNames": { "$ref": "#/$defs/ownHostUndoField" },
+              "additionalProperties": { "enum": ["restored", "kept", "already"] }
+            },
+            "complete": { "type": "boolean" }
+          }
+        }
+      }
+    },
     "patchRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -537,6 +603,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "relayUrl": {
+          "type": ["string", "null"],
+          "description": "Full local owner only. Set an HTTP URL with a literal loopback address and an explicit non-default port, or clear with null. While set, try the relay followed by urls in configured order."
         },
         "enabled": {
           "type": "boolean"
@@ -1340,6 +1410,54 @@
     },
     "wireSnapshotV1": {
       "$ref": "#/$defs/snapshot"
+    },
+    "tellRateLimit": {
+      "description": "GET /v2/peers/{peerId}/tell-rate-limit?senderSessionId={id} on the receiving host. Counts successful metered deliveries in a rolling hour. The receiver's policy is changed by PATCH on settingsPath. A peer_rate_limited response carries rateLimit in details and a separate retryAfterSecs. A successful wake downgrade carries wakeRateLimit.",
+      "type": "object",
+      "required": ["rateLimit", "wakeRateLimit"],
+      "properties": {
+        "rateLimit": {"$ref": "#/$defs/tellUsage"},
+        "wakeRateLimit": {"$ref": "#/$defs/tellUsage"}
+      }
+    },
+    "tellRateLimits": {
+      "description": "GET /v2/peers/{peerId}/tell-rate-limit lists metered senders active in the last hour. Exempt deliveries are omitted. Sort by descending tell count then ascending session ID. Names are untrusted display labels. When truncated, pass nextCursor as ?cursor= for the next page of live counts. Do not combine cursor with senderSessionId.",
+      "type": "object",
+      "required": ["rateLimits", "truncated"],
+      "properties": {
+        "truncated": {"type": "boolean"},
+        "nextCursor": {"type": "string"},
+        "rateLimits": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "allOf": [
+              {"$ref": "#/$defs/tellRateLimit"},
+              {"type": "object", "required": ["senderSessionId", "senderName"], "properties": {
+                "senderSessionId": {"type": "string"},
+                "senderName": {"type": ["string", "null"]}
+              }}
+            ]
+          }
+        }
+      }
+    },
+    "tellUsage": {
+          "type": "object",
+          "required": ["kind", "scope", "peerId", "senderSessionId", "limit", "count", "windowSecs", "retryAfterSecs", "resetAt", "settingsPath", "settingsField"],
+          "properties": {
+            "kind": {"enum": ["asksPerHour", "tellWakesPerHour"]},
+            "scope": {"const": "peerSender"},
+            "peerId": {"type": "string"},
+            "senderSessionId": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100000},
+            "count": {"type": "integer", "minimum": 0},
+            "windowSecs": {"const": 3600},
+            "retryAfterSecs": {"type": "integer", "minimum": 0, "maximum": 3600},
+            "resetAt": {"type": ["string", "null"], "format": "date-time"},
+            "settingsPath": {"type": "string"},
+            "settingsField": {"enum": ["policy.inbound.asksPerHour","policy.inbound.tellWakesPerHour"]}
+          }
     },
     "inflight": {
       "type": "object",

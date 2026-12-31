@@ -74,7 +74,7 @@ fn disposed_bus_input_never_reaches_native_or_legacy_claude_submit() {
             let result = deliver_messages_with(
                 owner,
                 &bus,
-                &mut HashMap::new(),
+                &mut DeliveryAttempts::default(),
                 |_| {
                     Some(if native_ingress {
                         json!({"externalInputVersion":1,"externalInputVersions":[1,2],"externalInputDeliveries":["after_turn","passive"],
@@ -83,6 +83,7 @@ fn disposed_bus_input_never_reaches_native_or_legacy_claude_submit() {
                         json!({})
                     })
                 },
+                cutex::management::v2::agent_bus_state::AgentBusMessageRepository::native_receipt_scan,
                 |sessions, thread, id, message, meta, v2| {
                     projections.set(projections.get() + 1);
                     claude_message_params(sessions, thread, id, message, meta, v2)

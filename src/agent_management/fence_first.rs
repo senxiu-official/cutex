@@ -20,6 +20,7 @@
 //! settlement) never waits for the fence either: the entry then only TRIES the
 //! execution mutex and the fence, nests into lanes this thread already owns,
 //! tries the others, and backs off with jitter up to the same budget.
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use crate::management::v2::session_coordination::{OperationLane, OperationReservation};
 
@@ -92,7 +93,7 @@ pub(crate) struct EntryLocks<'l> {
         Option<OperationReservation<'static>>,
     ),
     _mutation: crate::platform::lock_accounting::FileGuard,
-    _execution: Option<std::sync::MutexGuard<'static, ()>>,
+    _execution: Option<crate::platform::lock_accounting::runtime::ExecutionGuard>,
 }
 
 /// [`EntryLocks`] whose fence and execution mutex are registered with
@@ -226,7 +227,7 @@ impl AgentManagementProvider {
                 )));
             }
             let jitter = (uuid::Uuid::new_v4().as_u128() % 151) as u64;
-            std::thread::sleep(std::time::Duration::from_millis(50 + jitter));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50 + jitter)));
         }
     }
 
@@ -237,7 +238,7 @@ impl AgentManagementProvider {
         execution: bool,
     ) -> Result<
         Option<(
-            Option<std::sync::MutexGuard<'static, ()>>,
+            Option<crate::platform::lock_accounting::runtime::ExecutionGuard>,
             crate::platform::lock_accounting::FileGuard,
         )>,
         AgentManagementError,
@@ -267,55 +268,21 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
 
-    struct Home {
-        root: std::path::PathBuf,
-        previous: [Option<std::ffi::OsString>; 2],
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-    impl Home {
+    struct RosterFixture(std::path::PathBuf);
+
+    impl RosterFixture {
         fn new() -> Self {
-            let guard = crate::config::paths::test_home_env_lock();
-            let root = crate::config::paths::real_user_home()
-                .unwrap()
-                .join(format!(
-                    ".cutex-test-fence-first-{}",
-                    uuid::Uuid::new_v4().simple()
-                ));
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(
-                root.join(crate::config::paths::PRIVATE_HOME_MARKER),
-                b"test",
-            )
-            .unwrap();
-            let previous = [
-                std::env::var_os("HOME"),
-                std::env::var_os("CUTEX_TEST_PRIVATE_HOME"),
-            ];
-            unsafe {
-                std::env::set_var("HOME", &root);
-                std::env::set_var("CUTEX_TEST_PRIVATE_HOME", &root);
-            }
-            Self {
-                root,
-                previous,
-                _guard: guard,
-            }
+            Self(std::env::temp_dir().join(format!("cutex-fence-first-{}", uuid::Uuid::new_v4())))
+        }
+
+        fn provider(&self) -> AgentManagementProvider {
+            AgentManagementProvider::open(&self.0).unwrap()
         }
     }
-    impl Drop for Home {
+
+    impl Drop for RosterFixture {
         fn drop(&mut self) {
-            for (name, previous) in ["HOME", "CUTEX_TEST_PRIVATE_HOME"]
-                .into_iter()
-                .zip(self.previous.iter())
-            {
-                unsafe {
-                    match previous {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-            let _ = std::fs::remove_dir_all(&self.root);
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -342,14 +309,15 @@ mod tests {
     /// waits, so the lifecycle stop gets the lane and both finish.
     #[test]
     fn fence_first_entry_and_lifecycle_stop_both_finish() {
-        let _home = Home::new();
+        let fixture = RosterFixture::new();
         let id = session();
         let (fenced_tx, fenced_rx) = channel();
         let (done_tx, done_rx) = channel();
         let lifecycle = {
             let (id, done) = (id.clone(), done_tx.clone());
+            let roster = fixture.0.clone();
             std::thread::spawn(move || {
-                let provider = AgentManagementProvider::open_default().unwrap();
+                let provider = AgentManagementProvider::open(roster).unwrap();
                 let _locks = provider.entry_locks(None, true, "stop").unwrap();
                 fenced_tx.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(100)); // the start queues now
@@ -362,8 +330,9 @@ mod tests {
         fenced_rx.recv().unwrap();
         let start = {
             let id = id.clone();
+            let roster = fixture.0.clone();
             std::thread::spawn(move || {
-                let provider = AgentManagementProvider::open_default().unwrap();
+                let provider = AgentManagementProvider::open(roster).unwrap();
                 fence_first_start(&provider, &id, None).unwrap();
                 done_tx.send("start").unwrap();
             })
@@ -387,8 +356,15 @@ mod tests {
     /// budget counts from the first busy lane, not from the fence wait.
     #[test]
     fn busy_lanes_answer_host_busy_holding_nothing_between_tries() {
-        let _home = Home::new();
-        let provider = AgentManagementProvider::open_default().unwrap();
+        // The probe must observe the execution mutex between this test's
+        // retries, without unrelated provider tests taking that same mutex.
+        if crate::test_support::test_runs_in_private_home(
+            "agent_management::fence_first::tests::busy_lanes_answer_host_busy_holding_nothing_between_tries",
+        ) {
+            return;
+        }
+        let fixture = RosterFixture::new();
+        let provider = fixture.provider();
         static EXTRA: std::sync::OnceLock<OperationLane> = std::sync::OnceLock::new();
         let extra: &'static OperationLane = EXTRA.get_or_init(OperationLane::new);
         for busy_extra in [false, true] {
@@ -414,8 +390,9 @@ mod tests {
             let (started_tx, started_rx) = channel();
             let waiter = {
                 let id = id.clone();
+                let roster = fixture.0.clone();
                 std::thread::spawn(move || {
-                    let provider = AgentManagementProvider::open_default().unwrap();
+                    let provider = AgentManagementProvider::open(roster).unwrap();
                     let started = Instant::now();
                     started_tx.send(()).unwrap();
                     (
@@ -429,8 +406,9 @@ mod tests {
             started_rx.recv().unwrap();
             std::thread::sleep(Duration::from_millis(300));
             drop(fence);
-            let probe = std::thread::spawn(|| {
-                let provider = AgentManagementProvider::open_default().unwrap();
+            let roster = fixture.0.clone();
+            let probe = std::thread::spawn(move || {
+                let provider = AgentManagementProvider::open(roster).unwrap();
                 let end = Instant::now() + Duration::from_millis(300);
                 let mut free = 0;
                 while Instant::now() < end {
@@ -477,8 +455,14 @@ mod tests {
     /// answers HostBusy when the fence stays busy; reads behave the same.
     #[test]
     fn lane_holders_only_try_the_fence() {
-        let _home = Home::new();
-        let provider = AgentManagementProvider::open_default().unwrap();
+        // The successful retry also needs the process-wide execution mutex.
+        if crate::test_support::test_runs_in_private_home(
+            "agent_management::fence_first::tests::lane_holders_only_try_the_fence",
+        ) {
+            return;
+        }
+        let fixture = RosterFixture::new();
+        let provider = fixture.provider();
         static EXTRA: std::sync::OnceLock<OperationLane> = std::sync::OnceLock::new();
         let extra: &'static OperationLane = EXTRA.get_or_init(OperationLane::new);
         let id = session();
@@ -486,9 +470,10 @@ mod tests {
         let _request = lane.reserve().unwrap(); // the HTTP request guard
         let (fenced_tx, fenced_rx) = channel();
         let (release_tx, release_rx) = channel::<()>();
+        let roster = provider.store().root().to_path_buf();
         let holder = std::thread::spawn(move || {
-            let provider = AgentManagementProvider::open_default().unwrap();
-            let _fence = provider.store().lock_mutations().unwrap();
+            let store = AgentManagementStore::open(roster).unwrap();
+            let _fence = store.lock_mutations().unwrap();
             fenced_tx.send(()).unwrap();
             let _ = release_rx.recv();
         });
@@ -517,8 +502,8 @@ mod tests {
     /// Without the opt-in the entry keeps its blocking locks and no lane.
     #[test]
     fn entries_outside_fence_first_take_no_lane() {
-        let _home = Home::new();
-        let provider = AgentManagementProvider::open_default().unwrap();
+        let fixture = RosterFixture::new();
+        let provider = fixture.provider();
         assert!(
             fence_first_session_lane(Some("cutex.any"))
                 .unwrap()

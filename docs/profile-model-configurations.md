@@ -116,7 +116,7 @@ While upstream is unavailable the snapshot stays selected and the conversion
 is retried later. Releases before this feature never wrote snapshots for
 official profiles, so their homes have nothing to convert.
 
-Store change after the 2026-10-11 review (R5–R9): an overlay emptied by the
+Store change: an overlay emptied by the
 last delete is now kept as `{"version": 1, "entries": []}` instead of being
 deleted. A profile that an earlier overlay release left pointing at a
 content-addressed `models-<sha256>.json` without an overlay (its last entry
@@ -129,18 +129,23 @@ release before this change reads the empty marker as "no edits" as well
 
 ## Limits, runtime capability and usage
 
-Profile `modelContextWindow` and `modelAutoCompactTokenLimit` overrides retain
-their precedence over all configurations. Clear these overrides to use each
-configuration's distinct values. Effective limits and their sources remain
-visible in the models resource; auto-compaction is capped at 90% of the
-resolved context window.
+On a profile that still uses the legacy context settings, profile
+`modelContextWindow` and `modelAutoCompactTokenLimit` overrides take precedence
+over all configurations; clear them to use each configuration's own values.
+When the selected native runtime supports per-model context settings
+(`modelContextSettingsV2`; host capability `profile-model-context-v1`), the
+profile moves to them on its next model edit;
+from then on a value the owner set on a model takes precedence over the
+profile-level value (preserved > owner model > profile > catalog). The models
+resource reports this order in `precedence`, and the effective limits and their
+sources; auto-compaction is capped at 90% of the resolved context window.
 
 Capability probing is local and does not start a session or contact a provider.
 Split bundles probe their actual `codex-app-server --model-variants-capability`;
 monolithic runtimes use `debug models --capabilities`. Both return
 `{"modelVariants":true}`. The executable is digest-verified, and results are
 cached per executable (expected digest, probe arguments, path, size and
-modification time): while those are unchanged the ~260 MB server is neither
+modification time): while those are unchanged the server is neither
 re-hashed nor re-run; a changed file is verified again before it is probed.
 Every launch checks its actual bundle, including
 explicitly pinned older runtimes; a new frontend cannot enable variants on an
@@ -192,8 +197,9 @@ Older binaries ignore the key and drop it when they save the store.
 
 Per-entry context: an entry's `contextWindow` / `autoCompactTokenLimit` live
 in its catalog row (`PATCH .../models/{id}`), for single entries the same as
-for named configurations. A profile-level `modelContextWindow` /
-`modelAutoCompactTokenLimit` still takes precedence over every entry.
+for named configurations. Which of these and a profile-level
+`modelContextWindow` / `modelAutoCompactTokenLimit` wins follows the order in
+[Limits, runtime capability and usage](#limits-runtime-capability-and-usage).
 
 ## Claude profile default model (`claude-profile-default-model`)
 
@@ -227,14 +233,15 @@ A `PATCH` that sets or clears `model` on a Claude profile also drops that
 profile's `newSessionDefaults` model when it differs (its `reasoning` stays;
 an entry left empty goes), so the value written is what new sessions get.
 Existing sessions keep their own model (a Claude session copies it at
-creation); pinned older adapters (claude-r5 …) pass the string to the SDK
+creation); older pinned adapters without validation pass the string to the SDK
 unchanged, ids and aliases alike.
 
 
 ## Model visibility and discovery
 
 Desktop can gate on Management `features.profileModelVisibility` (feature
-`profile-model-visibility`). The Profile models resource reports
+`profile-model-visibility`). The account models resource
+(`GET /v2/profiles/{profile}/models`) reports
 `modelVisibilitySupported` for an editable model catalog. Every catalog row
 has `visibility` (`list` or `hide`), `visibilityOwnerSet` (boolean),
 `revision` (opaque string), and a nullable `modelSpecialty`.
@@ -247,12 +254,12 @@ in `error.details.revision`. Both choices count as explicit owner edits,
 even if the setting already matches the default. Rediscovery preserves
 both choices, including a row that the provider temporarily omits.
 
-The Profile resource always includes hidden rows still present in the
-catalog. Native `model/list` excludes hidden rows by default and includes
+The account models resource always includes hidden rows still present in
+the catalog. Native `model/list` excludes hidden rows by default and includes
 them with `{"includeHidden":true}`. Its rows expose `hidden` and
-`modelSpecialty`. Read `visibilityOwnerSet` from the Profile resource.
+`modelSpecialty`. Read `visibilityOwnerSet` from the account models resource.
 When rendering a picker for a running runtime, prefer the current
-Profile's visibility for matching model IDs. The runtime may still have
+account's visibility for matching model IDs. The runtime may still have
 its startup catalog loaded. Hiding a row leaves its selection and request
 binding usable.
 

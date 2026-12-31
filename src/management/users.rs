@@ -677,16 +677,20 @@ impl UserStore {
         .unwrap_or_default()
     }
 
-    /// The principal of a verified client / device token. Store errors fail
-    /// closed (pending).
+    /// Deferred mutations must not use a cached binding or implicitly
+    /// recreate a missing users store during recovery.
+    pub(crate) fn owner_binding_on_disk(&self, token_id: &str) -> anyhow::Result<bool> {
+        Ok(self.read()?.is_some_and(|state| principal_in(&state, token_id).is_owner()))
+    }
+
+    /// Only a successful snapshot can identify an unassigned (pending) token.
+    pub(crate) fn try_principal_for_token(&self, token_id: &str) -> anyhow::Result<Principal> {
+        Ok(principal_in(self.snapshot()?.as_ref(), token_id))
+    }
+
+    #[cfg(test)]
     pub fn principal_for_token(&self, token_id: &str) -> Principal {
-        match self.snapshot() {
-            Ok(state) => principal_in(&state, token_id),
-            Err(error) => {
-                eprintln!("users store unavailable; token treated as pending: {error:#}");
-                Principal::Pending
-            }
-        }
+        self.try_principal_for_token(token_id).unwrap()
     }
 
     /// Default binding of a token issued by `cutex management client-token
@@ -1029,6 +1033,9 @@ pub const OWNER_WIDENING_ACTIONS: &[&str] = &[
     "pairingInviteApprove",    // POST /v2/pairing/invites/{id}/approve
     "relayCertificateApprove", // POST /v2/relay/certificates (enrollment approval)
     "peerPair",                // POST /v2/peers, POST /v2/peers/invites
+    "peerOwnerPairUpgrade",    // POST /v2/peers/{id}/upgrade-owner-pair
+    "peerOwnHost",             // POST /v2/peers/{id}/own-host (confirmed pairs)
+    "peerOwnHostRevert",       // POST /v2/peers/{id}/revert-own-host
     "peerEnable",              // PATCH /v2/peers/{id} {enabled:true}
     "peersEnable",             // PATCH /v2/settings {peers:{enabled:true}}
     "publicPairingOn",         // POST /v2/relay/pairing {enabled:true}
@@ -1079,6 +1086,9 @@ fn owner_action_summary(action: &str) -> &'static str {
         "pairingInviteApprove" => "approve a pending phone: it gets a device token and a relay certificate",
         "relayCertificateApprove" => "issue a relay certificate to a device",
         "peerPair" => "pair this host with another host",
+        "peerOwnerPairUpgrade" => "allow personal assistants and their project rules to work across this pair of hosts",
+        "peerOwnHost" => "apply the own-host collaboration preset to the paired host",
+        "peerOwnHostRevert" => "restore the link settings the own-host preset replaced",
         "peerEnable" => "enable a paired host",
         "peersEnable" => "turn cross-host peers on",
         "publicPairingOn" => "turn public pairing (the relay bootstrap endpoint) on",
@@ -1540,7 +1550,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(store.principal_for_token(&token.token_id), Principal::Pending);
         std::fs::write(store.path(), b"{not json").unwrap();
-        assert_eq!(store.principal_for_token(&token.token_id), Principal::Pending);
+        assert!(store.try_principal_for_token(&token.token_id).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

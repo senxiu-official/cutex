@@ -34,7 +34,7 @@ fn resolve(account: &str) -> anyhow::Result<String> {
         .collect();
     match matches.as_slice() {
         [one] => Ok(one.id.clone()),
-        [] => bail!("no Claude account {account} (cutex human claude account list)"),
+        [] => bail!("no Claude account {account} (tethys-une-core human claude account list)"),
         _ => bail!("several Claude accounts are labelled {account}; use the id"),
     }
 }
@@ -87,14 +87,14 @@ pub(super) fn run(command: ClaudeAccountCommand) -> anyhow::Result<Value> {
             let mut out = item(&account.id)?;
             out["next"] = match kind {
                 ClaudeAccountKind::Subscription => {
-                    json!(format!("log it in: cutex human claude account login {}", account.id))
+                    json!(format!("log it in: tethys-une-core human claude account login {}", account.id))
                 }
                 ClaudeAccountKind::Api if !claude_accounts::api_key_present(&account.id) => json!(format!(
-                    "set its key: <key source> | cutex human claude account set {} --api-key-stdin",
+                    "set its key: <key source> | tethys-une-core human claude account set {} --api-key-stdin",
                     account.id
                 )),
                 ClaudeAccountKind::Api => {
-                    json!(format!("bind a Claude profile: cutex human claude account bind <profile> {}", account.id))
+                    json!(format!("bind a Claude profile: tethys-une-core human claude account bind <profile> {}", account.id))
                 }
             };
             Ok(out)
@@ -253,6 +253,37 @@ mod tests {
 
     fn create(name: &str, root: &Path, profile: &str) -> anyhow::Result<cutex::session::model::CutexSessionRecord> {
         cutex::runtime::claude::create_profile(name, root, "sonnet", Some(false), Some(false), Some(profile.into()), true, None)
+    }
+
+    #[test]
+    fn workflow_bound_claude_freezes_the_approved_login_after_name_reuse() {
+        let home = super::super::test_home::IsolatedTestHome::new_private("workflow-bound-claude").unwrap();
+        let root = home.root().to_path_buf();
+        for file in ["claude", "tui"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let shared = root.join("shared-login");
+        std::fs::create_dir(&shared).unwrap();
+        install_runtime(&root, "claude-r7", &shared, true).install().unwrap();
+        new_claude_profile("Blue");
+        let work = add_account("Work", false);
+        run(ClaudeAccountCommand::Bind { profile: "Blue".into(), account: "Work".into() }).unwrap();
+        let mut store = cutex::profiles::settings_api::load_store().unwrap();
+        let plan = cutex::profiles::runtime_variants::plan(&store.accounts[0], None).unwrap();
+        store.accounts[0].name = "Renamed".into();
+        store.accounts.insert(0, cutex::profiles::lifecycle::new_claude_account("Blue"));
+        cutex::profiles::store::save_store(&store).unwrap();
+        let create_step = || cutex::runtime::claude::create_workflow_session(
+            "step", &root, "sonnet", &plan.account, None, None,
+        );
+        let step = create_step().unwrap();
+        assert_eq!(step.profile.as_ref(), Some(&plan.account.id));
+        assert_eq!(pin(&step.cutex_session_id).claude_home, cutex::runtime::claude_accounts::account_home(&work).unwrap());
+        store.accounts.pop();
+        store.accounts[0].name = plan.account.id.clone();
+        cutex::profiles::store::save_store(&store).unwrap();
+        let error = create_step().unwrap_err();
+        assert!(error.to_string().contains("no longer available"), "{error:#}");
     }
 
     #[test]

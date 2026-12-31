@@ -282,6 +282,13 @@ impl Drop for Interrupting {
 // ---------------------------------------------------------------------------
 // Route
 
+pub(super) fn many_result(ids: &[String], latest: &il::GetResult, result: &ManyOutcome) -> Value {
+    json!({"ledgerEpoch":latest.ledger_epoch,"stateRevision":latest.state_revision,
+        "outcome":result.outcome.wire(),"interruptedTurnId":result.outcome.interrupted_turn(),
+        "inputIds":ids,"records":latest.records,"carrierInputId":result.carrier_input_id,
+        "alreadyInContext":result.already_in_context,"submitted":result.submitted})
+}
+
 /// `cutex/input/interruptSend` (owner only, switch on only). `start_offline`
 /// starts the agent when the outcome is `agentOffline` (owner decision 8).
 pub(super) fn dispatch(
@@ -297,6 +304,7 @@ pub(super) fn dispatch(
     if !owner {
         return Err(error("owner_required", "cutex/input/interruptSend is the owner's (Management root credential)", json!({})));
     }
+    super::owner_interrupt_ingress::check_direct_device()?;
     if params.get("inputIds").is_some() {
         let request = InterruptSendMany::parse(params, false)?;
         let handler = MANY_HANDLER.get().ok_or_else(|| error("interrupt_send_many_unsupported", "this process cannot dispatch owner batches", json!({})))?;
@@ -308,10 +316,7 @@ pub(super) fn dispatch(
         if matches!(result.outcome, Outcome::Interrupted {started:true,..}) {
             crate::asks::control::owner_message_default(session_id, "started");
         }
-        return Ok(json!({"ledgerEpoch":latest.ledger_epoch,"stateRevision":latest.state_revision,
-            "outcome":result.outcome.wire(),"interruptedTurnId":result.outcome.interrupted_turn(),
-            "inputIds":request.input_ids,"records":latest.records,"carrierInputId":result.carrier_input_id,
-            "alreadyInContext":result.already_in_context,"submitted":result.submitted}));
+        return Ok(many_result(&request.input_ids, &latest, &result));
     }
     let request = parse(session_id, params)?;
     let handler = HANDLER.get().ok_or_else(|| {

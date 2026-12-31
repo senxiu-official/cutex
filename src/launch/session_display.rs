@@ -16,8 +16,8 @@ fn path(thread: &str) -> anyhow::Result<PathBuf> {
 /// Called by the existing notification helper, which already knows the native
 /// thread ID. Save only explicit launcher context, never guess from defaults.
 pub fn record_from_launch(thread: &str) -> anyhow::Result<()> {
-    let Ok(profile_id) = std::env::var("CUTEX_SESSION_PROFILE_ID") else { return Ok(()) };
-    let profile_name = std::env::var("CUTEX_SESSION_PROFILE_NAME")?;
+    let Ok(profile_id) = crate::config::env::var("CUTEX_SESSION_PROFILE_ID") else { return Ok(()) };
+    let profile_name = crate::config::env::var("CUTEX_SESSION_PROFILE_NAME")?;
     save(thread, SessionProfile { profile_id, profile_name })
 }
 pub fn save(thread: &str, profile: SessionProfile) -> anyhow::Result<()> {

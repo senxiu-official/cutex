@@ -56,6 +56,10 @@ pub struct Notice<'a> {
 impl Notice<'_> {
     /// The notice text: header block, then the preview.
     pub fn render(&self) -> String {
+        self.render_with_preview(self.preview)
+    }
+
+    pub(crate) fn render_with_preview(&self, displayed: &str) -> String {
         let mut out = format!("[overlength {}] Too long to show here in full; the complete text is stored.\n", self.what);
         out.push_str(&format!("from: {}\n", self.from));
         match self.limit {
@@ -73,7 +77,7 @@ impl Notice<'_> {
             out.push_str("preview: none (read the full text before you act on it)");
         } else {
             out.push_str(&format!("preview (first {}):\n", human_bytes(self.preview.len())));
-            out.push_str(self.preview);
+            out.push_str(displayed);
             out.push_str(&format!("\n[preview ends; read the rest: {}]", (self.read)(Some(self.preview.len()))));
         }
         out

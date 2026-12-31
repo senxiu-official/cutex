@@ -2,7 +2,7 @@
 import json
 import pytest
 from test_persistent import ph
-from test_safety_grants import blocked_once, OWNER, events
+from test_safety_grants import blocked_once, HOOK_CWD, OWNER, events
 from test_busy_delivery import soon, hook_for
 from test_r8_services import install, invoke
 from cute_claude import safety_grants
@@ -40,7 +40,7 @@ async def test_never_read_expires_at_two_hours_and_a_late_receipt_cannot_revive(
     row=ph.server.safety_grants.row(tid,block['blockId'])
     assert row['notice_read'] is None and row['expires']==clock[0]
     assert ph.server.safety_grants.wire(row)['state']=='expired'
-    assert ph.server.safety_grants.consume(tid,'Bash',args,'retry') is None
+    assert ph.server.safety_grants.consume(tid,'Bash',args,'retry',cwd=HOOK_CWD) is None
 
 async def test_legacy_controller_keeps_approval_time_window(ph,monkeypatch):
     tid,turn,b,args,block=await blocked_once(ph)

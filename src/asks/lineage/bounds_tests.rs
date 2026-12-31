@@ -448,6 +448,7 @@ fn actual_tree_projects_fixed_stop_outcomes_without_native_details_or_receipt_ch
             &mut state,
             root.id(),
             1,
+            true,
             now
         ));
         state.lineage.stop_fences.insert(

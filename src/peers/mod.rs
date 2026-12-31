@@ -1,6 +1,7 @@
 //! Daemon-to-daemon peers. These credentials never confer management authority.
 #[cfg(test)]
 mod accounts_prep_tests;
+mod agent_presentation;
 pub mod asks;
 pub(crate) mod owner_images;
 pub mod audit;
@@ -12,20 +13,26 @@ mod http_tests;
 pub mod model;
 pub mod names;
 mod name_bindings;
+mod owner_pair_upgrade;
+mod own_host_undo;
+pub(crate) use owner_pair_upgrade::FEATURE as OWNER_PAIR_UPGRADE_FEATURE;
 #[cfg(test)]
 mod names_tests;
 pub mod pair;
 pub mod pa_scope;
+pub(crate) mod pa_members;
 pub(crate) mod pa_catalog;
 pub mod policy;
 pub mod profiles;
 pub(crate) mod receipt;
 pub mod routes;
+pub(crate) mod relay_auth;
+mod stall;
 pub mod store;
 pub mod strip;
 pub mod tells;
 #[cfg(test)]
-mod tells_tests;
+pub(crate) mod tells_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod token;
@@ -101,6 +108,8 @@ impl Error {
             "operator_already_granted" => "operator_already_granted",
             "operator_not_granted" => "operator_not_granted",
             "project_outside_scope" => "project_outside_scope",
+            "project_observe_only" => "project_observe_only",
+            "assistant_capability_disabled" => "assistant_capability_disabled",
             "destination_scope_stale" => "destination_scope_stale",
             "target_unavailable" => "target_unavailable",
             "communication_not_found" => "communication_not_found",
@@ -114,6 +123,8 @@ impl Error {
             "grant_replaced" => "grant_replaced",
             "outside_scope" => "outside_scope",
             "owner_pair_mismatch" => "owner_pair_mismatch",
+            "owner_pair_upgrade_token_invalid" => "owner_pair_upgrade_token_invalid",
+            "peer_feature_unsupported" => "peer_feature_unsupported",
             "scope_revision_conflict" => "scope_revision_conflict",
             "owner_proof_invalid" => "owner_proof_invalid",
             "catalog_changed" => "catalog_changed",
@@ -140,10 +151,13 @@ impl Error {
             "request_too_large" => "request_too_large",
             "not_found" => "not_found",
             "recipient_outside_boundary" => "recipient_outside_boundary",
+            "personal_assistant_request_required" => "personal_assistant_request_required",
             "peer_policy_denied" => "peer_policy_denied",
             "peer_asks_disabled" => "peer_asks_disabled",
             "peer_hops_exceeded" => "peer_hops_exceeded",
             "peer_rate_limited" => "peer_rate_limited",
+            "peer_cancellation_backlog" => "peer_cancellation_backlog",
+            "peer_sender_capacity" => "peer_sender_capacity",
             "wake_not_allowed" => "wake_not_allowed",
             "ask_id_conflict" => "ask_id_conflict",
             "idempotency_conflict" => "idempotency_conflict",
@@ -206,7 +220,7 @@ pub fn instance_id() -> String {
     // adapter reads only that marked HOME's public instance ID; authentication
     // remains the real receiver's unchanged token + instance-header gate.
     #[cfg(test)]
-    if std::env::var_os("CUTEX_PEER_NAME_FIXTURE").is_some() {
+    if crate::config::env::var_os("CUTEX_PEER_NAME_FIXTURE").is_some() {
         if let Some(home)=crate::config::paths::home_dir() {
             if home.join(crate::config::paths::PRIVATE_HOME_MARKER).is_file() {
                 if let Ok(selected)=crate::config::paths::config_dir() {

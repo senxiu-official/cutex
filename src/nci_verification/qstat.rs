@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -209,8 +210,8 @@ fn command(
 /// connection; release builds ignore both variables.
 fn ssh_program() -> std::ffi::OsString {
     #[cfg(debug_assertions)]
-    if std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_some() {
-        if let Some(stub) = std::env::var_os("CUTEX_TEST_NCI_SSH").filter(|p| Path::new(p).is_absolute()) {
+    if crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_some() {
+        if let Some(stub) = crate::config::env::var_os("CUTEX_TEST_NCI_SSH").filter(|p| Path::new(p).is_absolute()) {
             return stub;
         }
     }
@@ -341,7 +342,7 @@ fn run(mut command: Command, timeout: Duration) -> Result<Vec<u8>, &'static str>
         .stderr(Stdio::piped())
         .process_group(0);
     let start = Instant::now();
-    let mut child = command.spawn().map_err(|e| {
+    let mut child = checked_operation!(ProcessStart, command.spawn()).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "qstat_ssh_missing"
         } else {
@@ -383,7 +384,7 @@ fn run(mut command: Command, timeout: Duration) -> Result<Vec<u8>, &'static str>
     unsafe {
         libc::kill(-pid, libc::SIGKILL);
     }
-    let _ = child.wait();
+    let _ = checked_operation!(ProcessWait, child.wait());
     result
 }
 
@@ -890,7 +891,7 @@ mod tests {
     #[test]
     fn release_semantics_use_the_system_ssh_without_the_test_variable() {
         // The lib tests never set CUTEX_TEST_NCI_SSH; the stub needs it explicitly.
-        if std::env::var_os("CUTEX_TEST_NCI_SSH").is_none() {
+        if crate::config::env::var_os("CUTEX_TEST_NCI_SSH").is_none() {
             assert_eq!(ssh_program(), "/usr/bin/ssh");
         }
     }

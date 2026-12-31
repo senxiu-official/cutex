@@ -9,6 +9,7 @@ use crate::config::agent_security::DomainKey;
 use crate::session::model::CutexSessionRuntimeBackend;
 
 use super::store::AskError;
+use crate::personal_assistants::project_rules::MemberEvidence;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentInfo {
@@ -16,13 +17,15 @@ pub struct AgentInfo {
     pub name: Option<String>,
     pub profile: Option<String>,
     pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub catalog_reasoning: Option<String>,
+    pub service_tier: Option<String>,
     pub project: Option<String>,
     pub archived: bool,
     pub agent_enabled: bool,
     pub claude: bool,
     pub runtime_generation: u64,
     pub thread_id: Option<String>,
-    pub note: Option<String>,
     pub avatar: Option<crate::session::model::CutexSessionAvatar>,
     pub avatar_picture: Option<serde_json::Value>,
 }
@@ -38,14 +41,40 @@ pub struct Directory {
     pub agents: BTreeMap<String, AgentInfo>,
     pub boundary: AgentBoundary,
     roster: Option<std::sync::Arc<crate::agent_management::AgentManagementSnapshot>>,
+    assistant_projects: Option<(String, BTreeMap<String, crate::personal_assistants::phase1::Role>)>,
 }
 
 impl Directory {
+    pub(super) fn roster_revision(&self) -> Option<u64> {
+        self.roster.as_ref().map(|roster| roster.store_revision)
+    }
+
     fn creation_registered(record: &crate::session::model::CutexSessionRecord, roster: &crate::agent_management::AgentManagementSnapshot) -> bool {
         record.creation_action.is_none() || roster.agent_by_session(&record.cutex_session_id).is_some()
     }
     fn target_archived(record:&crate::session::model::CutexSessionRecord,roster:&crate::agent_management::AgentManagementSnapshot)->bool {
         record.is_retired()||roster.agent_by_session(&record.cutex_session_id).is_some_and(|agent|agent.retired_at.is_some())
+    }
+
+    // Stop reconciliation only needs negative evidence of retirement.
+    // A miss, error or retirement must still use the full Directory path
+    // before changing an ask. Never use this as an admission decision.
+    pub(super) fn all_unretired(targets: &[&str]) -> bool {
+        let Ok(roster) = Self::director_snapshot_shared() else { return false };
+        crate::session::store::with_cutex_session_store(|store| {
+            Self::unretired_in(targets, store, &roster)
+        }).unwrap_or(false)
+    }
+
+    fn unretired_in(
+        targets: &[&str], store: &crate::session::model::CutexSessionStore,
+        roster: &crate::agent_management::AgentManagementSnapshot,
+    ) -> bool {
+        // Directory indexes by embedded ID. Defer to it for legacy or
+        // inconsistent keys, including a possible duplicate embedded ID.
+        store.sessions.iter().all(|(key, row)| key == &row.cutex_session_id)
+            && targets.iter().all(|id| store.sessions.get(*id)
+                .is_some_and(|row| !Self::target_archived(row, roster)))
     }
     fn canonical_name_candidates(
         &self, roster: &crate::agent_management::AgentManagementSnapshot,
@@ -165,6 +194,19 @@ impl Directory {
                 .values()
                 .map(|record| {
                     let registered = Self::creation_registered(record,&roster);
+                    let configured = record.claude_session.as_ref().and_then(|session| session.effort.map(|level| level.as_str()))
+                        .or(record.reasoning_defaults.as_deref())
+                        .filter(|level| !crate::profiles::reasoning::is_default(level));
+                    let model = record.claude_session.as_ref().map(|session| session.model.as_str())
+                        .or(record.model_defaults.as_deref());
+                    let captured = record.reasoning_resolution.as_ref().filter(|saved| {
+                        saved.resolution.configured.as_deref() == configured
+                            && model.is_none_or(|model| model == saved.requested_model)
+                    });
+                    let reasoning = match captured {
+                        Some(saved) => saved.resolution.value.clone(),
+                        None => configured.map(str::to_owned),
+                    };
                     (
                         record.cutex_session_id.clone(),
                         AgentInfo {
@@ -172,13 +214,15 @@ impl Directory {
                             name: registered.then(||record.formal_agent_name.clone().or_else(|| record.display_name_override.clone())).flatten(),
                             profile: record.profile.clone(),
                             model: record.model_defaults.clone(),
+                            catalog_reasoning: reasoning.clone().filter(|_| configured.is_none()),
+                            reasoning,
+                            service_tier: record.service_tier.clone(),
                             project: crate::memory::project_for_session(&roster,&record.cutex_session_id).map(|project|project.as_str().to_owned()),
                             archived: Self::target_archived(record,&roster),
                             agent_enabled: registered && record.agent_enabled,
                             claude: record.runtime_backend == CutexSessionRuntimeBackend::ClaudeSubscription,
                             runtime_generation: record.runtime_generation,
                             thread_id: record.app_server_thread_id().map(str::to_string),
-                            note: record.note.clone(),
                             avatar: record.avatar.clone(),
                             avatar_picture: crate::session::model::session_avatar_picture(record),
                         },
@@ -187,7 +231,75 @@ impl Directory {
                 .collect::<BTreeMap<_, _>>()
         })
         .map_err(|error| AskError::new("persistence_unavailable", format!("session store: {error:#}")))?;
-        Ok(Self { agents, boundary, roster: Some(roster) })
+        Ok(Self { agents, boundary, roster: Some(roster), assistant_projects: None })
+    }
+
+    pub(super) fn include_assistant_projects(
+        &mut self,
+        caller: &str,
+        evidence: &crate::personal_assistants::project_rules::MemberEvidence,
+    ) -> Result<(), AskError> {
+        let roster = match &self.roster {
+            Some(roster) => roster.clone(),
+            None => Self::director_snapshot_shared()?,
+        };
+        let projects = evidence.projects(caller, &roster).map_err(Self::assistant_scope_error)?;
+        self.assistant_projects = Some((caller.to_owned(), projects));
+        Ok(())
+    }
+
+    pub(super) fn assistant_scope_error(error: anyhow::Error) -> AskError {
+        if let Some(fault) = error.downcast_ref::<crate::personal_assistants::Fault>() {
+            return AskError::new(fault.0, crate::personal_assistants::error_message(fault.0));
+        }
+        AskError::new("project_directory_unavailable", "Cannot verify the Personal Assistant's current project scope.")
+    }
+
+    pub(super) fn assistant_project(&self, caller: &str, project: &str) -> bool {
+        self.assistant_projects.as_ref().is_some_and(|(session, projects)| {
+            session == caller && projects.contains_key(project)
+        })
+    }
+
+    pub(super) fn assistant_contact<'a>(
+        &self, caller: &str, agent: &'a AgentInfo, scope: Option<&crate::agent_names::NameScope>,
+    ) -> Result<Option<&'a str>, AskError> {
+        let Some((session, projects)) = &self.assistant_projects else { return Ok(None) };
+        if session != caller { return Ok(None); }
+        if scope.is_some_and(|scope| *scope != crate::agent_names::NameScope::for_project(agent.project.as_deref())) {
+            return Err(AskError::new("id_not_found", "The agent is not in the selected project"));
+        }
+        let Some(project) = agent.project.as_deref() else { return Ok(None) };
+        match projects.get(project) {
+            None => Ok(None),
+            Some(crate::personal_assistants::phase1::Role::Observe) => Err(AskError::new(
+                "project_observe_only", "You can view this project's members but cannot message or delegate to them.",
+            )),
+            Some(_) => Ok(Some(project)),
+        }
+    }
+
+    pub(super) fn assistant_reply(&self, caller: &str, target: &str) -> Result<Option<(String, MemberEvidence)>, AskError> {
+        let Some(member) = self.get(caller).filter(|agent| agent.agent_enabled && !agent.archived) else { return Ok(None) };
+        let Some(project) = member.project.as_deref() else { return Ok(None) };
+        if self.get(target).is_none_or(|agent| agent.archived) || !MemberEvidence::is_bound(target) {
+            return Ok(None);
+        }
+        let delivered = crate::management::v2::agent_bus_state::agent_bus_message_repository()
+            .and_then(|repo| repo.delivered_assistant_contact(target, caller, project))
+            .map_err(|_| AskError::new("persistence_unavailable", "Cannot verify the message being answered."))?;
+        if !delivered { return Ok(None); }
+        let Some(evidence) = MemberEvidence::prepare(target).map_err(Self::assistant_scope_error)? else { return Ok(None) };
+        let roster = Self::director_snapshot_shared()?;
+        evidence.authorize_member(&roster, target, caller, project).map_err(Self::assistant_scope_error)?;
+        Ok(Some((project.to_owned(), evidence)))
+    }
+
+    fn assistant_scope_matches(&self, caller: Option<&str>, agent: &AgentInfo, scope: Option<&crate::agent_names::NameScope>) -> bool {
+        let Some(caller) = caller else { return true };
+        let Some(project) = agent.project.as_deref() else { return true };
+        !self.assistant_project(caller, project) || scope.is_none_or(|scope|
+            matches!(scope, crate::agent_names::NameScope::Project { project_id } if project_id == project))
     }
 
     pub(super) fn sender_relationship(&self, sender: &str, recipient: &str)
@@ -205,7 +317,10 @@ impl Directory {
     /// project). A granted external agent answers through the ask without
     /// seeing the project, so it cannot start asks into it.
     pub fn may_interact(&self, caller: &str, other: &str) -> bool {
-        self.boundary.may_see(caller, other)
+        self.boundary.may_see(caller, other) || self.get(other).is_some_and(|agent| {
+            agent.agent_enabled && !agent.archived && agent.project.as_deref()
+                .is_some_and(|project| self.assistant_project(caller, project))
+        })
     }
 
     /// Same domain (not only linked): requester profile/model are shown to
@@ -244,7 +359,8 @@ impl Directory {
         let scopes: std::collections::BTreeSet<_> = candidates.iter().map(|candidate|&candidate.scope)
             .chain(claims.iter().map(|claim|&claim.scope))
             .filter(|scope|matches!(scope,NameScope::Project {project_id}
-                if self.boundary.explicitly_linked(&own,&DomainKey::Project(project_id.clone()))))
+                if self.assistant_project(caller, project_id)
+                    || self.boundary.explicitly_linked(&own,&DomainKey::Project(project_id.clone()))))
             .cloned().collect();
         let mut matched = BTreeMap::<String,NameCandidate>::new();
         let mut answers = BTreeMap::new();
@@ -282,6 +398,9 @@ impl Directory {
         let target=target.trim();
         if let Some(agent)=self.agents.get(target) {
             let agent=self.resolve_legacy(caller,&agent.cutex_session_id)?;
+            if !self.assistant_scope_matches(caller, agent, explicit_scope) {
+                return Err(AskError::new("id_not_found", "The agent is not in the selected project"));
+            }
             return Ok((agent,NameResolution {cutex_session_id:agent.cutex_session_id.clone(),current_name:agent.label(),
                 scope:NameScope::for_project(agent.project.as_deref()),index_revision:0,rename_notes:Vec::new()}));
         }
@@ -291,7 +410,8 @@ impl Directory {
         let claim_scope=if explicit_scope.is_some() || caller.is_none() {scope} else {None};
         let (revision,claims)=crate::session::store::formal_name_claims_at(&path,claim_scope,target)
             .map_err(|error|AskError::new("persistence_unavailable",format!("name ledger: {error:#}")))?;
-        let candidates:Vec<_>=self.agents.values().filter(|agent|caller.is_none_or(|caller|self.may_interact(caller,&agent.cutex_session_id)))
+        let candidates:Vec<_>=self.agents.values().filter(|agent|caller.is_none_or(|caller|self.may_interact(caller,&agent.cutex_session_id))
+            && self.assistant_scope_matches(caller, agent, explicit_scope))
             .map(|agent|NameCandidate {cutex_session_id:agent.cutex_session_id.clone(),current_name:agent.label(),
                 scope:NameScope::for_project(agent.project.as_deref()),archived:agent.archived,retired:false}).collect();
         let mut named=crate::agent_names::resolve(target,scope,&candidates,&claims,revision);
@@ -366,7 +486,19 @@ impl Directory {
             && crate::mention_grants::permits_contact(caller,&agent.cutex_session_id,right))
     }
 
+    /// A visibility-only external agent grant must not enable a new
+    /// cross-project route. PA access is separately evidenced by its adapter.
+    pub(crate) fn cross_project_contact(&self, caller: &str, target: &str) -> bool {
+        self.get(target).is_some_and(|a| a.agent_enabled && !a.archived)
+            && (self.boundary.may_interact(caller, target)
+                || crate::mention_grants::permits_contact(caller, target, crate::mention_grants::Contact::Delegate))
+    }
+
     pub(crate) fn may_delegate(&self,caller:&str,target:&str) -> bool {
+        if let (Some(from), Some(to)) = (self.get(caller).and_then(|a| a.project.as_ref()),
+            self.get(target).and_then(|a| a.project.as_ref())) {
+            if from != to { return self.cross_project_contact(caller, target); }
+        }
         self.may_interact(caller,target) || self.grant_contact(caller,target,crate::mention_grants::Contact::Delegate).is_some()
     }
 
@@ -488,6 +620,7 @@ pub(crate) mod tests {
                 .collect(),
             boundary: AgentBoundary::new(&AgentSecurityConfig::default(), project_of, HashMap::new()),
             roster: None,
+            assistant_projects: None,
         }
     }
 
@@ -561,6 +694,18 @@ pub(crate) mod tests {
         });
         assert!(Directory::creation_registered(&record,&roster));
         assert!(!Directory::target_archived(&record,&roster));
+        let mut sessions = crate::session::model::CutexSessionStore::default();
+        let target = record.cutex_session_id.as_str();
+        sessions.sessions.insert(target.to_owned(), record.clone());
+        assert!(Directory::unretired_in(&[target], &sessions, &roster));
+        assert!(!Directory::unretired_in(&[target, "missing"], &sessions, &roster));
+        sessions.sessions.insert("legacy".to_owned(), record.clone());
+        assert!(!Directory::unretired_in(&[target], &sessions, &roster));
+        sessions.sessions.remove("legacy");
+        sessions.sessions.get_mut(target).unwrap().archive_state =
+            crate::session::model::CutexSessionArchiveState::Retired;
+        assert!(!Directory::unretired_in(&[target], &sessions, &roster));
+        sessions.sessions.insert(target.to_owned(), record.clone());
 
         use crate::agent_bus::delivery::SenderRelationship;
         use crate::agent_management::{ProjectAuthority, ProjectId};
@@ -637,6 +782,7 @@ pub(crate) mod tests {
         roster.agents.get_mut(&member).unwrap().retired_at=
             Some(Rfc3339::new("2026-11-06T00:00:00Z").unwrap());
         assert!(!record.is_retired(),"simulate a stale active session projection");
+        assert!(!Directory::unretired_in(&[target], &sessions, &roster));
         assert!(Directory::target_archived(&record,&roster),"permanent authority retirement must close all local name/ID routes");
     }
 

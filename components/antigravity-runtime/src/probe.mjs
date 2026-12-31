@@ -14,7 +14,10 @@ const safe = (value, length) => typeof value === 'string' && value.length <= len
 try {
   const init = await rpc.request('initialize', { protocolVersion: 1, clientCapabilities: {},
     clientInfo: { name: 'cutex-antigravity', version: '1' } }, 6000);
-  if (init.protocolVersion !== 1 || init.agentInfo?.version !== '1.5.20') throw new Error('unsupported runtime');
+  if (init.protocolVersion !== 1 || init.agentInfo?.name !== 'Antigravity ACP Server' ||
+      !safe(init.agentInfo.version, 64) || !init.agentCapabilities?.sessionCapabilities?.resume) {
+    throw new Error('agy_acp_incompatible');
+  }
   facts.cliVersion = init.agentInfo.version;
   const session = await rpc.request('session/new', { cwd: process.cwd(), mcpServers: [] }, 7000);
   sessionId = session.sessionId;

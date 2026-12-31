@@ -10,10 +10,11 @@
 //!
 //! Every reader ignores unknown fields and keeps them (`extra`) on rewrite.
 
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::Path;
 
-use anyhow::Context;
+use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -26,6 +27,8 @@ pub const DEFAULT_MAX_WAIT_SECS: u64 = 3600;
 pub const MAX_MAX_WAIT_SECS: u64 = 24 * 3600;
 pub const DEFAULT_CHECK_INTERVAL_HOURS: u32 = 6;
 pub const BACKUPS_KEPT: usize = 3;
+pub(crate) const DEFAULT_RUN_LIMIT: usize = 20;
+pub(crate) const MAX_RUN_LIMIT: usize = 200;
 
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -104,10 +107,96 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(layout: &Layout) -> Self {
-        std::fs::read(layout.settings_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        Self::try_load(layout).unwrap_or_else(|_| Self {
+            // Never turn unreadable settings into an implicit official download.
+            source: Some(String::new()),
+            check_interval_hours: 0,
+            auto_stage: false,
+            auto_apply: false,
+            package_run: PackageRun::None,
+            ..Self::default()
+        })
+    }
+
+    fn stored(layout: &Layout) -> anyhow::Result<Self> {
+        let Some(bytes) = read_optional(&layout.settings_path())? else { return Ok(Self::default()) };
+        Self::parse(&bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
+        let settings: Self = serde_json::from_slice(bytes).context("parse upgrade settings")?;
+        ensure!(settings.schema == SETTINGS_SCHEMA, "unsupported upgrade settings schema");
+        Ok(settings)
+    }
+
+    fn old_default(&self) -> bool {
+        // Compare the raw value. Source::parse trims whitespace and slashes,
+        // which would silently turn an explicit custom pin into a default.
+        self.source.as_deref() == Some(super::source::LEGACY_DEFAULT_SOURCE)
+    }
+
+    fn pending(layout: &Layout, state: &State) -> anyhow::Result<bool> {
+        Ok(state.run.as_ref().is_some_and(Run::blocks_upgrade)
+            || super::identity::pending_runner(layout)?.is_some())
+    }
+
+    /// Observers never write. Keep the repository used by a live handoff
+    /// until its durable decision has been settled.
+    pub fn try_load(layout: &Layout) -> anyhow::Result<Self> {
+        let mut settings = Self::stored(layout)?;
+        if settings.old_default() && !Self::pending(layout, &State::try_load(layout)?)? {
+            settings.source = None;
+        }
+        Ok(settings)
+    }
+
+    /// A queued runner may have been reserved either side of the bridge.
+    /// The exact old setting can stand for the new default only when the
+    /// original plan already selected it. Other mismatches still fail closed.
+    pub(super) fn for_run(layout: &Layout, run: &Run) -> anyhow::Result<Self> {
+        let mut settings = Self::stored(layout)?;
+        if settings.old_default() {
+            let current = super::manifest::sha256_hex(super::source::DEFAULT_SOURCE.as_bytes());
+            if run.extra.get("runnerSourceSha256").and_then(Value::as_str) == Some(&current) {
+                settings.source = None;
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Resolve a new operation under the existing long lock. Re-read the
+    /// settings, never write back an earlier schedule tick's copy. An absent
+    /// source lets a rolled-back binary select its own compiled default.
+    pub fn for_check(layout: &Layout, lock: &OperationLock) -> anyhow::Result<Self> {
+        let state = State::try_load(layout)?;
+        if Self::pending(layout, &state)? {
+            return Err(super::stage::blocked("run_in_progress", "finish the upgrade before checking or staging"));
+        }
+        Self::migrate_locked(layout, lock)
+    }
+
+    /// Called only with the installation lock, for a new operation or by the
+    /// committed apply's lease holder. Remove just the old pin, preserving
+    /// unknown fields and leaving absent keys absent for older readers.
+    pub(super) fn migrate_locked(layout: &Layout, lock: &OperationLock) -> anyhow::Result<Self> {
+        lock.verify(layout)?;
+        let path = layout.settings_path();
+        let Some(bytes) = read_optional(&path)? else { return Ok(Self::default()) };
+        let mut settings = Self::parse(&bytes)?;
+        if settings.old_default() {
+            ensure!(super::layout::checked_directory(&layout.upgrade_dir())?, "missing upgrade directory");
+            let mut fields: Map<String, Value> = serde_json::from_slice(&bytes)?;
+            fields.remove("source");
+            settings.source = None;
+            let data = serde_json::to_vec_pretty(&fields)?;
+            let replaced = crate::config::atomic::write_private_bytes_if_current(&path, &data, || {
+                lock.verify(layout)?;
+                Ok(read_optional(&path)?.as_ref() == Some(&bytes))
+            })?;
+            ensure!(replaced, "upgrade settings changed before migration");
+            ensure!(Self::stored(layout)? == settings, "upgrade settings changed during migration");
+        }
+        Ok(settings)
     }
 
     pub fn save(&self, layout: &Layout) -> anyhow::Result<()> {
@@ -418,6 +507,11 @@ impl RuntimeChange {
 }
 
 impl Run {
+    /// A terminal phase alone does not prove recovery is complete.
+    pub fn blocks_upgrade(&self) -> bool {
+        !self.phase.terminal() || self.phase == Phase::NeedsOwner || self.extra.contains_key("pendingOnlineRestoration")
+    }
+
     pub fn new(kind: RunKind, from: &str, to: &str, mode: Mode, class: MigrationClass, max_wait_secs: u64, package_run: PackageRun) -> Self {
         let created_at = now();
         Self {
@@ -522,20 +616,57 @@ impl Default for State {
     }
 }
 
-/// Exclusive lock for a read-modify-write of `state.json` (short).
-pub struct StateLock(std::fs::File);
+// A missing file is an allowed legacy state. A dangling link, unreadable file
+// or unexpected file type is never a reason to initialize a second operation.
+fn read_optional(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(meta.is_file(), "expected a regular upgrade record: {}", path.display()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(fs::read(path).with_context(|| format!("read {}", path.display()))?))
+}
+
+fn open_lock(path: &Path, create: bool) -> anyhow::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(meta.is_file(), "invalid upgrade lock"),
+        Err(error) if error.kind() == ErrorKind::NotFound && !create => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    Ok(Some(options.create(create).read(true).write(create).open(path)?))
+}
+
+fn verify_lock(file: &File, path: &Path) -> anyhow::Result<()> {
+    let current = open_lock(path, false)?.context("upgrade lock disappeared")?;
+    #[cfg(windows)]
+    let same = {
+        use crate::platform::private_fs::identity;
+        identity(file)? == identity(&current)?
+    };
+    #[cfg(not(windows))]
+    let same = same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_file(current)?;
+    ensure!(same, "upgrade lock was replaced");
+    Ok(())
+}
+
+/// Exclusive lock for a read-modify-write of state.json (short).
+pub struct StateLock(File);
 
 impl StateLock {
     pub fn acquire(layout: &Layout) -> anyhow::Result<Self> {
         let dir = layout.upgrade_dir();
-        std::fs::create_dir_all(&dir)?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join("state.lock"))?;
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("state.lock");
+        let file = open_lock(&path, true)?.context("missing state lock")?;
         fs2::FileExt::lock_exclusive(&file).context("lock upgrade state")?;
+        verify_lock(&file, &path)?;
         Ok(Self(file))
     }
 }
@@ -547,23 +678,43 @@ impl Drop for StateLock {
 }
 
 /// The long lock held by whoever runs check / stage / apply / rollback.
-pub struct OperationLock(std::fs::File);
+pub struct OperationLock(File);
 
 impl OperationLock {
-    /// `None` when another operation holds it.
+    /// None only on contention. Permission and file identity errors propagate.
     pub fn try_acquire(layout: &Layout) -> anyhow::Result<Option<Self>> {
-        std::fs::create_dir_all(layout.upgrade_dir())?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(layout.lock_path())?;
-        Ok(fs2::FileExt::try_lock_exclusive(&file).ok().map(|_| Self(file)))
+        fs::create_dir_all(layout.upgrade_dir())?;
+        let file = open_lock(&layout.lock_path(), true)?.context("missing upgrade lock")?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                let lock = Self(file);
+                lock.verify(layout)?;
+                Ok(Some(lock))
+            }
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn verify(&self, layout: &Layout) -> anyhow::Result<()> {
+        verify_lock(&self.0, &layout.lock_path())
+    }
+
+    /// Read-only discovery must never create the installation or a lock file.
+    pub fn try_held(layout: &Layout) -> anyhow::Result<bool> {
+        let Some(file) = open_lock(&layout.lock_path(), false)? else { return Ok(false) };
+        match fs2::FileExt::try_lock_shared(&file) {
+            Ok(()) => {
+                verify_lock(&file, &layout.lock_path())?;
+                Ok(false)
+            }
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(true),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn held(layout: &Layout) -> bool {
-        matches!(Self::try_acquire(layout), Ok(None))
+        Self::try_held(layout).unwrap_or(true)
     }
 }
 
@@ -575,11 +726,20 @@ impl Drop for OperationLock {
 
 impl State {
     pub fn load(layout: &Layout) -> Self {
-        Self::read(&layout.state_path()).unwrap_or_default()
+        Self::try_load(layout).unwrap_or_default()
     }
 
-    fn read(path: &Path) -> Option<Self> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    pub fn try_load(layout: &Layout) -> anyhow::Result<Self> {
+        let Some(bytes) = read_optional(&layout.state_path())? else { return Ok(Self::default()) };
+        let state: Self = serde_json::from_slice(&bytes).context("parse upgrade state")?;
+        ensure!(state.schema == STATE_SCHEMA, "unsupported upgrade state schema");
+        if let Some(run) = &state.run {
+            validate_run_labels(run)?;
+        }
+        if let Some(staged) = &state.staged {
+            super::layout::ensure_label(&staged.release, "staged release")?;
+        }
+        Ok(state)
     }
 
     pub fn save(&self, layout: &Layout) -> anyhow::Result<()> {
@@ -589,7 +749,7 @@ impl State {
     /// Read-modify-write under [`StateLock`].
     pub fn update<T>(layout: &Layout, change: impl FnOnce(&mut State) -> T) -> anyhow::Result<T> {
         let _lock = StateLock::acquire(layout)?;
-        let mut state = Self::load(layout);
+        let mut state = Self::try_load(layout)?;
         let out = change(&mut state);
         state.save(layout)?;
         Ok(out)
@@ -601,21 +761,59 @@ impl State {
 /// `run.json`, so when it sees a phase the API (state + history) already
 /// shows it too.
 pub fn record_run(layout: &Layout, run: &Run) -> anyhow::Result<()> {
+    record_with(layout, run, |_| Ok(()))
+}
+
+/// Update internal hand-off metadata in the same replacement as the Run.
+/// The caller holds the operation lock for changes to execution authority.
+pub(super) fn record_with(
+    layout: &Layout, run: &Run, update: impl FnOnce(&mut State) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    validate_run_labels(run)?;
+    let _guard = StateLock::acquire(layout)?;
+    let mut state = State::try_load(layout)?;
+    update(&mut state)?;
     let dir = layout.run_dir(&run.run_id);
-    std::fs::create_dir_all(&dir)?;
-    State::update(layout, |state| state.run = Some(run.clone()))?;
+    fs::create_dir_all(&dir)?;
+    state.run = Some(run.clone());
+    state.save(layout)?;
     if run.phase.terminal() {
-        let marker = dir.join(".in-history");
-        if !marker.exists() {
-            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(layout.history_path())?;
-            let mut line = serde_json::to_vec(run)?;
-            line.push(b'\n');
-            file.write_all(&line)?;
-            std::fs::write(marker, b"")?;
+        record_history(layout, run)?;
+    }
+    crate::config::atomic::write_private_pretty_json_atomic(&dir.join("run.json"), run, "upgrade run")
+}
+
+fn validate_run_labels(run: &Run) -> anyhow::Result<()> {
+    super::layout::ensure_label(&run.run_id, "upgrade run ID")?;
+    super::layout::ensure_label(&run.from_release, "upgrade predecessor")?;
+    super::layout::ensure_label(&run.to_release, "upgrade target")
+}
+
+// The marker is an old reader optimization, not the commit point. An older
+// process may have exited after appending the line and before writing it.
+// Serialize with state.lock and atomically replace the small terminal log.
+fn record_history(layout: &Layout, run: &Run) -> anyhow::Result<()> {
+    let path = layout.history_path();
+    let mut bytes = read_optional(&path)?.unwrap_or_default();
+    let mut recorded = false;
+    for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let previous: Run = serde_json::from_slice(line).context("parse upgrade history")?;
+        if previous.run_id == run.run_id {
+            ensure!(previous.kind == run.kind && previous.from_release == run.from_release
+                && previous.to_release == run.to_release && previous.phase == run.phase,
+                "conflicting terminal record for upgrade {}", run.run_id);
+            recorded = true;
         }
     }
-    crate::config::atomic::write_private_pretty_json_atomic(&dir.join("run.json"), run, "upgrade run")?;
-    Ok(())
+    if !recorded {
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        serde_json::to_writer(&mut bytes, run)?;
+        bytes.push(b'\n');
+        crate::config::atomic::write_private_bytes_atomic(&path, &bytes)?;
+    }
+    crate::config::atomic::write_private_bytes_atomic(&layout.run_dir(&run.run_id).join(".in-history"), b"")
 }
 
 /// Apply failures where nothing changed and a later try may succeed
@@ -668,10 +866,16 @@ pub fn auto_upgrade_blocked(layout: &Layout, release: &str) -> Option<&'static s
 }
 
 pub fn read_run(layout: &Layout, run_id: &str) -> Option<Run> {
-    if !super::layout::valid_label(run_id) {
-        return None;
-    }
-    serde_json::from_slice(&std::fs::read(layout.run_dir(run_id).join("run.json")).ok()?).ok()
+    try_read_run(layout, run_id).ok().flatten()
+}
+
+pub fn try_read_run(layout: &Layout, run_id: &str) -> anyhow::Result<Option<Run>> {
+    super::layout::ensure_label(run_id, "upgrade run ID")?;
+    let Some(bytes) = read_optional(&layout.run_dir(run_id).join("run.json"))? else { return Ok(None) };
+    let run: Run = serde_json::from_slice(&bytes).context("parse upgrade run")?;
+    validate_run_labels(&run)?;
+    ensure!(run.run_id == run_id, "upgrade run ID mismatch");
+    Ok(Some(run))
 }
 
 /// Finished runs, newest first.
@@ -683,6 +887,20 @@ pub fn history(layout: &Layout, limit: usize) -> Vec<Run> {
     runs
 }
 
+/// The current unfinished run, followed by finished runs newest first.
+pub(crate) fn recent_runs(layout: &Layout, limit: usize) -> Vec<Run> {
+    let mut runs = history(layout, limit);
+    if let Some(current) = State::load(layout).run.filter(|run| !run.phase.terminal()) {
+        runs.insert(0, current);
+        runs.truncate(limit);
+    }
+    runs
+}
+
+#[cfg(test)]
+#[path = "../test_support/install_base.rs"]
+pub(crate) mod install_base;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,6 +909,142 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cutex-upgrade-state-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         Layout::at(dir)
+    }
+
+    #[test]
+    fn only_exact_legacy_default_migrates_and_only_a_locked_write_persists_it() -> anyhow::Result<()> {
+        use super::super::source::{DEFAULT_SOURCE, LEGACY_DEFAULT_SOURCE as OLD};
+        if install_base::ran_without_override(
+            "upgrade::state::tests::only_exact_legacy_default_migrates_and_only_a_locked_write_persists_it",
+        ) {
+            return Ok(());
+        }
+        let layout = layout();
+        let mut raw = Settings { source: Some(OLD.into()), ..Default::default() };
+        raw.extra.insert("future".into(), serde_json::json!({"policy": OLD}));
+        raw.save(&layout)?;
+        let before = fs::read(layout.settings_path())?;
+        for loaded in [Settings::try_load(&layout)?, Settings::load(&layout)] {
+            assert_eq!(loaded.source, None);
+            assert_eq!(loaded.source()?.display(), DEFAULT_SOURCE);
+            assert_eq!(loaded.view(&layout)["source"], DEFAULT_SOURCE);
+        }
+        assert_eq!(fs::read(layout.settings_path())?, before);
+        assert!(!layout.lock_path().exists());
+        // Another operation edited the settings after the observer loaded them.
+        let lock = OperationLock::try_acquire(&layout)?.unwrap();
+        assert!(OperationLock::try_acquire(&layout)?.is_none());
+        raw.check_interval_hours = 72;
+        let mut fields = serde_json::json!({"checkIntervalHours":72, "source":OLD, "future":{"policy":OLD}});
+        fs::write(layout.settings_path(), serde_json::to_vec(&fields)?)?;
+        let settings = Settings::for_check(&layout, &lock)?;
+        assert_eq!(settings.source, None);
+        assert_eq!(settings.check_interval_hours, 72);
+        assert_eq!(settings.extra, raw.extra);
+        let persisted = fs::read(layout.settings_path())?;
+        assert_eq!(serde_json::from_slice::<Settings>(&persisted)?, settings);
+        fields.as_object_mut().unwrap().remove("source");
+        assert_eq!(serde_json::from_slice::<Value>(&persisted)?, fields);
+        assert_eq!(Settings::for_check(&layout, &lock)?, settings);
+        assert_eq!(fs::read(layout.settings_path())?, persisted);
+        for value in [
+            format!("{OLD}/"), format!(" {OLD}"), format!("{OLD} "), format!("{OLD}/other"),
+            format!("{OLD}?q=1"), format!("{OLD}#fragment"), OLD.to_uppercase(),
+            OLD.replace("github.com", "github.com.invalid"), "https://mirror.invalid/cutex".into(),
+            layout.base.display().to_string(), format!("file://{}", layout.base.display()), DEFAULT_SOURCE.into(),
+        ] {
+            raw.source = Some(value);
+            raw.save(&layout)?;
+            let before = fs::read(layout.settings_path())?;
+            assert_eq!(Settings::try_load(&layout)?, raw);
+            assert_eq!(Settings::load(&layout), raw);
+            assert_eq!(Settings::for_check(&layout, &lock)?, raw);
+            assert_eq!(fs::read(layout.settings_path())?, before);
+        }
+        drop(lock);
+        fs::remove_dir_all(&layout.base)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_migration_does_not_overwrite_an_edit_during_atomic_save() -> anyhow::Result<()> {
+        use crate::config::atomic::test_hook::{self, Stage};
+        if install_base::ran_without_override(
+            "upgrade::state::tests::bridge_migration_does_not_overwrite_an_edit_during_atomic_save",
+        ) {
+            return Ok(());
+        }
+        let layout = layout();
+        let lock = OperationLock::try_acquire(&layout)?.unwrap();
+        let old = super::super::source::LEGACY_DEFAULT_SOURCE;
+        Settings { source: Some(old.into()), ..Default::default() }.save(&layout)?;
+        let path = layout.settings_path();
+        let edit = br#"{"source":"https://mirror.invalid/releases","checkIntervalHours":48}"#;
+        let hook = test_hook::observe(move |stage, _| {
+            if stage == Stage::Written { fs::write(&path, edit).unwrap(); }
+        });
+        let error = Settings::for_check(&layout, &lock).unwrap_err();
+        drop(hook);
+        assert_eq!(error.to_string(), "upgrade settings changed before migration");
+        assert_eq!(fs::read(layout.settings_path())?, edit);
+        assert_eq!(Settings::for_check(&layout, &lock)?.check_interval_hours, 48);
+        drop(lock);
+        fs::remove_dir_all(&layout.base)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_migration_handles_sync_failure_without_losing_other_settings() -> anyhow::Result<()> {
+        use super::super::source::LEGACY_DEFAULT_SOURCE as OLD;
+        if install_base::ran_without_override(
+            "upgrade::state::tests::bridge_migration_handles_sync_failure_without_losing_other_settings",
+        ) {
+            return Ok(());
+        }
+        let layout = layout();
+        let lock = OperationLock::try_acquire(&layout)?.unwrap();
+        Settings { source: Some(OLD.into()), auto_apply: true, ..Default::default() }.save(&layout)?;
+        crate::config::atomic::test_hook::fail_next_sync(&layout.settings_path());
+        let error = Settings::for_check(&layout, &lock).unwrap_err();
+        assert!(error.is::<crate::config::atomic::Replaced>(), "{error:#}");
+        assert_eq!(error.root_cause().to_string(), "injected parent sync failure");
+        let stored = Settings::stored(&layout)?;
+        assert!(stored.auto_apply);
+        assert_eq!(stored.source, None);
+        assert_eq!(Settings::for_check(&layout, &lock)?, stored);
+        drop(lock);
+        fs::remove_dir_all(&layout.base)?;
+        Ok(())
+    }
+
+    #[test]
+    fn migration_keeps_inflight_and_recovery_bindings_and_rejects_broken_state() -> anyhow::Result<()> {
+        use super::super::source::{DEFAULT_SOURCE, LEGACY_DEFAULT_SOURCE as OLD};
+        let layout = layout();
+        let settings = Settings { source: Some(OLD.into()), ..Default::default() };
+        settings.save(&layout)?;
+        let lock = OperationLock::try_acquire(&layout)?.unwrap();
+        let before = fs::read(layout.settings_path())?;
+        let mut run = Run::new(RunKind::Apply, "0.2.12", "0.3.0", Mode::Full, MigrationClass::RollbackSafe, 60, PackageRun::None);
+        for phase in [Phase::Queued, Phase::Swapping, Phase::NeedsOwner, Phase::RolledBack] {
+            run.phase = phase;
+            if phase == Phase::RolledBack { run.extra.insert("pendingOnlineRestoration".into(), serde_json::json!(["ci-one"])); }
+            State::update(&layout, |s| s.run = Some(run.clone()))?;
+            assert_eq!(Settings::try_load(&layout)?, settings);
+            assert_eq!(Settings::for_run(&layout, &run)?.source()?.display(), OLD);
+            assert!(Settings::for_check(&layout, &lock).is_err());
+        }
+        run.extra.insert("runnerSourceSha256".into(), serde_json::json!(super::super::manifest::sha256_hex(DEFAULT_SOURCE.as_bytes())));
+        assert_eq!(Settings::for_run(&layout, &run)?.source()?.display(), DEFAULT_SOURCE);
+        fs::write(layout.state_path(), b"{")?;
+        assert!(Settings::try_load(&layout).is_err());
+        assert!(Settings::load(&layout).source().is_err());
+        assert!(Settings::for_check(&layout, &lock).is_err());
+        assert_eq!(fs::read(layout.settings_path())?, before);
+        drop(lock);
+        fs::remove_dir_all(&layout.base)?;
+        Ok(())
     }
 
     #[test]
@@ -712,6 +1066,86 @@ mod tests {
     }
 
     #[test]
+    fn damaged_settings_disable_automation_without_rewriting_the_file() {
+        let layout = layout();
+        std::fs::create_dir_all(layout.upgrade_dir()).unwrap();
+        for bytes in [b"{".as_slice(), br#"{"schema":"future","autoApply":true}"#] {
+            std::fs::write(layout.settings_path(), bytes).unwrap();
+            assert!(Settings::try_load(&layout).is_err());
+            let settings = Settings::load(&layout);
+            assert_eq!(settings.check_interval_hours, 0);
+            assert!(!settings.auto_stage && !settings.auto_apply);
+            assert_eq!(settings.package_run, PackageRun::None);
+            assert!(settings.source().is_err());
+            assert_eq!(std::fs::read(layout.settings_path()).unwrap(), bytes);
+        }
+        Settings::default().save(&layout).unwrap();
+        assert_eq!(Settings::try_load(&layout).unwrap(), Settings::default());
+        std::fs::remove_dir_all(&layout.base).unwrap();
+    }
+
+    #[test]
+    fn read_only_upgrade_discovery_and_strict_records() {
+        let layout = layout();
+        assert!(!OperationLock::try_held(&layout).unwrap());
+        assert!(try_read_run(&layout, "upg-test").unwrap().is_none());
+        assert!(State::try_load(&layout).unwrap().run.is_none());
+        assert!(!layout.upgrade_dir().exists());
+        fs::create_dir_all(layout.upgrade_dir()).unwrap();
+        for damaged in [b"{".as_slice(), br#"{"schema":"future"}"#] {
+            fs::write(layout.state_path(), damaged).unwrap();
+            assert!(State::try_load(&layout).is_err());
+            assert!(State::update(&layout, |_| ()).is_err());
+            assert_eq!(fs::read(layout.state_path()).unwrap(), damaged);
+        }
+        assert!(try_read_run(&layout, "../outside").is_err());
+        let mut run = Run::new(RunKind::Apply, "r1", "r2", Mode::Full, MigrationClass::ReloadSafe, 60, PackageRun::After);
+        fs::create_dir_all(layout.run_dir("upg-test")).unwrap();
+        let path = layout.run_dir("upg-test").join("run.json");
+        fs::write(&path, serde_json::to_vec(&run).unwrap()).unwrap();
+        assert!(try_read_run(&layout, "upg-test").is_err());
+        run.run_id = "../outside".into();
+        assert!(record_run(&layout, &run).is_err());
+        assert!(!layout.upgrade_dir().join("outside").exists());
+        fs::remove_dir_all(layout.base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_replacement_and_dangling_links_are_not_fresh() {
+        let layout = layout();
+        let lock = OperationLock::try_acquire(&layout).unwrap().unwrap();
+        assert!(OperationLock::try_held(&layout).unwrap());
+        lock.verify(&layout).unwrap();
+        fs::rename(layout.lock_path(), layout.upgrade_dir().join("old")).unwrap();
+        fs::write(layout.lock_path(), b"").unwrap();
+        assert!(lock.verify(&layout).is_err());
+        drop(lock);
+        fs::remove_file(layout.lock_path()).unwrap();
+        for path in [layout.lock_path(), layout.settings_path(), layout.state_path()] {
+            std::os::unix::fs::symlink("missing", path).unwrap();
+        }
+        assert!(OperationLock::try_held(&layout).is_err());
+        assert!(OperationLock::try_acquire(&layout).is_err());
+        assert!(Settings::try_load(&layout).is_err());
+        assert!(State::try_load(&layout).is_err());
+        assert!(!layout.upgrade_dir().join("missing").exists());
+        fs::remove_dir_all(layout.base).unwrap();
+    }
+
+    #[test]
+    fn recovery_is_required_even_for_terminal_owner_or_offline_records() {
+        let mut run = Run::new(RunKind::Apply, "r1", "r2", Mode::Full, MigrationClass::ReloadSafe, 60, PackageRun::After);
+        assert!(run.blocks_upgrade());
+        run.enter(Phase::NeedsOwner, None);
+        assert!(run.blocks_upgrade());
+        run.enter(Phase::Deferred, None);
+        assert!(!run.blocks_upgrade());
+        run.extra.insert("pendingOnlineRestoration".into(), serde_json::json!(["cutex.test"]));
+        assert!(run.blocks_upgrade());
+    }
+
+    #[test]
     fn runs_are_recorded_once_in_history() {
         let layout = layout();
         let mut run = Run::new(RunKind::Apply, "r239", "r240", Mode::Reload, MigrationClass::ReloadSafe, 60, PackageRun::After);
@@ -721,7 +1155,16 @@ mod tests {
         run.enter(Phase::WaitingIdle, None);
         run.enter(Phase::Committed, None);
         record_run(&layout, &run).unwrap();
-        record_run(&layout, &run).unwrap();
+        // Simulate power loss between publishing history and the old marker.
+        let dir = layout.run_dir(&run.run_id);
+        fs::remove_file(dir.join(".in-history")).unwrap();
+        fs::remove_file(dir.join("run.json")).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| record_run(&layout, &run).unwrap());
+            }
+        });
+        assert!(dir.join(".in-history").is_file());
         assert_eq!(history(&layout, 10).len(), 1);
         assert_eq!(read_run(&layout, &run.run_id).unwrap().phase, Phase::Committed);
         assert!(read_run(&layout, "../x").is_none());

@@ -30,6 +30,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -110,6 +111,12 @@ pub fn parse_path(path: &str) -> Option<(String, LoginRoute)> {
 /// Write-only API key: never Debug-printed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey(String);
+
+impl ApiKey {
+    fn redact(&self, message: &str) -> String {
+        message.replace(&self.0, "[redacted]")
+    }
+}
 
 impl std::fmt::Debug for ApiKey {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -352,8 +359,6 @@ impl LoginStatus {
     }
 }
 
-type SharedEndpoint = Arc<Mutex<Option<Box<dyn CatalogEndpoint>>>>;
-
 struct LoginRecord {
     login_id: String,
     profile_id: String,
@@ -367,7 +372,9 @@ struct LoginRecord {
     finished_at: Option<DateTime<Utc>>,
     deadline: Instant,
     finished: Option<Instant>,
-    endpoint: Option<SharedEndpoint>,
+    // Keep the profile and browser port fenced through child teardown and the hook.
+    watching: bool,
+    cancel_requested: bool,
 }
 
 impl LoginRecord {
@@ -387,13 +394,11 @@ impl LoginRecord {
         })
     }
 
-    /// Mark finished; returns the endpoint to drop (outside any lock).
-    fn finish(&mut self, status: LoginStatus, error: Option<String>) -> Option<SharedEndpoint> {
+    fn finish(&mut self, status: LoginStatus, error: Option<String>) {
         self.status = status;
         self.error = error;
         self.finished_at = Some(Utc::now());
         self.finished = Some(Instant::now());
-        self.endpoint.take()
     }
 }
 
@@ -421,18 +426,80 @@ pub type SuccessHook = Box<dyn Fn(&str, LoginKind) -> Option<String> + Send + Sy
 pub struct LoginManager {
     factory: Box<dyn LoginEndpointFactory>,
     ttl: Duration,
-    records: Mutex<HashMap<String, LoginRecord>>,
-    /// Serializes starts / logouts (one native callback listener at a time).
-    operations: Mutex<()>,
+    state: Mutex<LoginState>,
+    changed: Condvar,
     on_success: SuccessHook,
     auth_poll: Duration,
     completion_grace: Duration,
 }
 
-fn close(endpoint: Option<SharedEndpoint>) {
-    if let Some(endpoint) = endpoint {
-        // Drops the OwnedStdioEndpoint, which stops the child.
-        endpoint.lock().unwrap_or_else(|error| error.into_inner()).take();
+#[derive(Default)]
+struct LoginState {
+    records: HashMap<String, LoginRecord>,
+    // Canonical account ID -> whether this operation needs the fixed callback port.
+    operations: HashMap<String, bool>,
+}
+
+struct Operation<'a> {
+    manager: &'a LoginManager,
+    profile_id: &'a str,
+}
+
+impl Drop for Operation<'_> {
+    fn drop(&mut self) {
+        self.manager.state().operations.remove(self.profile_id);
+        self.manager.changed.notify_all();
+    }
+}
+
+/// The only owner of the native endpoint after start. No mutex is needed to
+/// poll, cancel or reap it. Even an early worker exit must wake replacements.
+struct LoginWorker {
+    manager: Arc<LoginManager>,
+    login_id: String,
+    endpoint: Option<Box<dyn CatalogEndpoint>>,
+}
+
+impl LoginWorker {
+    fn run(mut self, auth: AuthWatch) {
+        let endpoint = self.endpoint.as_deref_mut().unwrap();
+        let id = &self.login_id;
+        self.manager.watch(id, endpoint, &auth);
+        let (cancel, success) = {
+            let state = self.manager.state();
+            let record = &state.records[id];
+            (
+                record.cancel_requested,
+                (record.status == LoginStatus::Succeeded).then(|| record.profile_id.clone()),
+            )
+        };
+        if cancel {
+            let _ = endpoint.request("account/login/cancel", json!({ "loginId": id }));
+        }
+        drop(self.endpoint.take());
+        if let Some(profile) = success {
+            if let Some(warning) = (self.manager.on_success)(&profile, LoginKind::Chatgpt) {
+                if let Some(record) = self.manager.state().records.get_mut(id) {
+                    record.warning = Some(match record.warning.take() {
+                        Some(existing) => format!("{existing}; {warning}"),
+                        None => warning,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for LoginWorker {
+    fn drop(&mut self) {
+        drop(self.endpoint.take());
+        if let Some(record) = self.manager.state().records.get_mut(&self.login_id) {
+            if record.status == LoginStatus::Pending {
+                record.finish(LoginStatus::Failed, Some("login worker stopped".into()));
+            }
+            record.watching = false;
+        }
+        self.manager.changed.notify_all();
     }
 }
 
@@ -441,8 +508,8 @@ impl LoginManager {
         Self {
             factory,
             ttl,
-            records: Mutex::new(HashMap::new()),
-            operations: Mutex::new(()),
+            state: Mutex::default(),
+            changed: Condvar::new(),
             on_success,
             auth_poll: AUTH_POLL_INTERVAL,
             completion_grace: COMPLETION_GRACE,
@@ -457,28 +524,54 @@ impl LoginManager {
         self
     }
 
-    fn records(&self) -> std::sync::MutexGuard<'_, HashMap<String, LoginRecord>> {
-        self.records.lock().unwrap_or_else(|error| error.into_inner())
+    fn state(&self) -> std::sync::MutexGuard<'_, LoginState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn prune(records: &mut HashMap<String, LoginRecord>) {
         let now = Instant::now();
         records.retain(|_, record| {
-            record
-                .finished
-                .is_none_or(|finished| now.duration_since(finished) < FINISHED_RETENTION)
+            record.watching
+                || record
+                    .finished
+                    .is_none_or(|at| now.duration_since(at) < FINISHED_RETENTION)
         });
     }
 
-    /// Cancel pending logins matching `predicate`; returns endpoints to close.
-    fn supersede(&self, predicate: impl Fn(&LoginRecord) -> bool, reason: &str) -> Vec<SharedEndpoint> {
-        let mut records = self.records();
-        Self::prune(&mut records);
-        records
-            .values_mut()
-            .filter(|record| record.status == LoginStatus::Pending && predicate(record))
-            .filter_map(|record| record.finish(LoginStatus::Canceled, Some(reason.to_string())))
-            .collect()
+    /// Reserve both resources atomically. Waiting releases the state mutex.
+    /// The returned reservation carries no guard across spawn, RPC or hooks.
+    fn begin<'a>(&'a self, profile_id: &'a str, browser: bool, reason: &str) -> Operation<'a> {
+        let mut state = self
+            .changed
+            .wait_while(self.state(), |state| {
+                state.operations.contains_key(profile_id) || (browser && state.operations.values().any(|&b| b))
+            })
+            .unwrap_or_else(|error| error.into_inner());
+        state.operations.insert(profile_id.to_string(), browser);
+        Self::prune(&mut state.records);
+        let conflicts =
+            |record: &LoginRecord| record.profile_id == profile_id || (browser && record.kind == LoginKind::Chatgpt);
+        for record in state.records.values_mut() {
+            if conflicts(record) && record.status == LoginStatus::Pending {
+                record.finish(LoginStatus::Canceled, Some(reason.to_string()));
+            }
+        }
+        // A previous cancel/completion can already be visible while its child
+        // can still write auth.json. Wait for that worker too, without a guard.
+        drop(
+            self.changed
+                .wait_while(state, |state| {
+                    state
+                        .records
+                        .values()
+                        .any(|record| record.watching && conflicts(record))
+                })
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        Operation {
+            manager: self,
+            profile_id,
+        }
     }
 
     pub fn start_chatgpt(
@@ -486,15 +579,7 @@ impl LoginManager {
         profile_id: &str,
         target: &LoginTarget,
     ) -> Result<Value, LoginError> {
-        let _operation = self.operations.lock().unwrap_or_else(|error| error.into_inner());
-        // The native browser flow binds one fixed localhost callback port:
-        // a newer login (any profile) replaces an older pending one.
-        for endpoint in self.supersede(
-            |record| record.kind == LoginKind::Chatgpt || record.profile_id == profile_id,
-            "superseded by a newer login",
-        ) {
-            close(Some(endpoint));
-        }
+        let _operation = self.begin(profile_id, true, "superseded by a newer login");
         // Before the native login can write it.
         let auth = AuthWatch::capture(&target.auth_path);
         let mut endpoint = self
@@ -520,7 +605,6 @@ impl LoginManager {
             ));
         };
         let now = Utc::now();
-        let shared: SharedEndpoint = Arc::new(Mutex::new(Some(endpoint)));
         let record = LoginRecord {
             login_id: login_id.clone(),
             profile_id: profile_id.to_string(),
@@ -534,12 +618,25 @@ impl LoginManager {
             finished_at: None,
             deadline: Instant::now() + self.ttl,
             finished: None,
-            endpoint: Some(Arc::clone(&shared)),
+            watching: true,
+            cancel_requested: false,
         };
         let view = record.view();
-        self.records().insert(login_id.clone(), record);
-        let manager = Arc::clone(self);
-        std::thread::spawn(move || manager.watch(&login_id, &shared, &auth));
+        {
+            let mut state = self.state();
+            if state.records.contains_key(&login_id) {
+                return Err(LoginError::Failed("app-server reused a login ID".into()));
+            }
+            state.records.insert(login_id.clone(), record);
+        }
+        let worker = LoginWorker {
+            manager: Arc::clone(self),
+            login_id,
+            endpoint: Some(endpoint),
+        };
+        std::thread::Builder::new()
+            .spawn(move || worker.run(auth))
+            .map_err(|error| LoginError::Failed(error.to_string()))?;
         Ok(view)
     }
 
@@ -548,13 +645,13 @@ impl LoginManager {
     /// after `completion_grace` without a notification (the native side sends
     /// it only after the browser loaded the success page), on a failure
     /// notification, on process exit, or at the TTL.
-    fn watch(&self, login_id: &str, endpoint: &SharedEndpoint, auth: &AuthWatch) {
+    fn watch(&self, login_id: &str, endpoint: &mut dyn CatalogEndpoint, auth: &AuthWatch) {
         let mut next_auth_check = Instant::now();
         let mut written_at: Option<Instant> = None;
         loop {
             let deadline = {
-                let records = self.records();
-                match records.get(login_id) {
+                let state = self.state();
+                match state.records.get(login_id) {
                     Some(record) if record.status == LoginStatus::Pending => record.deadline,
                     _ => break,
                 }
@@ -575,23 +672,15 @@ impl LoginManager {
                     self.complete(login_id, LoginStatus::Succeeded, None, None);
                     break;
                 }
-                if let Some(endpoint) = endpoint
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .as_mut()
-                {
-                    let _ = endpoint.request("account/login/cancel", json!({ "loginId": login_id }));
+                if let Some(record) = self.state().records.get_mut(login_id) {
+                    if record.status == LoginStatus::Pending {
+                        record.cancel_requested = true;
+                        record.finish(LoginStatus::Failed, Some("login timed out".to_string()));
+                    }
                 }
-                self.complete(login_id, LoginStatus::Failed, Some("login timed out".to_string()), None);
                 break;
             }
-            let event = {
-                let mut guard = endpoint.lock().unwrap_or_else(|error| error.into_inner());
-                match guard.as_mut() {
-                    Some(endpoint) => endpoint.next_notification(POLL_INTERVAL),
-                    None => break,
-                }
-            };
+            let event = endpoint.next_notification(POLL_INTERVAL);
             match event {
                 Ok(Some((method, params))) if method == "account/login/completed" => {
                     let params = params.unwrap_or(Value::Null);
@@ -643,30 +732,13 @@ impl LoginManager {
                 }
             }
         }
-        close(Some(Arc::clone(endpoint)));
     }
 
     fn complete(&self, login_id: &str, status: LoginStatus, error: Option<String>, warning: Option<String>) {
-        let (endpoint, profile, kind) = {
-            let mut records = self.records();
-            let Some(record) = records.get_mut(login_id) else {
-                return;
-            };
-            if record.status != LoginStatus::Pending {
-                return;
-            }
-            record.warning = warning;
-            (record.finish(status, error), record.profile_id.clone(), record.kind)
-        };
-        close(endpoint);
-        if status == LoginStatus::Succeeded {
-            if let Some(hook_warning) = (self.on_success)(&profile, kind) {
-                if let Some(record) = self.records().get_mut(login_id) {
-                    record.warning = Some(match record.warning.take() {
-                        Some(existing) => format!("{existing}; {hook_warning}"),
-                        None => hook_warning,
-                    });
-                }
+        if let Some(record) = self.state().records.get_mut(login_id) {
+            if record.status == LoginStatus::Pending {
+                record.warning = warning;
+                record.finish(status, error);
             }
         }
     }
@@ -677,20 +749,17 @@ impl LoginManager {
         target: &LoginTarget,
         key: &ApiKey,
     ) -> Result<Value, LoginError> {
-        let _operation = self.operations.lock().unwrap_or_else(|error| error.into_inner());
-        for endpoint in self.supersede(|record| record.profile_id == profile_id, "superseded by a newer login") {
-            close(Some(endpoint));
-        }
+        let _operation = self.begin(profile_id, false, "superseded by a newer login");
         let mut endpoint = self
             .factory
             .spawn(target)
-            .map_err(|error| LoginError::Unavailable(error.to_string()))?;
+            .map_err(|error| LoginError::Unavailable(key.redact(&error.to_string())))?;
         let result = endpoint.request("account/login/start", json!({ "type": "apiKey", "apiKey": key.0 }));
         drop(endpoint);
         let (status, error) = match result {
             Ok(_) => (LoginStatus::Succeeded, None),
-            Err(CatalogError::Rpc { error, .. }) => (LoginStatus::Failed, Some(error.message)),
-            Err(other) => return Err(LoginError::Failed(other.to_string())),
+            Err(CatalogError::Rpc { error, .. }) => (LoginStatus::Failed, Some(key.redact(&error.message))),
+            Err(other) => return Err(LoginError::Failed(key.redact(&other.to_string()))),
         };
         let now = Utc::now();
         let mut record = LoginRecord {
@@ -706,22 +775,20 @@ impl LoginManager {
             finished_at: None,
             deadline: Instant::now(),
             finished: None,
-            endpoint: None,
+            watching: false,
+            cancel_requested: false,
         };
         record.finish(status, error);
         if status == LoginStatus::Succeeded {
             record.warning = (self.on_success)(profile_id, LoginKind::ApiKey);
         }
         let view = record.view();
-        self.records().insert(record.login_id.clone(), record);
+        self.state().records.insert(record.login_id.clone(), record);
         Ok(view)
     }
 
     pub fn logout(&self, profile_id: &str, target: &LoginTarget) -> Result<(), LoginError> {
-        let _operation = self.operations.lock().unwrap_or_else(|error| error.into_inner());
-        for endpoint in self.supersede(|record| record.profile_id == profile_id, "canceled by logout") {
-            close(Some(endpoint));
-        }
+        let _operation = self.begin(profile_id, false, "canceled by logout");
         let mut endpoint = self
             .factory
             .spawn(target)
@@ -733,8 +800,8 @@ impl LoginManager {
     }
 
     pub fn status(&self, profile_id: &str, login_id: &str) -> Option<Value> {
-        let mut records = self.records();
-        Self::prune(&mut records);
+        let records = &mut self.state().records;
+        Self::prune(records);
         records
             .get(login_id)
             .filter(|record| record.profile_id == profile_id)
@@ -743,7 +810,8 @@ impl LoginManager {
 
     /// The pending login of a profile, if any.
     pub fn active(&self, profile_id: &str) -> Option<Value> {
-        self.records()
+        self.state()
+            .records
             .values()
             .find(|record| record.profile_id == profile_id && record.status == LoginStatus::Pending)
             .map(LoginRecord::view)
@@ -751,38 +819,29 @@ impl LoginManager {
 
     /// Cancel a pending login. `None` when unknown; otherwise `(changed, view)`.
     pub fn cancel(&self, profile_id: &str, login_id: &str) -> Option<(bool, Value)> {
-        let endpoint = {
-            let mut records = self.records();
-            let record = records
-                .get_mut(login_id)
-                .filter(|record| record.profile_id == profile_id)?;
-            if record.status != LoginStatus::Pending {
-                return Some((false, record.view()));
-            }
-            record.finish(LoginStatus::Canceled, None)
-        };
-        if let Some(endpoint) = endpoint {
-            let mut guard = endpoint.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(endpoint) = guard.as_mut() {
-                let _ = endpoint.request("account/login/cancel", json!({ "loginId": login_id }));
-            }
-            guard.take();
+        let mut state = self.state();
+        let record = state
+            .records
+            .get_mut(login_id)
+            .filter(|record| record.profile_id == profile_id)?;
+        if record.status != LoginStatus::Pending {
+            return Some((false, record.view()));
         }
-        self.records()
-            .get(login_id)
-            .map(|record| (true, record.view()))
+        record.cancel_requested = true;
+        record.finish(LoginStatus::Canceled, None);
+        let view = record.view();
+        drop(
+            self.changed
+                .wait_while(state, |state| {
+                    state.records.get(login_id).is_some_and(|record| record.watching)
+                })
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        Some((true, view))
     }
 
     pub fn has_live_process(&self, login_id: &str) -> bool {
-        self.records()
-            .get(login_id)
-            .and_then(|record| record.endpoint.as_ref())
-            .is_some_and(|endpoint| {
-                endpoint
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .is_some()
-            })
+        self.state().records.get(login_id).is_some_and(|record| record.watching)
     }
 }
 
@@ -811,11 +870,12 @@ impl LoginEndpointFactory for RuntimeLoginFactory {
             command.env(key, value);
         }
         // Root flags first: the multitool CLI takes them before `app-server`.
+        command.env(crate::launch::native_features::PROFILE_INSTALLATION_ID_ENV, "1");
         command.args(["--auth-file", auth_path, "-c", "cli_auth_credentials_store=\"file\""]);
-        command.args(["-c", "analytics.enabled=false"]);
         for value in &target.overrides {
             command.args(["-c", value]);
         }
+        command.args(crate::launch::native_features::privacy_args());
         command.args(&transport_args);
         let mut options = StdioAppServerOptions::new(program.into_os_string(), codex_home);
         options.request_timeout = REQUEST_TIMEOUT;
@@ -1313,8 +1373,11 @@ mod tests {
 
     // ---- fake app-server ----
 
+    mod concurrency;
+
     #[derive(Default)]
     struct Shared {
+        gate: Mutex<Option<concurrency::Gate>>,
         log: Mutex<Vec<(String, Value)>>,
         replies: Mutex<VecDeque<Result<Value, CatalogError>>>,
         notifications: Mutex<VecDeque<(String, Option<Value>)>>,
@@ -1336,7 +1399,9 @@ mod tests {
     impl CatalogEndpoint for FakeEndpoint {
         fn request(&mut self, method: &str, params: Value) -> Result<Value, CatalogError> {
             self.0.log.lock().unwrap().push((method.to_string(), params));
-            self.0.replies.lock().unwrap().pop_front().unwrap_or_else(|| Ok(json!({})))
+            let reply = self.0.replies.lock().unwrap().pop_front();
+            self.0.pause(method)?;
+            reply.unwrap_or_else(|| Ok(json!({})))
         }
         fn notify(&mut self, _: &str, _: Option<Value>) -> Result<(), CatalogError> {
             Ok(())
@@ -1345,6 +1410,7 @@ mod tests {
             &mut self,
             timeout: Duration,
         ) -> Result<Option<(String, Option<Value>)>, CatalogError> {
+            self.0.pause("poll")?;
             if let Some(next) = self.0.notifications.lock().unwrap().pop_front() {
                 return Ok(Some(next));
             }
@@ -1361,6 +1427,7 @@ mod tests {
     impl LoginEndpointFactory for FakeFactory {
         fn spawn(&self, target: &LoginTarget) -> Result<Box<dyn CatalogEndpoint>, CatalogError> {
             self.0.spawns.fetch_add(1, Ordering::SeqCst);
+            self.0.pause("spawn")?;
             self.0.live.fetch_add(1, Ordering::SeqCst);
             self.0.targets.lock().unwrap().push(target.auth_path.clone());
             Ok(Box::new(FakeEndpoint(Arc::clone(&self.0))))
@@ -1373,10 +1440,12 @@ mod tests {
         let shared = Arc::new(Shared::default());
         let successes: Successes = Arc::default();
         let hook = Arc::clone(&successes);
+        let callbacks = Arc::clone(&shared);
         let manager = Arc::new(LoginManager::new(
             Box::new(FakeFactory(Arc::clone(&shared))),
             ttl,
             Box::new(move |profile, kind| {
+                callbacks.pause("hook").unwrap();
                 hook.lock().unwrap().push((profile.to_string(), kind));
                 (profile == "warn").then(|| "secure profile auth file: denied".to_string())
             }),
@@ -1720,7 +1789,7 @@ mod tests {
                 Ok(Box::new(endpoint))
             }
         }
-        let program = PathBuf::from(std::env::var("CUTEX_PROFILE_LOGIN_SMOKE_BIN").unwrap());
+        let program = PathBuf::from(crate::config::env::var("CUTEX_PROFILE_LOGIN_SMOKE_BIN").unwrap());
         let root = temp_dir().canonicalize().unwrap();
         let home = root.join("codex-home");
         let profile = root.join("profile");

@@ -115,6 +115,9 @@ class ToolRegistry:
     def __init__(self, settings: Settings, *, include_builtins: bool = True):
         self.settings = settings
         self.tools: dict[str, Tool] = {}
+        self.live_catalog = None
+        self.live_catalog_changes = None
+        self.live_tool_names: frozenset[str] = frozenset()
         self._clients: list[httpx.AsyncClient] = []
         if include_builtins:
             self._builtins()
@@ -135,9 +138,13 @@ class ToolRegistry:
             await client.aclose()
 
     async def execute(self, name: str, arguments: dict, context: ToolContext) -> ToolResult:
+        from .account_tools import account_arguments, current_name
+        name = current_name(name, self)
         tool = self.tools.get(name)
         if tool is None:
             return ToolResult("Unknown or disabled tool", False)
+        if tool.mcp_server == 'cutex':
+            arguments = account_arguments(name, arguments, tool.schema)
         errors = list(Draft202012Validator(tool.schema).iter_errors(arguments))
         if errors:
             # Validation messages may include caller data; keep result structural.

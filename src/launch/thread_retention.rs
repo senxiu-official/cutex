@@ -31,6 +31,58 @@ const FAILURE_RETRY: Duration = Duration::from_secs(15);
 static CACHE: Mutex<Option<HashMap<PathBuf, (Key, Probe)>>> = Mutex::new(None);
 static CHANGED: Condvar = Condvar::new();
 
+/// Probe the exact binary without opening its config or credentials.
+pub(crate) fn supports_same_service_context(
+    file: &VerifiedFile,
+    home: &Path,
+) -> anyhow::Result<bool> {
+    static SUPPORT: Mutex<Option<HashMap<PathBuf, (Key, bool)>>> = Mutex::new(None);
+    let before = key(file)?;
+    if let Some(known) = SUPPORT
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Native context capability cache unavailable"))?
+        .as_ref()
+        .and_then(|cache| cache.get(&file.path))
+        .filter(|(key, _)| key == &before)
+        .map(|(_, supported)| *supported)
+    {
+        file.require_launch_stamp(&before.stamp)?;
+        return Ok(known);
+    }
+    file.validate()?;
+    let result = match crate::profiles::native_models::run_cli(
+        file,
+        &["--same-service-context-capability"],
+        home,
+        PROBE_TIMEOUT,
+    ) {
+        Ok(output) => {
+            serde_json::from_slice::<serde_json::Value>(&output)?
+                .get("sameServiceContextVersion")
+                .and_then(serde_json::Value::as_u64)
+                == Some(1)
+        }
+        Err(error)
+            if error
+                .downcast_ref::<crate::profiles::native_models::NativeCliExit>()
+                .is_some_and(|exit| exit.status.code() == Some(2)) =>
+        {
+            false
+        }
+        Err(error) => return Err(error),
+    };
+    file.require_launch_stamp(&before.stamp)?;
+    let mut support = SUPPORT
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Native context capability cache unavailable"))?;
+    let entries = support.get_or_insert_with(HashMap::new);
+    if entries.len() >= 256 {
+        entries.clear();
+    }
+    entries.insert(file.path.clone(), (before, result));
+    Ok(result)
+}
+
 struct ProbeReservation<'a> {
     path: &'a Path,
     key: &'a Key,
@@ -39,7 +91,10 @@ struct ProbeReservation<'a> {
 impl Drop for ProbeReservation<'_> {
     fn drop(&mut self) {
         if let Ok(mut cache) = CACHE.lock() {
-            if let Some((key, state)) = cache.as_mut().and_then(|entries| entries.get_mut(self.path)) {
+            if let Some((key, state)) = cache
+                .as_mut()
+                .and_then(|entries| entries.get_mut(self.path))
+            {
                 if key == self.key && matches!(state, Probe::Running) {
                     *state = Probe::Failed(Instant::now());
                     CHANGED.notify_all();
@@ -90,7 +145,10 @@ fn supported_with_retry(file: &VerifiedFile, home: &Path, retry: Duration) -> an
             }
             Some((_, Probe::Running)) => {
                 let wait = deadline.saturating_duration_since(Instant::now());
-                anyhow::ensure!(!wait.is_zero(), "native thread-retention capability probe is still running; retry launch");
+                anyhow::ensure!(
+                    !wait.is_zero(),
+                    "native thread-retention capability probe is still running; retry launch"
+                );
                 cache = CHANGED
                     .wait_timeout(cache, wait)
                     .map_err(|_| anyhow::anyhow!("native retention cache poisoned"))?
@@ -103,12 +161,18 @@ fn supported_with_retry(file: &VerifiedFile, home: &Path, retry: Duration) -> an
         }
     }
     drop(cache);
-    let _reservation = ProbeReservation { path: &file.path, key: &before };
+    let _reservation = ProbeReservation {
+        path: &file.path,
+        key: &before,
+    };
     let result = probe_file(file, home, &before);
     let mut cache = CACHE
         .lock()
         .map_err(|_| anyhow::anyhow!("native retention cache poisoned"))?;
-    if let Some((cached, probe)) = cache.as_mut().and_then(|entries| entries.get_mut(&file.path)) {
+    if let Some((cached, probe)) = cache
+        .as_mut()
+        .and_then(|entries| entries.get_mut(&file.path))
+    {
         if *cached == before && matches!(probe, Probe::Running) {
             *probe = match &result {
                 Ok(supported) => Probe::Known(*supported),
@@ -202,10 +266,15 @@ mod tests {
         };
         let key = key(&file).unwrap();
         let reservation = std::panic::catch_unwind(|| {
-            CACHE.lock().unwrap()
+            CACHE
+                .lock()
+                .unwrap()
                 .get_or_insert_with(HashMap::new)
                 .insert(path.clone(), (key.clone(), Probe::Running));
-            let _reservation = ProbeReservation { path: &path, key: &key };
+            let _reservation = ProbeReservation {
+                path: &path,
+                key: &key,
+            };
             panic!("fixture probe unwound");
         });
         assert!(reservation.is_err());
@@ -252,7 +321,10 @@ mod tests {
         };
         assert!(supported(&file, &dir).is_err());
         std::fs::write(dir.join("ready"), b"ready").unwrap();
-        assert!(supported(&file, &dir).unwrap_err().to_string().contains("recently failed"));
+        assert!(supported(&file, &dir)
+            .unwrap_err()
+            .to_string()
+            .contains("recently failed"));
         assert!(
             supported_with_retry(&file, &dir, Duration::ZERO).unwrap(),
             "retry unchanged binary after backoff"

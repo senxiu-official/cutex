@@ -92,7 +92,7 @@ impl PredecessorDisposition {
         match self {
             Self::Archive => "be archived",
             Self::Member => "stay in the Project as a member",
-            Self::Operator => "stay in the Project as an Agent Operator",
+            Self::Operator => "stay in the Project as a Deputy",
         }
     }
 }
@@ -664,7 +664,7 @@ pub fn successor_text(rotation: &Rotation, handoff_exists: bool) -> String {
         PredecessorDisposition::Archive => "was archived".to_string(),
         PredecessorDisposition::Member => "stays in the Project as a member".to_string(),
         PredecessorDisposition::Operator => {
-            "stays in the Project as an Agent Operator".to_string()
+            "stays in the Project as a Deputy".to_string()
         }
     };
     let note = if rotation.handoff.written_at.is_some() {

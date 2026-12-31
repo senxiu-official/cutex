@@ -199,7 +199,7 @@ impl ObserverState {
         e.observing = false;
         e.failures += 1;
         e.consecutive = e.consecutive.saturating_add(1);
-        let seconds = (5u64 << e.consecutive.saturating_sub(1).min(6)).min(300);
+        let seconds = retry_seconds(e.consecutive);
         e.retry_at = now + Duration::from_secs(seconds);
         if changed {
             e.changed_at = now;
@@ -231,6 +231,24 @@ impl ObserverState {
         entry.probe_retry_at = now + Duration::from_secs(seconds);
         changed
     }
+    /// Expedite the next ordinary visit only. Never reactivate suspended
+    /// adapters, bypass an observation fence or erase failure history.
+    pub fn reschedule_delivery(&mut self, id: &str, generation: u64, now: Instant) {
+        if let Some(e) = self.entries.get_mut(id).filter(|e| e.active && !e.suspended
+            && e.identity.generation == generation && e.error.as_ref().is_some_and(|(stage, _)| stage == "delivery")) {
+            e.retry_at = now;
+        }
+    }
+
+    pub fn delivery_backoff(&self, id: &str, generation: u64) -> Option<crate::asks::store::DeliveryBackoff> {
+        let e = self.entries.get(id).filter(|e| e.active && e.identity.generation == generation)?;
+        let (stage, _) = e.error.as_ref()?;
+        Some(crate::asks::store::DeliveryBackoff {
+            generation, stage: stage.clone(), consecutive_failures: e.consecutive,
+            retry_delay_seconds: retry_seconds(e.consecutive),
+        })
+    }
+
     pub fn snapshot(&self, now: Instant) -> Value {
         json!({"sessions": self.entries.iter().map(|(id,e)| json!({
             "cutexSessionId": id, "runtimeGeneration": e.identity.generation,
@@ -246,6 +264,10 @@ impl ObserverState {
             "inactiveReason": if e.suspended { Some("native_occurrence_offline") } else if !e.active { Some("no_local_live_runtime") } else { None },
         })).collect::<Vec<_>>()})
     }
+}
+
+fn retry_seconds(consecutive: u32) -> u64 {
+    (5u64 << consecutive.saturating_sub(1).min(6)).min(300)
 }
 
 pub fn with_state<T>(f: impl FnOnce(&mut ObserverState) -> T) -> T {
@@ -301,6 +323,28 @@ mod tests {
         record.claude_session = None;
         assert!(candidates(&record).is_empty());
     }
+    #[test]
+    fn delivery_diagnostics_and_rescheduling_are_generation_bound() {
+        let mut state = ObserverState::default();
+        let now = Instant::now();
+        state.activate("a", identity(9), now);
+        state.failed("a", "delivery", "sensitive", now);
+        assert!(state.delivery_backoff("a", 8).is_none());
+        let detail = state.delivery_backoff("a", 9).unwrap();
+        assert_eq!(detail.retry_delay_seconds, 5);
+        assert_eq!(detail.stage, "delivery");
+        state.reschedule_delivery("a", 8, now);
+        assert!(!state.due("a", now));
+        state.reschedule_delivery("a", 9, now);
+        assert!(state.due("a", now));
+        assert_eq!(state.delivery_backoff("a", 9), Some(detail));
+        state.success("a", now);
+        assert!(state.delivery_backoff("a", 9).is_none());
+        state.failed("a", "observe", "offline", now);
+        state.reschedule_delivery("a", 9, now);
+        assert!(!state.due("a", now));
+    }
+
     #[test]
     fn observer_backoff_caps_and_logs_only_state_changes() {
         let mut state = ObserverState::default();

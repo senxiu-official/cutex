@@ -34,6 +34,11 @@ fn readiness_lifecycle_request(id: &CutexSessionId, restart: bool) -> AgentManag
 
 #[test]
 fn non_claude_readiness_default_keeps_the_existing_authority_hold() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::non_claude_readiness_default_keeps_the_existing_authority_hold",
+    ) {
+        return;
+    }
     let root = root("default-ready-authority");
     let provider = AgentManagementProvider::open(&root).unwrap();
     bind(&provider, "bind", "cutex.director", None);
@@ -62,6 +67,7 @@ fn non_claude_readiness_default_keeps_the_existing_authority_hold() {
 fn claude_lifecycle_readiness_online_and_restart_wait_for_exact_adoption_once() {
     for restart in [false, true] {
         let root = root(&format!("claude-lifecycle-ready-{restart}"));
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -95,6 +101,11 @@ fn claude_lifecycle_readiness_online_and_restart_wait_for_exact_adoption_once() 
 
 #[test]
 fn claude_lifecycle_readiness_owner_stop_and_replacement_cannot_finish_old_wait() {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::claude_lifecycle_readiness_owner_stop_and_replacement_cannot_finish_old_wait",
+    ) {
+        return;
+    }
     for restart in [false, true] {
         for replace in [false, true] {
             let root = root(&format!("claude-lifecycle-race-{restart}-{replace}"));
@@ -147,7 +158,12 @@ fn claude_lifecycle_readiness_owner_stop_and_replacement_cannot_finish_old_wait(
 
 #[test]
 fn claude_create_readiness_wait_releases_authority_and_fences_replacement_on_reacquire() {
-    for mutation in 0..4 {
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::provider::tests::claude_create_readiness_wait_releases_authority_and_fences_replacement_on_reacquire",
+    ) {
+        return;
+    }
+    for mutation in 0..5 {
         let root = root(&format!("claude-ready-authority-{mutation}"));
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
@@ -188,7 +204,8 @@ fn claude_create_readiness_wait_releases_authority_and_fences_replacement_on_rea
                         Ok((state, (), true))
                     })
                     .unwrap(),
-                _ => lifecycle.state.lock().unwrap().readiness_pid = Some(101),
+                3 => lifecycle.state.lock().unwrap().readiness_pid = Some(101),
+                _ => { bind(&provider, "replace-director", "cutex.replacement", Some(("cutex.director", 1))); }
             }
             gate.open();
             let result = worker.join().unwrap();
@@ -199,7 +216,7 @@ fn claude_create_readiness_wait_releases_authority_and_fences_replacement_on_rea
             if mutation == 0 {
                 assert!(serde_json::to_string(&result)
                     .unwrap()
-                    .contains("claude_readiness_occurrence_changed"));
+                    .contains("runtime_readiness_occurrence_changed"));
             }
             assert_eq!(lifecycle.message_count(), 0);
         });
@@ -369,6 +386,7 @@ fn claude_readiness_replay_keeps_prior_pending_and_queued_delivery_truth() {
 #[test]
 fn claude_readiness_close_after_ready_recovery_does_not_deny_prior_delivery() {
     let root = root("claude-ready-close-after-delivery");
+    let _instance = select_fixture_instance(&root);
     let provider = AgentManagementProvider::open(&root)
         .unwrap()
         .with_fail_after_predecessor_close_once();

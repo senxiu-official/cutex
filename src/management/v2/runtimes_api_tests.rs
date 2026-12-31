@@ -109,7 +109,7 @@ fn cold_inventory_omits_unverified_history_and_preserves_selected_missing_state(
         selected_claude_adapter:None,read_manifest:&manifests,
         exists:&|path|{assert_eq!(path,"/selected/missing");false},managed_native_root:None},InventoryMode::Pending);
     assert_eq!(built.native.len(),1);
-    assert!(built.native[0].selected && built.native[0].missing && built.native[0].verification_pending);
+    assert!(built.native[0].selected && built.native[0].missing && !built.native[0].verification_pending);
 }
 
 #[test]
@@ -125,6 +125,25 @@ fn unavailable_path_does_not_mark_verified_rows_pending_or_add_historical_artifa
     assert_eq!(built.native.len(),1);
     assert_eq!(built.native[0].version.as_deref(),Some("0.160.0-r49"));
     assert!(!built.native[0].missing && !built.native[0].verification_pending);
+}
+
+#[test]
+fn selected_native_verification_is_bound_to_its_path_even_without_an_alias() {
+    let sessions = CutexSessionStore::default();
+    let registry = registry();
+    for (observed, pending) in [(Some(SHA_R50), false), (Some(SHA_DEV), false), (None, true)] {
+        let lookup = |path: &str| {
+            if path == "/selected/server" { observed.map(str::to_owned) } else { Some(SHA_R50.into()) }
+        };
+        let built = build_inventory(&Inputs {
+            sessions: &sessions, managed_agent_ids: &HashSet::new(),
+            executable_sha256: &lookup, registry: Some(&registry),
+            selected_native: Some(PinnedExecutable {sha256: SHA_R50.into(), path: "/selected/server".into()}),
+            selected_claude_adapter: None, read_manifest: &manifests, exists: &|_| true,
+            managed_native_root: None,
+        }, InventoryMode::Pending);
+        assert_eq!(built.native.iter().find(|e| e.selected).unwrap().verification_pending, pending);
+    }
 }
 
 #[test]

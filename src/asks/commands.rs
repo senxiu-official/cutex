@@ -73,7 +73,8 @@ pub fn run(runtime: &dyn AskRuntime, store: &AskStore, command: &RuntimeCommand,
 
 /// Capture in the stop transaction before queueing StopAttempt. Never replace
 /// an existing intent: repeated actions must preserve dispatch uncertainty.
-pub fn capture_stop_intent(state: &mut super::store::AskState, ask_id: &str, attempt: u32, now: DateTime<Utc>) -> bool {
+pub fn capture_stop_intent(state: &mut super::store::AskState, ask_id: &str, attempt: u32,
+    owner_requested: bool, now: DateTime<Utc>) -> bool {
     state.update_ask(ask_id, now, |ask| {
         if let Some(record) = ask.current_attempt_mut().filter(|r| r.n == attempt && r.stop_deadline.is_none()) {
             let since=record.stop_intent.as_ref().and_then(|intent|super::parse_time(&intent.requested_at)).unwrap_or(now);
@@ -89,7 +90,7 @@ pub fn capture_stop_intent(state: &mut super::store::AskState, ask_id: &str, att
     let intent = AttemptStopIntent {
         cutex_session_id: ask.target_cutex_session_id.clone(), attempt,
         runtime_generation: record.runtime_generation, native_message_id: record.native_message_id.clone(),
-        turn_id: record.turn_id.clone(), requested_at: now.to_rfc3339(), claimed_at: None,
+        turn_id: record.turn_id.clone(), requested_at: now.to_rfc3339(), owner_requested, claimed_at: None,
         outcome: StopDispatchOutcome::Pending,
     };
     state.update_ask(ask_id, now, |ask| {
@@ -209,20 +210,30 @@ fn stop_attempt(runtime: &dyn AskRuntime, store: &AskStore, ask_id: &str, attemp
         let mut claimed = intent.clone();
         claimed.claimed_at = Some(now.to_rfc3339());
         claimed.outcome = StopDispatchOutcome::Claimed;
-        state.update_ask(ask_id, now, |ask| {
+        let claimed = state.update_ask(ask_id, now, |ask| {
             let record = ask.current_attempt_mut().unwrap();
             if record.stop_intent.as_ref() != Some(&intent) { return false; }
             record.stop_intent = Some(claimed.clone());
             true
-        }).filter(|won| *won).map(|_| claimed)
+        }).filter(|won| *won).map(|_| claimed);
+        claimed.map(|claim| {
+            let hold = claim.owner_requested.then(||
+                super::control::hold_queue_for_exact_interrupt(state, &intent.cutex_session_id, now));
+            (claim, hold)
+        })
     })? { Ready(claimed) => claimed, Deferred => return Ok(false) };
-    let Some(claimed) = claimed else { return Ok(true); };
+    let Some((claimed, hold)) = claimed else { return Ok(true); };
+    let mut not_forwarded = false;
     let (outcome, error) = match runtime.interrupt_exact(&intent.cutex_session_id, intent.runtime_generation, &turn_id) {
         Ok(()) => (StopDispatchOutcome::Submitted, None),
         Err(error) => {
             let message = format!("{error:#}");
             if message.contains("exact_interrupt_unsupported") {
+                not_forwarded = true;
                 (StopDispatchOutcome::Unsupported, Some("stop_unsupported: exact gate-preserving interrupt unavailable".into()))
+            } else if matches!(message.as_str(), "runtime_generation_changed" | "runtime_occurrence_changed") {
+                not_forwarded = true;
+                (StopDispatchOutcome::Stale, Some("stop_stale: runtime occurrence changed".into()))
             } else {
                 (StopDispatchOutcome::Unknown, Some(format!("stop_outcome_unknown: {}", truncate_chars(&message, 200))))
             }
@@ -230,6 +241,13 @@ fn stop_attempt(runtime: &dyn AskRuntime, store: &AskStore, ask_id: &str, attemp
     };
     // If this final write is deferred, the command stays queued with durable
     // Claimed. Next tick reconciles Unknown without another runtime effect.
+    if not_forwarded {
+        if let Some(hold) = hold {
+            // A definite before-forward failure must undo our hold even if the
+            // short roster fence is busy when we try to settle the claim.
+            super::control::undo_delegation_interrupt_hold(store, &intent.cutex_session_id, hold, now)?;
+        }
+    }
     Ok(matches!(stop_state(store, |state| finish_stop(state, ask_id, &claimed, outcome, error, now))?, Ready(())))
 }
 
@@ -289,7 +307,7 @@ fn respond_question(
 mod tests {
     use super::*;
     use crate::asks::scheduler::tests::{world, FakeRuntime};
-    use crate::asks::store::tests::{new_ask, temp_store, REQUESTER, TARGET};
+    use crate::asks::store::tests::{new_ask, private_authority, temp_store, REQUESTER, TARGET};
 
     fn interrupt_fixture(label:&str)->(AskStore,std::path::PathBuf,RuntimeCommand) {
         use crate::asks::{project_control as p,routing_policy::{RoutingContext,RoutingActor}};
@@ -309,6 +327,7 @@ mod tests {
     #[test]
     fn pause_claim_before_rpc_survives_reload_and_does_not_wait_for_offline_runtime() {
         let (store,dir,command)=interrupt_fixture("pause-claim-before-rpc");
+        let _instance = private_authority(&dir);
         store.with_state(|s|{s.project_control.projects.get_mut("pause-fixture").unwrap().interrupt_unknown.insert(TARGET.into());}).unwrap();
         let runtime=FakeRuntime::idle(&[TARGET]);runtime.set(TARGET,|s|s.online=false);
         let reopened=AskStore::at(&dir);
@@ -321,6 +340,7 @@ mod tests {
     #[test]
     fn pause_resume_during_status_probe_prevents_dispatch_claim() {
         let (store,dir,command)=interrupt_fixture("pause-resume-probe");
+        let _instance = private_authority(&dir);
         let runtime=FakeRuntime::idle(&[TARGET]);runtime.set(TARGET,|s|s.active_turn_id=Some("paused-turn".into()));
         let other=AskStore::at(&dir);
         *runtime.status_hook.borrow_mut()=Some(Box::new(move||{
@@ -335,6 +355,7 @@ mod tests {
     #[test]
     fn pause_exact_rpc_failure_is_claimed_and_never_replayed_after_restart() {
         let (store,dir,command)=interrupt_fixture("pause-exact-error");
+        let _instance = private_authority(&dir);
         let runtime=std::rc::Rc::new(FakeRuntime::idle(&[TARGET]));
         runtime.set(TARGET,|s|s.active_turn_id=Some("paused-turn".into()));
         let changed=runtime.clone();
@@ -351,6 +372,7 @@ mod tests {
     fn pause_interrupt_claim_survives_replay_and_never_targets_replacement_generation(){
         use crate::asks::{project_control as p,routing_policy::{RoutingContext,RoutingActor}};
         let (store,dir)=temp_store("pause-interrupt-claim");
+        let _instance = private_authority(&dir);
         let runtime=FakeRuntime::idle(&[TARGET]);
         runtime.set(TARGET,|s|s.active_turn_id=Some("paused-turn".into()));
         let now=Utc::now();
@@ -377,6 +399,7 @@ mod tests {
     fn requester_stop_interrupts_only_that_turn() {
         let (world, dir) = world("stop");
         let (store, store_dir) = temp_store("stop");
+        let _instance = private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let (first, second) = store
@@ -404,6 +427,7 @@ mod tests {
     fn requester_answers_reach_the_native_request() {
         let (world, dir) = world("respond");
         let (store, store_dir) = temp_store("respond");
+        let _instance = private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         store.with_state(|state| state.create_ask(new_ask("a", "x"), now).unwrap()).unwrap();

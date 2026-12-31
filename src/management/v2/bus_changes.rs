@@ -62,9 +62,19 @@ pub(crate) fn commit(
     expected: u64,
     changes: Vec<RowChange>,
 ) -> anyhow::Result<u64> {
+    commit_guarded(path, logical, expected, changes, None::<fn() -> anyhow::Result<()>>)
+}
+
+pub(crate) fn commit_guarded<G>(
+    path: &Path,
+    logical: &str,
+    expected: u64,
+    changes: Vec<RowChange>,
+    guard: Option<impl FnOnce() -> anyhow::Result<G>>,
+) -> anyhow::Result<u64> {
     let spec = spec(logical).context("bus change store")?;
     let db = open(path)?;
-    db.write(|tx| {
+    db.write_guarded(|tx| {
         // A predecessor can still write canonical rows without the S0 log.
         // Never silently skip such writes: invalidate every older cursor.
         if logged_generation(tx.sql(), spec)? != Some(expected) {
@@ -88,7 +98,7 @@ pub(crate) fn commit(
             tx.record_change(spec, &Scope::Host, &key, revision, kind, Some(&summary))?;
         }
         Ok(next)
-    })
+    }, guard)
 }
 
 /// Legacy import is already protected by the bus OS lock. Reset only the

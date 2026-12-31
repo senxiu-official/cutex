@@ -7,7 +7,10 @@
 //! permission to send. Durable delivery/receipt CAS remains the crash fence;
 //! these process-local tokens do not authorize replay after a restart.
 
+use std::collections::BTreeSet;
 use std::sync::{Condvar, Mutex, MutexGuard};
+use crate::platform::lock_accounting::runtime::{Timed, Wait};
+use std::time::{Duration, Instant};
 
 thread_local! {
     /// Live reservations owned by this thread (any lane, nesting counted).
@@ -30,6 +33,11 @@ pub fn set_thread_lane_try_only(try_only: bool) {
     TRY_ONLY.with(|flag| flag.set(try_only));
 }
 
+/// Whether this thread may only try lanes (the owner admission worker).
+pub fn thread_lane_try_only() -> bool {
+    TRY_ONLY.with(|flag| flag.get())
+}
+
 fn note_lane_acquired() {
     LANES_HELD.with(|held| held.set(held.get().saturating_add(1)));
 }
@@ -40,10 +48,12 @@ pub fn session_lane(session: &str) -> anyhow::Result<std::sync::Arc<OperationLan
     static LANES: std::sync::OnceLock<
         Mutex<std::collections::HashMap<String, std::sync::Arc<OperationLane>>>,
     > = std::sync::OnceLock::new();
-    let mut lanes = LANES
+    let wait = Wait::start();
+    let lanes = LANES
         .get_or_init(Default::default)
         .lock()
         .map_err(|_| anyhow::anyhow!("session operation registry poisoned"))?;
+    let mut lanes = wait.guard(lanes, "session_registry");
     Ok(lanes
         .entry(session.to_string())
         .or_insert_with(|| std::sync::Arc::new(OperationLane::new()))
@@ -60,9 +70,11 @@ pub struct OperationLane {
 struct State {
     next: u64,
     serving: u64,
+    cancelled: BTreeSet<u64>,
     active: Option<u64>,
     owner: Option<std::thread::ThreadId>,
     depth: u32,
+    ingress_waiting: bool,
     poisoned: bool,
 }
 
@@ -107,13 +119,24 @@ impl OperationLane {
         Self::default()
     }
 
-    fn state(&self) -> Result<MutexGuard<'_, State>, ReservationError> {
-        self.state.lock().map_err(|_| ReservationError::Poisoned)
+    #[track_caller]
+    fn state(&self) -> Result<Timed<MutexGuard<'_, State>>, ReservationError> {
+        let wait = Wait::start();
+        let guard = self.state.lock().map_err(|_| ReservationError::Poisoned)?;
+        Ok(wait.guard(guard, "session_state"))
     }
 
     /// FIFO admission. Condvar::wait releases the metadata mutex while queued.
     /// The returned reservation contains no MutexGuard; callers may do IO.
     pub fn reserve(&self) -> Result<OperationReservation<'_>, ReservationError> {
+        self.reserve_until(None)
+    }
+
+    pub fn lock_with_timeout(&self, timeout: Duration) -> Result<OperationReservation<'_>, ReservationError> {
+        self.reserve_until(Instant::now().checked_add(timeout))
+    }
+
+    fn reserve_until(&self, deadline: Option<Instant>) -> Result<OperationReservation<'_>, ReservationError> {
         super::input_ledger::assert_ledger_lock_not_held("a session lane");
         let mut state = self.state()?;
         if state.poisoned {
@@ -144,10 +167,28 @@ impl OperationLane {
             .checked_add(1)
             .ok_or(ReservationError::Exhausted)?;
         while state.active.is_some() || state.serving != token {
-            state = self
-                .changed
-                .wait(state)
-                .map_err(|_| ReservationError::Poisoned)?;
+            let next = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        state.cancelled.insert(token);
+                        return Err(ReservationError::WouldBlock);
+                    }
+                    // Condvar releases the mutex while asleep. Split the two holds.
+                    state.1.finish();
+                    let wait = Wait::start();
+                    let guard = self.changed.wait_timeout(state.0, remaining)
+                        .map_err(|_| ReservationError::Poisoned)?.0;
+                    wait.guard(guard, "session_state")
+                }
+                None => {
+                    state.1.finish();
+                    let wait = Wait::start();
+                    let guard = self.changed.wait(state.0).map_err(|_| ReservationError::Poisoned)?;
+                    wait.guard(guard, "session_state")
+                }
+            };
+            state = next;
             if state.poisoned {
                 return Err(ReservationError::Poisoned);
             }
@@ -174,12 +215,23 @@ impl OperationLane {
     }
 
     pub fn try_lock(&self) -> Result<OperationReservation<'_>, ReservationError> {
+        self.try_reserve(false)
+    }
+
+    /// Register a coalesced wake only on an occupied lane. Never queue a
+    /// ticket or jump ahead of a synchronous request (including Stop).
+    pub(super) fn try_ingress(&self) -> Result<OperationReservation<'_>, ReservationError> {
+        self.try_reserve(true)
+    }
+
+    fn try_reserve(&self, ingress: bool) -> Result<OperationReservation<'_>, ReservationError> {
         super::input_ledger::assert_ledger_lock_not_held("a session lane");
         let mut state = self.state()?;
         if state.poisoned {
             return Err(ReservationError::Poisoned);
         }
         if state.active.is_some() || state.next != state.serving {
+            state.ingress_waiting |= ingress;
             return Err(ReservationError::WouldBlock);
         }
         let token = state.next;
@@ -203,7 +255,7 @@ impl OperationLane {
         let state = self.state()?;
         Ok(LaneSnapshot {
             active: state.active,
-            waiting: state.next - state.serving - u64::from(state.active.is_some()),
+            waiting: state.next - state.serving - state.cancelled.len() as u64 - u64::from(state.active.is_some()),
             poisoned: state.poisoned,
         })
     }
@@ -235,11 +287,13 @@ impl Drop for OperationReservation<'_> {
         LANES_HELD.with(|held| held.set(held.get().saturating_sub(1)));
         // Poison is fail-closed as with the previous mutex: unwinding through
         // native/store IO cannot authorize the next mutation as a safe retry.
-        let mut state = self
+        let wait = Wait::start();
+        let state = self
             .lane
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let mut state = wait.guard(state, "session_state");
         if state.active != Some(self.token) {
             state.poisoned = true;
         } else {
@@ -249,10 +303,25 @@ impl Drop for OperationReservation<'_> {
                 state.active = None;
                 state.owner = None;
                 state.serving = self.token + 1; // reserve checked the successor.
+                loop {
+                    let serving = state.serving;
+                    if !state.cancelled.remove(&serving) {
+                        break;
+                    }
+                    state.serving += 1;
+                }
             }
+        }
+        let notify = state.ingress_waiting && !state.poisoned
+            && state.active.is_none() && state.next == state.serving;
+        if notify {
+            state.ingress_waiting = false;
         }
         drop(state);
         self.lane.changed.notify_all();
+        if notify {
+            super::owner_ingress::wake();
+        }
     }
 }
 

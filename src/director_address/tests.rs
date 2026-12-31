@@ -505,6 +505,7 @@ fn owner_approved_current_scope_can_resolve_a_recovery_hold() {
 #[test]
 fn closed_view_reports_historical_controller_without_reviving_control() {
     let mut f = Fixture::new();
+    let _instance = crate::asks::store::tests::private_authority(&f.root);
     f.stamp();
     f.ask.closed = Some(crate::asks::model::CloseOutcome::Accepted);
     assert_eq!(

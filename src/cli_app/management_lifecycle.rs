@@ -1,7 +1,7 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::process::Child;
 use std::process::ExitStatus;
-use cutex::management::v2::session_coordination::OperationLane;
-use std::sync::OnceLock;
+use cutex::management::v2::session_coordination::{OperationLane, OperationReservation};
 use std::time::Duration;
 
 #[cfg(feature = "archive-agent-bus-roster-test-fixture")]
@@ -72,7 +72,6 @@ use cutex::session::service::{
 use cutex::session::store::load_cutex_session_store;
 use cutex::session::store::CutexSessionStoreRevisionConflict;
 
-static SESSION_ONLINE_START_LOCK: OnceLock<OperationLane> = OnceLock::new();
 const RUNTIME_STOP_CAS_ATTEMPTS: usize = 3;
 
 pub(crate) fn ensure_managed_tui_peer_with_profile(
@@ -275,6 +274,40 @@ fn start_cutex_session_online_with_profile_inner(
     start_cutex_session_online_under_lane(config, entry, launch_profile, validate_occurrence)
 }
 
+// Only the session being started needs to be reserved through readiness,
+// publication and failed-start cleanup. A second identity is possible when
+// an older store key differs from the ID used by connect and queue flush.
+struct OnlineStartLane {
+    storage: std::sync::Arc<OperationLane>,
+    runtime: Option<std::sync::Arc<OperationLane>>,
+}
+
+impl OnlineStartLane {
+    fn new(key: &str, runtime_id: &str) -> anyhow::Result<Self> {
+        use cutex::management::v2::user_input::session_input_lock;
+        Ok(Self {
+            storage: session_input_lock(key)?,
+            runtime: if key == runtime_id {
+                None
+            } else {
+                Some(session_input_lock(runtime_id)?)
+            },
+        })
+    }
+
+    fn reserve(&self) -> anyhow::Result<(OperationReservation<'_>, Option<OperationReservation<'_>>)> {
+        let storage = self.storage.reserve()?;
+        let runtime = match &self.runtime {
+            None => None,
+            // Only nest a lane already owned by this lifecycle entry. Never
+            // queue behind a second identity while holding the storage lane.
+            Some(lane) if lane.held_by_current_thread() => Some(lane.reserve()?),
+            Some(lane) => Some(OperationLane::try_lock(lane)?),
+        };
+        Ok((storage, runtime))
+    }
+}
+
 fn start_cutex_session_online_under_lane(
     config: &CodezConfig,
     entry: &CodingSessionRegistration,
@@ -287,17 +320,16 @@ fn start_cutex_session_online_under_lane(
     let before = load_cutex_session_store()?;
     let reserved_key = cutex_session_key_for_user_id(&before, &entry.session_id)
         .ok_or_else(|| anyhow!("cutex session is not known: {}", entry.session_id))?;
-    let lane = cutex::management::v2::user_input::session_input_lock(&reserved_key)?;
+    let reserved_id = &before.sessions[&reserved_key].cutex_session_id;
+    let lane = OnlineStartLane::new(&reserved_key, reserved_id)?;
     let _operation = lane.reserve()?;
-    let _start_guard = SESSION_ONLINE_START_LOCK
-        .get_or_init(OperationLane::new)
-        .lock()
-        .map_err(|_| anyhow!("session online start lock was poisoned"))?;
     // Legacy backfill writes internal path metadata. Do it before loading the
     // store revision used for the native launch claim, so this start's own
     // snapshot cannot invalidate that CAS or be overwritten by a stale store.
     let path = cutex::session::store::cutex_sessions_path()?;
-    if let Some((_, record)) = cutex::session::store::load_session_row(&path, &reserved_key)? {
+    if let Some((row_key, record)) = cutex::session::store::load_session_row(&path, &reserved_key)? {
+        anyhow::ensure!(row_key == reserved_key && &record.cutex_session_id == reserved_id,
+            "session identity changed before launch preparation");
         cutex::agent_management::creator_paths::before_start(&record)?;
     }
     let mut store = load_cutex_session_store()?;
@@ -309,8 +341,16 @@ fn start_cutex_session_online_under_lane(
         .get(&key)
         .cloned()
         .ok_or_else(|| anyhow!("cutex session disappeared while starting: {key}"))?;
+    anyhow::ensure!(&record.cutex_session_id == reserved_id, "runtime identity changed during start admission");
     cutex::agent_management::require_migrated_runtime(&record)?;
-    if validate_occurrence.is_none() { ensure_agent_bus_for_launch_record()?; }
+    if validate_occurrence.is_none() {
+        cutex::agent_management::verify_claim_outside_host_fence(
+            "agent bus launch preparation",
+            || cutex::session::store::load_session_row(&path, &key),
+            ensure_agent_bus_for_launch_record,
+        )?;
+        cutex::agent_management::recheck_automatic_runtime_start(&key)?;
+    }
     if cutex::agent_management::agent_execution_blocked(&record) {
         anyhow::bail!("cutex session is retired: {key}");
     }
@@ -392,7 +432,7 @@ fn start_cutex_session_online_under_lane(
     // process handoff in this window must remain "owner unknown" rather than
     // looking like a clean offline record to the next online request.
     let app_server_launch_claim_id = Uuid::new_v4().to_string();
-    let claim_result = match validate_occurrence {
+    let claim_result = cutex::agent_management::recheck_automatic_runtime_start(&key).and_then(|()| match validate_occurrence {
         Some(validate) => commit_fenced_online_claim_using(
             &mut store,
             &key,
@@ -409,7 +449,7 @@ fn start_cutex_session_online_under_lane(
             store.sessions.insert(key.clone(), pending_record);
             persist_cutex_session_store_and_im_record(&store, &key)
         }
-    };
+    });
     if let Err(error) = claim_result {
         let cleanup = layout.cleanup_files();
         let rollback = rollback_after_cleanup(&cleanup, || {
@@ -438,51 +478,39 @@ fn start_cutex_session_online_under_lane(
         }
     }
 
-    let mut app_server_child = match spawn_managed_agent_runtime_launch(
-        &record.cutex_session_id,
-        &app_server_launch,
-        &resume_plan.launch_cwd,
-        &log_path,
-    ) {
-        Ok(child) => child,
-        Err(error) => {
-            let cleanup = layout.cleanup_files();
-            let rollback = rollback_after_cleanup(&cleanup, || {
-                restore_app_server_launch_claim(&key, &record, &app_server_launch_claim_id)
-            });
-            return Err(error_with_cleanup_and_rollback(
-                error,
-                cleanup,
-                rollback,
-                "child spawn",
-            ));
-        }
-    };
-    let mut binding = layout.binding(app_server_child.id(), Utc::now().to_rfc3339());
-    binding.launched_profile = Some(account.name.clone());
-    binding.launched_profile_id = Some(account.id.clone());
-    binding.launch_profile_source = Some(launch_profile_source);
+    let mut spawned = None;
     let mut remote_tui_child = None;
     let mut alden_session_name = None;
     let mut alden_pid = None;
 
-    // r273 (051 step 3): the claim is committed and the child spawned; the
-    // endpoint/registration wait runs outside a registered host fence. The
-    // finalization below compares the claim, binding and runtime agent.
+    // The durable launch claim orders this already-admitted start against
+    // lifecycle changes. Spawn and wait outside the host fence. Keep the
+    // exact child locally so an unsuccessful reacquire still runs cleanup.
     let start_result = cutex::agent_management::outside_host_fence("session online readiness", || -> anyhow::Result<AgentBusAgent> {
+        let child = spawn_managed_agent_runtime_launch(
+            &record.cutex_session_id,
+            &app_server_launch,
+            &resume_plan.launch_cwd,
+            &log_path,
+        )?;
+        let mut binding = layout.binding(child.id(), Utc::now().to_rfc3339());
+        binding.launched_profile = Some(account.name.clone());
+        binding.launched_profile_id = Some(account.id.clone());
+        binding.launch_profile_source = Some(launch_profile_source);
+        let (app_server_child, binding) = spawned.insert((child, binding));
         // Bus registration is a callback of this lane-owning start. Publish
         // the exact pending occurrence before connecting/registering so Bus
         // can admit only that occurrence without waiting for our reservation.
         let mut pending = load_cutex_session_store()?;
         commit_pending_online_occurrence_using(
-            &mut pending, &key, &record, &binding, &runtime_agent_id,
+            &mut pending, &key, &record, binding, &runtime_agent_id,
             &app_server_launch_claim_id, persist_cutex_session_store_and_im_record,
         )?;
-        wait_for_app_server_endpoint(&layout, &mut app_server_child, &log_path)?;
+        wait_for_app_server_endpoint(&layout, app_server_child, &log_path)?;
         app_server_runtime::connect_runtime_with_model_provider(
             config,
             &launch_record,
-            &binding,
+            binding,
             &runtime_agent_id,
             account_model_provider(account).as_deref(),
         )
@@ -510,16 +538,27 @@ fn start_cutex_session_online_under_lane(
         })
     })
     .unwrap_or_else(|error| Err(anyhow::Error::new(error)));
+    let Some((mut app_server_child, binding)) = spawned else {
+        let error = start_result.err().unwrap_or_else(|| anyhow!("runtime child did not start"));
+        let cleanup = layout.cleanup_files();
+        let rollback = rollback_after_cleanup(&cleanup, || {
+            restore_app_server_launch_claim(&key, &record, &app_server_launch_claim_id)
+        });
+        return Err(error_with_cleanup_and_rollback(error, cleanup, rollback, "child spawn"));
+    };
     let final_live_agent = match start_result {
         Ok(agent) => agent,
         Err(error) => {
-            let cleanup = cleanup_failed_app_server_start(
-                &record.cutex_session_id,
-                &binding,
-                &mut app_server_child,
-                remote_tui_child.as_mut(),
-                alden_session_name.as_deref(),
-            );
+            let cleanup = cutex::agent_management::outside_host_fence("cleanup failed app-server start", || {
+                cleanup_failed_app_server_start(
+                    &record.cutex_session_id,
+                    &binding,
+                    &mut app_server_child,
+                    remote_tui_child.as_mut(),
+                    alden_session_name.as_deref(),
+                )
+            })
+            .unwrap_or_else(|error| Err(error.into()));
             let rollback = rollback_after_cleanup(&cleanup, || {
                 restore_prelaunch_record_after_failed_start(
                     &key,
@@ -588,13 +627,16 @@ fn start_cutex_session_online_under_lane(
     let reconcile_outcome = match persistence_result {
         Ok(outcome) => outcome,
         Err(error) => {
-            let cleanup = cleanup_failed_app_server_start(
-                &record.cutex_session_id,
-                &binding,
-                &mut app_server_child,
-                remote_tui_child.as_mut(),
-                alden_session_name.as_deref(),
-            );
+            let cleanup = cutex::agent_management::outside_host_fence("cleanup uncommitted app-server start", || {
+                cleanup_failed_app_server_start(
+                    &record.cutex_session_id,
+                    &binding,
+                    &mut app_server_child,
+                    remote_tui_child.as_mut(),
+                    alden_session_name.as_deref(),
+                )
+            })
+            .unwrap_or_else(|error| Err(error.into()));
             let rollback = rollback_after_cleanup(&cleanup, || {
                 restore_prelaunch_record_after_failed_start(
                     &key,
@@ -705,7 +747,7 @@ pub(super) fn spawn_detached_child_reaper(mut child: Child, label: String) {
     let _ = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            if let Err(error) = child.wait() {
+            if let Err(error) = checked_operation!(ProcessWait, child.wait()) {
                 eprintln!("failed to reap {label}: {error}");
             }
         });
@@ -793,7 +835,9 @@ fn strip_legacy_runtime_env(
         CUTEX_RUNTIME_HEARTBEAT_TOKEN_ENV_VAR,
         CUTEX_RUNTIME_LAUNCH_ID_ENV_VAR,
     ] {
-        launch = launch.env_unset(key);
+        for spelling in cutex::config::env::names(key) {
+            launch = launch.env_unset(spelling);
+        }
     }
     launch
 }
@@ -811,7 +855,9 @@ fn strip_tui_runtime_env(
         CUTEX_AGENT_HINT_ENV_VAR,
         "CODEX_THREAD_ID",
     ] {
-        launch = launch.env_unset(key);
+        for spelling in cutex::config::env::names(key) {
+            launch = launch.env_unset(spelling);
+        }
     }
     launch
 }
@@ -834,7 +880,7 @@ pub(super) fn wait_for_app_server_endpoint(
                 session_online_log_tail(log_path)
             );
         }
-        std::thread::sleep(Duration::from_millis(100));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(100)));
     }
     anyhow::bail!(
         "app-server endpoint did not become ready; log tail: {}",
@@ -899,7 +945,7 @@ fn start_remote_tui(
                 return Err(error).context("failed to inspect cute-alden launch");
             }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(250)));
     }
     let cleanup_error = stop_startup_child(&mut child).err();
     if let Some(cleanup_error) = cleanup_error {
@@ -922,7 +968,7 @@ fn wait_for_runtime_agent(config: &CodezConfig, runtime_agent_id: &str) -> Optio
         {
             return Some(agent);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(100)));
     }
     None
 }
@@ -993,6 +1039,7 @@ fn restore_app_server_launch_claim(
     })?;
     if current != *before
         && (current.app_server_launch_claim_id.as_deref() != Some(app_server_launch_claim_id)
+            || current.cutex_session_id != before.cutex_session_id
             || current.host_id != before.host_id
             || current.runtime_backend != before.runtime_backend
             || current.profile != before.profile
@@ -1017,7 +1064,8 @@ fn runtime_claim_belongs_to_failed_start(
     failed_alden_pid: Option<u32>,
     failed_app_server_launch_claim_id: &str,
 ) -> bool {
-    let stable_runtime_spec_matches = current.host_id == before.host_id
+    let stable_runtime_spec_matches = current.cutex_session_id == before.cutex_session_id
+        && current.host_id == before.host_id
         && current.explicit_launch == before.explicit_launch
         && current.runtime_backend == before.runtime_backend
         && current.profile == before.profile
@@ -1175,10 +1223,10 @@ fn stop_startup_child(child: &mut Child) -> anyhow::Result<()> {
         .context("failed to inspect launch child")?
         .is_none()
     {
-        child.kill().context("failed to terminate launch child")?;
+        checked_operation!(ProcessStop, child.kill()).context("failed to terminate launch child")?;
     }
-    child
-        .wait()
+    checked_operation!(ProcessWait, child
+        .wait())
         .context("failed to reap launch child")
         .map(|_| ())
 }
@@ -1324,13 +1372,25 @@ pub(crate) fn stop_cutex_session_runtime_for_entry(
     live_agents: &[AgentBusAgent],
     force: bool,
 ) -> anyhow::Result<SessionRuntimeStopResult> {
-    stop_cutex_session_runtime_for_entry_fenced(entry, live_agents, force, None)
+    // A managed offline may escalate inside its Linux scope after grace.
+    // Keep the existing interrupt and per-PID fallback policies.
+    stop_cutex_session_runtime_for_entry_with_scope_policy(entry, live_agents, force, cfg!(target_os = "linux"), None)
 }
 
 pub(crate) fn stop_cutex_session_runtime_for_entry_fenced(
     entry: &CodingSessionRegistration,
     live_agents: &[AgentBusAgent],
     force: bool,
+    fence: Option<u64>,
+) -> anyhow::Result<SessionRuntimeStopResult> {
+    stop_cutex_session_runtime_for_entry_with_scope_policy(entry, live_agents, force, false, fence)
+}
+
+fn stop_cutex_session_runtime_for_entry_with_scope_policy(
+    entry: &CodingSessionRegistration,
+    live_agents: &[AgentBusAgent],
+    force: bool,
+    escalate_scope: bool,
     fence: Option<u64>,
 ) -> anyhow::Result<SessionRuntimeStopResult> {
     let store = load_cutex_session_store()?;
@@ -1342,7 +1402,7 @@ pub(crate) fn stop_cutex_session_runtime_for_entry_fenced(
         }
         ensure_cutex_session_runtime_host_is_local(record)?;
         return requested_stop_for_record(record, |generation| {
-            stop_cutex_session_runtime_for_entry_inner(entry, live_agents, force,
+            stop_cutex_session_runtime_for_entry_inner(entry, live_agents, force, escalate_scope,
                 &record.cutex_session_id, Some(generation))
         });
     }
@@ -1374,6 +1434,7 @@ fn stop_cutex_session_runtime_for_entry_inner(
     entry: &CodingSessionRegistration,
     live_agents: &[AgentBusAgent],
     force: bool,
+    escalate_scope: bool,
     expected_id: &str,
     fence: Option<u64>,
 ) -> anyhow::Result<SessionRuntimeStopResult> {
@@ -1389,7 +1450,7 @@ fn stop_cutex_session_runtime_for_entry_inner(
     ensure_stop_generation(&record, fence)?;
     ensure_cutex_session_runtime_host_is_local(&record)?;
     if record.explicit_launch.is_some() {
-        let outcome = super::native_stop::stop_and_commit(&record, force)?;
+        let outcome = super::native_stop::stop_and_commit_with_scope_policy(&record, force, force || escalate_scope)?;
         return Ok(SessionRuntimeStopResult {
             had_runtime: record.app_server_runtime.is_some(),
             stopped: outcome.stopped,
@@ -1428,7 +1489,7 @@ fn stop_cutex_session_runtime_for_entry_inner(
     let disconnect_error = app_server_runtime::disconnect_runtime(&record.cutex_session_id)
         .err()
         .map(|error| format!("manager_disconnect_failed:{error:#}"));
-    let scope_stop = terminate_managed_agent_scope(&record.cutex_session_id, force)?;
+    let scope_stop = terminate_managed_agent_scope(&record.cutex_session_id, force || escalate_scope)?;
 
     if !target.had_runtime && !scope_stop.found {
         persist_runtime_stop_with_reconciliation(store, &key, &record)?;
@@ -1495,7 +1556,7 @@ fn stop_cutex_session_runtime_for_entry_inner(
     // out. Reobserve the whole scope before deciding whether to retain claims.
     let stopped = pids_stopped
         && (scope_stop.stopped
-            || cutex::runtime::process_scope::managed_agent_scope_is_absent(
+            || cutex::runtime::process_scope::confirm_managed_agent_scope_stop(
                 &record.cutex_session_id,
             )?);
     if stopped {
@@ -1690,7 +1751,7 @@ const ARCHIVE_AGENT_BUS_EMPTY_ROSTER_MARKER_CONTENT: &[u8] = b"cutex-archive-emp
 
 #[cfg(feature = "archive-agent-bus-roster-test-fixture")]
 fn archive_agent_bus_test_empty_roster() -> anyhow::Result<Option<Vec<AgentBusAgent>>> {
-    let marker = std::env::var_os(ARCHIVE_AGENT_BUS_EMPTY_ROSTER_MARKER_ENV_VAR);
+    let marker = cutex::config::env::var_os(ARCHIVE_AGENT_BUS_EMPTY_ROSTER_MARKER_ENV_VAR);
     archive_agent_bus_test_empty_roster_with_config_root(marker.as_deref(), config_dir)
 }
 
@@ -1787,6 +1848,9 @@ pub(crate) fn filter_live_agents_for_management_identity(
         .filter(agent_endpoint_is_usable_for_this_host)
         .collect()
 }
+
+#[cfg(test)]
+mod online_admission_tests;
 
 #[cfg(test)]
 mod profile_tests {
@@ -2226,6 +2290,11 @@ mod profile_tests {
             Some(4343),
             "launch-attempt",
         ));
+        let mut replaced = attempted.clone();
+        replaced.cutex_session_id = "cutex.other".into();
+        assert!(!runtime_claim_belongs_to_failed_start(
+            &replaced, &before, &failed_binding, "runtime-attempt", Some(4343), "launch-attempt",
+        ));
         let mut concurrent = attempted.clone();
         concurrent.current_runtime_agent_id = Some("runtime-other".to_string());
         assert!(!runtime_claim_belongs_to_failed_start(
@@ -2537,5 +2606,25 @@ mod profile_tests {
             reconcile_runtime_stop_revision_conflict(&retired.clone(), &retired),
             RuntimeStopRevisionReconciliation::Fence(_)
         ));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cli_legacy_and_tui_removal_scrub_both_product_spellings() {
+    use cutex::launch::command::LaunchCommand;
+    let keys = ["OBSERVER_TOKEN", "RUNTIME_HEARTBEAT_URL", "AGENT_ID", "AGENT_BUS_TOKEN"];
+    let mut launch = LaunchCommand::new("fixture").env("DSH_CUTEX_HISTORY_CONFIG", "pinned");
+    for suffix in keys {
+        for prefix in ["CUTEX_", "TETHYS_UNE_"] {
+            launch = launch.env(format!("{prefix}{suffix}"), "fixture");
+        }
+    }
+    let scrubbed = strip_tui_runtime_env(strip_legacy_runtime_env(launch));
+    assert_eq!(scrubbed.envs, [("DSH_CUTEX_HISTORY_CONFIG".into(), "pinned".into())]);
+    for suffix in keys {
+        for prefix in ["CUTEX_", "TETHYS_UNE_"] {
+            assert!(scrubbed.env_removes.contains(&format!("{prefix}{suffix}")));
+        }
     }
 }

@@ -1,5 +1,12 @@
 //! Home-host registry and Director inbox for owner-configured Personal Assistants.
 pub mod agenda;
+pub(crate) mod padelete;
+pub(crate) mod parun;
+pub(crate) mod paset;
+pub(crate) mod paagenda;
+pub(crate) mod pamemo;
+pub(crate) mod pasched;
+pub(crate) mod paup;
 pub mod boundaries;
 pub(crate) mod project_contacts;
 mod bindings;
@@ -8,7 +15,10 @@ pub mod creation_rules;
 pub mod director_runtime;
 pub(crate) mod owner_rule_edits;
 pub(crate) mod crosshost_outbox;
+pub mod crosshost_notice;
 pub(crate) mod communications;
+pub(crate) mod message_body;
+pub(crate) mod message_wake;
 pub(crate) mod crosshost_requests;
 pub mod calendar;
 pub mod calendar_subscription;
@@ -49,11 +59,13 @@ pub(crate) mod resource_access;
 pub(crate) mod self_local;
 pub mod phase1;
 pub mod project_scope;
+pub(crate) mod project_tasks;
 pub mod project_rules;
 pub mod project_activity;
 pub(crate) mod project_lookup;
 pub mod project_admin;
 pub mod profile_access;
+pub mod parity;
 pub mod recurring;
 pub mod recurring_health;
 pub mod readiness;
@@ -76,6 +88,7 @@ pub const CAPABILITY: &str = "personal-assistants-local-v1";
 pub(crate) const CROSS_HOST_SCOPE_FEATURE: &str = "personal-assistants-cross-host-scope-v1";
 pub(crate) const CROSS_HOST_SCOPE_AVAILABLE: bool = true;
 pub const CHANGED_EVENT: &str = "cutex/personalAssistant/changed";
+pub use crate::chat_bubbles::Selection as ChatBubbleSelection;
 
 pub fn capabilities() -> serde_json::Value {
     serde_json::json!({"localDirectorRequests":true,"agenda":true,"requiresHandoffConfirmation":true,
@@ -86,7 +99,7 @@ pub fn capabilities() -> serde_json::Value {
         "projectArtifactReads":true,"projectServiceReads":true,"workspaceArtifactPublish":true,
         "passiveRequestMarkers":true,"requestAcceptanceEvidence":true,
         "requestReportOutcomes":true,"requestVerification":true,"requestStopReceipts":true,"requestFollowup":true,
-        "recurringSubmissionHealth":true,"recurringSubmissionEvidence":true,"projectActivityRead":true,"directorRuntime":true})
+        "recurringSubmissionHealth":true,"recurringSubmissionEvidence":true,"projectActivityRead":true,"directorRuntime":true,"paParityV1":true})
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +263,18 @@ pub struct Assistant {
     pub standalone_agents: Option<standalone::Policy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_access: Option<profile_access::Policy>,
+    /// Accounts the owner removed from the default "every local account"
+    /// quota scope. Used only while `profile_access` is `None`; an explicit
+    /// policy replaces it. Stored in pa_profile_access_excluded, not in the
+    /// registry body: older releases rewrite the body without this field, and
+    /// the exclusions must survive a rollback and upgrade. Store reads fill
+    /// it; views serialize it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub profile_access_excluded: BTreeSet<String>,
+    // Pre-parity rows inherit the same limits as new assistants. Within a stored
+    // object, read_stored keeps every omitted flag off.
+    #[serde(default, deserialize_with = "parity::read_stored")]
+    pub parity: parity::Settings,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     scope_revisions: Vec<ScopeRevision>,
 }
@@ -429,6 +454,28 @@ pub(super) fn id(prefix: &str) -> String {
     format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
 }
 
+pub(super) fn agent_error_message(code: &'static str) -> &'static str {
+    account_error_message(code).unwrap_or_else(|| error_message(code))
+}
+
+#[test]
+fn applied_account_change_keeps_the_settlement_instruction() {
+    assert_eq!(agent_error_message("assistant_profile_effect_applied"),
+        "The account change has a saved session receipt. Finish this action using the current session account instead of cancelling it.");
+}
+
+pub(crate) fn account_error_message(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "profile_outside_scope" => "This account is outside the assistant's owner-configured quota access.",
+        "profile_binding_changed" => "The provider account binding changed. Review its grant or request a new confirmation.",
+        "profile_quota_unavailable" => "The local account quota snapshot is unavailable.",
+        "project_creation_director_changed" => "The Director's launch settings changed. Review the current account, model and reasoning before approval.",
+        "assistant_profile_effect_applied" => "The account change has a saved session receipt. Finish this action using the current session account instead of cancelling it.",
+        "assistant_profile_effect_missing" => "No session account change was committed. Cancel this saved action before configuring a new account.",
+        _ => return None,
+    })
+}
+
 pub(crate) fn error_message(code: &'static str) -> &'static str {
     match code {
         "profile_outside_scope" => "This Profile is outside the assistant's owner-configured quota access.",
@@ -442,6 +489,7 @@ pub(crate) fn error_message(code: &'static str) -> &'static str {
         "reset_credits_unsupported" => "This provider account does not support consuming reset credits.",
         "project_workspace_changed" => "The selected project directory changed. Review its current location and choose it again.",
         "project_workspace_already_exists" => "The proposed new project directory is already in use.",
+        "project_workspace_root_required" => "Choose a workspace directory for the project.",
         "project_workspace_outside_allowed_roots" => "Choose an existing project workspace under an owner-authorized directory.",
         "project_creation_approval_changed" => "The project creation approval no longer matches that proposal or decision.",
         "project_creation_director_changed" => "The Director's launch settings changed. Review the current Profile, model and reasoning before approval.",
@@ -469,6 +517,7 @@ pub(crate) fn error_message(code: &'static str) -> &'static str {
         "assistant_unavailable" => "Personal Assistant storage or provisioning is unavailable. Retry the same action.",
         "communication_peer_unavailable" => "The other host could not be reached. Retry the same action to reconcile its receipt.",
         "communication_revoked" => "The owner revoked this communication direction.",
+        "assistant_capability_disabled" => "This operation is turned off in the Personal Assistant settings.",
         "communication_not_allowed" => "This contact has no active permission for the requested operation.",
         "communication_attachment_not_granted" => "The recipient must have an active read grant for each exact attachment version.",
         "pair_changed" => "The hosts' current pairing does not match this saved communication.",
@@ -478,6 +527,9 @@ pub(crate) fn error_message(code: &'static str) -> &'static str {
 }
 
 pub fn error_status(error: &anyhow::Error) -> (u16, &'static str) {
+    if let Some(error) = error.downcast_ref::<crate::chat_bubbles::BubbleError>() {
+        return (error.status, error.code);
+    }
     if let Some(e) = error.downcast_ref::<crate::peers::Error>() {
         return match e.code.as_str() {
             "destination_scope_unconfirmed" => (409, "destination_scope_unconfirmed"),
@@ -528,6 +580,8 @@ pub fn error_status(error: &anyhow::Error) -> (u16, &'static str) {
         return (503, "assistant_unavailable");
     };
     let status = match *code {
+        "run_not_found" => 404,
+        "upgrade_unavailable" => 503,
         "timezone_unavailable" | "project_directory_unavailable" | "communication_peer_unavailable" => 503,
         "communication_not_found" | "communication_grant_not_found" | "target_unavailable" => 404,
         "project_unresolved" | "request_not_found" | "assistant_not_found" | "project_not_found" | "agent_not_found" | "route_not_found" => {
@@ -544,6 +598,7 @@ pub fn error_status(error: &anyhow::Error) -> (u16, &'static str) {
         | "communication_not_allowed"
         | "communication_attachment_not_granted"
         | "assistant_disabled"
+        | "assistant_capability_disabled"
         | "project_observe_only"
         | "project_confirmation_required"
         | "project_workspace_outside_allowed_roots"
@@ -586,6 +641,7 @@ pub fn error_status(error: &anyhow::Error) -> (u16, &'static str) {
         | "owner_settlement_stale"
         | "self_action_has_no_effect_to_settle"
         | "assistant_name_collision"
+        | "name_is_profile"
         | "project_scope_rules_required"
         | "project_rules_upgrade_required"
         | "project_rules_preview_required"
@@ -634,3 +690,4 @@ pub fn error_status(error: &anyhow::Error) -> (u16, &'static str) {
     };
     (status, code)
 }
+mod operation_notices;

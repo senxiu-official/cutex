@@ -23,21 +23,32 @@ use crate::management::v2::{
     user_input::UserInputExecutionError,
 };
 
+#[path = "archive_batch/profile_delete.rs"]
+mod profile_delete;
+#[path = "archive_batch/account_agents.rs"]
+mod account_agents;
+#[path = "archive_batch/account_cleanup.rs"]
+pub(in crate::management::v2) mod account_cleanup;
+
 pub const PATH: &str = "/v2/sessions/archive-batch";
 const MAX_ITEMS: usize = 20;
+const MAX_PROFILE_DELETE_ITEMS: usize = 100;
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Action {
     Restore,
     Delete,
+    Archive,
+    UndoArchive,
 }
 
 impl Action {
     fn method(self) -> &'static str {
         match self {
-            Self::Restore => "cutex/session/restore",
+            Self::Restore | Self::UndoArchive => "cutex/session/restore",
             Self::Delete => session_delete::METHOD,
+            Self::Archive => "cutex/session/retire",
         }
     }
 }
@@ -48,32 +59,70 @@ struct Batch {
     request_id: String,
     action: Action,
     confirmation: Option<String>,
+    delete_profile_id: Option<String>,
+    profile_id: Option<String>,
+    archive_request_id: Option<String>,
+    delete_plan_token: Option<String>,
+    delete_plan_id: Option<String>,
+    page: Option<u32>,
+    #[serde(default)]
     items: Vec<Item>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Item {
     session_id: String,
     expected_revision: u64,
 }
 
+fn valid_id(id: &str, limit: usize) -> bool {
+    !id.is_empty() && id.len() <= limit && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
 fn parse(body: &[u8]) -> Result<Batch, &'static str> {
-    if body.len() > 16 * 1024 {
-        return Err("batch body exceeds 16 KiB");
+    if body.len() > 32 * 1024 {
+        return Err("batch body exceeds 32 KiB");
     }
     let batch: Batch = serde_json::from_slice(body).map_err(|_| "invalid archive batch request")?;
-    if !(1..=MAX_ITEMS).contains(&batch.items.len()) {
-        return Err("archive batches require 1 to 20 items");
+    if batch.profile_id.is_none() && body.len() > 16 * 1024 {
+        return Err("batch body exceeds 16 KiB");
     }
-    if batch.request_id.is_empty()
-        || batch.request_id.len() > 80
-        || !batch
-            .request_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-    {
-        return Err("invalid requestId");
+    if batch.profile_id.as_deref().is_some_and(|id| !valid_id(id, 128)) || !valid_id(&batch.request_id, 80) {
+        return Err("invalid account or request ID");
+    }
+    let max_items = if batch.profile_id.is_some() {
+        if batch.delete_profile_id.is_some() { return Err("account batch cannot also use deleteProfileId"); }
+        match batch.action {
+            Action::Archive if batch.archive_request_id.is_none() && batch.delete_plan_token.is_none() && batch.delete_plan_id.is_none() && batch.page.is_none() && batch.confirmation.is_none() => MAX_PROFILE_DELETE_ITEMS,
+            Action::UndoArchive if batch.archive_request_id.as_deref().is_some_and(|id| valid_id(id, 80) && id != batch.request_id)
+                && batch.items.is_empty() && batch.delete_plan_token.is_none() && batch.delete_plan_id.is_none() && batch.page.is_none() && batch.confirmation.is_none() => 0,
+            Action::Delete if batch.archive_request_id.is_none() && batch.delete_plan_token.as_deref().is_some_and(|token|
+                token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())) && batch.page.is_some()
+                && batch.delete_plan_id.as_deref().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok() && valid_id(id, 36))
+                && batch.confirmation.as_deref() == Some("DELETE ACCOUNT AND AGENTS") => MAX_PROFILE_DELETE_ITEMS,
+            _ => return Err("invalid account batch action or parameters"),
+        }
+    } else if batch.archive_request_id.is_some() || batch.delete_plan_token.is_some() || batch.delete_plan_id.is_some() || batch.page.is_some()
+        || matches!(batch.action, Action::Archive | Action::UndoArchive) {
+        return Err("account batch parameters require profileId");
+    } else if let Some(id) = batch.delete_profile_id.as_deref() {
+        if batch.action != Action::Delete || id.is_empty() || id.len() > 128
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        {
+            return Err("deleteProfileId must be a valid account ID on a delete batch");
+        }
+        MAX_PROFILE_DELETE_ITEMS
+    } else { MAX_ITEMS };
+    let admits_empty = matches!(batch.action, Action::UndoArchive) || (batch.action == Action::Delete && batch.profile_id.is_some());
+    if batch.items.len() > max_items || (batch.items.is_empty() && !admits_empty) {
+        if batch.delete_profile_id.is_some() {
+            return Err("account deletion batches require 1 to 100 items");
+        }
+        if batch.profile_id.is_some() {
+            return Err("account archive batches require 1 to 100 items");
+        }
+        return Err("archive batches require 1 to 20 items");
     }
     let mut unique = HashSet::new();
     for item in &batch.items {
@@ -95,8 +144,9 @@ fn parse(body: &[u8]) -> Result<Batch, &'static str> {
         }
     }
     match batch.action {
-        Action::Delete => {
-            let confirmation = format!("DELETE {} ARCHIVED AGENTS", batch.items.len());
+        Action::Delete if batch.profile_id.is_none() => {
+            let suffix = if batch.delete_profile_id.is_some() { " AND ACCOUNT" } else { "" };
+            let confirmation = format!("DELETE {} ARCHIVED AGENTS{suffix}", batch.items.len());
             if batch.confirmation.as_deref() != Some(confirmation.as_str()) {
                 return Err("typed delete confirmation is required");
             }
@@ -104,7 +154,7 @@ fn parse(body: &[u8]) -> Result<Batch, &'static str> {
         Action::Restore if batch.confirmation.is_some() => {
             return Err("restore does not accept confirmation")
         }
-        Action::Restore => {}
+        Action::Restore | Action::Archive | Action::UndoArchive | Action::Delete => {}
     }
     Ok(batch)
 }
@@ -114,13 +164,16 @@ pub(in crate::management::v2) fn handle(
     request: &SimpleHttpRequest,
     context: ManagementRequestContext,
 ) -> anyhow::Result<()> {
+    if request.method == "GET" {
+        return account_agents::read(stream, request, context);
+    }
     if request.method != "POST" {
         return write_v2_error(
             stream,
             405,
             "Method Not Allowed",
             "method_not_allowed",
-            "use POST",
+            "use GET or POST",
             false,
             json!({}),
         );
@@ -142,6 +195,20 @@ pub(in crate::management::v2) fn handle(
     let events = crate::management::v2::repository::management_v2_repository()?;
     crate::management::v2::server::materialize_active_stream_reset(events, context)?;
     let receipts = request_idempotency_repository()?;
+    if batch.profile_id.is_some() {
+        return account_agents::handle(stream, receipts, &batch, events, context);
+    }
+    if let Some(profile_id) = batch.delete_profile_id.as_deref() {
+        return profile_delete::handle(stream, receipts, &batch, profile_id, |item, profile| {
+            execute_item(receipts, &batch, item, retired_session_resource, |session, request| {
+                profile_delete::recheck_item(&item.session_id, profile_id, profile)?;
+                session_delete::dispatch(
+                    events, context.delete_session, Some(&HumanManagementPrincipal::authenticated()),
+                    &item.session_id, session, request, &|| unreachable!("archive delete cannot stop an active session"),
+                )
+            })
+        });
+    }
     let items = batch
         .items
         .iter()
@@ -168,6 +235,7 @@ pub(in crate::management::v2) fn handle(
                         request,
                         &|| unreachable!("batch delete cannot stop an active session"),
                     ),
+                    Action::Archive | Action::UndoArchive => unreachable!("account operations use their own batch handler"),
                 },
             )
         })
@@ -192,7 +260,8 @@ pub(in crate::management::v2) fn delete_standalone_for_owner(
     let receipts = request_idempotency_repository()?;
     let batch = Batch {
         request_id: format!("pa-standalone-{}", &crate::approvals::request_digest(&card.details)[..40]),
-        action: Action::Delete, confirmation: card.note.clone(),
+        action: Action::Delete, confirmation: card.note.clone(), delete_profile_id: None,
+        profile_id: None, archive_request_id: None, delete_plan_token: None, delete_plan_id: None, page: None,
         items: plan.items.iter().map(|item| Item {
             session_id: item.target.session_id.as_str().into(), expected_revision: item.revision,
         }).collect(),
@@ -273,7 +342,17 @@ fn execute_item(
     // Claim before checking the archived row, so exact replays still have a
     // receipt after the row was restored or deleted.
     let scope = format!("archive-batch:{id}");
-    let body = json!({"method":method, "params":request.params});
+    let mut body = json!({"method":method, "params":request.params});
+    if let Some(profile_id) = &batch.delete_profile_id {
+        body["deleteProfileId"] = json!(profile_id);
+    }
+    if let Some(profile_id) = &batch.profile_id {
+        body["profileId"] = json!(profile_id);
+        body["archiveRequestId"] = json!(batch.archive_request_id);
+        body["deletePlanToken"] = json!(batch.delete_plan_token);
+        body["deletePlanId"] = json!(batch.delete_plan_id);
+        body["page"] = json!(batch.page);
+    }
     let claim = match receipts.begin(&scope, &batch.request_id, &body) {
         Ok(BeginRequest::Forward(claim)) => claim,
         Ok(BeginRequest::Completed(response)) => return response.body,
@@ -315,6 +394,11 @@ fn execute_item(
                     false,
                 )
             })?;
+        // A skipped account member must keep its pending work. Check the
+        // reviewed scope and runtime state while holding its operation lane.
+        if let Some(profile_id) = &batch.profile_id {
+            account_agents::preflight(profile_id, item, batch.action, &session)?;
+        }
         crate::management::v2::model_overload_retry::dispatch_after_cancel_with_reservation(
             id,
             method,

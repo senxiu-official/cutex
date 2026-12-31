@@ -7,6 +7,7 @@
 //! owner ask), polls them, validates schema-shaped answers (one repair ask),
 //! and finally notifies the author.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -38,7 +39,7 @@ const STOP_SETTLE: Duration = Duration::from_secs(90);
 pub const FINISHED_RUN_RETENTION_DAYS: Option<i64> = None;
 const PROVIDER_BLOCK_GRACE: Duration = Duration::from_secs(120);
 const STEP_OUTCOME_UNKNOWN: &str = "step_outcome_unknown";
-const ALLOWED_OPTS: &[&str] = &["label", "phase", "schema", "profile", "model", "effort"];
+const ALLOWED_OPTS: &[&str] = &["label", "phase", "schema", "account", "model", "effort"];
 
 /// Host settings (`config.json` `workflows`, design §3.3 / §5.5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,6 +66,8 @@ impl Default for WorkflowSettings {
             max_tokens_ceiling: 20_000_000,
             max_concurrent_steps: DEFAULT_HOST_MAX_CONCURRENT_STEPS,
             require_approval: true,
+            // Old configs omit this flag or the entire default section.
+            // Fresh installs explicitly store false during initialization.
             auto_resume_after_restart: true,
         }
     }
@@ -80,6 +83,12 @@ const SETTING_RANGES: &[(&str, u64, u64)] = &[
 ];
 
 impl WorkflowSettings {
+    /// Fresh installations and the defaults advertised to settings clients.
+    /// Deserializing an old missing field must keep using the legacy default.
+    pub(crate) fn fresh_install() -> Self {
+        Self { auto_resume_after_restart: false, ..Self::default() }
+    }
+
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
@@ -115,7 +124,7 @@ impl WorkflowSettings {
         let ranges: serde_json::Map<String, Value> = SETTING_RANGES.iter().map(|(k, min, max)| (k.to_string(), json!([min, max]))).collect();
         json!({
             "workflows": self,
-            "workflowsDefault": Self::default(),
+            "workflowsDefault": Self::fresh_install(),
             "workflowsRange": ranges,
         })
     }
@@ -124,13 +133,16 @@ impl WorkflowSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileFact {
+    pub id: String,
     pub name: String,
-    /// `codex` | `claude`.
     pub runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuthorFacts {
+    pub permissions: Option<StepPermissions>,
     pub name: Option<String>,
     pub profile: Option<String>,
     pub cwd: String,
@@ -146,11 +158,13 @@ pub struct StepStart {
     pub run_seq: u64,
     pub step_key: String,
     pub label: Option<String>,
+    /// Verified account id, never the mutable script spelling.
     pub profile: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub cwd: String,
-    pub author_session: Option<String>,
+    pub origin: StepOrigin,
+    pub permissions: Option<StepPermissions>,
     pub title: String,
     pub brief: String,
     pub action_id: String,
@@ -177,14 +191,21 @@ pub trait StepBackend: Send + Sync {
     /// Read an already-created owner ask. Never recreate it during recovery.
     fn find_started_step(&self, action_id: &str) -> Result<Option<StepHandle>, RunError>;
     /// Another ask to the same step session (the schema repair).
-    fn follow_up(&self, session_id: &str, action_id: &str, title: &str, text: &str) -> Result<String, RunError>;
+    fn follow_up(&self, run: &RunRecord, session_id: &str, action_id: &str, title: &str, text: &str) -> Result<String, RunError>;
     fn poll(&self, ask_ids: &[String]) -> HashMap<String, AskPoll>;
     fn stop(&self, ask_id: &str);
     /// The run ended: archive its step sessions.
     fn release(&self, session_ids: &[String]);
-    /// Queue the completion notice to the author agent.
-    fn notify_author(&self, session_id: &str, run_id: &str, text: &str) -> Result<(), String>;
+    /// Queue an author notice. Completion uses the run ID, warnings use distinct keys.
+    fn notify_author(&self, session_id: &str, run_id: &str, text: &str) -> Result<NoticeDelivery, String>;
 }
+
+pub enum NoticeDelivery {
+    Queued,
+    AuthorGone,
+}
+
+const MAX_NOTICE_ATTEMPTS: u8 = 64;
 
 #[derive(Clone)]
 pub enum ExecMode {
@@ -229,6 +250,8 @@ pub struct StartRequest {
     pub draft_path: Option<String>,
     pub args: Value,
     pub name: Option<String>,
+    pub reason: Option<String>,
+    pub initiated: Option<WorkflowInitiator>,
     pub limits: LimitsRequest,
     pub default_profile: Option<String>,
     pub resume_from_run_id: Option<String>,
@@ -270,7 +293,10 @@ pub struct WorkflowService {
     /// are announced by the tick).
     announced: Mutex<HashMap<String, u64>>,
     last_prune: Mutex<Option<Instant>>,
+    notice_scan: Mutex<(i64, Option<Instant>)>,
+    deferred_recovery: Mutex<HashSet<String>>,
     poll_every: Mutex<Duration>,
+    warn_after: Mutex<Duration>,
 }
 
 static SERVICE: OnceLock<Arc<WorkflowService>> = OnceLock::new();
@@ -432,7 +458,10 @@ impl WorkflowService {
             host_running: Mutex::new(0),
             announced: Mutex::new(HashMap::new()),
             last_prune: Mutex::new(None),
+            notice_scan: Mutex::new((i64::MAX, None)),
+            deferred_recovery: Mutex::new(HashSet::new()),
             poll_every: Mutex::new(POLL_EVERY),
+            warn_after: Mutex::new(Duration::from_secs(300)),
         })
     }
 
@@ -516,6 +545,7 @@ impl WorkflowService {
     /// Approval decisions, runs submitted by the Agent Bus, stop requests,
     /// events for runs other processes wrote, retention (every second or so).
     pub fn tick(self: &Arc<Self>) {
+        self.retry_notices();
         let Ok(open) = self.store.open_runs() else { return };
         for mut run in open {
             let has_driver = self.drivers.lock().unwrap().contains_key(&run.run_id);
@@ -532,8 +562,16 @@ impl WorkflowService {
                 self.emit_run(&run);
             }
             if let Ok(Some(reason)) = self.store.stop_request(&run.run_id) {
-                let _ = self.store.clear_stop_request(&run.run_id);
-                let _ = self.stop(&run.run_id, reason);
+                if self.stop(&run.run_id, reason).is_ok() {
+                    let _ = self.store.clear_stop_request(&run.run_id);
+                }
+                continue;
+            }
+            // Recovery may defer this run again. Finish removing the old
+            // marker and release its mutex before calling back into recovery.
+            let recover = !has_driver && self.deferred_recovery.lock().unwrap().remove(&run.run_id);
+            if recover {
+                self.recover_runs(vec![run]);
                 continue;
             }
             match run.state {
@@ -553,37 +591,64 @@ impl WorkflowService {
     fn check_approval(self: &Arc<Self>, run: &mut RunRecord) {
         let (Some(approvals), Some(approval_id)) = (&self.approvals, run.approval_id.clone()) else { return };
         let now = chrono::Utc::now();
-        let record = approvals.get(&approval_id, now).ok().flatten();
-        match record.as_ref().map(|r| r.state) {
-            Some(ApprovalState::Pending) => {}
-            Some(ApprovalState::Approved) => {
-                let facts = self.facts.profile_facts(&run.step_profiles).unwrap_or_default();
-                match approvals.gate(approval_request(run, &facts), now) {
-                    Ok(GateOutcome::Approved(record)) => {
-                        self.emit("cutex/approvals/changed", json!({"reason": "consumed", "approval": record}));
-                        run.state = RunState::Running;
-                        self.save_run(run);
-                        self.start_driver(run.clone(), false);
-                    }
-                    Ok(GateOutcome::Denied(_) | GateOutcome::DeniedEarlier(_)) => self.end_unstarted(run.clone(), RunState::Rejected),
-                    _ => {}
+        let Ok(record) = approvals.get(&approval_id, now) else { return };
+        let record = match record {
+            Some(r) if r.state == ApprovalState::Pending => return,
+            Some(r) if matches!(r.state, ApprovalState::Approved | ApprovalState::Consumed) => r,
+            Some(r) if r.state == ApprovalState::Denied => return self.end_unstarted(run.clone(), RunState::Rejected),
+            _ => return self.end_unstarted(run.clone(), RunState::Expired),
+        };
+        let (facts, ids) = match accounts::resolve(self.facts.as_ref(), &run.step_profiles) {
+            Ok(pair) => pair,
+            Err(error) => {
+                run.error = Some(error);
+                return self.end_unstarted(run.clone(), RunState::Rejected);
+            }
+        };
+        if ids != run.account_ids {
+            // A name changed hands while the card was open, or the plan
+            // predates identity binding. Do not consume the old decision.
+            let mut refreshed = run.clone();
+            refreshed.account_ids = ids;
+            let mut request = approval_request(&refreshed, &facts);
+            request.details["accountReapproval"] = json!(true);
+            request.summary = format!("The accounts changed. Review the new plan. {}", request.summary);
+            if let Ok(GateOutcome::Pending { record, .. }) = approvals.gate(request, now) {
+                refreshed.approval_id = Some(record.approval_id.clone());
+                if self.store.save_run(&mut refreshed).is_ok() {
+                    self.emit_run(&refreshed);
+                    self.emit("cutex/approvals/changed", json!({"reason":"requested","approval":record}));
                 }
             }
-            Some(ApprovalState::Denied) => self.end_unstarted(run.clone(), RunState::Rejected),
-            Some(ApprovalState::Consumed) => {
-                // Consumed but the run never started (a crash in between).
-                run.state = RunState::Running;
-                self.save_run(run);
-                self.start_driver(run.clone(), false);
+            return;
+        }
+        if let Some(author) = run.author.session() {
+            let Some(current) = self.facts.author_facts(author) else { return };
+            if current.permissions.is_none() || current.permissions != run.step_permissions || current.cwd != run.cwd {
+                run.error = Some(permissions_changed());
+                return self.end_unstarted(run.clone(), RunState::Rejected);
             }
-            Some(ApprovalState::Expired) | None => self.end_unstarted(run.clone(), RunState::Expired),
+        }
+        let request = approval_request(run, &facts);
+        if record.request_sha256 != request.request_sha256 {
+            return self.end_unstarted(run.clone(), RunState::Rejected);
+        }
+        if let Ok(Some(record)) = approvals.consume_workflow_plan(&approval_id, &request, now) {
+            run.state = RunState::Running;
+            run.plan_approval = Some(plan_approval(&record));
+            if self.store.save_run(run).is_err() {
+                return; // tick will reconcile the same consumed card
+            }
+            self.emit("cutex/approvals/changed", json!({"reason":"consumed", "approval":record}));
+            self.emit_run(run);
+            self.start_driver(run.clone(), false);
         }
     }
 
     fn end_unstarted(&self, mut run: RunRecord, state: RunState) {
         run.state = state;
         run.ended_at = Some(now_rfc3339());
-        self.save_run(&mut run);
+        self.save_for_notification(&mut run);
         self.notify(&mut run);
     }
 
@@ -623,6 +688,11 @@ impl WorkflowService {
         let mut run = self.store.run(run_id).map_err(internal)?.ok_or_else(|| ApiError::new(404, "run_not_found", format!("no workflow run {run_id}")))?;
         match run.state {
             RunState::PendingApproval => {
+                if let (Some(approvals), Some(id)) = (&self.approvals, &run.approval_id) {
+                    if let Some(record) = approvals.withdraw_workflow(id, run_id, chrono::Utc::now()).map_err(internal)? {
+                        self.emit("cutex/approvals/changed", json!({"reason": "withdrawn", "approval": record}));
+                    }
+                }
                 run.state = RunState::Stopped;
                 run.stop_reason = Some(reason);
                 run.ended_at = Some(now_rfc3339());
@@ -671,6 +741,8 @@ impl WorkflowService {
             draft_path: previous.draft_path.clone(),
             args: previous.args.clone(),
             name: Some(previous.name.clone()),
+            reason: None,
+            initiated: None,
             limits: LimitsRequest {
                 max_agents: Some(previous.limits.max_agents),
                 max_concurrency: Some(previous.limits.max_concurrency),
@@ -689,13 +761,26 @@ impl WorkflowService {
     /// After a daemon start: continue runs whose steps are all still alive,
     /// mark the others `stopped(interrupted)` (§3.6).
     pub fn recover(self: &Arc<Self>) {
-        let settings = self.settings();
         let Ok(open) = self.store.open_runs() else { return };
+        // A crashed driver's in-memory agent() calls no longer exist. Do not
+        // leave their supplemental approval blocking this author's next plan.
+        self.withdraw_interrupted_account_requests(&open);
+        self.recover_runs(open);
+        self.retry_notices();
+    }
+
+    fn recover_runs(self: &Arc<Self>, open: Vec<RunRecord>) {
+        let settings = self.settings();
         'runs: for mut run in open {
             if run.state == RunState::PendingApproval {
                 continue;
             }
-            let Ok(mut steps) = self.store.steps(&run.run_id) else { continue };
+            if let Err(error) = accounts::finish_intent(&self.store, self.approvals.as_ref(), self.facts.as_ref(), &mut run) {
+                self.log(&run.run_id, "warn", &format!("Cannot recover workflow account decision: {}", error.message));
+                continue;
+            }
+            let defer = || { self.deferred_recovery.lock().unwrap().insert(run.run_id.clone()); };
+            let Ok(mut steps) = self.store.steps(&run.run_id) else { defer(); continue };
             for step in &mut steps {
                 if step.state != StepState::Starting || step.ask_id.is_some() {
                     continue;
@@ -710,6 +795,7 @@ impl WorkflowService {
                         step.ask_id = Some(handle.ask_id);
                         if let Err(error) = self.store.save_step(step) {
                             self.log(&run.run_id, "warn", &format!("recovery deferred: could not save step's ask: {error:#}"));
+                            defer();
                             continue 'runs;
                         }
                         self.emit_step(step);
@@ -717,12 +803,20 @@ impl WorkflowService {
                     Ok(None) => {}
                     Err(error) => {
                         self.log(&run.run_id, "warn", &format!("recovery deferred: could not look up step's ask: {}", error.message));
+                        defer();
                         continue 'runs;
                     }
                 }
             }
             let live: Vec<String> = steps.iter().filter(|s| s.state.is_live()).filter_map(|s| s.ask_id.clone()).collect();
-            let polled = self.backend.poll(&live);
+            let mut polled = self.backend.poll(&live);
+            if live.iter().any(|id| !polled.contains_key(id)) { defer(); continue; }
+            let missing: Vec<_> = live.iter().filter(|id| matches!(polled.get(*id), Some(AskPoll::Missing))).cloned().collect();
+            if !missing.is_empty() {
+                let confirmed = self.backend.poll(&missing);
+                if missing.iter().any(|id| !confirmed.contains_key(id)) { defer(); continue; }
+                polled.extend(confirmed);
+            }
             let lost = steps.iter().any(|step| {
                 if step.state.is_live() {
                     step.state == StepState::Starting
@@ -744,6 +838,7 @@ impl WorkflowService {
                 }
                 // A final answer can win the race with Stop. Preserve it too.
                 let after_stop = self.backend.poll(&unsettled);
+                if unsettled.iter().any(|id| !after_stop.contains_key(id)) { defer(); continue; }
                 for step in &mut steps {
                     if step.state.is_live() {
                         let observed = step.ask_id.as_ref().and_then(|id| {
@@ -782,7 +877,7 @@ impl WorkflowService {
                 run.ended_at = Some(now_rfc3339());
                 self.log(&run.run_id, "warn", "daemon restarted: the run cannot continue by itself (resume it)");
                 self.release_sessions(&run.run_id);
-                self.save_run(&mut run);
+                self.save_for_notification(&mut run);
                 self.notify(&mut run);
             }
         }
@@ -795,19 +890,48 @@ impl WorkflowService {
         }
     }
 
+    fn retry_notices(&self) {
+        let before = {
+            let mut scan = self.notice_scan.lock().unwrap();
+            if scan.1.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) { return; }
+            scan.1 = Some(Instant::now());
+            scan.0
+        };
+        let Ok((next, pending)) = self.store.pending_notices(before) else { return };
+        self.notice_scan.lock().unwrap().0 = next;
+        for id in pending {
+            if self.drivers.lock().unwrap().contains_key(&id) { continue; }
+            if let Ok(Some(mut run)) = self.store.run(&id) {
+                if run.state.is_terminal() && run.pending_notice_attempts.is_some() && !run.notified {
+                    self.notify(&mut run);
+                }
+            }
+        }
+    }
+
+    fn save_for_notification(&self, run: &mut RunRecord) {
+        if !run.notified && run.author.session().is_some() {
+            run.pending_notice_attempts = Some(0);
+        }
+        self.save_run(run);
+    }
+
     fn notify(&self, run: &mut RunRecord) {
         let Some(session) = run.author.session().map(str::to_string) else { return };
-        if run.notified {
-            return;
-        }
+        let Some(attempts) = run.pending_notice_attempts.take() else { return };
         let text = completion_text(run);
         match self.backend.notify_author(&session, &run.run_id, &text) {
-            Ok(()) => {
-                run.notified = true;
-                self.save_run(run);
+            Ok(NoticeDelivery::Queued) => run.notified = true,
+            Ok(NoticeDelivery::AuthorGone) => {
+                self.log(&run.run_id, "warn", "completion notice cancelled: author session no longer active");
             }
-            Err(error) => self.log(&run.run_id, "warn", &format!("completion notice not delivered: {error}")),
+            Err(error) => {
+                let attempts = attempts.saturating_add(1);
+                run.pending_notice_attempts = (attempts < MAX_NOTICE_ATTEMPTS).then_some(attempts);
+                self.log(&run.run_id, "warn", &format!("completion notice not delivered ({attempts}/{MAX_NOTICE_ATTEMPTS}): {error}"));
+            }
         }
+        self.save_run(run);
     }
 
     fn try_host_slot(&self) -> bool {
@@ -932,11 +1056,21 @@ pub fn submit_run(
     request: StartRequest,
 ) -> Result<StartOutcome, ApiError> {
     let author = request.author.clone().unwrap_or(Author::Owner);
+    let reason = request.reason.as_deref().map(str::trim);
+    if reason.is_some_and(str::is_empty)
+        || request.reason.as_ref().is_some_and(|text| text.chars().count() > MAX_WORKFLOW_REASON_CHARS)
+        || (request.initiated == Some(WorkflowInitiator::AgentProposal) && reason.is_none())
+    {
+        return Err(ApiError::new(400, "invalid_reason", "A workflow reason must be 1–300 characters and is required for an agent proposal."));
+    }
     let author_facts = match author.session() {
         Some(session) => {
             let facts = facts_source.author_facts(session).ok_or_else(|| ApiError::new(404, "author_not_found", "the author session is unknown"))?;
             if facts.is_step_session {
                 return Err(ApiError::new(403, "workflow_nesting", "workflow steps cannot start workflows"));
+            }
+            if facts.permissions.is_none() {
+                return Err(ApiError::new(403, "workflow_permissions_unavailable", "Cannot verify the workflow author's sandbox, approval policy or tool permissions."));
             }
             Some(facts)
         }
@@ -950,13 +1084,15 @@ pub fn submit_run(
     let limits = effective_limits(&request.limits, settings)?;
     let predecessor = match &request.resume_from_run_id {
         Some(id) => {
-            let previous = store.run(id).map_err(internal)?.ok_or_else(|| ApiError::new(404, "run_not_found", format!("no workflow run {id}")))?;
+            let mut previous = store.run(id).map_err(internal)?.ok_or_else(|| ApiError::new(404, "run_not_found", format!("no workflow run {id}")))?;
             if author.session().is_some() && previous.author.session() != author.session() {
                 return Err(ApiError::new(403, "not_run_author", "only the run's author may resume it"));
             }
             if !previous.state.is_terminal() {
                 return Err(ApiError::new(409, "run_still_open", "stop the run before resuming it"));
             }
+            accounts::finish_intent(store, approvals, facts_source, &mut previous)
+                .map_err(|e| ApiError::new(503, &e.code, e.message))?;
             Some(previous)
         }
         None => None,
@@ -971,45 +1107,87 @@ pub fn submit_run(
             step_profiles.push(profile.clone());
         }
     }
-    let facts = facts_source.profile_facts(&step_profiles).map_err(|e| ApiError::new(400, &e.code, e.message))?;
     let cwd = match (&author_facts, &request.cwd) {
         (Some(facts), _) => facts.cwd.clone(),
         (None, Some(cwd)) => cwd.clone(),
         (None, None) => return Err(ApiError::new(400, "invalid_request", "an owner run needs cwd")),
     };
     let project_id = author_facts.as_ref().and_then(|f| f.project_id.clone()).or(request.project_id.clone());
+    let step_permissions = author_facts.as_ref().and_then(|facts| facts.permissions.clone());
     let script_sha256 = store.put_script(&request.script).map_err(internal)?;
     let args_sha256 = sha256_hex(canonical(&request.args).as_bytes());
-    // Resume without a new approval: same author, same script and args, no raised caps,
-    // same profiles (§3.4; an edited script asks again).
+    // A prior version could discover literals passed via an options variable
+    // or spread. The consumed plan is authoritative on an unchanged resume.
+    // Never carry its scope (or its approval id) into an edited workflow.
+    let reusable = predecessor.as_ref().filter(|previous| {
+        previous.author.session() == author.session()
+            && previous.script_sha256 == script_sha256
+            && previous.args_sha256 == args_sha256
+            && previous.limits.max_agents >= limits.max_agents
+            && previous.limits.max_tokens >= limits.max_tokens
+            && previous.limits.max_concurrency >= limits.max_concurrency
+            && (!previous.limits.hard_stop || limits.hard_stop)
+            && previous.default_profile == default_profile
+            && previous.cwd == cwd
+            && previous.step_permissions == step_permissions
+            && previous.project_id == project_id
+    }).filter(|previous| {
+        let Some(id) = previous.approval_id.as_deref() else {
+            return author.session().is_none();
+        };
+        approvals.and_then(|store| store.get(id, chrono::Utc::now()).ok().flatten())
+            .is_some_and(|record| record.kind == ApprovalKind::WorkflowRun
+                && record.state == ApprovalState::Consumed
+                && record.requester_cutex_session_id == author.session().unwrap_or("owner")
+                && record.details["scriptSha256"] == script_sha256
+                && record.details["stepPermissions"] == json!(step_permissions)
+                && record.details["args"] == previous.args
+                && (previous.account_ids.is_empty() || record.details["accountIds"] == json!(previous.account_ids))
+                && record.details["stepProfiles"] == json!(previous.step_profiles))
+    });
+    if let Some(previous) = reusable {
+        let mut approved = previous.step_profiles.clone();
+        for name in step_profiles {
+            if !approved.contains(&name) {
+                approved.push(name);
+            }
+        }
+        step_profiles = approved;
+    }
+    // Recheck even inherited names against today's account store.
+    let facts = facts_source.profile_facts(&step_profiles).map_err(|e| ApiError::new(400, &e.code, e.message))?;
+    let account_ids = accounts::bindings(&step_profiles, &facts).map_err(|e| ApiError::new(400, &e.code, e.message))?;
+    // A legacy approval may tell us which references to show, but cannot
+    // authorize their current owners. The same applies after a name is reused.
+    let account_reapproval = predecessor.as_ref().is_some_and(|old| old.step_profiles.iter().any(|name| {
+        account_ids.contains_key(name) && account_ids.get(name) != old.account_ids.get(name)
+    }));
     let unconfirmed = match &predecessor {
         Some(previous) => predecessor_steps(store, previous).map_err(internal)?.values().any(step_needs_owner),
         None => false,
     };
-    let needs_approval = unconfirmed || (author.session().is_some()
-        && settings.require_approval
-        && !predecessor.as_ref().is_some_and(|previous| {
-            let approved = previous.approval_id.as_deref()
-                .and_then(|id| approvals.and_then(|store| store.get(id, chrono::Utc::now()).ok().flatten()))
-                .is_some_and(|record| record.kind == ApprovalKind::WorkflowRun
-                    && record.state == ApprovalState::Consumed
-                    && Some(record.requester_cutex_session_id.as_str()) == author.session());
-            approved
-                && previous.script_sha256 == script_sha256
-                && previous.args_sha256 == args_sha256
-                && previous.limits.max_agents >= limits.max_agents
-                && previous.limits.max_tokens >= limits.max_tokens
-                && previous.limits.max_concurrency >= limits.max_concurrency
-                && previous.step_profiles.iter().all(|p| step_profiles.contains(p))
-                && step_profiles.iter().all(|p| previous.step_profiles.contains(p))
-        }));
+    let reusable = reusable.filter(|previous| previous.step_profiles == step_profiles && previous.account_ids == account_ids);
+    let needs_approval = account_reapproval || unconfirmed || (author.session().is_some() && settings.require_approval && reusable.is_none());
+    let now_utc = chrono::Utc::now();
+    let pending_error = || ApiError::new(
+        409, "workflow_approval_pending", crate::approvals::WorkflowApprovalPending.to_string(),
+    );
+    if let (false, Some(session), Some(approvals)) = (needs_approval, author.session(), approvals) {
+        if approvals.has_pending_workflow(session, now_utc).map_err(internal)? {
+            return Err(pending_error());
+        }
+    }
     let now = now_rfc3339();
     let mut run = RunRecord {
         run_id: new_run_id(),
         seq: 0,
         name: request.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or(checked.meta.name.clone()),
         description: checked.meta.description.clone(),
+        reason: reason.map(str::to_owned),
+        initiated: request.initiated.or_else(|| author.session().is_none().then_some(WorkflowInitiator::OwnerRequest)),
         phases: checked.meta.phases.clone(),
+        step_permissions,
+        plan_approval: None,
         author: match (&author, &author_facts) {
             (Author::Agent { cutex_session_id, .. }, Some(facts)) => Author::Agent { cutex_session_id: cutex_session_id.clone(), name: facts.name.clone() },
             (author, _) => author.clone(),
@@ -1022,6 +1200,8 @@ pub fn submit_run(
         limits,
         default_profile,
         step_profiles,
+        account_ids,
+        account_intent: None,
         models: checked.models.clone(),
         approval_id: None,
         state: RunState::Running,
@@ -1039,6 +1219,7 @@ pub fn submit_run(
         ended_at: None,
         start_action_id: request.start_action_id.clone(),
         notified: false,
+        pending_notice_attempts: None,
         revision: 0,
     };
     let mut approval = None;
@@ -1047,18 +1228,25 @@ pub fn submit_run(
         let approvals = approvals.ok_or_else(|| ApiError::new(503, "approvals_unavailable", "owner approvals are not available"))?;
         run.state = RunState::PendingApproval;
         let mut request = approval_request(&run, &facts);
+        if account_reapproval {
+            request.details["accountReapproval"] = json!(true);
+            request.summary = format!("Review the account identities before continuing. {}", request.summary);
+        }
         if unconfirmed {
-            request.summary = format!("Review unconfirmed steps before retrying workflow {}", run.name);
+            request.summary = format!("Review unconfirmed steps before retrying. {}", request.summary);
             request.details["unconfirmedSteps"] = json!(true);
             run.warnings.push("A previous attempt may have made changes. Review its step records before approving the retry.".into());
         }
-        match approvals.gate(request, chrono::Utc::now()).map_err(internal)? {
+        match approvals.gate(request, now_utc).map_err(|error| {
+            if error.is::<crate::approvals::WorkflowApprovalPending>() { pending_error() } else { internal(error) }
+        })? {
             GateOutcome::Pending { record, created } => {
                 run.approval_id = Some(record.approval_id.clone());
                 approval_created = created;
                 approval = Some(record);
             }
             GateOutcome::Approved(record) => {
+                run.plan_approval = Some(plan_approval(&record));
                 run.approval_id = Some(record.approval_id);
                 run.state = RunState::Running;
             }
@@ -1068,8 +1256,9 @@ pub fn submit_run(
                 run.ended_at = Some(now.clone());
             }
         }
-    } else if let Some(previous) = &predecessor {
+    } else if let Some(previous) = reusable {
         run.approval_id = previous.approval_id.clone();
+        run.plan_approval = previous.plan_approval;
     }
     run.seq = store.insert_run(&run).map_err(internal)?;
     let warnings = run.warnings.clone();
@@ -1096,14 +1285,83 @@ fn effective_limits(request: &LimitsRequest, settings: &WorkflowSettings) -> Res
 }
 
 
+pub(crate) fn permissions_changed() -> RunError {
+    RunError { code: "workflow_permissions_changed".into(), message: "The workflow author's permissions or working directory changed. Submit a new plan.".into() }
+}
+
+fn plan_approval(record: &crate::approvals::ApprovalRecord) -> PlanApproval {
+    if record.auto_decision { PlanApproval::OwnerRule } else { PlanApproval::Owner }
+}
+
+impl RunRecord {
+    pub fn step_origin(&self) -> StepOrigin {
+        StepOrigin { author: self.author.clone(), plan_approval: self.plan_approval }
+    }
+}
+
+impl StepPermissions {
+    pub fn claude_mode(&self) -> Option<(&'static str, &'static str, &'static str)> {
+        if self.permissions.approval == "untrusted" { return None; }
+        if !self.allow_write || !self.allow_exec || self.permissions.sandbox != "danger-full-access" {
+            return Some(("read-only", "on-request", "default"));
+        }
+        match self.permissions.approval.as_str() {
+            "never" => Some(("danger-full-access", "never", "bypassPermissions")),
+            "on-request" => Some(("danger-full-access", "on-request", "default")),
+            _ => None,
+        }
+    }
+
+    fn summary(&self) -> String {
+        let permissions = &self.permissions;
+        let codex = if self.allow_write && self.allow_exec {
+            let network = permissions.network_access || permissions.sandbox == "danger-full-access";
+            format!("{} / {}, network: {}, extra writable roots: {}", permissions.sandbox, permissions.approval,
+                if network { "on" } else { "off" }, serde_json::to_string(&permissions.writable_roots).unwrap_or_default())
+        } else {
+            "unavailable (author tool restrictions)".into()
+        };
+        let claude = match self.claude_mode() {
+            Some(("read-only", _, _)) => "default / on-request, write and exec off",
+            Some((_, "never", _)) => "bypassPermissions / never",
+            Some(_) => "default / on-request",
+            None => "unavailable",
+        };
+        format!("Step permissions — Codex: {codex}; Claude: {claude}. Other runtimes unavailable.")
+    }
+}
+
 /// The digest binds the approval to the exact plan (§3.4).
 pub(crate) fn approval_request(run: &RunRecord, profiles: &[ProfileFact]) -> ApprovalRequest {
     let claude: Vec<&str> = profiles.iter().filter(|p| p.runtime == "claude").map(|p| p.name.as_str()).collect();
-    let bound = json!({
+    let mut bound = json!({
         "runId": run.run_id, "scriptSha256": run.script_sha256, "argsSha256": run.args_sha256,
         "limits": run.limits, "stepProfiles": run.step_profiles, "models": run.models,
     });
+    if !run.account_ids.is_empty() {
+        bound["accountIds"] = json!(run.account_ids);
+    }
+    bound["cwd"] = json!(run.cwd);
+    bound["stepPermissions"] = json!(run.step_permissions);
+    bound["claudeMode"] = json!(run.step_permissions.as_ref().and_then(StepPermissions::claude_mode));
     let phases: Vec<Value> = run.phases.iter().map(|p| json!({"title": p.title, "detail": p.detail})).collect();
+    let mut details = json!({
+        "runId": run.run_id, "seq": run.seq, "name": run.name, "description": run.description,
+        "phases": phases, "stepProfiles": run.step_profiles, "claudeProfiles": claude, "models": run.models,
+        "defaultProfile": run.default_profile,
+        "stepPermissions": bound["stepPermissions"], "claudeMode": bound["claudeMode"],
+        "accountIds": run.account_ids,
+        "maxAgents": run.limits.max_agents, "maxConcurrency": run.limits.max_concurrency,
+        "maxTokens": run.limits.max_tokens, "hardStop": run.limits.hard_stop,
+        "cwd": run.cwd, "scriptSha256": run.script_sha256, "args": run.args, "draftPath": run.draft_path,
+        "resumedFrom": run.resumed_from,
+    });
+    if let Some(reason) = &run.reason {
+        details["reason"] = json!(reason);
+    }
+    if let Some(initiated) = run.initiated {
+        details["initiated"] = json!(initiated);
+    }
     ApprovalRequest {
         kind: ApprovalKind::WorkflowRun,
         reason: "workflow_run".into(),
@@ -1113,16 +1371,9 @@ pub(crate) fn approval_request(run: &RunRecord, profiles: &[ProfileFact]) -> App
             Author::Owner => None,
         },
         project_id: run.project_id.clone(),
-        summary: format!("Run workflow {}: {}", run.name, run.description.lines().next().unwrap_or("")),
-        details: json!({
-            "runId": run.run_id, "seq": run.seq, "name": run.name, "description": run.description,
-            "phases": phases, "stepProfiles": run.step_profiles, "claudeProfiles": claude, "models": run.models,
-            "defaultProfile": run.default_profile,
-            "maxAgents": run.limits.max_agents, "maxConcurrency": run.limits.max_concurrency,
-            "maxTokens": run.limits.max_tokens, "hardStop": run.limits.hard_stop,
-            "cwd": run.cwd, "scriptSha256": run.script_sha256, "args": run.args, "draftPath": run.draft_path,
-            "resumedFrom": run.resumed_from,
-        }),
+        summary: format!("{}Run workflow {}: {}", run.step_permissions.as_ref().map(|permissions| format!("{} ", permissions.summary())).unwrap_or_default(),
+            run.name, run.description.lines().next().unwrap_or("")),
+        details,
         request_sha256: crate::approvals::request_digest(&bound),
     }
 }
@@ -1131,6 +1382,8 @@ pub fn run_summary(run: &RunRecord) -> Value {
     let mut view = serde_json::to_value(run).unwrap_or(Value::Null);
     if let Some(object) = view.as_object_mut() {
         object.remove("result");
+        object.remove("accountIds");
+        object.remove("accountIntent");
         object.insert("hasResult".into(), json!(run.result.is_some()));
         object.insert("resultPreview".into(), json!(run.result.as_ref().map(|r| truncate_utf8(&r.to_string(), 600))));
     }
@@ -1215,14 +1468,14 @@ fn spawn_child(mode: &ExecMode, tx: Sender<Msg>) -> anyhow::Result<ChildIo> {
     };
     match mode {
         ExecMode::Process(exe) => {
-            let mut child = std::process::Command::new(exe)
+            let mut child = checked_operation!(ProcessStart, std::process::Command::new(exe)
                 .args(["workflow", "exec"])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .env_clear()
                 .envs(std::env::vars().filter(|(k, _)| matches!(k.as_str(), "PATH" | "SYSTEMROOT" | "TEMP" | "TMP")))
-                .spawn()?;
+                .spawn())?;
             let stdin = child.stdin.take().expect("piped stdin");
             let stdout = child.stdout.take().expect("piped stdout");
             forward(Box::new(stdout), tx);
@@ -1276,7 +1529,7 @@ struct PipeReader {
 impl std::io::Read for PipeReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.at >= self.buffer.len() {
-            match self.rx.recv() {
+            match checked_operation!(ThreadWait, self.rx.recv()) {
                 Ok(next) => {
                     self.buffer = next;
                     self.at = 0;
@@ -1288,6 +1541,38 @@ impl std::io::Read for PipeReader {
         buf[..n].copy_from_slice(&self.buffer[self.at..self.at + n]);
         self.at += n;
         Ok(n)
+    }
+}
+
+#[path = "engine_accounts.rs"]
+mod accounts;
+
+/// Measure changes in observed work, never polling ticks or our own display text.
+struct StepWatch {
+    evidence: (Option<String>, Option<String>, u64),
+    since: Instant,
+    warned: bool,
+}
+
+impl StepWatch {
+    fn observe(&mut self, evidence: (Option<String>, Option<String>, u64), now: Instant,
+        warn_after: Duration) -> (Option<String>, bool) {
+        if self.evidence != evidence {
+            self.evidence = evidence;
+            self.since = now;
+            self.warned = false;
+        }
+        let age = now.saturating_duration_since(self.since);
+        let warn = !self.warned && age >= warn_after;
+        self.warned |= warn;
+        let line = if self.warned {
+            Some(format!("No new activity for at least {} min", warn_after.as_secs() / 60))
+        } else if age >= Duration::from_secs(60) && self.evidence.1.as_deref() == Some("writing") {
+            Some("Waiting for new activity".into())
+        } else {
+            self.evidence.1.clone()
+        };
+        (line, warn)
     }
 }
 
@@ -1303,6 +1588,7 @@ struct RunDriver {
     /// step key → child request ids waiting for it.
     waiting: HashMap<String, Vec<u64>>,
     queue: VecDeque<String>,
+    account_gate: accounts::AccountGate,
     /// Steps holding a host slot.
     slots: HashSet<String>,
     agents_used: u32,
@@ -1310,6 +1596,8 @@ struct RunDriver {
     child: Option<ChildIo>,
     child_done: bool,
     blocked_since: Option<Instant>,
+    missing: HashSet<String>,
+    watches: HashMap<String, StepWatch>,
 }
 
 impl RunDriver {
@@ -1335,7 +1623,7 @@ impl RunDriver {
                 run.state = RunState::Errored;
                 run.error = Some(RunError { code: "workflow_journal_unavailable".into(), message: format!("{error:#}") });
                 run.ended_at = Some(now_rfc3339());
-                service.save_run(&mut run);
+                service.save_for_notification(&mut run);
                 service.notify(&mut run);
                 return;
             }
@@ -1370,11 +1658,14 @@ impl RunDriver {
             cache,
             waiting: HashMap::new(),
             queue: VecDeque::new(),
+            account_gate: accounts::AccountGate::default(),
             slots,
             agents_used,
             child: None,
             child_done: false,
             blocked_since: None,
+            missing: HashSet::new(),
+            watches: HashMap::new(),
         };
         // Steps that were queued before a restart are re-requested by the script.
         for step in this.steps.values_mut() {
@@ -1406,7 +1697,7 @@ impl RunDriver {
         let poll_every = *self.service.poll_every.lock().unwrap();
         let mut last_poll = Instant::now() - poll_every;
         loop {
-            match rx.recv_timeout(poll_every.min(Duration::from_millis(250))) {
+            match checked_operation!(ThreadWait, rx.recv_timeout(poll_every.min(Duration::from_millis(250)))) {
                 Ok(message) => self.handle(message),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -1421,6 +1712,7 @@ impl RunDriver {
             if last_poll.elapsed() >= poll_every {
                 last_poll = Instant::now();
                 self.poll();
+                self.poll_account_requests();
             }
             if self.run.error.as_ref().is_some_and(|error| error.code == STEP_OUTCOME_UNKNOWN) {
                 return self.finish_stopped(StopReason::Interrupted, &rx);
@@ -1514,7 +1806,12 @@ impl RunDriver {
     }
 
     fn on_agent(&mut self, id: u64, prompt: String, opts: Value) -> Result<(), RunError> {
-        let object = opts.as_object().cloned().unwrap_or_default();
+        let mut object = opts.as_object().cloned().unwrap_or_default();
+        if let Some(value) = object.remove("profile") {
+            if object.insert("account".into(), value).is_some() {
+                return Err(Self::err("invalid_option", "Specify only one account for agent()."));
+            }
+        }
         for key in object.keys() {
             if key == "isolation" || key == "agentType" {
                 return Err(Self::err("unsupported_option", format!("agent() option `{key}` is not available in cutex workflows")));
@@ -1538,7 +1835,7 @@ impl RunDriver {
         };
         let label = text_opt("label")?;
         let phase = text_opt("phase")?;
-        let profile = text_opt("profile")?.or_else(|| self.run.default_profile.clone());
+        let profile = text_opt("account")?.or_else(|| self.run.default_profile.clone());
         let _model = text_opt("model")?;
         let effort = text_opt("effort")?;
         if let Some(effort) = &effort {
@@ -1550,14 +1847,16 @@ impl RunDriver {
             validate_schema(schema).map_err(|m| Self::err("invalid_schema", m))?;
         }
         if let Some(profile) = &profile {
-            if !self.run.step_profiles.contains(profile) {
-                return Err(Self::err("profile_not_approved", format!("profile \"{profile}\" is not in this run's approved profiles ({}); use a literal profile option so it appears on the plan", self.run.step_profiles.join(", "))));
+            if !accounts::authorized(&self.run, self.service.facts.as_ref(), profile)? {
+                return self.defer_account(id, prompt, opts, profile);
             }
         }
         let mut canonical_opts = serde_json::Map::new();
         for (key, value) in &object {
             if key != "label" && key != "phase" {
-                canonical_opts.insert(key.clone(), value.clone());
+                // Keep journal keys identical for old scripts, including an explicit null.
+                let wire_key = if key == "account" { "profile" } else { key.as_str() };
+                canonical_opts.insert(wire_key.into(), value.clone());
             }
         }
         if let Some(profile) = &profile {
@@ -1671,6 +1970,17 @@ impl RunDriver {
                 self.service.release_host_slot();
                 continue;
             };
+            let verified_id = match &step.profile {
+                Some(name) => match accounts::verified_id(&self.run, self.service.facts.as_ref(), name) {
+                    Ok(id) => Some(id),
+                    Err(error) => {
+                        self.service.release_host_slot();
+                        self.settle(step, StepState::Failed, None, Some(error));
+                        continue;
+                    }
+                },
+                None => None,
+            };
             self.slots.insert(key.clone());
             step.state = StepState::Starting;
             step.started_at = Some(now_rfc3339());
@@ -1680,11 +1990,12 @@ impl RunDriver {
                 run_seq: self.run.seq,
                 step_key: key.clone(),
                 label: step.label.clone(),
-                profile: step.profile.clone(),
+                profile: verified_id,
                 model: step.opts.get("model").and_then(Value::as_str).map(str::to_string),
                 effort: step.opts.get("effort").and_then(Value::as_str).map(str::to_string),
                 cwd: self.run.cwd.clone(),
-                author_session: self.run.author.session().map(str::to_string),
+                origin: self.run.step_origin(),
+                permissions: self.run.step_permissions.clone(),
                 title: format!("⧉ {} #{} · {}", self.run.name, self.run.seq, step.label.clone().unwrap_or_else(|| crate::asks::title_of(&step.prompt))),
                 brief: brief(&self.run, &step.prompt, step.opts.get("schema")),
                 action_id: format!("{}:{}", self.run.run_id, key),
@@ -1733,6 +2044,8 @@ impl RunDriver {
 
     /// Terminal step: release its slot, answer the script.
     fn settle(&mut self, mut step: StepRecord, state: StepState, result: Option<Value>, error: Option<RunError>) {
+        self.watches.remove(&step.step_key);
+        step.activity = None;
         step.state = state;
         step.result = result.clone();
         step.error = error;
@@ -1748,8 +2061,49 @@ impl RunDriver {
         }
     }
 
+    fn observe_progress(&mut self, mut step: StepRecord, progress: Option<String>, activity: Option<String>, tokens: u64) {
+        let now = Instant::now();
+        let watch = self.watches.entry(step.step_key.clone()).or_insert_with(|| StepWatch {
+            evidence: (None, None, 0), since: now, warned: false,
+        });
+        let tokens = tokens.max(step.tokens);
+        let after = *self.service.warn_after.lock().unwrap();
+        let (line, warn) = watch.observe((progress, activity, tokens), now, after);
+        let activity = if tokens == 0 {
+            Some(format!("{} · token usage may arrive after tools finish", line.as_deref().unwrap_or("Waiting")))
+        } else {
+            line
+        };
+        // Publish the stale status before waking the author to read it.
+        if activity != step.activity || tokens != step.tokens {
+            step.activity = activity;
+            step.tokens = tokens;
+            self.update_step(step.clone());
+        }
+        if warn && self.run.state == RunState::Running {
+            let label = step.label.as_ref().unwrap_or(&step.step_key);
+            let id = &self.run.run_id;
+            let text = format!("[workflow progress] {id} step {label} has reported no progress for {} minutes. It is still running. Check workflow_read before deciding whether to stop it.", after.as_secs() / 60);
+            self.service.log(id, "warn", &text);
+            if let Some(author) = self.run.author.session() {
+                // The backend deduplicates by key. Never consume the completion key.
+                let key = format!("idle-{id}-{}-{}", step.call_index, uuid::Uuid::new_v4().simple());
+                if let Err(error) = self.service.backend.notify_author(author, &key, &text) {
+                    self.service.log(id, "warn", &format!("progress notice not delivered: {error}"));
+                }
+            }
+        }
+    }
+
     fn poll(&mut self) {
-        let live: Vec<StepRecord> = self.steps.values().filter(|s| s.state == StepState::Running).cloned().collect();
+        let mut live = Vec::new();
+        for step in self.steps.values().filter(|s| s.state.is_live()).cloned().collect::<Vec<_>>() {
+            if step.state == StepState::Starting {
+                self.observe_progress(step, None, Some("Starting".into()), 0);
+            } else {
+                live.push(step);
+            }
+        }
         let asks: Vec<String> = live.iter().filter_map(|s| s.ask_id.clone()).collect();
         if asks.is_empty() {
             return;
@@ -1766,15 +2120,19 @@ impl RunDriver {
         let before = self.run.tokens;
         for mut step in live {
             let Some(ask) = step.ask_id.clone() else { continue };
-            let Some(poll) = polled.get(&ask) else { continue };
+            let Some(poll) = polled.get(&ask) else {
+                self.missing.remove(&ask);
+                self.observe_progress(step, None, Some("Waiting for step status".into()), 0);
+                continue;
+            };
+            if matches!(poll, AskPoll::Missing) {
+                if self.missing.insert(ask) { continue; }
+            } else {
+                self.missing.remove(&ask);
+            }
             match poll.clone() {
-                AskPoll::Pending { activity, tokens, .. } => {
-                    let tokens = tokens.max(step.tokens);
-                    if activity != step.activity || tokens != step.tokens {
-                        step.activity = activity;
-                        step.tokens = tokens;
-                        self.update_step(step);
-                    }
+                AskPoll::Pending { activity, progress, tokens, .. } => {
+                    self.observe_progress(step, progress, activity, tokens);
                 }
                 AskPoll::Answered { text, tokens } => {
                     step.tokens = tokens.max(step.tokens);
@@ -1853,7 +2211,7 @@ impl RunDriver {
         };
         let action = format!("{}:{}:repair", self.run.run_id, step.step_key);
         let title = format!("⧉ {} #{} · {} (repair)", self.run.name, self.run.seq, label);
-        match self.service.backend.follow_up(&session, &action, &title, &text) {
+        match self.service.backend.follow_up(&self.run, &session, &action, &title, &text) {
             Ok(ask) => {
                 self.agents_used += 1;
                 step.repairs += 1;
@@ -1879,7 +2237,7 @@ impl RunDriver {
         self.run.stop_reason = Some(reason);
         self.service.save_run(&mut self.run);
         if let Some(child) = self.child.as_mut() {
-            child.kill();
+            checked_operation!(ProcessStop, child.kill());
         }
         self.child = None;
         self.queue.clear();
@@ -1895,7 +2253,7 @@ impl RunDriver {
         let deadline = Instant::now() + STOP_SETTLE;
         let poll_every = *self.service.poll_every.lock().unwrap();
         while self.steps.values().any(|s| s.state.is_live()) && Instant::now() < deadline {
-            if let Ok(message) = rx.recv_timeout(poll_every.min(Duration::from_millis(250))) {
+            if let Ok(message) = checked_operation!(ThreadWait, rx.recv_timeout(poll_every.min(Duration::from_millis(250)))) {
                 if let Msg::Started { key, result } = message {
                     self.on_started(key, result);
                 }
@@ -1912,8 +2270,9 @@ impl RunDriver {
     }
 
     fn finish(&mut self, state: RunState, reason: Option<StopReason>) {
+        self.withdraw_account_request();
         if let Some(child) = self.child.as_mut() {
-            child.kill();
+            checked_operation!(ProcessStop, child.kill());
         }
         self.child = None;
         // Steps the script never awaited.
@@ -1935,7 +2294,7 @@ impl RunDriver {
         self.run.state = state;
         self.run.stop_reason = reason;
         self.run.ended_at = Some(now_rfc3339());
-        self.service.save_run(&mut self.run);
+        self.service.save_for_notification(&mut self.run);
         self.service.release_sessions(&self.run.run_id);
         let mut run = self.run.clone();
         self.service.notify(&mut run);

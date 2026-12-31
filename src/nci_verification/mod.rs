@@ -49,11 +49,22 @@ fn default_interval() -> u64 {
 struct State {
     next_query_at: u64,
     cursor: Option<String>,
+    /// Only targets still offered by Job Service contribute to the estimate.
+    /// Keep history and undelivered receipts separately in `jobs`.
+    #[serde(default)]
+    schedule: Option<PollSchedule>,
     last_error: Option<String>,
     #[serde(default)]
     last_delivery_error: Option<String>,
     query_count: u64,
     jobs: BTreeMap<String, Observation>,
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PollSchedule {
+    due: Option<u64>,
+    // Minimum over the pages of the current sweep, including untried targets.
+    sweep_due: Option<u64>,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -552,9 +563,12 @@ fn status_at(path: &Path) -> Result<Value, &'static str> {
     let fingerprints: Vec<Option<String>> = host_keys.iter().map(|k| host_key_fingerprint(k)).collect();
     let max_time = |f: fn(&Observation) -> u64| state.jobs.values().map(f).max().filter(|t| *t > 0);
     let next_check_at = config.as_ref().filter(|c| c.enabled).and_then(|c| {
-        state.jobs.values().filter(|o| !o.terminal_observed)
-            .map(|o| next_due(o, c.ssh.poll_interval_seconds, false))
-            .min().map(|t| t.max(state.next_query_at).max(now()))
+        let due = match &state.schedule {
+            Some(schedule) => schedule.due,
+            None => state.jobs.values().filter(|o| !o.terminal_observed)
+                .map(|o| next_due(o, c.ssh.poll_interval_seconds, false)).min(),
+        };
+        due.map(|t| t.max(state.next_query_at))
     });
     Ok(
         json!({"configured":config.is_some(),"enabled":config.as_ref().is_some_and(|c|c.enabled),"host":"gadi.nci.org.au","pollIntervalSeconds":config.as_ref().map(|c|c.ssh.poll_interval_seconds).unwrap_or(default_interval()),"minimumQueryIntervalSeconds":MIN_QUERY_INTERVAL,"queryCount":state.query_count,"errorCode":state.last_error,
@@ -759,6 +773,11 @@ fn verify_target(
     );
     if !matches!(result, Err("qstat_deferred" | "qstat_busy")) {
         state.last_error = result.as_ref().err().map(|c| c.to_string());
+        // A mail-triggered check may have discovered a new target after an
+        // empty sweep. The next poll will replace the provisional estimate.
+        if triggered {
+            state.schedule = None;
+        }
     }
     save_state(path, &state)?;
     result
@@ -940,11 +959,16 @@ fn poll_once(path: &Path) -> Result<(), &'static str> {
     let targets = reply["targets"]
         .as_array()
         .ok_or("job_service_operation_unsupported")?;
+    let next_cursor = match reply.get("nextCursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+        _ => return Err("qstat_invalid_target"),
+    };
     let time = now();
     let targets = order_targets(targets, &snapshot, time)?;
     let mut error = None;
-    for target in targets {
-        if snapshot.jobs.get(&state_key(&target))
+    for target in &targets {
+        if snapshot.jobs.get(&state_key(target))
             .is_some_and(|o| !due(o, time, config.ssh.poll_interval_seconds, false))
         {
             continue;
@@ -968,11 +992,55 @@ fn poll_once(path: &Path) -> Result<(), &'static str> {
     }
     let _lock = lock_worker(path)?;
     let mut state = load_state(path)?;
-    state.cursor = reply["nextCursor"].as_str().map(str::to_owned);
+    if load_config(path)?.as_ref() != Some(&config) || state.cursor != snapshot.cursor {
+        return Err("qstat_deferred");
+    }
+    finish_page(&mut state, &snapshot, &targets, next_cursor, time,
+        config.ssh.poll_interval_seconds, error);
+    save_state(path, &state)
+}
+
+fn finish_page(
+    state: &mut State,
+    snapshot: &State,
+    targets: &[qstat::Target],
+    next_cursor: Option<String>,
+    time: u64,
+    interval: u64,
+    error: Option<&'static str>,
+) {
+    let first = snapshot.cursor.is_none();
+    let empty = first && next_cursor.is_none() && targets.is_empty();
+    // A concurrent query or delivery must not lose its newer diagnosis.
+    if empty && (state.query_count != snapshot.query_count || state.last_error != snapshot.last_error) {
+        return;
+    }
+    let page_due = targets.iter().filter_map(|target| match state.jobs.get(&state_key(target)) {
+        Some(o) if o.terminal_observed => None,
+        Some(o) => Some(next_due(o, interval, false).max(o.last_attempt_at)),
+        None => Some(time),
+    }).min();
+    // A pre-upgrade cursor has no running minimum. Finish it without
+    // interpreting an empty tail as proof that the whole set is empty.
+    if first || state.schedule.is_some() {
+        let schedule = state.schedule.get_or_insert_with(Default::default);
+        schedule.sweep_due = if first { page_due } else {
+            schedule.sweep_due.into_iter().chain(page_due).min()
+        };
+        if next_cursor.is_none() {
+            schedule.due = schedule.sweep_due.take();
+        } else if schedule.due.is_none() {
+            schedule.due = schedule.sweep_due;
+        }
+    }
+    state.cursor = next_cursor;
     if let Some(code) = error {
         state.last_error = Some(code.into());
+    } else if empty {
+        // Delivery has its own retry state. Never drop a pending event or
+        // obscure its last failure when clearing an obsolete poll error.
+        state.last_error = None;
     }
-    save_state(path, &state)
 }
 
 fn order_targets(values: &[Value], state: &State, time: u64) -> Result<Vec<qstat::Target>, &'static str> {
@@ -1531,6 +1599,54 @@ mod tests {
         assert_eq!(state.query_count, 2);
         std::fs::remove_dir_all(path).unwrap();
     }
+    #[test]
+    fn empty_sweep_clears_stale_status_without_forgetting_history_or_delivery() {
+        let (path, config, target) = fixture();
+        let legacy = json!({
+            "nextQueryAt":1180, "cursor":null, "lastError":"job_service_unavailable",
+            "queryCount":532, "lastDeliveryError":"job_service_rejected",
+            "jobs":{(state_key(&target)):{"lastAttemptAt":1000,"lastSuccessAt":1000,
+                "failures":0,"pendingEvent":event()}}
+        });
+        let mut state: State = serde_json::from_value(legacy.clone()).unwrap();
+        let snapshot = serde_json::from_value(legacy).unwrap();
+        save_state(&path, &state).unwrap();
+        assert_eq!(status_at(&path).unwrap()["nextCheckAt"], 1000 + config.ssh.poll_interval_seconds);
+        finish_page(&mut state, &snapshot, &[], None, 90000, config.ssh.poll_interval_seconds, None);
+        save_state(&path, &state).unwrap();
+        let status = status_at(&path).unwrap();
+        assert!(status["nextCheckAt"].is_null());
+        assert!(status["errorCode"].is_null());
+        assert_eq!(status["lastVerifiedAt"], 1000);
+        assert_eq!(status["queryCount"], 532);
+        assert_eq!(status["pendingDeliveries"], 1);
+        assert_eq!(status["deliveryErrorCode"], "job_service_rejected");
+        let snapshot = load_state(&path).unwrap();
+        finish_page(&mut state, &snapshot, &[target], None, 90030, 21600, None);
+        assert_eq!(state.schedule.unwrap().due, Some(22600));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn empty_tail_or_concurrent_check_does_not_clear_a_live_error() {
+        let (path, _, target) = fixture();
+        let mut state = State::default();
+        finish_page(&mut state, &State::default(), &[target], Some("more".into()),
+            2000, 600, Some("qstat_invalid_result"));
+        save_state(&path, &state).unwrap();
+        let snapshot = load_state(&path).unwrap();
+        finish_page(&mut state, &snapshot, &[], None, 2030, 600, None);
+        assert_eq!(state.schedule.as_ref().unwrap().due, Some(2000));
+        assert_eq!(state.last_error.as_deref(), Some("qstat_invalid_result"));
+        save_state(&path, &state).unwrap();
+        let snapshot = load_state(&path).unwrap();
+        state.query_count += 1;
+        finish_page(&mut state, &snapshot, &[], None, 2060, 600, None);
+        assert_eq!(state.last_error.as_deref(), Some("qstat_invalid_result"));
+        assert_eq!(state.schedule.as_ref().unwrap().due, Some(2000));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn scheduler_does_not_advance_pages_without_budget_and_prefers_untried_jobs() {
         let (path, _, target) = fixture();

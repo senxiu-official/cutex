@@ -149,7 +149,7 @@ pub fn handle(
 pub fn list_default(query: &ReceiptListQuery) -> anyhow::Result<ReceiptList> {
     validate_query(query)?;
     let now = Utc::now();
-    let asks = crate::asks::store::AskStore::open_default()?.readonly_history_snapshot()?;
+    let asks = crate::asks::store::AskStore::open_default()?;
     let repository = super::agent_bus_state::AgentBusMessageRepository::open_read_only(
         crate::config::paths::runtime_dir()?.join("management-v2"),
     );

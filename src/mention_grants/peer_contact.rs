@@ -82,6 +82,17 @@ fn current(
         |row|row.get(0)).optional()?)
 }
 
+/// Read-only counterpart of outbound admission for one displayed grant.
+/// A different grant for the same sender and target cannot validate this row.
+pub(super) fn outbound_grant_current(
+    db: &Connection, peer: &Peer, sender: &str, target: &str, grant_id: &str, kind: Kind, now: i64,
+) -> Result<bool> {
+    if peer::require_rights(peer, kind.bit() | 1).is_err() {
+        return Ok(false);
+    }
+    Ok(current(db, peer, sender, target, kind, "recipient", Some(grant_id), now)?.is_some())
+}
+
 pub(crate) fn resolve(
     store: &Store,
     address: &str,
@@ -286,11 +297,7 @@ pub(crate) fn inbound(peer: &Peer, proof: &Proof) -> Result<()> {
 }
 
 pub(crate) fn error(error: anyhow::Error) -> crate::peers::Error {
-    if error.downcast_ref::<crate::peers::Error>().is_some_and(|error| error.is_transport()) {
-        return crate::peers::Error::new("peerUnavailable",503);
-    }
-    let (status, code) = peer::failure(&error);
-    crate::peers::Error::new(code, status)
+    peer::response_error(error)
 }
 
 #[cfg(test)]

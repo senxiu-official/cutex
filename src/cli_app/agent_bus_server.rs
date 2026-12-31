@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -12,7 +13,6 @@ use anyhow::Context;
 use chrono::Utc;
 use fs2::FileExt;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use cutex::agent_bus::audit::{append_agent_bus_audit_record, content_preview};
 use cutex::agent_bus::delivery::AgentDeliveryMode;
@@ -24,7 +24,7 @@ use cutex::agent_bus::model::{
 };
 use cutex::agent_bus::routing::{
     agent_bus_agent_session_id_by_id, agent_bus_agent_snapshot_by_id,
-    is_full_durable_cutex_session_id, normalize_agent_bus_session_id,
+    normalize_agent_bus_session_id,
     resolve_agent_message_sender_name, resolve_agent_target_for_sender_with_sessions,
 };
 use cutex::agent_bus::server::{
@@ -64,8 +64,9 @@ const RESET: &str = "\x1b[0m";
 const YELLOW: &str = "\x1b[33m";
 /// Service root under the runtime dir. It used to hold the Task Service; r219
 /// keeps only the Job Service completion token and the bus host lock there.
-const AGENT_BUS_SERVICE_ROOT: &str = "task-service";
-const AGENT_BUS_HOST_LOCK: &str = "agent-bus-host.lock";
+use cutex::agent_bus::service_identity::{service_root, ServiceIdentity, HOST_LOCK as AGENT_BUS_HOST_LOCK};
+#[cfg(all(test, windows))]
+use cutex::agent_bus::service_identity::SERVICE_ROOT as AGENT_BUS_SERVICE_ROOT;
 const JOB_SERVICE_COMPLETION_TOKEN_FILE: &str = "job-service-completion.token";
 const JOB_SERVICE_SYSTEM_SENDER: &str = "cutex-job-service";
 const DEFAULT_STALE_STARTUP_REDRIVE_SECS: u64 = 60 * 60;
@@ -314,6 +315,8 @@ mod job_service_completion_lane_tests {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test_name, "--nocapture"])
             .env("HOME", &root)
+            .env_remove("TETHYS_UNE_HOME").env_remove("CUTEX_HOME")
+            .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME")
             .env("CUTEX_TEST_PRIVATE_HOME", &root)
             .env(CHILD, "1")
             .env(PORT, port.to_string())
@@ -380,8 +383,15 @@ mod job_service_completion_lane_tests {
         );
         assert_eq!(conflict["status"], "no_write");
         assert_eq!(conflict["errorCode"], "event_conflict");
+        // Inspect the child’s actual repository. Opening a guessed path here
+        // would create a second store in the parent test process.
+        let data = cutex::config::identity::default_data_root(&root).unwrap();
+        assert_eq!(data, root.join(".tethys-une"));
+        let messages = data.join("runtime/management-v2");
+        assert!(messages.is_dir());
+        assert!(!root.join(".cutex").exists());
         let repository = cutex::management::v2::agent_bus_state::AgentBusMessageRepository::open(
-            root.join(".cutex/runtime/management-v2"),
+            messages,
         )
         .unwrap();
         assert_eq!(repository.snapshot(&target).unwrap().len(), 1);
@@ -505,8 +515,9 @@ mod job_service_completion_lane_tests {
 pub(crate) fn request_handlers() -> AgentBusRequestHandlers {
     AgentBusRequestHandlers {
         personal_assistant_project_activity: super::management_control_plane::read_pa_project_activity,
-        pa_read_accepts_images: super::asks_runtime::pa_read_accepts_images,
-        personal_assistant_runtime_status: super::management_context::load_app_server_runtime_status,
+        pa_read_image_capability: super::asks_runtime::pa_read_image_capability,
+        personal_assistant_runtime_status: super::management_control_plane::read_pa_runtime_observation,
+        pa_management_context: super::management_context::management_request_context,
         personal_assistant_director_runtime: super::agent_management::handle_pa_director_runtime,
         plan_pa_project_director: super::management_context::plan_pa_project_director,
         personal_assistant_standalone_archive: |caller, request| {
@@ -527,48 +538,9 @@ pub(crate) fn request_handlers() -> AgentBusRequestHandlers {
     }
 }
 
-fn completion_message_id(event_id: &str) -> String {
-    format!("jsc_{:x}", Sha256::digest(event_id.as_bytes()))
-}
-
-fn valid_completion_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-}
-
-fn validate_completion_request(request: &JobServiceCompletionRequest) -> anyhow::Result<()> {
-    if request.schema != JOB_SERVICE_COMPLETION_SCHEMA {
-        anyhow::bail!("unsupported Job Service completion schema");
-    }
-    for (label, value) in [("eventId", &request.event_id), ("jobId", &request.job_id)] {
-        if !valid_completion_id(value) {
-            anyhow::bail!("Job Service {label} is invalid");
-        }
-    }
-    if request.job_revision == 0 {
-        anyhow::bail!("Job Service jobRevision must be positive");
-    }
-    cutex::role_revision::Sha256::new(request.result_sha256.clone())
-        .map_err(|_| anyhow::anyhow!("Job Service resultSha256 is invalid"))?;
-    if !is_full_durable_cutex_session_id(&request.target_cutex_session_id) {
-        anyhow::bail!("Job Service target must be a full durable cutex_session_id");
-    }
-    if request.summary.as_ref().is_some_and(|value| {
-        value.as_bytes().len() > cutex::agent_bus::model::JOB_SERVICE_COMPLETION_MAX_SUMMARY_BYTES
-    }) {
-        anyhow::bail!("Job Service summary exceeds its byte limit");
-    }
-    if request.output_reference.as_ref().is_some_and(|value| {
-        value.as_bytes().len()
-            > cutex::agent_bus::model::JOB_SERVICE_COMPLETION_MAX_OUTPUT_REF_BYTES
-    }) {
-        anyhow::bail!("Job Service outputReference exceeds its byte limit");
-    }
-    Ok(())
-}
+use cutex::agent_bus::job_completion::{
+    completion_message_id, valid_completion_id, validate_completion_request,
+};
 
 fn completion_receipt(
     event_id: String,
@@ -976,10 +948,18 @@ fn submit_job_service_completion_inner(
 }
 
 fn redrive_ordinary_messages(state: &Arc<Mutex<AgentBusState>>) -> anyhow::Result<usize> {
+    redrive_messages(state, None)
+}
+
+fn redrive_messages(
+    state: &Arc<Mutex<AgentBusState>>,
+    startup_stale_after_secs: Option<u64>,
+) -> anyhow::Result<usize> {
     let repository = agent_bus_message_repository()?;
     repository.migrate_legacy_v1()?;
+    cutex::management::v2::incoming_review::drain_replays(repository)?;
     let sessions = load_cutex_session_store_shared()?;
-    redrive_ordinary_messages_with(repository, state, &sessions)
+    redrive_ordinary_messages_with(repository, state, &sessions, startup_stale_after_secs)
 }
 
 fn spawn_service_change_notices(state: Arc<Mutex<AgentBusState>>) -> anyhow::Result<()> {
@@ -996,17 +976,70 @@ fn spawn_service_change_notices(state: Arc<Mutex<AgentBusState>>) -> anyhow::Res
             Ok(_) => {}
             Err(error) => eprintln!("service-change notices: {error:#}"),
         }
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(5)));
     })?;
     Ok(())
 }
 
 fn stale_startup_redrive_secs() -> u64 {
-    std::env::var(STALE_STARTUP_REDRIVE_SECS_ENV)
+    cutex::config::env::var(STALE_STARTUP_REDRIVE_SECS_ENV)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_STALE_STARTUP_REDRIVE_SECS)
+}
+
+fn spawn_artifact_notices(state: Arc<Mutex<AgentBusState>>) -> anyhow::Result<()> {
+    std::thread::Builder::new().name("artifact-notices".into()).spawn(move || {
+        let mut needs_redrive = false;
+        loop {
+            match cutex::artifacts::version_notices::drain(Utc::now()) {
+                Ok(queued) => needs_redrive |= queued,
+                Err(error) => {
+                    // A batch can have committed some recipients before it failed.
+                    needs_redrive = true;
+                    eprintln!("artifact notices: {error:#}");
+                }
+            }
+            if needs_redrive {
+                match redrive_ordinary_messages(&state) {
+                    Ok(_) => needs_redrive = false,
+                    Err(error) => eprintln!("artifact notices redrive: {error:#}"),
+                }
+            }
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(15)));
+        }
+    })?;
+    Ok(())
+}
+
+fn spawn_operation_notices(state: Arc<Mutex<AgentBusState>>) -> anyhow::Result<()> {
+    std::thread::Builder::new().name("operation-notices".into()).spawn(move || {
+        let mut needs_redrive = true;
+        let mut maintenance_cursor = 0;
+        let mut incoming_claim_cursor = 0;
+        loop {
+            let result = (|| -> anyhow::Result<()> {
+                needs_redrive |= cutex::management::v2::incoming_review::drain_replays(agent_bus_message_repository()?)? > 0;
+                needs_redrive |= cutex::agent_bus::operation_notices::drain_with_cursor(
+                    agent_bus_message_repository()?, &mut maintenance_cursor,
+                )? > 0;
+                if needs_redrive {
+                    redrive_ordinary_messages(&state)?;
+                    needs_redrive = false;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result { eprintln!("operation notices: {error:#}"); }
+            if let Err(error) = agent_bus_message_repository().and_then(|repo|
+                cutex::management::v2::incoming_review::prune_bus_claims(repo, &mut incoming_claim_cursor))
+            {
+                eprintln!("incoming review claim cleanup: {error:#}");
+            }
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(5)));
+        }
+    })?;
+    Ok(())
 }
 
 /// r219: a message of the removed Task Service (decode-only sender kind, or a
@@ -1027,135 +1060,171 @@ fn should_hold_stale_redrive(
         && !record.stale_release_authorized
         && created > 0
         && now_epoch_secs.saturating_sub(created) >= stale_after_secs
-        && !is_protected_redrive_message(&record.canonical_envelope)
+        && (!is_protected_redrive_message(&record.canonical_envelope)
+            || cutex::agent_bus::quota_notice::model_text(
+                &record.canonical_envelope, &record.owner_cutex_session_id,
+            ).is_ok())
 }
 
 fn redrive_ordinary_messages_with(
     repository: &AgentBusMessageRepository,
     state: &Arc<Mutex<AgentBusState>>,
     sessions: &CutexSessionStore,
+    startup_stale_after_secs: Option<u64>,
 ) -> anyhow::Result<usize> {
-    let pending = repository.pending_v2()?;
+    let pending = cutex::management::v2::incoming_review::order_redriven_replays(repository.pending_v2()?)?;
     if pending.is_empty() {
         return Ok(0);
     }
-    let mut redriven = 0usize;
     let now = now_epoch_secs();
-    let stale_after_secs = stale_startup_redrive_secs();
-    for record in pending {
-        // r219: a Task Service message an older release left pending is
-        // finished, never re-queued (docs/r219-removals.md §2).
-        if record.canonical_envelope.is_removed_task_service_message() {
-            repository.record_failed(
-                &record.owner_cutex_session_id,
-                &record.canonical_envelope.id,
-                task_service_removed_error(),
-                Utc::now(),
-            )?;
-            eprintln!(
-                "{YELLOW}warning:{RESET} finished pending Task Service message {} for {}: {TASK_SERVICE_REMOVED_MESSAGE}",
-                record.canonical_envelope.id, record.owner_cutex_session_id
-            );
-            continue;
-        }
-        let age = now.saturating_sub(record.canonical_envelope.created_at_epoch_secs);
-        if should_hold_stale_redrive(&record, now, stale_after_secs) {
-            if repository.hold_stale_pending(
-                &record.owner_cutex_session_id,
-                &record.canonical_envelope.id,
-                &record.semantic_sha256,
-                stale_after_secs,
-                Utc::now(),
-            )? {
-                eprintln!(
-                    "{YELLOW}warning:{RESET} held stale startup-redrive message {} (age {}s; analyze with `cutex human external-input analyze {}`)",
-                    record.canonical_envelope.id,
-                    age,
-                    record.owner_cutex_session_id
-                );
-            }
-            continue;
-        }
-        let mut refreshed_sessions = None;
-        if record
-            .canonical_envelope
-            .sender_kind
-            .is_job_service_system()
-        {
-            let target = match CutexSessionId::new(record.target_cutex_session_id.clone()) {
-                Ok(target) => target,
-                Err(_) => continue,
-            };
-            match load_completion_target_classification(&target) {
-                Ok((CompletionTargetClass::Active, current_sessions)) => {
-                    refreshed_sessions = Some(current_sessions);
-                }
-                Ok((CompletionTargetClass::Archived, _)) | Err(_) => continue,
-                Ok((CompletionTargetClass::PermanentlyRetired, _)) => {
-                    repository.record_failed(
-                        target.as_str(),
-                        &record.canonical_envelope.id,
-                        serde_json::json!({
-                            "code": "target_permanently_retired",
-                            "message": "Job Service completion target was permanently retired",
-                            "retryable": false
-                        }),
-                        Utc::now(),
-                    )?;
-                    continue;
-                }
-            }
-        }
-        let target_id = match resolve_agent_target_for_sender_with_sessions(
-            state,
-            &record.target_cutex_session_id,
-            None,
-            true,
-            Some(refreshed_sessions.as_ref().unwrap_or(sessions)),
-        ) {
-            Ok(target) => target,
-            Err(error) => {
-                // 054 §2.9: the recipient has no runtime endpoint now.
-                if error.downcast_ref::<cutex::agent_bus::routing::AgentTargetResolutionError>()
-                    .is_some_and(|error| error.code() == cutex::agent_bus::routing::AgentTargetResolutionCode::TargetUnavailable)
-                {
-                    repository.input_ledger_agent_offline(&record.canonical_envelope.id);
-                }
-                continue;
-            }
-        };
-        let target_name = cutex::agent_bus::groups::resolve_agent_display_name(state, &target_id)
-            .unwrap_or_else(|| target_id.clone());
-        let mut envelope = record.canonical_envelope;
-        envelope.to = target_id.clone();
-        let outcome = cutex::agent_bus::queue::enqueue_agent_bus_message_once_with_id(
-            state,
-            &envelope.from,
-            &target_id,
-            &target_name,
-            &envelope.content,
-            envelope.kind.clone(),
-            envelope.delivery_mode.clone(),
-            envelope.sender_kind.clone(),
-            envelope.display_source.clone(),
-            envelope.submit_mode.clone(),
-            envelope.control_type.clone(),
-            envelope.control_payload.clone(),
-            envelope.external_action_id.clone(),
-            envelope.external_message_id.clone(),
-            envelope.from_cutex_session_id.clone(),
-            envelope.to_cutex_session_id.clone(),
-            Some(envelope.id.clone()),
-            envelope.created_at_epoch_secs,
-        )?;
-        if !outcome.deduplicated {
-            redriven = redriven.saturating_add(1);
-        }
-    }
+    let redriven = redrive_batch(pending, |record| {
+        redrive_one(repository, state, sessions, startup_stale_after_secs, now, record)
+    });
     if redriven > 0 {
         notify_agent_bus_message_available();
     }
     Ok(redriven)
+}
+
+fn redrive_batch(
+    pending: Vec<PendingAgentBusMessage>,
+    mut attempt: impl FnMut(PendingAgentBusMessage) -> anyhow::Result<bool>,
+) -> usize {
+    let mut redriven = 0usize;
+    for record in pending {
+        let id = record.canonical_envelope.id.clone();
+        match attempt(record) {
+            Ok(true) => redriven = redriven.saturating_add(1),
+            Ok(false) => {}
+            Err(_) => {
+                // Leave the record pending for the existing registration and notice triggers.
+                cutex::management::v2::agent_bus_state::log_isolated_bus_row(&id, None, "redrive");
+            }
+        }
+    }
+    redriven
+}
+
+fn redrive_one(
+    repository: &AgentBusMessageRepository,
+    state: &Arc<Mutex<AgentBusState>>,
+    sessions: &CutexSessionStore,
+    startup_stale_after_secs: Option<u64>,
+    now: u64,
+    record: PendingAgentBusMessage,
+) -> anyhow::Result<bool> {
+    // r219: a Task Service message an older release left pending is
+    // finished, never re-queued (docs/r219-removals.md §2).
+    if record.canonical_envelope.is_removed_task_service_message() {
+        repository.record_failed(
+            &record.owner_cutex_session_id,
+            &record.canonical_envelope.id,
+            task_service_removed_error(),
+            Utc::now(),
+        )?;
+        eprintln!(
+            "{YELLOW}warning:{RESET} finished pending Task Service message {} for {}: {TASK_SERVICE_REMOVED_MESSAGE}",
+            record.canonical_envelope.id, record.owner_cutex_session_id
+        );
+        return Ok(false);
+    }
+    let age = now.saturating_sub(record.canonical_envelope.created_at_epoch_secs);
+    // Runtime redrives also run on registration and as services emit
+    // notices. Age alone says nothing about a live queue.
+    if let Some(stale_after_secs) = startup_stale_after_secs
+        .filter(|&threshold| should_hold_stale_redrive(&record, now, threshold))
+    {
+        if repository.hold_stale_pending(
+            &record.owner_cutex_session_id,
+            &record.canonical_envelope.id,
+            &record.semantic_sha256,
+            stale_after_secs,
+            Utc::now(),
+        )? && cutex::agent_bus::quota_notice::model_text(
+            &record.canonical_envelope, &record.owner_cutex_session_id,
+        ).is_err() {
+            eprintln!(
+                "{YELLOW}warning:{RESET} held stale startup-redrive message {} (age {}s; analyze with `tethys-une-core human external-input analyze {}`)",
+                record.canonical_envelope.id,
+                age,
+                record.owner_cutex_session_id
+            );
+        }
+        return Ok(false);
+    }
+    let mut refreshed_sessions = None;
+    if record
+        .canonical_envelope
+        .sender_kind
+        .is_job_service_system()
+    {
+        let target = match CutexSessionId::new(record.target_cutex_session_id.clone()) {
+            Ok(target) => target,
+            Err(_) => return Ok(false),
+        };
+        match load_completion_target_classification(&target) {
+            Ok((CompletionTargetClass::Active, current_sessions)) => {
+                refreshed_sessions = Some(current_sessions);
+            }
+            Ok((CompletionTargetClass::Archived, _)) | Err(_) => return Ok(false),
+            Ok((CompletionTargetClass::PermanentlyRetired, _)) => {
+                repository.record_failed(
+                    target.as_str(),
+                    &record.canonical_envelope.id,
+                    serde_json::json!({
+                        "code": "target_permanently_retired",
+                        "message": "Job Service completion target was permanently retired",
+                        "retryable": false
+                    }),
+                    Utc::now(),
+                )?;
+                return Ok(false);
+            }
+        }
+    }
+    let target_id = match resolve_agent_target_for_sender_with_sessions(
+        state,
+        &record.target_cutex_session_id,
+        None,
+        true,
+        Some(refreshed_sessions.as_ref().unwrap_or(sessions)),
+    ) {
+        Ok(target) => target,
+        Err(error) => {
+            // 054 §2.9: the recipient has no runtime endpoint now.
+            if error.downcast_ref::<cutex::agent_bus::routing::AgentTargetResolutionError>()
+                .is_some_and(|error| error.code() == cutex::agent_bus::routing::AgentTargetResolutionCode::TargetUnavailable)
+            {
+                repository.input_ledger_agent_offline(&record.canonical_envelope.id);
+            }
+            return Ok(false);
+        }
+    };
+    let target_name = cutex::agent_bus::groups::resolve_agent_display_name(state, &target_id)
+        .unwrap_or_else(|| target_id.clone());
+    let mut envelope = record.canonical_envelope;
+    envelope.to = target_id.clone();
+    let outcome = cutex::agent_bus::queue::enqueue_agent_bus_message_once_with_id(
+        state,
+        &envelope.from,
+        &target_id,
+        &target_name,
+        &envelope.content,
+        envelope.kind.clone(),
+        envelope.delivery_mode.clone(),
+        envelope.sender_kind.clone(),
+        envelope.display_source.clone(),
+        envelope.submit_mode.clone(),
+        envelope.control_type.clone(),
+        envelope.control_payload.clone(),
+        envelope.external_action_id.clone(),
+        envelope.external_message_id.clone(),
+        envelope.from_cutex_session_id.clone(),
+        envelope.to_cutex_session_id.clone(),
+        Some(envelope.id.clone()),
+        envelope.created_at_epoch_secs,
+    )?;
+    Ok(!outcome.deduplicated)
 }
 
 pub(crate) fn cmd_agent_serve(
@@ -1180,8 +1249,10 @@ pub(crate) fn cmd_agent_serve(
     // --token-file; the environment (cutex's own spawning); `--token` only
     // as a deprecated fallback (a command line is visible to every local
     // user).
-    let env_token = std::env::var(cutex::agent_bus::service::AGENT_BUS_SERVE_TOKEN_ENV).ok();
-    std::env::remove_var(cutex::agent_bus::service::AGENT_BUS_SERVE_TOKEN_ENV);
+    let env_token = cutex::config::env::var(cutex::agent_bus::service::AGENT_BUS_SERVE_TOKEN_ENV).ok();
+    for key in cutex::config::env::names(cutex::agent_bus::service::AGENT_BUS_SERVE_TOKEN_ENV) {
+        std::env::remove_var(key);
+    }
     let resolved = cutex::agent_bus::service::resolve_serve_token(
         token,
         token_file.as_deref(),
@@ -1193,9 +1264,11 @@ pub(crate) fn cmd_agent_serve(
     }
     println!("agent bus token source: {}", resolved.source.label());
     config.agent_bus_token = resolved.token;
+    cutex::member_requests::migrate_legacy_selection()?;
     // Long-running daemon: cap malloc arenas and trim freed memory (glibc).
     // A thread per connection otherwise leaves many arena heaps resident.
     cutex::platform::heap::start_daemon_heap_maintenance();
+    cutex::agent_management::start_roster_audit_exporter();
     // r219: director_rotate actions an older release left in flight.
     super::agent_management::finish_removed_director_rotations_at_startup();
     run_agent_bus(config, handlers)
@@ -1353,7 +1426,7 @@ fn spawn_director_address_dispatch(state: Arc<Mutex<AgentBusState>>) {
                 if let Err(error) = dispatch_director_address_once(&state) {
                     eprintln!("{YELLOW}warning:{RESET} director-address dispatch failed: {error:#}");
                 }
-                thread::sleep(DIRECTOR_ADDRESS_DISPATCH_INTERVAL);
+                checked_operation!(RetrySleep, thread::sleep(DIRECTOR_ADDRESS_DISPATCH_INTERVAL));
             }
         });
     if let Err(error) = spawned {
@@ -1366,17 +1439,34 @@ fn spawn_director_address_dispatch(state: Arc<Mutex<AgentBusState>>) {
 /// send error on an adoption is recorded as unknown, never resent.
 fn dispatch_director_address_once(state: &Arc<Mutex<AgentBusState>>) -> anyhow::Result<()> {
     use cutex::director_address::management as da;
-    let due = da::pending_dispatches()?;
+    let load_routes = || -> anyhow::Result<_> {
+        let sessions = load_cutex_session_store_shared()?;
+        let mut routes = std::collections::BTreeMap::new();
+        // Match the former first-record lookup, including legacy map aliases.
+        for record in sessions.sessions.values() {
+            routes.entry(record.cutex_session_id.clone())
+                .or_insert_with(|| record.current_runtime_agent_id.clone());
+        }
+        Ok(routes)
+    };
+    let mut routes = None;
+    let due = da::pending_dispatches(|recipient| {
+        routes.get_or_insert_with(load_routes).as_ref().is_ok_and(|routes| {
+            routes.get(recipient.as_str()).is_some_and(Option::is_some)
+        })
+    })?;
+    let routes = routes.transpose()?;
     if due.is_empty() {
         return Ok(());
     }
-    let sessions = load_cutex_session_store()?;
-    let record = |id: &str| sessions.sessions.values().find(|record| record.cutex_session_id == id);
+    let routes = match routes {
+        Some(routes) => routes,
+        None => load_routes()?,
+    };
     for dispatch in due {
-        let Some(target) = record(dispatch.target.as_str()) else { continue };
-        let Some(target_runtime) = target.current_runtime_agent_id.clone() else { continue };
+        let Some(Some(target_runtime)) = routes.get(dispatch.target.as_str()) else { continue };
         let director = dispatch.metadata.requested_by_director.as_str();
-        let director_runtime = record(director).and_then(|record| record.current_runtime_agent_id.clone());
+        let director_runtime = routes.get(director).cloned().flatten();
         let from_session_id = director_runtime.as_ref().map(|_| director.to_string());
         // This protected lane renders as a service on both runtimes. The
         // Director may be offline: its durable receipt/authority, rather than
@@ -1392,7 +1482,7 @@ fn dispatch_director_address_once(state: &Arc<Mutex<AgentBusState>>) -> anyhow::
                 metadata: &dispatch.metadata,
                 from_agent_id: director_runtime,
                 from_session_id,
-                target_runtime_agent_id: &target_runtime,
+                target_runtime_agent_id: target_runtime,
                 target_cutex_session_id: &dispatch.target,
                 exact_message: &dispatch.text,
                 external_message_id: &dispatch.external_message_id,
@@ -1439,9 +1529,17 @@ fn send_payload_response_with_projection(
         ||payload.from.as_deref()==Some(cutex::agent_bus::rename_notice::SOURCE_ID) {
         anyhow::bail!("Formal-name notices require the in-process durable owner outbox");
     }
+    if payload.control_type.as_deref() == Some(cutex::agent_bus::operation_notices::CONTROL)
+        || payload.from.as_deref() == Some(cutex::agent_bus::operation_notices::SOURCE) {
+        anyhow::bail!("Operation notices require a committed fact in the durable outbox");
+    }
     if payload.control_type.as_deref() == Some(cutex::services::change_notice::CONTROL)
         || payload.from.as_deref() == Some(cutex::services::change_notice::SOURCE) {
         anyhow::bail!("Service change notices require the in-process durable service outbox");
+    }
+    if cutex::agent_bus::quota_notice::reserved_control(payload.control_type.as_deref())
+        || payload.from.as_deref().is_some_and(cutex::agent_bus::quota_notice::reserved_sender) {
+        anyhow::bail!("Profile quota notices require the in-process quota monitor");
     }
     let sender_kind = payload.sender_kind.clone().unwrap_or_default();
     if sender_kind.is_task_service_system() {
@@ -1489,6 +1587,9 @@ fn send_payload_response_with_projection(
     let submit_mode =
         (!sender_kind.is_agent()).then(|| payload.submit_mode.clone().unwrap_or_default());
     let sender = resolve_agent_message_sender_name(state, &payload);
+    if cutex::agent_bus::quota_notice::reserved_sender(&sender) {
+        anyhow::bail!("Profile quota notices require the in-process quota monitor");
+    }
     // Cross-host tell (peers): a service-enqueued passive note without a
     // local sender identity; its provenance lives in the control record.
     let peer_tell = cutex::agent_bus::peer_tell::is_peer_tell_request(&payload);
@@ -1833,7 +1934,7 @@ fn send_payload_response_with_projection(
             let sender_session =
                 CutexSessionId::new(from_cutex_session_id.clone()).map_err(|_| {
                     anyhow::anyhow!(
-                        "agent-bus sender has an invalid durable Cutex session identity"
+                        "agent-bus sender has an invalid durable TethysUNE Core session identity"
                     )
                 })?;
             let meta = message_meta(
@@ -1916,6 +2017,7 @@ fn message_meta(
     AgentBusMessageMeta {
         sender: from.map(|id| AgentParty::of_session(sessions, id)),
         recipient: Some(AgentParty::of_session(sessions, to)),
+        image_fallback_v2: !facts.owner_image_refs.is_empty(),
         facts,
         context_turn_id: None,
         delivered_at: None,
@@ -2009,7 +2111,7 @@ fn verify_claimed_session(
         anyhow::bail!("identity-bound Agent Bus {label} has no registered session")
     }
     let claimed_cutex_session_id = durable_cutex_session_id(Some(claimed_cutex_session_id))
-        .context("identity-bound Agent Bus claim has no durable Cutex identity")?;
+        .context("identity-bound Agent Bus claim has no durable TethysUNE Core identity")?;
     if registered_cutex_session_id != Some(claimed_cutex_session_id.as_str()) {
         anyhow::bail!("identity-bound Agent Bus {label} session is stale or colliding")
     }
@@ -2033,7 +2135,7 @@ fn run_agent_bus(config: CodezConfig, handlers: AgentBusRequestHandlers) -> anyh
     run_agent_bus_with_service_root(
         config,
         handlers,
-        &runtime_dir()?.join(AGENT_BUS_SERVICE_ROOT),
+        &service_root()?,
     )
 }
 
@@ -2056,14 +2158,16 @@ fn run_agent_bus_with_service_root(
     // Single instance: held for the whole serve loop, taken before binding.
     let _migration_guard = cutex::peers::strip::daemon_guard()?;
     let _host_lock = acquire_agent_bus_host_lock(service_root)?;
+    let service_identity = ServiceIdentity::of_directory(service_root)?;
     super::asks_runtime::warm_short_id_indexes();
     let listener = TcpListener::bind(("127.0.0.1", port))
-        .with_context(|| format!("Failed to bind cutex agent bus on 127.0.0.1:{port}"))?;
+        .with_context(|| format!("Failed to bind TethysUNE Core agent bus on 127.0.0.1:{port}"))?;
     println!(
-        "cutex agent bus listening on {}",
+        "TethysUNE Core agent bus listening on {}",
         agent_bus_health_url(port)
     );
     agent_bus_runtime::register_agent_bus_handoff(port);
+    super::tool_gate::start_resume_workers();
 
     let token = config.agent_bus_token.clone();
     let job_service_token_path = service_root.join(JOB_SERVICE_COMPLETION_TOKEN_FILE);
@@ -2077,7 +2181,7 @@ fn run_agent_bus_with_service_root(
     };
     let restored = initial_state.agents.len();
     if restored > 0 {
-        println!("restored {restored} cutex agent registration(s) from registry");
+        println!("restored {restored} TethysUNE Core agent registration(s) from registry");
     }
     let state = Arc::new(Mutex::new(initial_state));
     cutex::agent_bus::claude_occurrence::spawn(&state, handlers.redrive_ordinary_messages)?;
@@ -2086,37 +2190,55 @@ fn run_agent_bus_with_service_root(
         while let Some(state) = project_state.upgrade() {
             let result = cutex::personal_assistants::project_admin::advance_project_creation_delivery(
                 |authority| super::agent_management::handle_pa_director_runtime(&state, authority),
-                |target| {
-                    let Some(status) = super::management_context::load_app_server_runtime_status(target.as_str())? else {
-                        return Ok(false);
-                    };
-                    let current = cutex::session::store::shared_session_row(target.as_str())?;
-                    Ok(status.connected && current.is_some_and(|row|
-                        row.runtime_generation == status.runtime_generation
-                        && row.app_server_thread_id() == Some(status.thread_id.as_str())
-                        && row.current_runtime_agent_id.is_some()))
-                },
+                |target| super::management_control_plane::read_pa_runtime_observation(target.as_str()),
             );
             if let Err(error) = result {
                 eprintln!("Personal Assistant first-task delivery deferred: {error:#}");
             }
             drop(state);
-            thread::sleep(Duration::from_secs(5));
+            checked_operation!(RetrySleep, thread::sleep(Duration::from_secs(5)));
         }
     })?;
-    if let Err(error) = redrive_ordinary_messages(&state) {
+    if let Err(error) = redrive_messages(&state, Some(stale_startup_redrive_secs())) {
         eprintln!(
             "{YELLOW}warning:{RESET} durable ordinary-message startup redrive failed: {error:#}"
         );
     }
     // 054 owner decision 9: ledger records for bus messages already open.
     cutex::management::v2::agent_bus_state::spawn_input_ledger_backfill();
-    cutex::agent_bus::alarms::spawn()?;
+    // lock-slim-da3d S1: contact wakes and schedules below run the explicit
+    // start, which hands a failed launch's runtime stop to the local sweep
+    // queue. This process has no owner admission workers; only the sweeper.
+    if let Err(error) = super::owner_admission::spawn_background_sweeps() {
+        eprintln!("{YELLOW}warning:{RESET} launch-claim sweep did not start: {error:#}");
+    }
+    cutex::agent_bus::alarms::spawn(|target| {
+        cutex::personal_assistants::Store::open_default()?.for_session(target)?.require_active()?;
+        let asks = cutex::asks::store::AskStore::open_default()?;
+        anyhow::ensure!(!asks.inspect(|state| state.owner_offline.contains(target))?
+            && !cutex::asks::pause_admission::is_held(&asks, target)?, "target runtime remains held");
+        let explicit = cutex::session::store::shared_session_row(target)?
+            .is_some_and(|record| record.explicit_launch.is_some());
+        let started = if explicit {
+            // A contact wake can reuse the owner's exact reviewed launch. The
+            // provider refuses a missing or stale review under the start fence.
+            super::management_context::relaunch_reviewed_management_v2_session(target, "pa-correspondence")
+        } else {
+            super::management_context::automatic_online_management_v2_session(target)
+        };
+        let result = started
+            .map_err(|error| anyhow::anyhow!("{} ({})", error.message, error.code))?;
+        anyhow::ensure!(result["status"] == "online", "target runtime has not connected");
+        Ok(())
+    })?;
     // r290 P5 schedules reuse the fenced online adapter and durable alarm transport.
     cutex::schedules::runtime::spawn(super::management_context::scheduled_online_management_v2_session)?;
     spawn_director_address_dispatch(Arc::clone(&state));
     super::agent_name_notices::spawn(Arc::clone(&state));
     spawn_service_change_notices(Arc::clone(&state))?;
+    spawn_artifact_notices(Arc::clone(&state))?;
+    spawn_operation_notices(Arc::clone(&state))?;
+    cutex::agent_bus::server::start_maintenance_delivery(Arc::clone(&state), handlers)?;
     super::profile_quota_notes::spawn(Arc::clone(&state))?; // r290 P12.
     let active_requests = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -2145,6 +2267,7 @@ fn run_agent_bus_with_service_root(
                         token.as_deref(),
                         Some(job_service_token.as_str()),
                         handlers,
+                        Some(service_identity),
                     ) {
                         let _ = write_http_response(
                             &mut stream,
@@ -2158,7 +2281,7 @@ fn run_agent_bus_with_service_root(
             }
             Err(err) => {
                 eprintln!("{YELLOW}warning:{RESET} agent bus accept failed: {err}");
-                thread::sleep(AGENT_BUS_ACCEPT_ERROR_BACKOFF);
+                checked_operation!(RetrySleep, thread::sleep(AGENT_BUS_ACCEPT_ERROR_BACKOFF));
             }
         }
     }
@@ -2217,7 +2340,7 @@ fn load_or_create_job_service_completion_token(path: &Path) -> anyhow::Result<St
 /// lock held for that window (a restart in the same process, e.g. the
 /// tests, saw EAGAIN). `Drop` therefore unlocks explicitly first; `LOCK_UN`
 /// acts on the shared open file description, i.e. on every copy.
-struct AgentBusHostLock {
+pub(super) struct AgentBusHostLock {
     file: File,
 }
 
@@ -2230,7 +2353,7 @@ impl Drop for AgentBusHostLock {
 /// Takes the exclusive single-instance lock `<service_root>/agent-bus-host.lock`
 /// (r218 kept the same lock inside the Task Service root). The returned guard
 /// holds the lock until it is dropped.
-fn acquire_agent_bus_host_lock(service_root: &Path) -> anyhow::Result<AgentBusHostLock> {
+pub(super) fn acquire_agent_bus_host_lock(service_root: &Path) -> anyhow::Result<AgentBusHostLock> {
     if let Ok(metadata) = fs::symlink_metadata(service_root) {
         if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
             anyhow::bail!(
@@ -2246,7 +2369,7 @@ fn acquire_agent_bus_host_lock(service_root: &Path) -> anyhow::Result<AgentBusHo
         )
     })?;
     secure_agent_bus_service_directory(service_root)?;
-    let lock = open_agent_bus_host_lock(&service_root.join(AGENT_BUS_HOST_LOCK))?;
+    let lock = open_agent_bus_host_lock(&service_root.join(AGENT_BUS_HOST_LOCK), true)?;
     lock.try_lock_exclusive().with_context(|| {
         format!(
             "Another agent bus already owns the service root: {}",
@@ -2256,41 +2379,34 @@ fn acquire_agent_bus_host_lock(service_root: &Path) -> anyhow::Result<AgentBusHo
     Ok(AgentBusHostLock { file: lock })
 }
 
-fn open_agent_bus_host_lock(path: &Path) -> anyhow::Result<File> {
+pub(crate) fn agent_bus_host_lock_held(service_root: &Path) -> anyhow::Result<bool> {
+    let metadata = match fs::symlink_metadata(service_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("inspect Agent Bus service root"),
+    };
+    anyhow::ensure!(metadata.file_type().is_dir(), "Agent Bus service root is not a direct directory");
     #[cfg(windows)]
-    {
-        return cutex::platform::private_fs::open_private_file_path(path, true, false)
-            .with_context(|| format!("Failed to open agent bus host lock: {}", path.display()));
-    }
-    #[cfg(unix)]
-    {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
-        use std::os::unix::fs::OpenOptionsExt;
-
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        let file = options
-            .open(path)
-            .with_context(|| format!("Failed to open agent bus host lock: {}", path.display()))?;
-        validate_agent_bus_host_lock(&file)?;
-        Ok(file)
+    cutex::platform::private_fs::open_validated_directory(service_root)
+        .context("validate Agent Bus service root")?;
+    let lock = match open_agent_bus_host_lock(&service_root.join(AGENT_BUS_HOST_LOCK), false) {
+        Ok(lock) => lock,
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match lock.try_lock_exclusive() {
+        Ok(()) => {
+            FileExt::unlock(&lock)?;
+            Ok(false)
+        }
+        Err(error) if cutex::platform::file_lock::lock_contended(&error) => Ok(true),
+        Err(error) => Err(error).context("test Agent Bus host lock"),
     }
 }
 
-#[cfg(unix)]
-fn validate_agent_bus_host_lock(file: &File) -> anyhow::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let metadata = file.metadata()?;
-    if !metadata.file_type().is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.permissions().mode() & 0o7777 != 0o600
-    {
-        anyhow::bail!("agent bus host lock is not a private owner file");
-    }
-    Ok(())
+fn open_agent_bus_host_lock(path: &Path, create: bool) -> anyhow::Result<File> {
+    cutex::platform::file_lock::open_private(path, create)
+        .with_context(|| format!("Failed to open agent bus host lock: {}", path.display()))
 }
 
 #[cfg(unix)]
@@ -2317,6 +2433,116 @@ mod tests {
     use super::*;
     use cutex::agent_bus::model::{AgentBusAgent, AgentMessageKind, AgentRegistrationClass};
     use cutex::agent_bus::routing::resolve_agent_target_for_sender;
+
+    mod director_dispatch_fixture {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/director_address/dispatch_route_test_fixture.rs"));
+    }
+
+    #[test]
+    fn offline_director_dispatch_uses_one_shared_snapshot_and_skips_rendering() {
+        use cutex::director_address::management::{self as da, ExtensionStateStore};
+        use cutex::session::store::whole_store_copy_count;
+        use cutex::store::metrics::measure;
+
+        const TEST: &str = "cli_app::agent_bus_server::tests::offline_director_dispatch_uses_one_shared_snapshot_and_skips_rendering";
+        if !director_dispatch_fixture::private_child(TEST) { return; }
+
+        let seeded = director_dispatch_fixture::seed(512, None);
+        let notices = Arc::new(da::MemoryExtensionStore::default());
+        da::set_default_store(notices.clone());
+        let bus = Arc::new(Mutex::new(AgentBusState::default()));
+        load_cutex_session_store_shared().unwrap();
+        dispatch_director_address_once(&bus).unwrap();
+        let (_, idle) = measure(|| dispatch_director_address_once(&bus).unwrap());
+        notices.update(&mut |ext| { *ext = seeded.clone(); Ok(true) }).unwrap();
+
+        // Only this test runs in the child and the dispatcher runs directly,
+        // so the linked library's process counter observes this thread alone.
+        let copies = whole_store_copy_count();
+        let (_, work) = measure(|| dispatch_director_address_once(&bus).unwrap());
+        assert_eq!(whole_store_copy_count(), copies, "the Bus must not copy the session store");
+        assert_eq!(work.sql_statements, idle.sql_statements + 1, "one session revision read and no rendering queries");
+        assert!(bus.lock().unwrap().messages.is_empty());
+        assert_eq!(notices.read().unwrap(), seeded);
+    }
+
+    #[test]
+    fn director_dispatch_retries_when_recipients_change_after_the_snapshot() {
+        use cutex::director_address::management::{self as da, ExtensionStateStore, ManagementExtension, NoticeState};
+        use cutex::session::store::{cutex_sessions_path, update_session_row};
+        use director_dispatch_fixture::{id, thread};
+        use std::sync::atomic::AtomicBool;
+
+        const TEST: &str = "cli_app::agent_bus_server::tests::director_dispatch_retries_when_recipients_change_after_the_snapshot";
+        if !director_dispatch_fixture::private_child(TEST) { return; }
+
+        fn set_runtime(index: usize, runtime: Option<&str>) -> anyhow::Result<()> {
+            update_session_row(&cutex_sessions_path()?, id(index).as_str(), |record| {
+                record.runtime_generation += 1;
+                record.current_runtime_agent_id = runtime.map(str::to_owned);
+                Ok(())
+            })?.context("fixture session missing")?;
+            Ok(())
+        }
+        fn endpoint(index: usize, runtime: &str) -> AgentBusAgent {
+            let mut agent = exact_route_agent(runtime, &thread(index));
+            agent.cutex_session_id = Some(id(index).as_str().into());
+            agent.host_id = Some(cutex::platform::host::current_host_name());
+            agent.pid = std::process::id();
+            agent.last_seen_epoch_secs = now_epoch_secs();
+            agent.registration_class = AgentRegistrationClass::Persistent;
+            agent
+        }
+
+        struct ChangeAfterSelection {
+            notices: da::MemoryExtensionStore,
+            bus: Arc<Mutex<AgentBusState>>,
+            changed: AtomicBool,
+        }
+        impl ExtensionStateStore for ChangeAfterSelection {
+            fn read(&self) -> anyhow::Result<ManagementExtension> { self.notices.read() }
+
+            fn update(&self, edit: &mut dyn FnMut(&mut ManagementExtension) -> anyhow::Result<bool>) -> anyhow::Result<()> {
+                self.notices.update(edit)?;
+                if !self.changed.swap(true, Ordering::SeqCst) {
+                    assert_eq!(self.notices.read()?.notices["notice-0003"].state, NoticeState::Superseded);
+                    set_runtime(1, None)?;
+                    set_runtime(2, Some("fixture-reconnected"))?;
+                    let mut bus = self.bus.lock().unwrap();
+                    bus.agents.remove("fixture-disconnected");
+                    bus.agents.insert("fixture-reconnected".into(), endpoint(2, "fixture-reconnected"));
+                }
+                Ok(())
+            }
+        }
+
+        // The retired notice causes a real outbox update after readiness was
+        // captured and before the caller starts sending this batch.
+        let seeded = director_dispatch_fixture::seed(3, Some(3));
+        set_runtime(1, Some("fixture-disconnected")).unwrap();
+        let bus = Arc::new(Mutex::new(AgentBusState::default()));
+        for (index, runtime) in [(0, "fixture-director"), (1, "fixture-disconnected")] {
+            bus.lock().unwrap().agents.insert(runtime.into(), endpoint(index, runtime));
+        }
+        let store = Arc::new(ChangeAfterSelection {
+            notices: da::MemoryExtensionStore::default(), bus: Arc::clone(&bus), changed: AtomicBool::new(false),
+        });
+        store.notices.update(&mut |ext| { *ext = seeded.clone(); Ok(true) }).unwrap();
+        da::set_default_store(store.clone());
+
+        dispatch_director_address_once(&bus).unwrap();
+        assert!(store.changed.load(Ordering::SeqCst));
+        assert!(bus.lock().unwrap().messages.is_empty());
+        let first = store.read().unwrap();
+        assert_eq!(first.notices["notice-0001"].state, NoticeState::Pending);
+        assert_eq!(first.notices["notice-0002"].state, NoticeState::Pending);
+
+        dispatch_director_address_once(&bus).unwrap();
+        assert_eq!(bus.lock().unwrap().messages["fixture-reconnected"].len(), 1);
+        let next = store.read().unwrap();
+        assert_eq!(next.notices["notice-0001"].state, NoticeState::Pending);
+        assert_eq!(next.notices["notice-0002"].state, NoticeState::Delivered);
+    }
 
     #[test]
     fn agent_bus_request_slots_are_bounded_and_released() {
@@ -2425,6 +2651,32 @@ mod tests {
             external_message_id: Some("release-rotation:rotate-release-195:start".to_string()),
             sender_facts: None,
         }
+    }
+
+    #[test]
+    fn agent_bus_send_cannot_claim_profile_quota_notice_authority() {
+        use cutex::agent_bus::quota_notice::{CONTROL, LEGACY_SOURCE, SOURCE};
+        let state = Arc::new(Mutex::new(AgentBusState::default()));
+        for (sender, control) in [(Some(SOURCE), None), (Some(LEGACY_SOURCE), None), (None, Some(CONTROL))] {
+            let mut payload = exact_route_payload();
+            payload.from = sender.map(str::to_owned);
+            payload.control_type = control.map(str::to_owned);
+            let error = send_payload_response(&state, payload).unwrap_err();
+            assert_eq!(error.to_string(), "Profile quota notices require the in-process quota monitor");
+        }
+        let mut payload = exact_route_payload();
+        payload.from_agent_id = Some(SOURCE.into());
+        let error = send_payload_response(&state, payload).unwrap_err();
+        assert_eq!(error.to_string(), "Profile quota notices require the in-process quota monitor");
+
+        let mut agent = exact_route_agent("quota-name-fixture", "cutex.fixture");
+        agent.name = LEGACY_SOURCE.into();
+        state.lock().unwrap().agents.insert(agent.id.clone(), agent);
+        let mut payload = exact_route_payload();
+        payload.from_agent_id = Some("quota-name-fixture".into());
+        let error = send_payload_response(&state, payload).unwrap_err();
+        assert_eq!(error.to_string(), "Profile quota notices require the in-process quota monitor");
+        assert!(state.lock().unwrap().messages.is_empty());
     }
 
     #[test]
@@ -2716,10 +2968,22 @@ mod tests {
             },Default::default(),"stable-worker".into())
             .unwrap();
 
-        assert_eq!(
-            redrive_ordinary_messages_with(&repository, &state, &sessions).unwrap(),
-            1
-        );
+        // A failure on an earlier item must not prevent the real enqueue.
+        let mut pending = repository.pending_v2().unwrap();
+        let mut failed = repository.pending_v2().unwrap().pop().unwrap();
+        failed.canonical_envelope.id = "transient".into();
+        pending.insert(0, failed);
+        let mut attempts = 0;
+        assert_eq!(redrive_batch(pending, |record| {
+            attempts += 1;
+            if record.canonical_envelope.id == "transient" {
+                anyhow::bail!("fixture enqueue error");
+            }
+            redrive_one(&repository, &state, &sessions, Some(3600), now_epoch_secs(), record)
+        }), 1);
+        assert_eq!(attempts, 2);
+        // A later pass must leave exactly one copy in the current queue.
+        redrive_ordinary_messages_with(&repository, &state, &sessions, None).unwrap();
         let state = state.lock().unwrap();
         assert!(!state.messages.contains_key(old_runtime));
         let queued = &state.messages[new_runtime];
@@ -2751,6 +3015,15 @@ mod tests {
 
     #[test]
     fn pending_message_survives_agent_and_daemon_restart_keyed_by_session() {
+        pending_message_restart_case(AgentDeliveryMode::AfterTurn);
+    }
+
+    #[test]
+    fn passive_message_survives_agent_and_daemon_restart_without_becoming_a_wake() {
+        pending_message_restart_case(AgentDeliveryMode::Passive);
+    }
+
+    fn pending_message_restart_case(delivery_mode: AgentDeliveryMode) {
         // HOME must not change under the process-wide repositories while
         // this test writes and reads them (IsolatedTestHome tests switch it).
         let _environment = super::super::test_home::environment_lock().lock().unwrap();
@@ -2793,8 +3066,8 @@ mod tests {
             from_cutex_session_id: Some("cutex.source".to_string()),
             to_cutex_session_id: Some(durable_id.to_string()),
             content: "do not lose me".to_string(),
-            delivery_mode: AgentDeliveryMode::AfterTurn,
-            trigger_turn: true,
+            delivery_mode: delivery_mode.clone(),
+            trigger_turn: delivery_mode.trigger_turn(),
             created_at_epoch_secs: now_epoch_secs(),
             sender_kind: AgentMessageKind::Agent,
             display_source: None,
@@ -2819,7 +3092,7 @@ mod tests {
                 to_cutex_session_id: durable_id.to_string(),
                 from_runtime_agent_id: Some("runtime-source".to_string()),
                 to_runtime_agent_id: Some("runtime-first".to_string()),
-                delivery_mode: "after_turn".to_string(),
+                delivery_mode: serde_json::to_value(&delivery_mode).unwrap().as_str().unwrap().to_string(),
                 content: "do not lose me".to_string(),
                 queued_at: Utc::now(),
                 canonical_envelope: envelope,
@@ -2833,7 +3106,7 @@ mod tests {
         // in-memory queue is dropped but the durable record is not.
         let first = state_with("runtime-first");
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &first, &sessions_for("runtime-first", 1))
+            redrive_ordinary_messages_with(&repository, &first, &sessions_for("runtime-first", 1), None)
                 .unwrap(),
             1
         );
@@ -2845,11 +3118,11 @@ mod tests {
         let restarted = state_with("runtime-second");
         let sessions = sessions_for("runtime-second", 2);
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &restarted, &sessions).unwrap(),
+            redrive_ordinary_messages_with(&repository, &restarted, &sessions, Some(3_600)).unwrap(),
             1
         );
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &restarted, &sessions).unwrap(),
+            redrive_ordinary_messages_with(&repository, &restarted, &sessions, None).unwrap(),
             0,
             "redrive is idempotent on the message id"
         );
@@ -2858,6 +3131,8 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].id, message_id);
         assert_eq!(queue[0].to_cutex_session_id.as_deref(), Some(durable_id));
+        assert_eq!(queue[0].delivery_mode, delivery_mode);
+        assert_eq!(queue[0].trigger_turn, delivery_mode.trigger_turn());
         drop(state);
         fs::remove_dir_all(root).unwrap();
     }
@@ -2927,7 +3202,7 @@ mod tests {
         agent.cutex_session_id = Some(target.into());
         state.lock().unwrap().agents.insert(agent.id.clone(), agent);
         let now = now_epoch_secs();
-        let queue = |id: &str, sender_kind: AgentMessageKind, control_type: Option<&str>| {
+        let queue = |id: &str, sender_kind: AgentMessageKind, control_type: Option<&str>, created_at_epoch_secs| {
             let envelope = AgentBusMessage {
                 id: id.into(),
                 kind: AgentBusEnvelopeKind::Message,
@@ -2938,7 +3213,7 @@ mod tests {
                 content: format!("{id} content"),
                 delivery_mode: AgentDeliveryMode::AfterTurn,
                 trigger_turn: true,
-                created_at_epoch_secs: now,
+                created_at_epoch_secs,
                 sender_kind,
                 display_source: None,
                 submit_mode: None,
@@ -2963,17 +3238,18 @@ mod tests {
                 })
                 .unwrap());
         };
-        queue("legacy-system", AgentMessageKind::TaskServiceSystem, None);
+        queue("legacy-system", AgentMessageKind::TaskServiceSystem, None, now);
         queue(
             "legacy-control",
             AgentMessageKind::Agent,
             Some("cutex.task_service.completion.v1"),
+            now,
         );
-        queue("ordinary", AgentMessageKind::Agent, None);
+        queue("ordinary", AgentMessageKind::Agent, None, now - 7_200);
 
         let sessions = CutexSessionStore::default();
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &state, &sessions).unwrap(),
+            redrive_ordinary_messages_with(&repository, &state, &sessions, None).unwrap(),
             1
         );
         let queued = state.lock().unwrap().messages["runtime-target"]
@@ -3002,10 +3278,18 @@ mod tests {
             bus.recent_sends.clear();
         }
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &state, &sessions).unwrap(),
+            redrive_ordinary_messages_with(&repository, &state, &sessions, None).unwrap(),
             1,
             "only the ordinary record is still pending"
         );
+        let restarted = Arc::new(Mutex::new(AgentBusState::default()));
+        assert_eq!(
+            redrive_ordinary_messages_with(&repository, &restarted, &sessions, Some(3_600)).unwrap(),
+            0
+        );
+        let snapshot = repository.snapshot_by_message_id("ordinary").unwrap().unwrap();
+        assert_eq!(snapshot.state, "stale_held");
+        assert_eq!(snapshot.error.unwrap()["code"], "stale_startup_redrive_held");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -3124,7 +3408,7 @@ mod tests {
             bus.recent_sends.clear();
         }
         assert_eq!(
-            redrive_ordinary_messages_with(&repo, &state, &CutexSessionStore::default()).unwrap(),
+            redrive_ordinary_messages_with(&repo, &state, &CutexSessionStore::default(), None).unwrap(),
             1
         );
         assert_eq!(
@@ -3263,7 +3547,7 @@ mod tests {
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return false;
         }
-        let parent = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private home"));
+        let parent = std::path::PathBuf::from(cutex::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private home"));
         assert!(parent.join(".cutex-test-private-home").is_file());
         let root = parent.join(format!("cutex-alarm-bus-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -3275,6 +3559,8 @@ mod tests {
                 "--nocapture",
             ])
             .env("HOME", &root)
+            .env_remove("TETHYS_UNE_HOME").env_remove("CUTEX_HOME")
+            .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME")
             .env("CUTEX_TEST_PRIVATE_HOME", &root)
             .env(CHILD, name)
             .status()
@@ -3335,7 +3621,9 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let root = parent.join("service");
+        assert!(!agent_bus_host_lock_held(&root).unwrap());
         let first = acquire_agent_bus_host_lock(&root).expect("first agent bus owns the root");
+        assert!(agent_bus_host_lock_held(&root).unwrap());
         assert!(root.join(AGENT_BUS_HOST_LOCK).is_file());
         #[cfg(unix)]
         {
@@ -3362,6 +3650,7 @@ mod tests {
         let token_path = root.join(JOB_SERVICE_COMPLETION_TOKEN_FILE);
         let token = load_or_create_job_service_completion_token(&token_path).unwrap();
         drop(first);
+        assert!(!agent_bus_host_lock_held(&root).unwrap());
         let restarted = acquire_agent_bus_host_lock(&root).expect("the lock is released on drop");
         assert_eq!(
             load_or_create_job_service_completion_token(&token_path).unwrap(),
@@ -3434,8 +3723,9 @@ mod tests {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test_name, "--nocapture"])
             .env("HOME", &root)
+            .env_remove("TETHYS_UNE_HOME").env_remove("CUTEX_HOME")
+            .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME")
             .env("CUTEX_TEST_PRIVATE_HOME", &root)
-            .env_remove("CUTEX_HOME")
             .env(CHILD_MARKER, "1")
             .env(PORT_ENV, port.to_string())
             .stdin(std::process::Stdio::null())
@@ -3443,15 +3733,16 @@ mod tests {
             .stderr(fs::File::create(&child_stderr_path).expect("private child stderr log"))
             .spawn()
             .expect("spawn isolated Agent Bus test child");
+        let service_root = root.join(AGENT_BUS_SERVICE_ROOT);
+        use cutex::agent_bus::service_identity::{probe, Probe};
         let healthy = (0..100).any(|_| {
-            if cutex::agent_bus::client::agent_bus_healthy(port, Some("r22-smoke-token")) {
+            if probe(port, "r22-smoke-token", &service_root).ok() == Some(Probe::Verified) {
                 true
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 false
             }
         });
-        let service_root = root.join(AGENT_BUS_SERVICE_ROOT);
         let host_lock_exists = service_root.join(AGENT_BUS_HOST_LOCK).is_file();
         let token_exists = service_root
             .join(JOB_SERVICE_COMPLETION_TOKEN_FILE)

@@ -1,4 +1,5 @@
 //! Owner-only, explicit, per-version runtime deletion. GET is advisory; POST rechecks under fences.
+use crate::platform::lock_accounting::checked_operation;
 use super::runtime_prune_inventory::{self as inventory, Version};
 #[path = "runtime_prune_plan.rs"]
 mod plan;
@@ -28,6 +29,9 @@ impl std::error::Error for RecheckUnavailable {}
 #[serde(deny_unknown_fields)]
 struct Request {
     ids: Vec<String>,
+    /// Give up the upgrade undo records that alone keep the selected versions (`undo_only`).
+    #[serde(default, rename = "discardUndo")]
+    discard_undo: bool,
 }
 
 fn layout() -> Option<crate::upgrade::layout::Layout> {
@@ -36,7 +40,7 @@ fn layout() -> Option<crate::upgrade::layout::Layout> {
 
 fn remove(path: &Path) -> anyhow::Result<()> {
     if std::fs::symlink_metadata(path)?.is_dir() {
-        std::fs::remove_dir_all(path)?;
+        checked_operation!(BulkDelete, std::fs::remove_dir_all(path))?;
     } else {
         std::fs::remove_file(path)?;
     }
@@ -192,7 +196,7 @@ fn before_deadline<T>(
             inventory::budget::check()?;
             return Ok(result);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(20)));
     }
 }
 
@@ -214,7 +218,143 @@ fn inspect_snapshot<T>(
     Ok(result)
 }
 
+/// What giving up undo records did, per requested version id.
+#[derive(Default)]
+struct Discarded {
+    /// At least one of its undo records is gone (the owner's confirmation took effect, even if the
+    /// rest of the request fails): its result carries `undoDiscarded: true`.
+    touched: std::collections::BTreeSet<String>,
+    /// A record could not be removed: refused with `io_error`, not deleted.
+    failed: std::collections::BTreeSet<String>,
+}
+
+/// Remove the undo records that alone keep the requested `undo_only` versions. Called with the
+/// component operation and runtime reference fences held. A failing record stops that version
+/// only; the others go on.
+fn discard_undo(ids: &[String], current: &inventory::Inventory) -> Discarded {
+    let mut out = Discarded::default();
+    for version in current.versions.iter().filter(|v| ids.contains(&v.id)) {
+        if !version.blocked_reasons.iter().any(|reason| reason == "undo_only") {
+            continue;
+        }
+        for undo in &version.undo {
+            let removed = match undo {
+                inventory::UndoRecord::AcpPrevious { session_id, file } => super::acp_runtime_repin::discard_previous(file, session_id),
+                inventory::UndoRecord::ClaudePrevious { file } => match std::fs::remove_file(file) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+                    _ => Ok(()),
+                },
+                inventory::UndoRecord::PackageRun { run_id, session_id } => super::runtime_packages::discard_undo(run_id, session_id),
+            };
+            if let Err(error) = removed {
+                eprintln!("cutex runtime prune: could not discard an undo record of {}: {error:#}", version.id);
+                out.failed.insert(version.id.clone());
+                break;
+            }
+            out.touched.insert(version.id.clone());
+        }
+        if !out.failed.contains(&version.id) {
+            out.touched.insert(version.id.clone());
+        }
+    }
+    out
+}
+
+/// Every requested id refused with `reason`; ids whose undo records went say so.
+fn refused_all(ids: &[String], discarded: &Discarded, reason: &str) -> Value {
+    let results = ids
+        .iter()
+        .map(|id| {
+            let mut value = json!({"id":id,"status":"refused","freedBytes":0,"reason":reason});
+            if discarded.touched.contains(id) {
+                value["undoDiscarded"] = json!(true);
+            }
+            value
+        })
+        .collect::<Vec<_>>();
+    json!({"freedBytes":0,"results":results})
+}
+
 pub fn execute(ids: &[String]) -> anyhow::Result<Value> {
+    execute_with(ids, false)
+}
+
+/// Runtime-setup uninstall of one selected component version (`dir`) that nothing else keeps.
+/// Without `deselect` it only checks. With it the caller holds the component operation lock:
+/// under the runtime reference fence it rechecks, unselects, rechecks again and deletes.
+pub(crate) fn uninstall_component(
+    kind: &str,
+    dir: &Path,
+    deselect: Option<&mut dyn FnMut() -> anyhow::Result<()>>,
+) -> anyhow::Result<Value> {
+    use crate::upgrade::stage::UpgradeError;
+    let _budget = inventory::budget::Scope::enter(plan::DEADLINE, Default::default());
+    let home = crate::config::paths::runtime_dir().context(RecheckUnavailable)?;
+    let layout = layout();
+    let _references = before_deadline(crate::runtime::reference_guard::try_exclusive)
+        .context(RecheckUnavailable)?;
+    let path = crate::session::store::cutex_sessions_path().context(RecheckUnavailable)?;
+    let inspect = || {
+        inspect_snapshot(&path, |snapshot| {
+            inventory::inspect_reference_snapshot(&home, layout.as_ref(), snapshot, None, false)
+        })
+        .context(RecheckUnavailable)
+    };
+    let wanted = inventory::normalized(dir);
+    let find = |current: inventory::Inventory| {
+        current.versions.into_iter().find(|version| {
+            version.kind == kind
+                && version.targets.len() == 1
+                && inventory::normalized(&version.targets[0]) == wanted
+        })
+    };
+    let refuse = |version: &Version| {
+        let agents = version.reference_count > 0
+            || version.blocked_reasons.iter().any(|reason| {
+                matches!(
+                    reason.as_str(),
+                    "pinned" | "pinned_archived_only" | "repin_undo" | "upgrade_undo" | "rollback"
+                )
+            });
+        let (code, message) = if agents {
+            ("in_use_by_agents", "agents or their upgrade undo records still use this runtime version")
+        } else {
+            ("version_busy", "this runtime version cannot be removed now")
+        };
+        UpgradeError::boxed(
+            409,
+            code,
+            format!("{message} ({})", version.blocked_reasons.join(", ")),
+            json!({"references":version.references,"referenceCount":version.reference_count,
+                "blockedReasons":version.blocked_reasons}),
+        )
+    };
+    let version = find(inspect()?).ok_or_else(|| {
+        UpgradeError::boxed(409, "version_changed", "this runtime version is no longer installed", json!({}))
+    })?;
+    if version.blocked_reasons.iter().any(|reason| reason != "selected") {
+        return Err(refuse(&version));
+    }
+    let Some(deselect) = deselect else {
+        return Ok(json!({"id":version.id}));
+    };
+    deselect()?;
+    inventory::budget::forget_reads();
+    let version = find(inspect()?).ok_or_else(|| {
+        UpgradeError::boxed(409, "version_changed", "this runtime version is no longer installed", json!({}))
+    })?;
+    if !version.can_prune {
+        return Err(refuse(&version));
+    }
+    let result = process_recheck(vec![prepare(&version)], &version.targets)
+        .pop()
+        .expect("one slot")
+        .map(finish)
+        .unwrap_or_else(|value| value);
+    Ok(result)
+}
+
+pub fn execute_with(ids: &[String], discard: bool) -> anyhow::Result<Value> {
     ensure!(
         !ids.is_empty() && ids.len() <= 100,
         "select between 1 and 100 runtime versions"
@@ -245,11 +385,29 @@ pub fn execute(ids: &[String]) -> anyhow::Result<Value> {
     let path = crate::session::store::cutex_sessions_path().context(RecheckUnavailable)?;
     // Snapshot under the store's normal read lock, then do all filesystem/process
     // work outside the writer lock. Component/reference fences still exclude pins.
-    let current = inspect_snapshot(&path, |snapshot| {
-        inventory::inspect_reference_snapshot(&home, layout.as_ref(), snapshot, None, false)
-    })
-    .context(RecheckUnavailable)?;
+    let inspect = || {
+        inspect_snapshot(&path, |snapshot| {
+            inventory::inspect_reference_snapshot(&home, layout.as_ref(), snapshot, None, false)
+        })
+        .context(RecheckUnavailable)
+    };
+    let mut current = inspect()?;
     inventory::budget::check()?;
+    // Ids are content identities: a version's id is unchanged by discarding its undo records.
+    let discarded = if discard { discard_undo(ids, &current) } else { Discarded::default() };
+    let released = &discarded.touched;
+    if !released.is_empty() {
+        // Undo records are gone already: a failing recheck answers per id (200) so the client
+        // still learns which undo records went, rather than a bare 503.
+        inventory::budget::forget_reads();
+        match inspect().and_then(|again| inventory::budget::check().map(|()| again)) {
+            Ok(again) => current = again,
+            Err(error) => {
+                let reason = if error.is::<inventory::budget::DeadlineExceeded>() { RECHECK_TIMEOUT } else { RECHECK_UNAVAILABLE };
+                return Ok(refused_all(ids, &discarded, reason));
+            }
+        }
+    }
     let mut slots = Vec::new();
     for id in ids {
         if inventory::budget::check().is_err() {
@@ -259,6 +417,7 @@ pub fn execute(ids: &[String]) -> anyhow::Result<Value> {
             continue;
         }
         let slot = match current.versions.iter().find(|version| version.id == *id) {
+            _ if discarded.failed.contains(id) => Err(json!({"id":id,"status":"refused","freedBytes":0,"reason":"io_error"})),
             None => Err(json!({"id":id,"status":"refused","freedBytes":0,"reason":"not_found"})),
             Some(version) if !version.can_prune => Err(
                 json!({"id":id,"status":"refused","freedBytes":0,"reason":version.blocked_reasons.first().map(String::as_str).unwrap_or("inspection_failed")}),
@@ -290,6 +449,15 @@ pub fn execute(ids: &[String]) -> anyhow::Result<Value> {
         .iter()
         .map(|value| value["freedBytes"].as_u64().unwrap_or(0))
         .sum::<u64>();
+    let results = results
+        .into_iter()
+        .map(|mut value| {
+            if value["id"].as_str().is_some_and(|id| released.contains(id)) {
+                value["undoDiscarded"] = json!(true);
+            }
+            value
+        })
+        .collect::<Vec<_>>();
     Ok(json!({"freedBytes":freed,"results":results}))
 }
 
@@ -321,7 +489,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
         })(),
         "POST" => (|| {
             let body: Request = serde_json::from_slice(&request.body)?;
-            execute(&body.ids)
+            execute_with(&body.ids, body.discard_undo)
         })(),
         _ => {
             return super::server::write_v2_error(

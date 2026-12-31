@@ -155,6 +155,16 @@ pub trait AgentLifecycle: Send + Sync {
         self.bootstrap_native(spec)
     }
 
+    /// Prepare the native identity without publishing the successor as a
+    /// persistent member while the predecessor still owns its formal name.
+    fn bootstrap_staged_replacement(
+        &self,
+        spec: &ManagedAgentSpec,
+        creator: Option<&crate::session::model::SessionCreatedBy>,
+    ) -> Result<String, LifecycleFailure> {
+        self.bootstrap_native_with_creator(spec, creator)
+    }
+
     fn reconcile_pre_sid_bootstrap(
         &self,
         _spec: &ManagedAgentSpec,
@@ -212,6 +222,7 @@ pub trait AgentLifecycle: Send + Sync {
         &self,
         _id: &CutexSessionId,
         _expected: &RuntimeOccurrenceFence,
+        _revalidate: &dyn Fn() -> anyhow::Result<()>,
     ) -> Result<RuntimeOccurrenceFence, LifecycleFailure> {
         Err(LifecycleFailure::outcome_unknown(
             "scope_timeout_reconciliation_unavailable",
@@ -264,6 +275,15 @@ pub trait AgentLifecycle: Send + Sync {
     }
 
     fn offline(&self, cutex_session_id: &CutexSessionId) -> Result<(), LifecycleFailure>;
+    /// Complete a previously proven scope timeout. Kept separate from
+    /// archive and legacy revision-conflict recovery.
+    fn finish_offline_scope_timeout(
+        &self, id: &CutexSessionId, expected: &RuntimeOccurrenceFence,
+        revalidate: &dyn Fn() -> anyhow::Result<()>,
+    ) -> Result<(), LifecycleFailure> {
+        revalidate().map_err(|e| LifecycleFailure::outcome_unknown("offline_action_changed", e.to_string()))?;
+        self.offline_if_occurrence(id, expected)
+    }
     fn offline_if_occurrence(
         &self,
         cutex_session_id: &CutexSessionId,
@@ -397,6 +417,15 @@ pub trait AuthorityTransitionHook: Send + Sync {
     fn recover(&self, _snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
         Ok(())
     }
+    /// Non-mutating hint. A positive hint is always checked again while held.
+    fn recovery_pending(&self, _snapshot: &AgentManagementSnapshot) -> Result<bool, AgentManagementError> {
+        Ok(true)
+    }
+    /// Project durable authority events after releasing the provider fences.
+    /// Also called by periodic recovery for internal mutations or failed appends.
+    fn finish_recovery(&self) -> Result<(), AgentManagementError> {
+        Ok(())
+    }
     /// Existing/custom hooks keep the complete snapshot contract. A hook may
     /// opt into directory recovery only if it never reads historical fields.
     fn recovery_uses_directory(&self) -> bool {false}
@@ -436,9 +465,10 @@ fn in_flight_keys(request: &AgentManagementRequest) -> Vec<String> {
     keys
 }
 
-pub(super) fn provider_execution_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+pub(super) fn provider_execution_lock() -> &'static crate::platform::lock_accounting::runtime::ExecutionMutex {
+    use crate::platform::lock_accounting::runtime::ExecutionMutex;
+    static LOCK: OnceLock<ExecutionMutex> = OnceLock::new();
+    LOCK.get_or_init(|| ExecutionMutex(Mutex::new(())))
 }
 
 
@@ -571,13 +601,32 @@ impl AgentManagementProvider {
     /// execution lock, so no bind can interleave with it.
     pub fn recover_authority_hook(&self) -> Result<(), AgentManagementError> {
         let Some(hook) = self.authority_hook.clone() else { return Ok(()) };
-        let _execution = provider_execution_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Same fence as a bind: no other process can bind meanwhile.
-        let _mutation = self.store.lock_mutations()?;
-        let snapshot = if hook.recovery_uses_directory() {self.store.directory_snapshot()?} else {self.store.snapshot()?};
-        hook.recover(&snapshot)
+        let snapshot = || if hook.recovery_uses_directory() {
+            self.store.directory_snapshot_shared()
+        } else {
+            self.store.snapshot_shared()
+        };
+        if hook.recovery_pending(snapshot()?.as_ref())? {
+            let _execution = provider_execution_lock()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Same fence as a bind: a prepared transition cannot be aborted
+            // while another process is publishing its authority receipt.
+            let _mutation = self.store.lock_mutations()?;
+            let fresh = snapshot()?;
+            if hook.recovery_pending(&fresh)? {
+                hook.recover(&fresh)?;
+            }
+        }
+        hook.finish_recovery()
+    }
+
+    pub(super) fn publish_authority_events(&self) {
+        if let Some(hook) = &self.authority_hook {
+            if let Err(error) = hook.finish_recovery() {
+                eprintln!("director-address event publication deferred to recovery: {error:?}");
+            }
+        }
     }
 
     pub fn with_authority_hook(mut self, hook: Arc<dyn AuthorityTransitionHook>) -> Self {
@@ -722,6 +771,18 @@ impl AgentManagementProvider {
                     Err(AgentManagementError::Conflict("action_id_payload_conflict"))
                 };
             }
+            crate::management::v2::project_delete::journal::require_no_running(
+                &state, &request.project_id,
+            )?;
+            if state.project_tombstones.contains_key(&request.project_id) {
+                return Err(AgentManagementError::Conflict("project_id_already_used"));
+            }
+            let new_workspace = if super::project_exists(&state, &request.project_id) {
+                None
+            } else {
+                let root = super::required_workspace_root(request.workspace_root.as_deref())?;
+                Some(super::canonical_workspace_root(root)?)
+            };
             let epoch = match state.projects.get(&request.project_id) {
                 None => {
                     if request.expected_authorized_director_session.is_some() {
@@ -779,6 +840,22 @@ impl AgentManagementProvider {
                     &state,
                 )?;
             }
+            if let Some(workspace_root) = new_workspace {
+                state.project_states.insert(
+                    request.project_id.clone(),
+                    super::ProjectStateRecord {
+                        project_id: request.project_id.clone(),
+                        lifecycle: super::ProjectLifecycle::Active,
+                        revision: 0,
+                        created_at: authority.updated_at.clone(),
+                        updated_at: authority.updated_at.clone(),
+                        archived_at: None,
+                        workspace_root: Some(workspace_root),
+                        last_director_epoch: None,
+                        allow_director_ultrafast: false,
+                    },
+                );
+            }
             state.projects.insert(request.project_id.clone(), authority);
             state
                 .authority_receipts
@@ -797,6 +874,9 @@ impl AgentManagementProvider {
                 Err(error) => eprintln!("director-address finalize: roster snapshot unavailable: {error:?}"),
             }
         }
+        drop(_mutation);
+        drop(_execution);
+        self.publish_authority_events();
         Ok(receipt)
     }
 
@@ -1180,6 +1260,13 @@ impl AgentManagementProvider {
         // a create/start releases them (host_hold.rs). One entry per action
         // and per target agent at a time in this process; a duplicate waits
         // for the first outside every lock and then replays its receipt.
+        let _ = crate::platform::host::current_host_name();
+        if let Some(path) = self.current_names_path.clone().or_else(|| lifecycle.archive_session_store_path()) {
+            // A legacy session store's first read can repair an interrupted
+            // import. Do that before authority is taken. Admission below
+            // still reads its own fresh rows and replay witnesses.
+            let _ = crate::session::store::prepare_session_store_for_adoption(&path, false, self);
+        }
         let keys = in_flight_keys(request);
         let deadline = std::time::Instant::now() + IN_FLIGHT_WAIT;
         loop {
@@ -1200,9 +1287,10 @@ impl AgentManagementProvider {
             let hold = super::host_hold::HostHold::enter(&self.store, Some(execution), mutation);
             match super::host_hold::InFlight::try_register(keys.clone()) {
                 Ok(Some(flight)) => {
-                    let response = self.execute_registered(invocation, request, lifecycle, helper);
+                    let mut response = self.execute_registered(invocation, request, lifecycle, helper);
                     drop(hold);
                     drop(flight);
+                    render_name_collision(&request.operation, &mut response.outcome, crate::short_ids::display);
                     return response;
                 }
                 Ok(None) => {
@@ -1263,8 +1351,31 @@ impl AgentManagementProvider {
             Ok(request) => request,
             Err(error) => return error_response(&request.action_id, error),
         };
-        match self.store.snapshot() {
-            Ok(state) if state.bootstrap_intents.contains_key(&request.action_id) => {
+        let state = match self.store.snapshot() {
+            Ok(state) => state,
+            Err(error) => return error_response(&request.action_id, error),
+        };
+        // Recheck while no lifecycle effect has started. Once the action has
+        // started (including closing a predecessor), recovery honors its
+        // frozen assignment and records any successor as usual.
+        if request.role != AgentManagementRole::ReceiptReplay
+            && state.actions.get(&request.action_id).is_none_or(|action| action.phase == AgentActionPhase::Prepared)
+        {
+            if let Some(spec) = request.operation.bootstrap_spec() {
+                match super::profile_scope::check_assignment(&state, &request.project_id, spec.profile.as_deref()) {
+                    Ok(Some(reason)) => return no_write(&request.action_id, super::profile_scope::OUTSIDE, &reason),
+                    Ok(None) => {}
+                    Err(error) => return error_response(&request.action_id, error),
+                }
+            }
+        }
+        let guard_offline_launch = matches!(&request.operation, AgentOperation::Offline { .. })
+            && state.actions.get(&request.action_id).is_some_and(|action| {
+                offline_scope_timeout_candidate(action).is_some()
+                    || (action.response.is_none() && recovered_scope_timeout(&state, &request.action_id))
+            });
+        match state {
+            state if state.bootstrap_intents.contains_key(&request.action_id) => {
                 let intent = &state.bootstrap_intents[&request.action_id];
                 if intent.request != *request.request
                     || intent.director != invocation.caller_cutex_session
@@ -1312,8 +1423,7 @@ impl AgentManagementProvider {
                     }
                 }
             }
-            Err(error) => return error_response(&request.action_id, error),
-            Ok(_) if request.operation.bootstrap_intent().is_some() => {
+            _ if request.operation.bootstrap_intent().is_some() => {
                 return no_write(
                     &request.action_id,
                     "bootstrap_intent_missing",
@@ -1322,6 +1432,21 @@ impl AgentManagementProvider {
             }
             _ => {}
         }
+        // Same-process InFlight alone cannot exclude a stock start or
+        // launch sweep in another daemon during the two unlocked probes.
+        let _offline_launch = match (&request.operation, &self.current_names_path) {
+            (AgentOperation::Offline { cutex_session_id }, Some(path)) if guard_offline_launch =>
+            {
+                match super::try_session_launch_lock(path, cutex_session_id) {
+                    Ok(Some(guard)) => Some(guard),
+                    Ok(None) => return error_response(&request.action_id, AgentManagementError::HostBusy(
+                        "hostBusy: offline recovery target is launching; retry the same action".into()
+                    )),
+                    Err(_) => return error_response(&request.action_id, AgentManagementError::PersistenceUnavailable),
+                }
+            }
+            _ => None,
+        };
         let historical_continuation =
             match self.authorize_historical_bootstrap_continuation(&request, lifecycle) {
                 Ok(continuation) => continuation,
@@ -1338,6 +1463,9 @@ impl AgentManagementProvider {
         };
         match self.execute_started(invocation, &request, &digest, action, lifecycle) {
             Ok(response) => response,
+            Err(error @ AgentManagementError::RuntimeStartBusy(_)) => {
+                error_response(&request.action_id, error)
+            }
             Err(error) => {
                 if matches!(error, AgentManagementError::OwnerActionRequired(_)) {
                     self.owner_action_required(&request, &error.to_string())
@@ -1454,12 +1582,47 @@ impl AgentManagementProvider {
                     &format!("{}: {}", error.code, error.detail),
                 )
             };
+            if !scope_failure_matches(&snapshot, action, cutex_session_id) {
+                return Err(reconciliation_fence_response(
+                    action, "ambiguous", "offline timeout receipt and failure event differ",
+                ));
+            }
             let agent = self
                 .active_agent(&request.project_id, cutex_session_id)
                 .map_err(|error| {
                     reconciliation_fence_response(action, "ambiguous", &error.to_string())
                 })?;
-            let before = lifecycle.observe(cutex_session_id).map_err(fail)?;
+            // This is a terminal failure receipt being recovered. Unlike
+            // observe_existing, a response must still be present and exact.
+            let stale = || reconciliation_fence_response(
+                action, "ambiguous", "offline action or authority changed during observation",
+            );
+            let stamp = || super::store::roster_stamp(self.store.root());
+            let validate = |expected: &super::store::RosterStamp| -> anyhow::Result<()> {
+                anyhow::ensure!(super::host_hold::host_fence_registered(), "offline host fence lost");
+                anyhow::ensure!(stamp().as_ref() == Some(expected), "offline roster changed");
+                request.revalidate_helper(self)?;
+                self.check_pa_director_runtime()?;
+                self.reauthorize_runtime_observation(request)?;
+                anyhow::ensure!(self.active_agent(&request.project_id, cutex_session_id)? == agent,
+                    "offline target changed");
+                Ok(())
+            };
+            if crate::asks::pause_admission::worker_fence_held() {
+                return Err(stale());
+            }
+            let observed_stamp = stamp().ok_or_else(stale)?;
+            let read_row = || self.current_names_path.as_ref()
+                .map(|path| crate::session::store::session_record_at(path, cutex_session_id.as_str()))
+                .transpose().map(Option::flatten);
+            let row = read_row().map_err(|_| stale())?;
+            let before = outside_host_fence("observe timed-out offline occurrence", || {
+                lifecycle.observe(cutex_session_id)
+            }).map_err(|_| stale())?.map_err(fail)?;
+            validate(&observed_stamp).map_err(|_| stale())?;
+            if read_row().map_err(|_| stale())? != row {
+                return Err(stale());
+            }
             validate_managed_observation_identity(&agent, &before).map_err(|error| {
                 reconciliation_fence_response(action, "ambiguous", &error.to_string())
             })?;
@@ -1484,6 +1647,9 @@ impl AgentManagementProvider {
                         .actions
                         .get_mut(&request.action_id)
                         .ok_or(AgentManagementError::InvalidStore)?;
+                    if current != action {
+                        return Err(AgentManagementError::Conflict("offline_action_changed"));
+                    }
                     if current.historical_runtime_occurrence_fence.as_ref() == Some(&expected) {
                         return Ok((state, (), false));
                     }
@@ -1491,8 +1657,13 @@ impl AgentManagementProvider {
                     Ok((state, (), true))
                 })
                 .map_err(|error| error_response(&request.action_id, error))?;
+            let proof_stamp = stamp().ok_or_else(stale)?;
             let absent = lifecycle
-                .reconcile_offline_scope_timeout(cutex_session_id, &expected)
+                .reconcile_offline_scope_timeout(cutex_session_id, &expected, &|| {
+                    validate(&proof_stamp)?;
+                    anyhow::ensure!(read_row()? == row, "offline session changed");
+                    Ok(())
+                })
                 .map_err(fail)?;
             if !absent.is_proven_absent()
                 || absent.runtime_generation != expected.runtime_generation
@@ -1948,6 +2119,7 @@ impl AgentManagementProvider {
                     *start_mode,
                     frozen_message.as_deref(),
                     lifecycle,
+                    false,
                 )?;
                 self.complete(
                     request,
@@ -1993,12 +2165,13 @@ impl AgentManagementProvider {
                 )
             }
             AgentOperation::Online { cutex_session_id, .. } => {
-                let (agent, observation) =
+                let (agent, observation, changed) =
                     self.online_existing(request, cutex_session_id, lifecycle)?;
-                self.complete(
+                self.complete_with_operation_notice(
                     request,
                     digest,
                     AgentManagementResult::Lifecycle { agent, observation },
+                    changed.then_some(crate::agent_bus::operation_notices::Change::Online),
                 )
             }
             AgentOperation::Offline { cutex_session_id } => {
@@ -2019,16 +2192,17 @@ impl AgentManagementProvider {
                         })?;
                     }
                 }
-                let (agent, observation) = self.offline_existing(
+                let (agent, observation, changed) = self.offline_existing(
                     request,
                     cutex_session_id,
                     action.historical_runtime_occurrence_fence.as_ref(),
                     lifecycle,
                 )?;
-                self.complete(
+                self.complete_with_operation_notice(
                     request,
                     digest,
                     AgentManagementResult::Lifecycle { agent, observation },
+                    changed.then_some(crate::agent_bus::operation_notices::Change::Offline),
                 )
             }
             AgentOperation::Restart { cutex_session_id, .. } => {
@@ -2047,7 +2221,9 @@ impl AgentManagementProvider {
                         )
                         .map_err(lifecycle_error)?,
                     None => {
-                        recover_runtime_for_agent(&agent, lifecycle)?;
+                        recover_runtime_for_agent(&agent, lifecycle, || {
+                            lifecycle.observe(&agent.cutex_session_id).map_err(lifecycle_error)
+                        })?;
                         let before = lifecycle
                             .observe(cutex_session_id)
                             .map_err(lifecycle_error)?;
@@ -2081,13 +2257,14 @@ impl AgentManagementProvider {
                         "restart did not advance the runtime occurrence".to_string(),
                     ));
                 }
-                self.complete(
+                self.complete_with_operation_notice(
                     request,
                     digest,
                     AgentManagementResult::Lifecycle {
                         agent,
                         observation: after,
                     },
+                    Some(crate::agent_bus::operation_notices::Change::Restarted),
                 )
             }
             AgentOperation::Close { cutex_session_id } => {
@@ -2113,7 +2290,8 @@ impl AgentManagementProvider {
             } => {
                 let mut action = action;
                 if action.phase == AgentActionPhase::Prepared {
-                    self.active_agent(&request.project_id, predecessor_cutex_session_id)?;
+                    let predecessor = self.active_agent(&request.project_id, predecessor_cutex_session_id)?;
+                    self.check_new_formal_name(&successor.name, Some(&predecessor.spec.name))?;
                     self.reject_active_collision_except(
                         successor,
                         (*policy == AgentReplacePolicy::CloseBeforeCreate)
@@ -2121,13 +2299,53 @@ impl AgentManagementProvider {
                         &action.caller_cutex_session,
                     )?;
                 }
+                let stage_successor = *policy == AgentReplacePolicy::CloseBeforeCreate
+                    && action.known_successor_cutex_session.is_none()
+                    && matches!(action.phase, AgentActionPhase::Prepared | AgentActionPhase::PrivateCwdReady
+                        | AgentActionPhase::NativeBootstrapPending | AgentActionPhase::NativeSessionCaptured)
+                    && !self.store.phase_events_for_action(&request.action_id)?.iter().any(|event| {
+                        event.phase == AgentActionPhase::PredecessorClosed
+                    });
+                let mut staged_ack = false;
+                if stage_successor {
+                    let predecessor = self.active_agent(&request.project_id, predecessor_cutex_session_id)?;
+                    let observed = lifecycle.observe(predecessor_cutex_session_id).map_err(lifecycle_error)?;
+                    self.validate_current_managed_observation(&predecessor, &observed)?;
+                    let bootstrap_state = self.store.snapshot()?;
+                    let permit = bootstrap_state.bootstrap_intents.get(&request.action_id)
+                        .map(|intent| BootstrapExecutionPermit { provider: self, intent });
+                    let effective;
+                    let spec = if permit.is_some() {
+                        successor
+                    } else {
+                        effective = lifecycle.effective_create_spec(successor).map_err(preflight_lifecycle_error)?;
+                        &effective
+                    };
+                    if action.phase == AgentActionPhase::NativeBootstrapPending {
+                        if let (Some(permit), Some(native)) = (&permit, action.known_native_session_id.as_deref()) {
+                            self.confirm_reviewed_bootstrap(request, lifecycle, permit, native)?;
+                            action = self.capture_native_session(request, native)?;
+                            staged_ack = true;
+                        }
+                    }
+                    let (prepared, ack) = self.prepare_native_creation(
+                        request, action, spec, permit.as_ref(), Some(predecessor_cutex_session_id), lifecycle,
+                    )?;
+                    action = prepared;
+                    staged_ack |= ack;
+                    if action.phase != AgentActionPhase::NativeSessionCaptured {
+                        return Err(AgentManagementError::OwnerActionRequired(
+                            "staged replacement needs an exact native persistence acknowledgement before closing its predecessor".into(),
+                        ));
+                    }
+                }
                 if *policy == AgentReplacePolicy::CloseBeforeCreate
-                    && matches!(
+                    && (stage_successor || matches!(
                         action.phase,
                         AgentActionPhase::Prepared | AgentActionPhase::PredecessorClosing
-                    )
+                    ))
                 {
-                    if action.phase == AgentActionPhase::Prepared {
+                    if action.phase != AgentActionPhase::PredecessorClosing {
                         self.set_phase(request, AgentActionPhase::PredecessorClosing)?;
                     }
                     if let Some(response) = self.close_or_reconcile_expected_predecessor(
@@ -2154,6 +2372,7 @@ impl AgentManagementProvider {
                         *start_mode,
                         frozen_message.as_deref(),
                         lifecycle,
+                        staged_ack,
                     )?
                 };
                 if *policy == AgentReplacePolicy::CloseAfterReady {
@@ -2209,6 +2428,171 @@ impl AgentManagementProvider {
         }
     }
 
+    fn wait_for_bootstrap_capacity(
+        &self,
+        request: &AuthorizedAgentManagementRequest<'_>,
+        backoff: &mut crate::app_server::startup::NativeStartupBackoff,
+    ) -> Result<bool, AgentManagementError> {
+        let sequence = self.action_phase_sequence(request)?;
+        let had_fence = super::host_hold::host_fence_registered();
+        if !outside_host_fence("Native bootstrap capacity", || backoff.wait())? {
+            return Ok(false);
+        }
+        if had_fence && !super::host_hold::host_fence_registered() {
+            return Err(AgentManagementError::HostBusy("Native bootstrap could not reacquire authority".into()));
+        }
+        self.ensure_action_unchanged(request, sequence)?;
+        if request.helper.is_none() && self.pa_director_runtime.is_none() {
+            let snapshot = self.store.snapshot()?;
+            let action = snapshot.actions.get(&request.action_id).ok_or(AgentManagementError::InvalidStore)?;
+            authorize_operation(&snapshot, &action.caller_cutex_session, &request.project_id, &request.operation)?;
+        }
+        Ok(true)
+    }
+
+    fn confirm_reviewed_bootstrap(
+        &self,
+        request: &AuthorizedAgentManagementRequest<'_>,
+        lifecycle: &dyn AgentLifecycle,
+        permit: &BootstrapExecutionPermit<'_>,
+        native: &str,
+    ) -> Result<(), AgentManagementError> {
+        let mut backoff = crate::app_server::startup::NativeStartupBackoff::new();
+        loop {
+            match lifecycle.confirm_reviewed_bootstrap(permit, native) {
+                Err(error) if native_start_busy(&error) && self.wait_for_bootstrap_capacity(request, &mut backoff)? => (),
+                result => return result.map_err(lifecycle_error),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_native_creation(
+        &self,
+        request: &AuthorizedAgentManagementRequest<'_>,
+        mut action: AgentActionRecord,
+        spec: &ManagedAgentSpec,
+        permit: Option<&BootstrapExecutionPermit<'_>>,
+        stage_for_predecessor: Option<&CutexSessionId>,
+        lifecycle: &dyn AgentLifecycle,
+    ) -> Result<(AgentActionRecord, bool), AgentManagementError> {
+        // Only this invocation's positive native ACK skips the recovery read.
+        // A journaled known ID alone (including an uncertain failure) cannot.
+        let mut bootstrap_acknowledged = false;
+        if action.known_successor_cutex_session.is_none()
+            && action.known_native_session_id.is_none()
+            && matches!(
+                action.phase,
+                AgentActionPhase::Prepared | AgentActionPhase::PredecessorClosed
+            )
+        {
+            if matches!(&request.request.operation, AgentOperation::Create { .. }) {
+                self.check_new_formal_name(&spec.name, None)?;
+            }
+            self.reject_active_collision_except(spec, stage_for_predecessor, &action.caller_cutex_session)?;
+            request.revalidate_helper(self)?;
+            lifecycle
+                .prepare_private_cwd(spec)
+                .map_err(lifecycle_error)?;
+            request.revalidate_helper(self)?;
+            action = self.set_phase(request, AgentActionPhase::PrivateCwdReady)?;
+        }
+        if action.known_native_session_id.is_none()
+            && matches!(
+                action.phase,
+                AgentActionPhase::PrivateCwdReady | AgentActionPhase::NativeBootstrapPending
+            )
+            && (action.phase == AgentActionPhase::PrivateCwdReady
+                || action.native_bootstrap_retryable)
+        {
+            if action.phase == AgentActionPhase::PrivateCwdReady {
+                self.set_phase(request, AgentActionPhase::NativeBootstrapPending)?;
+            } else {
+                self.consume_native_bootstrap_retry(request)?;
+            }
+            let mut backoff = crate::app_server::startup::NativeStartupBackoff::new();
+            let result = loop {
+                if permit.is_some_and(|p| p.intent.expires_at_unix <= chrono::Utc::now().timestamp()) {
+                    return Err(AgentManagementError::OwnerActionRequired(
+                        "bootstrap intent expired; no native create attempted".into(),
+                    ));
+                }
+                request.revalidate_helper(self)?;
+                let result = crate::session::creation_identity::with_action(
+                    &format!("agent-action:{}", request.action_id.as_str()),
+                    || {
+                        if let Some(permit) = permit {
+                            lifecycle.bootstrap_reviewed(permit)
+                        } else if stage_for_predecessor.is_some() {
+                            lifecycle.bootstrap_staged_replacement(spec, action.created_by.as_ref())
+                        } else {
+                            lifecycle.bootstrap_native_with_creator(spec, action.created_by.as_ref())
+                        }
+                    },
+                );
+                let Err(error) = &result else { break result };
+                if !native_start_busy(error) {
+                    break result;
+                }
+                // The typed refusal proves no child or Native thread started.
+                // Keep an exact replay available across the unlocked wait.
+                self.mark_native_bootstrap_retryable(request)?;
+                if !self.wait_for_bootstrap_capacity(request, &mut backoff)? {
+                    return Err(lifecycle_error(error.clone()));
+                }
+                if let Some(predecessor) = stage_for_predecessor {
+                    self.active_agent(&request.project_id, predecessor)?;
+                }
+                self.reject_active_collision_except(spec, stage_for_predecessor, &action.caller_cutex_session)?;
+                if permit.is_some_and(|p| p.intent.expires_at_unix <= chrono::Utc::now().timestamp()) {
+                    return Err(AgentManagementError::OwnerActionRequired(
+                        "bootstrap intent expired; no native create attempted".into(),
+                    ));
+                }
+                self.consume_native_bootstrap_retry(request)?;
+            };
+            match result {
+                Ok(native_session_id) => {
+                    action = self.capture_native_session(request, &native_session_id)?;
+                    request.revalidate_helper(self)?;
+                    bootstrap_acknowledged = permit.is_some();
+                    #[cfg(feature = "stock-launch-test-hook")]
+                    if permit.is_some()
+                        && bootstrap_test_fault(
+                            "CUTEX_BOOTSTRAP_TEST_POST_ID_ACTION",
+                            &request.action_id,
+                        )
+                    {
+                        // Abrupt creator exit: no Rust destructors and no
+                        // host coredump service or large core artifact.
+                        std::process::exit(86);
+                    }
+                }
+                Err(error) => {
+                    if let Some(native_session_id) = error.known_native_session_id.as_deref() {
+                        if stage_for_predecessor.is_some() {
+                            self.persist_native_session(
+                                request, native_session_id, AgentActionPhase::NativeBootstrapPending,
+                            )?;
+                        } else {
+                            self.capture_native_session(request, native_session_id)?;
+                        }
+                    } else if !error.outcome_unknown {
+                        self.mark_native_bootstrap_retryable(request)?;
+                    }
+                    return Err(lifecycle_error(error));
+                }
+            }
+        } else if action.known_native_session_id.is_none()
+            && action.phase == AgentActionPhase::NativeBootstrapPending
+        {
+            return Err(AgentManagementError::OwnerActionRequired(
+                "native bootstrap outcome is unknown; no second Agent was created".to_string(),
+            ));
+        }
+        Ok((action, bootstrap_acknowledged))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_steps(
         &self,
@@ -2219,6 +2603,7 @@ impl AgentManagementProvider {
         start_mode: AgentStartMode,
         message: Option<&str>,
         lifecycle: &dyn AgentLifecycle,
+        staged_ack: bool,
     ) -> Result<CreatedAgent, AgentManagementError> {
         request.revalidate_helper(self)?;
         let bootstrap_state = self.store.snapshot()?;
@@ -2240,89 +2625,10 @@ impl AgentManagementProvider {
                 .map_err(preflight_lifecycle_error)?;
             &effective_spec
         } else { spec };
-        // Only this invocation's positive native ACK skips the recovery read.
-        // A journaled known ID alone (including an uncertain failure) cannot.
-        let mut bootstrap_acknowledged = false;
-        if action.known_successor_cutex_session.is_none()
-            && action.known_native_session_id.is_none()
-            && matches!(
-                action.phase,
-                AgentActionPhase::Prepared | AgentActionPhase::PredecessorClosed
-            )
-        {
-            self.reject_active_collision(spec, &action.caller_cutex_session)?;
-            request.revalidate_helper(self)?;
-            lifecycle
-                .prepare_private_cwd(spec)
-                .map_err(lifecycle_error)?;
-            request.revalidate_helper(self)?;
-            action = self.set_phase(request, AgentActionPhase::PrivateCwdReady)?;
-        }
-        if action.known_native_session_id.is_none()
-            && matches!(
-                action.phase,
-                AgentActionPhase::PrivateCwdReady | AgentActionPhase::NativeBootstrapPending
-            )
-            && (action.phase == AgentActionPhase::PrivateCwdReady
-                || action.native_bootstrap_retryable)
-        {
-            if action.phase == AgentActionPhase::PrivateCwdReady {
-                self.set_phase(request, AgentActionPhase::NativeBootstrapPending)?;
-            } else {
-                self.consume_native_bootstrap_retry(request)?;
-            }
-            if permit
-                .as_ref()
-                .is_some_and(|p| p.intent.expires_at_unix <= chrono::Utc::now().timestamp())
-            {
-                return Err(AgentManagementError::OwnerActionRequired(
-                    "bootstrap intent expired; no native create attempted".into(),
-                ));
-            }
-            request.revalidate_helper(self)?;
-            match if let Some(permit) = &permit {
-                crate::session::creation_identity::with_action(
-                    &format!("agent-action:{}",request.action_id.as_str()),
-                    ||lifecycle.bootstrap_reviewed(permit),
-                )
-            } else {
-                crate::session::creation_identity::with_action(
-                    &format!("agent-action:{}", request.action_id.as_str()),
-                    || lifecycle.bootstrap_native_with_creator(spec, action.created_by.as_ref()),
-                )
-            } {
-                Ok(native_session_id) => {
-                    action = self.capture_native_session(request, &native_session_id)?;
-                    request.revalidate_helper(self)?;
-                    bootstrap_acknowledged = permit.is_some();
-                    #[cfg(feature = "stock-launch-test-hook")]
-                    if permit.is_some()
-                        && bootstrap_test_fault(
-                            "CUTEX_BOOTSTRAP_TEST_POST_ID_ACTION",
-                            &request.action_id,
-                        )
-                    {
-                        // Abrupt creator exit: no Rust destructors and no
-                        // host coredump service or large core artifact.
-                        std::process::exit(86);
-                    }
-                }
-                Err(error) => {
-                    if let Some(native_session_id) = error.known_native_session_id.as_deref() {
-                        self.capture_native_session(request, native_session_id)?;
-                    } else if !error.outcome_unknown {
-                        self.mark_native_bootstrap_retryable(request)?;
-                    }
-                    return Err(lifecycle_error(error));
-                }
-            }
-        } else if action.known_native_session_id.is_none()
-            && action.phase == AgentActionPhase::NativeBootstrapPending
-        {
-            return Err(AgentManagementError::OwnerActionRequired(
-                "native bootstrap outcome is unknown; no second Agent was created".to_string(),
-            ));
-        }
+        let (prepared, bootstrap_acknowledged) = self.prepare_native_creation(
+            request, action, spec, permit.as_ref(), None, lifecycle,
+        )?;
+        action = prepared;
         let native_session_id = action.known_native_session_id.clone().ok_or_else(|| {
             AgentManagementError::OwnerActionRequired(
                 "captured native session identity is unavailable".to_string(),
@@ -2331,10 +2637,8 @@ impl AgentManagementProvider {
         if action.known_successor_cutex_session.is_none() {
             request.revalidate_helper(self)?;
             let cutex_session_id = if let Some(permit) = &permit {
-                if !bootstrap_acknowledged {
-                    lifecycle
-                        .confirm_reviewed_bootstrap(permit, &native_session_id)
-                        .map_err(lifecycle_error)?;
+                if !bootstrap_acknowledged && !staged_ack {
+                    self.confirm_reviewed_bootstrap(request, lifecycle, permit, &native_session_id)?;
                 }
                 crate::session::creation_identity::with_action(
                     &format!("agent-action:{}",request.action_id.as_str()),
@@ -2405,7 +2709,9 @@ impl AgentManagementProvider {
                     .map_err(lifecycle_error)?;
             } else {
                 let agent = self.active_agent(&request.project_id, &cutex_session_id)?;
-                recover_runtime_for_agent(&agent, lifecycle)?;
+                recover_runtime_for_agent(&agent, lifecycle, || {
+                    lifecycle.observe(&agent.cutex_session_id).map_err(lifecycle_error)
+                })?;
                 lifecycle
                     .online_managed(
                         &RuntimeExecutionPermit {
@@ -2426,7 +2732,9 @@ impl AgentManagementProvider {
                     .map_err(lifecycle_error)?;
             } else {
                 let agent = self.active_agent(&request.project_id, &cutex_session_id)?;
-                recover_runtime_for_agent(&agent, lifecycle)?;
+                recover_runtime_for_agent(&agent, lifecycle, || {
+                    lifecycle.observe(&agent.cutex_session_id).map_err(lifecycle_error)
+                })?;
                 lifecycle
                     .online_managed(
                         &RuntimeExecutionPermit {
@@ -2593,12 +2901,12 @@ impl AgentManagementProvider {
         request: &AuthorizedAgentManagementRequest<'_>,
         cutex_session_id: &CutexSessionId,
         lifecycle: &dyn AgentLifecycle,
-    ) -> Result<(ManagedAgentRecord, AgentRuntimeObservation), AgentManagementError> {
+    ) -> Result<(ManagedAgentRecord, AgentRuntimeObservation, bool), AgentManagementError> {
         let agent = self.active_agent(&request.project_id, cutex_session_id)?;
-        recover_runtime_for_agent(&agent, lifecycle)?;
-        let before = lifecycle
-            .observe(cutex_session_id)
-            .map_err(lifecycle_error)?;
+        recover_runtime_for_agent(&agent, lifecycle, || {
+            self.observe_existing(request, cutex_session_id, lifecycle)
+        })?;
+        let before = self.observe_existing(request, cutex_session_id, lifecycle)?;
         let registered_sequence = self.action_phase_sequence(request)?;
         self.check_automatic_online().map_err(|error| AgentManagementError::OwnerActionRequired(error.to_string()))?;
         lifecycle
@@ -2620,7 +2928,8 @@ impl AgentManagementProvider {
         let agent = self.active_agent(&request.project_id, cutex_session_id)?;
         validate_identity_preserved(&before, &after)?;
         validate_ready(&agent, &after)?;
-        Ok((agent, after))
+        let changed = !before.active || before.runtime_generation != after.runtime_generation;
+        Ok((agent, after, changed))
     }
 
     fn offline_existing(
@@ -2629,14 +2938,25 @@ impl AgentManagementProvider {
         cutex_session_id: &CutexSessionId,
         occurrence_fence: Option<&RuntimeOccurrenceFence>,
         lifecycle: &dyn AgentLifecycle,
-    ) -> Result<(ManagedAgentRecord, AgentRuntimeObservation), AgentManagementError> {
+    ) -> Result<(ManagedAgentRecord, AgentRuntimeObservation, bool), AgentManagementError> {
         let agent = self.active_agent(&request.project_id, cutex_session_id)?;
-        let before = lifecycle
-            .observe(cutex_session_id)
-            .map_err(lifecycle_error)?;
+        let before = self.observe_existing(request, cutex_session_id, lifecycle)?;
         self.check_pa_director_runtime()
             .map_err(|error| AgentManagementError::OwnerActionRequired(error.to_string()))?;
         match occurrence_fence {
+            Some(fence) if fence.is_proven_absent()
+                && recovered_scope_timeout(&*self.store.snapshot_shared()?, &request.action_id) =>
+            {
+                let sequence = self.action_phase_sequence(request)?;
+                lifecycle.finish_offline_scope_timeout(cutex_session_id, fence, &|| {
+                    anyhow::ensure!(super::host_hold::host_fence_registered(), "offline host fence lost");
+                    self.ensure_action_unchanged(request, sequence)?;
+                    self.reauthorize_runtime_observation(request)?;
+                    anyhow::ensure!(self.active_agent(&request.project_id, cutex_session_id)? == agent,
+                        "offline target changed");
+                    Ok(())
+                }).map_err(lifecycle_error)?;
+            }
             Some(fence) => lifecycle
                 .offline_if_occurrence(cutex_session_id, fence)
                 .map_err(lifecycle_error)?,
@@ -2644,9 +2964,7 @@ impl AgentManagementProvider {
                 .offline(cutex_session_id)
                 .map_err(lifecycle_error)?,
         }
-        let after = lifecycle
-            .observe(cutex_session_id)
-            .map_err(lifecycle_error)?;
+        let after = self.observe_existing(request, cutex_session_id, lifecycle)?;
         validate_identity_preserved(&before, &after)?;
         if after.app_server_runtime
             || !after.runtime_agent_ids.is_empty()
@@ -2656,7 +2974,9 @@ impl AgentManagementProvider {
                 "offline Agent still exposes a runtime endpoint".to_string(),
             ));
         }
-        Ok((agent, after))
+        let changed = before.active || before.app_server_runtime
+            || !before.runtime_agent_ids.is_empty() || !before.agent_bus_endpoint_ids.is_empty();
+        Ok((agent, after, changed))
     }
 
     fn close_existing(
@@ -2753,12 +3073,15 @@ impl AgentManagementProvider {
         }
     }
 
-    fn reject_active_collision(
-        &self,
-        spec: &ManagedAgentSpec,
-        caller: &CutexSessionId,
-    ) -> Result<(), AgentManagementError> {
-        self.reject_active_collision_except(spec, None, caller)
+    fn check_new_formal_name(&self, name: &str, predecessor: Option<&str>) -> Result<(), AgentManagementError> {
+        if predecessor.is_some_and(|old| crate::agent_names::profile_name_key(old) == crate::agent_names::profile_name_key(name)) {
+            return Ok(());
+        }
+        crate::agent_names::check_account_collision(name, || {
+            Ok(self.current_name_snapshot()?.agents.values().map(|agent| agent.spec.name.clone()).collect())
+        }).map_err(|error| error.downcast::<crate::agent_names::NameError>()
+            .map(AgentManagementError::NameConflict)
+            .unwrap_or(AgentManagementError::PersistenceUnavailable))
     }
 
     /// Active Agent names are unique; the cwd is not (2026-10-11: a Director
@@ -2809,6 +3132,7 @@ impl AgentManagementProvider {
                 | AgentManagementError::NotFound(_)
                 | AgentManagementError::Conflict(_)
                 | AgentManagementError::ConflictDetail(_)
+                | AgentManagementError::NameConflict(_)
         );
         let response = error_response(&request.action_id, error);
         let recorded = self.store.with_state(true, |mut state| {
@@ -2853,12 +3177,21 @@ impl AgentManagementProvider {
         request: &AuthorizedAgentManagementRequest<'_>,
         native_session_id: &str,
     ) -> Result<AgentActionRecord, AgentManagementError> {
+        self.persist_native_session(request, native_session_id, AgentActionPhase::NativeSessionCaptured)
+    }
+
+    fn persist_native_session(
+        &self,
+        request: &AuthorizedAgentManagementRequest<'_>,
+        native_session_id: &str,
+        phase: AgentActionPhase,
+    ) -> Result<AgentActionRecord, AgentManagementError> {
         if native_session_id.trim().is_empty() {
             return Err(AgentManagementError::OwnerActionRequired(
                 "native bootstrap returned an empty session identity".to_string(),
             ));
         }
-        self.update_action(request, AgentActionPhase::NativeSessionCaptured, |action| {
+        self.update_action(request, phase, |action| {
             if let Some(existing) = action.known_native_session_id.as_deref() {
                 if existing != native_session_id {
                     return Err(AgentManagementError::OwnerActionRequired(
@@ -2984,6 +3317,20 @@ impl AgentManagementProvider {
                         retired_at: None,
                     },
                 );
+                let supplied = state.sparse_requests.get(&request.action_id)
+                    .filter(|sparse| sparse.request == *request.request && sparse.caller_cutex_session == invocation.caller_cutex_session)
+                    .filter(|_| super::member_scope::is_director(&state, &request.project_id, invocation.caller_cutex_session.as_str()))
+                    .and_then(|_| super::member_scope::initial(&state, &request.action_id));
+                let scope = supplied.unwrap_or_else(|| {
+                    if let AgentOperation::Replace { predecessor_cutex_session_id, .. } = &request.operation {
+                        super::member_scope::inherited(&state, &request.project_id, predecessor_cutex_session_id)
+                    } else {
+                        None
+                    }
+                });
+                if scope.is_some() {
+                    super::member_scope::set(&mut state, &request.project_id, cutex_session_id, scope)?;
+                }
             }
             let action = state
                 .actions
@@ -3012,7 +3359,7 @@ impl AgentManagementProvider {
         }
         self.check_pa_director_runtime()
             .map_err(|error| AgentManagementError::OwnerActionRequired(error.to_string()))?;
-        let state = self.store.snapshot()?;
+        let state = self.store.snapshot_shared()?;
         let current = state.actions.get(&request.action_id);
         if current.map(|action| action.phase_sequence) != expected_phase_sequence
             || current.is_some_and(|action| action.response.is_some())
@@ -3028,7 +3375,48 @@ impl AgentManagementProvider {
         &self,
         request: &AuthorizedAgentManagementRequest<'_>,
     ) -> Result<Option<u64>, AgentManagementError> {
-        Ok(self.store.snapshot()?.actions.get(&request.action_id).map(|action| action.phase_sequence))
+        Ok(self.store.snapshot_shared()?.actions.get(&request.action_id).map(|action| action.phase_sequence))
+    }
+
+    fn observe_existing(
+        &self,
+        request: &AuthorizedAgentManagementRequest<'_>,
+        id: &CutexSessionId,
+        lifecycle: &dyn AgentLifecycle,
+    ) -> Result<AgentRuntimeObservation, AgentManagementError> {
+        let sequence = self.action_phase_sequence(request)?;
+        let read = || -> anyhow::Result<_> {
+            let row = self.current_names_path.as_ref()
+                .map(|path| crate::session::store::session_record_at(path, id.as_str()))
+                .transpose()?.flatten();
+            Ok((row, self.active_agent(&request.project_id, id)?))
+        };
+        let had_fence = super::host_hold::host_fence_registered();
+        let evidence = read().map_err(|error| AgentManagementError::OwnerActionRequired(error.to_string()))?;
+        let observed = outside_host_fence("observe existing runtime", || lifecycle.observe(id))?;
+        if had_fence && !super::host_hold::host_fence_registered() {
+            return Err(AgentManagementError::HostBusy("runtime observation could not reacquire authority".into()));
+        }
+        self.ensure_action_unchanged(request, sequence)?;
+        self.reauthorize_runtime_observation(request)?;
+        if read().map_err(|error| AgentManagementError::OwnerActionRequired(error.to_string()))? != evidence {
+            return Err(AgentManagementError::Conflict("runtime_observation_changed"));
+        }
+        observed.map_err(lifecycle_error)
+    }
+
+    fn reauthorize_runtime_observation(
+        &self,
+        request: &AuthorizedAgentManagementRequest<'_>,
+    ) -> Result<(), AgentManagementError> {
+        if request.helper.is_none() && self.pa_director_runtime.is_none() {
+            let current = self.store.snapshot_shared()?;
+            let action = current.actions.get(&request.action_id)
+                .ok_or(AgentManagementError::Conflict("runtime_observation_action_missing"))?;
+            authorize_operation(&current, &action.caller_cutex_session,
+                &request.project_id, &request.operation)?;
+        }
+        Ok(())
     }
 
     fn ready_observation_for_action(
@@ -3040,21 +3428,29 @@ impl AgentManagementProvider {
         expected: Option<&AgentRuntimeObservation>,
     ) -> Result<AgentRuntimeObservation, AgentManagementError> {
         let claim = lifecycle.readiness_claim(id).map_err(lifecycle_error)?;
-        let result = if claim.is_some() {
-            outside_host_fence("Agent occurrence readiness", || lifecycle.observe_ready(id))?
+        let observed = if claim.is_some() {
+            let had_fence = super::host_hold::host_fence_registered();
+            let result = outside_host_fence("Agent occurrence readiness", || lifecycle.observe_ready(id))?;
+            if had_fence && !super::host_hold::host_fence_registered() {
+                return Err(AgentManagementError::HostBusy("runtime readiness could not reacquire authority".into()));
+            }
+            result
         } else {
-            // Non-Claude providers retain their existing synchronous observe
-            // under authority; do not introduce a new release window for them.
+            // An adapter without a durable claim has no occurrence witness
+            // for releasing authority during its synchronous observation.
             lifecycle.observe_ready(id)
         };
         // Reacquiring authority cannot turn an old wait into permission to
         // finish another action or operate on its replacement occurrence.
         self.ensure_action_unchanged(request, sequence)?;
+        if claim.is_some() {
+            self.reauthorize_runtime_observation(request)?;
+        }
         if lifecycle.readiness_claim(id).map_err(lifecycle_error)? != claim {
             return Err(lifecycle_error(LifecycleFailure::outcome_unknown(
-                "claude_readiness_occurrence_changed", "Runtime claim changed while reacquiring readiness authority; this readiness wait dispatched no input; inspect the original action for any earlier delivery")));
+                "runtime_readiness_occurrence_changed", "Runtime claim changed while reacquiring readiness authority; this readiness wait dispatched no input; inspect the original action for any earlier delivery")));
         }
-        let observed = result.map_err(lifecycle_error)?;
+        let observed = observed.map_err(lifecycle_error)?;
         if expected.is_some_and(|expected|
             expected.cutex_session_id != observed.cutex_session_id
                 || expected.native_session_id != observed.native_session_id
@@ -3062,7 +3458,7 @@ impl AgentManagementProvider {
                 || expected.runtime_agent_ids != observed.runtime_agent_ids)
         {
             return Err(lifecycle_error(LifecycleFailure::outcome_unknown(
-                "claude_readiness_occurrence_changed", "The newly started occurrence changed before readiness; this readiness wait dispatched no input; inspect the original action for any earlier delivery")));
+                "runtime_readiness_occurrence_changed", "The newly started occurrence changed before readiness; this readiness wait dispatched no input; inspect the original action for any earlier delivery")));
         }
         Ok(observed)
     }
@@ -3193,7 +3589,25 @@ impl AgentManagementProvider {
         digest: &Sha256,
         result: AgentManagementResult,
     ) -> Result<AgentManagementResponse, AgentManagementError> {
+        self.complete_with_operation_notice(request, digest, result, None)
+    }
+
+    fn complete_with_operation_notice(
+        &self,
+        request: &AuthorizedAgentManagementRequest<'_>,
+        digest: &Sha256,
+        result: AgentManagementResult,
+        change: Option<crate::agent_bus::operation_notices::Change>,
+    ) -> Result<AgentManagementResponse, AgentManagementError> {
         let archive_kind = self.completed_archive_disposition(request.request)?;
+        let ultrafast_policy = match &result {
+            AgentManagementResult::Created { observation, .. }
+            | AgentManagementResult::Replaced { observation, .. }
+            | AgentManagementResult::Lifecycle { observation, .. } if observation.app_server_runtime => {
+                super::profile_scope::observed_launch(observation.cutex_session_id.as_str(), observation.runtime_generation)
+            }
+            _ => None,
+        };
         let receipt = AgentManagementReceipt {
             schema: AgentManagementReceiptSchema::V1,
             action_id: request.action_id.clone(),
@@ -3210,14 +3624,28 @@ impl AgentManagementProvider {
             action_id: request.action_id.clone(),
             outcome: AgentManagementOutcome::Complete { receipt },
         };
-        let (response, event) = self.store.with_state(true, |mut state| {
+        let (response, event) = self.store.with_operation_state(true, |mut state, facts| {
             let action = state
                 .actions
                 .get_mut(&request.action_id)
                 .ok_or(AgentManagementError::InvalidStore)?;
             action.response = Some(response.clone());
+            if let Some(policy) = ultrafast_policy {
+                state.tool_action_receipts.insert(super::profile_scope::ultrafast_receipt_key(&request.action_id), policy);
+            }
             let (_, event) =
                 Self::record_phase_event(&mut state, request, AgentActionPhase::Complete, true)?;
+            if let Some(change) = change.filter(|_| request.role == AgentManagementRole::PersonalAssistant) {
+                use crate::agent_bus::operation_notices::{Actor, Fact};
+                if let AgentManagementOutcome::Complete { receipt } = &response.outcome {
+                    if let AgentManagementResult::Lifecycle { observation, .. } = &receipt.result {
+                        facts.push(Fact::member(event.event_id.clone(), chrono::Utc::now().timestamp(),
+                            Some(observation.runtime_generation), Actor::PersonalAssistant {
+                                session: event.presentation_owner_cutex_session_id.as_str().into(),
+                            }, change, observation.cutex_session_id.as_str().into(), Some(request.project_id.as_str().into())));
+                    }
+                }
+            }
             Ok((state, (response.clone(), event), true))
         })?;
         self.notify_phase(&event);
@@ -3422,12 +3850,20 @@ impl AgentManagementProvider {
                 | AgentOperation::Offline { cutex_session_id }
                 | AgentOperation::Restart { cutex_session_id, .. }
                 | AgentOperation::Close { cutex_session_id } => Some(cutex_session_id.clone()),
+                AgentOperation::Replace { .. } => action.known_successor_cutex_session.clone(),
                 AgentOperation::Create { .. }
                 | AgentOperation::QueryManaged
-                | AgentOperation::Replace { .. }
                 | AgentOperation::GrantOperator { .. }
                 | AgentOperation::RevokeOperator { .. }
                 | AgentOperation::DirectorRotate { .. } => None,
+            };
+            let detail = if request.operation.kind() == AgentOperationKind::Replace
+                && matches!(action.phase, AgentActionPhase::Configured | AgentActionPhase::Online)
+                && action.known_successor_cutex_session.is_some()
+            {
+                format!("{detail}; the successor is already a member. Retry the same action to finish verifying its runtime.")
+            } else {
+                detail.to_string()
             };
             let failure = AgentManagementFailureEvent {
                 schema: AgentManagementFailureSchema::V1,
@@ -3436,7 +3872,7 @@ impl AgentManagementProvider {
                 project_id: request.project_id.clone(),
                 operation: request.operation.kind(),
                 code: "owner_action_required".to_string(),
-                detail: detail.to_string(),
+                detail,
                 routing_status: if route_to_director_session.is_some() {
                     FailureRoutingStatus::Routable
                 } else {
@@ -3751,6 +4187,31 @@ fn offline_scope_timeout_candidate(action: &AgentActionRecord) -> Option<Vec<u32
     else {
         return None;
     };
+    scope_timeout_pids(failure)
+}
+
+fn scope_failure_matches(
+    state: &AgentManagementSnapshot, action: &AgentActionRecord, target: &CutexSessionId,
+) -> bool {
+    let Some(AgentManagementOutcome::OwnerActionRequired { failure }) =
+        action.response.as_ref().map(|response| &response.outcome)
+    else { return false };
+    failure.action_id == action.action_id && failure.project_id == action.project_id
+        && failure.target_cutex_session_id.as_ref() == Some(target)
+        && failure.event_id == format!("agent-management:{}:failure", action.action_id.as_str())
+        && failure.operation == AgentOperationKind::Offline
+        && state.failure_events.get(&failure.event_id) == Some(failure)
+}
+
+fn recovered_scope_timeout(state: &AgentManagementSnapshot, id: &AgentActionId) -> bool {
+    let event_id = format!("agent-management:{}:failure", id.as_str());
+    state.failure_events.get(&event_id).is_some_and(|failure| {
+        &failure.action_id == id && failure.operation == AgentOperationKind::Offline
+            && scope_timeout_pids(failure).is_some()
+    })
+}
+
+fn scope_timeout_pids(failure: &AgentManagementFailureEvent) -> Option<Vec<u32>> {
     let detail = failure
         .detail
         .strip_prefix("owner_action_required: ")
@@ -4539,6 +5000,31 @@ fn record_predates(created_at: &Rfc3339, reference: &Rfc3339) -> bool {
     }
 }
 
+fn name_collision_prefix(name: &str) -> String {
+    format!("the name '{name}' is held by the active Agent {name} (")
+}
+
+/// The durable refusal has the full holder ID. Render only that slot on the
+/// outgoing copy after releasing both locks. Never resolve the name again:
+/// its holder may already have changed, and the project text is user data.
+fn render_name_collision(
+    operation: &AgentOperation,
+    outcome: &mut AgentManagementOutcome,
+    display: impl FnOnce(&str) -> String,
+) {
+    let AgentManagementOutcome::NoWrite { code, detail } = outcome else { return };
+    if code != "active_agent_name_taken" || super::host_fence_registered() {
+        return;
+    }
+    let Some(spec) = operation.bootstrap_spec() else { return };
+    let prefix = name_collision_prefix(&spec.name);
+    let Some((id, _)) = detail.strip_prefix(&prefix).and_then(|tail| tail.split_once(", ")) else { return };
+    // A historical action may already contain a rendered suffix.
+    if id.starts_with("cutex.") && CutexSessionId::new(id).is_ok() {
+        detail.replace_range(prefix.len()..prefix.len() + id.len(), &display(id));
+    }
+}
+
 /// Refusal detail for a Create / Replace successor whose name an active Agent
 /// already holds: who holds it, whether the caller can see that Agent, and a
 /// free name to use instead.
@@ -4595,10 +5081,10 @@ fn active_name_taken_detail(
         None => "no project".to_string(),
     };
     format!(
-        "active_agent_name_taken: the name '{name}' is held by the active Agent {name} ({}, {project}); {visible}. \
+        "active_agent_name_taken: {}{holder_id}, {project}); {visible}. \
 Active Agent names are unique on this host (the cwd may be shared); nothing was created. \
 Choose another name such as '{suggestion}', or close or replace that Agent first.",
-        crate::short_ids::display(holder_id),
+        name_collision_prefix(name),
     )
 }
 
@@ -4636,6 +5122,9 @@ or create the Agent under a different name.",
 }
 
 fn lifecycle_error(error: LifecycleFailure) -> AgentManagementError {
+    if native_start_busy(&error) {
+        return AgentManagementError::RuntimeStartBusy(error.detail);
+    }
     let ambiguity = if error.outcome_unknown {
         " (external outcome unknown)"
     } else {
@@ -4645,6 +5134,12 @@ fn lifecycle_error(error: LifecycleFailure) -> AgentManagementError {
         "{}: {}{}",
         error.code, error.detail, ambiguity
     ))
+}
+
+fn native_start_busy(error: &LifecycleFailure) -> bool {
+    error.code == crate::schedules::runtime::RuntimeOnlineFailure::StartBusy.code()
+        && !error.outcome_unknown
+        && error.known_native_session_id.is_none()
 }
 
 fn operator_grant_revision(state: &AgentManagementSnapshot, project_id: &ProjectId) -> u64 {
@@ -4748,10 +5243,9 @@ fn complete_response(
 fn recover_runtime_for_agent(
     agent: &ManagedAgentRecord,
     lifecycle: &dyn AgentLifecycle,
+    observe: impl Fn() -> Result<AgentRuntimeObservation, AgentManagementError>,
 ) -> Result<RuntimeRecoveryOutcome, AgentManagementError> {
-    let before = lifecycle
-        .observe(&agent.cutex_session_id)
-        .map_err(lifecycle_error)?;
+    let before = observe()?;
     validate_recovery_spec(agent, &before)?;
     let outcome = lifecycle
         .recover_runtime(
@@ -4760,9 +5254,7 @@ fn recover_runtime_for_agent(
             &agent.spec,
         )
         .map_err(lifecycle_error)?;
-    let after = lifecycle
-        .observe(&agent.cutex_session_id)
-        .map_err(lifecycle_error)?;
+    let after = observe()?;
     validate_recovery_spec(agent, &after)?;
     validate_identity_preserved(&before, &after)?;
     if after.runtime_generation != before.runtime_generation {
@@ -4815,7 +5307,7 @@ fn validate_recovery_spec(
         return Err(managed_observation_mismatch("runtime recovery", "active"));
     }
     if let Some(field) = managed_spec_mismatch(agent, observation, groups_match) {
-        return Err(managed_observation_mismatch("runtime recovery", field));
+        return Err(managed_observation_mismatch("runtime recovery", &field));
     }
     Ok(())
 }
@@ -4840,7 +5332,7 @@ fn validate_managed_observation_groups(
     if let Some(field) = managed_spec_mismatch(agent, observation, groups_match) {
         return Err(managed_observation_mismatch(
             "managed Agent observation",
-            field,
+            &field,
         ));
     }
     if observation.runtime_generation == 0 {
@@ -4875,7 +5367,7 @@ fn validate_ready_with_groups(
     // include the deterministic cwd group. Both represent the same membership.
     let groups_match = observed_groups_match(agent, observation, expected_groups);
     if let Some(field) = managed_spec_mismatch(agent, observation, groups_match) {
-        return Err(managed_observation_mismatch("Agent readiness", field));
+        return Err(managed_observation_mismatch("Agent readiness", &field));
     }
     if observation.runtime_generation == 0 {
         return Err(managed_observation_mismatch(
@@ -4931,11 +5423,11 @@ fn managed_spec_mismatch(
     agent: &ManagedAgentRecord,
     observation: &AgentRuntimeObservation,
     groups_match: bool,
-) -> Option<&'static str> {
+) -> Option<String> {
     let spec = &agent.spec;
     // `profile` is mutable launch configuration/provenance. It is deliberately
     // excluded from the durable/native identity and stable-spec comparison.
-    if observation.cutex_session_id != agent.cutex_session_id {
+    let identity = if observation.cutex_session_id != agent.cutex_session_id {
         Some("cutex_session_id")
     } else if observation.native_session_id != agent.native_session_id {
         Some("native_session_id")
@@ -4949,15 +5441,12 @@ fn managed_spec_mismatch(
         Some("model")
     } else if observation.reasoning != spec.reasoning {
         Some("reasoning")
-    } else if observation.permissions != spec.permissions {
-        Some("permissions")
-    } else if let Some(field) = spec.codex_policy_mismatch(&observation.approval_policy, &observation.sandbox_mode) {
-        Some(field)
-    } else if !groups_match {
-        Some("groups")
     } else {
         None
-    }
+    };
+    identity.map(str::to_owned)
+        .or_else(|| spec.permission_mismatch(&observation.permissions, &observation.approval_policy, &observation.sandbox_mode))
+        .or_else(|| (!groups_match).then(|| "groups".to_owned()))
 }
 
 fn managed_observation_mismatch(context: &str, field: &str) -> AgentManagementError {
@@ -5012,9 +5501,13 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
 
     use super::*;
+    // Isolate execution mutex probes, account writers and managed archives.
+    // Archives try to register fake session IDs in the process-wide in-flight
+    // set, where an unrelated fixture may already be using the same ID.
     include!("provider_archive_tests.rs");
     include!("provider_host_hold_tests.rs");
     include!("provider_readiness_tests.rs");
+    include!("provider_start_delivery_tests.rs");
 
     const REAL_LEGACY_NO_SID_DETAIL: &str =
         "owner_action_required: native_session_unknown: native exec exited exit status: 1 without one captured SID";
@@ -5039,6 +5532,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeState {
+        starts: Vec<crate::agent_bus::model::AgentBusMessage>,
         readiness_scenario: Option<ReadinessScenario>,
         readiness_gate: Option<std::sync::Arc<OnlineGate>>,
         readiness_pid: Option<u32>,
@@ -5049,6 +5543,8 @@ mod tests {
         scope_timeout_path: Option<std::path::PathBuf>,
         scope_timeout_child: Option<std::process::Child>,
         scope_absence_unknown: bool,
+        scope_probe_hook: Option<Box<dyn FnOnce() + Send>>,
+        scope_observe_hook: Option<Box<dyn FnOnce() + Send>>,
         scope_fail_after_cleanup: bool,
         next_agent: u64,
         known_sid_bootstrap_failure: Option<String>,
@@ -5370,18 +5866,21 @@ mod tests {
             &self,
             id: &CutexSessionId,
             expected: &RuntimeOccurrenceFence,
+            revalidate: &dyn Fn() -> anyhow::Result<()>,
         ) -> Result<RuntimeOccurrenceFence, LifecycleFailure> {
             let mut state = self.state.lock().unwrap();
+            let hook = state.scope_probe_hook.take();
             let path = state
                 .scope_timeout_path
                 .as_ref()
                 .expect("scope fixture path");
-            let result = crate::session::offline_reconciliation::reconcile_offline_occurrence(
+            let result = crate::session::offline_reconciliation::reconcile_offline_occurrence_checked(
                 path,
                 id.as_str(),
                 "private-host",
                 expected,
                 |_| {
+                    if let Some(hook) = hook { hook(); }
                     anyhow::ensure!(
                         !state.scope_absence_unknown,
                         "scope observation unavailable"
@@ -5390,6 +5889,8 @@ mod tests {
                         expected,
                     )
                 },
+                revalidate,
+                |_| Ok(()),
             )
             .map_err(|e| {
                 LifecycleFailure::outcome_unknown("scope_absence_failed", e.to_string())
@@ -5558,7 +6059,13 @@ mod tests {
             let suffix = native_session_id
                 .strip_prefix("native-")
                 .unwrap_or(native_session_id);
-            let cutex_session_id = CutexSessionId::new(format!("cutex.agent-{suffix}")).unwrap();
+            // Native IDs can repeat across independent fake lifecycles. The
+            // adopted session still reaches the process-wide single-flight set.
+            let cutex_session_id = CutexSessionId::new(format!(
+                "cutex.agent-{suffix}-{}",
+                uuid::Uuid::new_v4().simple(),
+            ))
+            .unwrap();
             state.agents.insert(
                 cutex_session_id.clone(),
                 observation(&cutex_session_id, native_session_id, spec, true, 0),
@@ -5872,6 +6379,8 @@ mod tests {
             &self,
             cutex_session_id: &CutexSessionId,
         ) -> Result<AgentRuntimeObservation, LifecycleFailure> {
+            let hook = self.state.lock().unwrap().scope_observe_hook.take();
+            if let Some(hook) = hook { hook(); }
             self.state
                 .lock()
                 .unwrap()
@@ -5933,7 +6442,7 @@ mod tests {
             &self,
             _system: &crate::agent_bus::identity::AgentManagementSystemPrincipal,
             metadata: &AgentManagementMessageMetadata,
-            _to_agent: &CutexSessionId,
+            to_agent: &CutexSessionId,
             exact_message: &str,
             external_message_id: &str,
         ) -> Result<String, LifecycleFailure> {
@@ -5943,11 +6452,17 @@ mod tests {
                 metadata.requested_by_director.as_str()
             ));
             let next = state.messages.len() + 1;
-            Ok(state
-                .messages
-                .entry(external_message_id.to_string())
-                .or_insert_with(|| format!("message-{next}"))
-                .clone())
+            let id = state.messages.entry(external_message_id.to_string())
+                .or_insert_with(|| format!("message-{next}")).clone();
+            state.starts.push(serde_json::from_value(serde_json::json!({
+                "id":id, "from":crate::agent_management::AGENT_MANAGEMENT_SYSTEM_SENDER,
+                "to":"runtime-worker", "fromCutexSessionId":metadata.requested_by_director,
+                "toCutexSessionId":to_agent, "content":exact_message,
+                "deliveryMode":"after_turn", "triggerTurn":true, "createdAtEpochSecs":1,
+                "controlType":crate::agent_management::AGENT_MANAGEMENT_START_CONTROL_TYPE,
+                "controlPayload":metadata, "externalMessageId":external_message_id,
+            })).unwrap());
+            Ok(id)
         }
     }
 
@@ -5956,6 +6471,11 @@ mod tests {
             "cutex-am-{label}-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         ))
+    }
+
+    fn select_fixture_instance(root: &std::path::Path) -> impl Drop + use<> {
+        use crate::config::instance::{scoped_test_selection, Selection};
+        scoped_test_selection(Selection::Custom(root.join("instance")))
     }
 
     fn project() -> ProjectId {
@@ -5967,7 +6487,14 @@ mod tests {
     }
 
     fn action(value: &str) -> AgentActionId {
-        AgentActionId::new(value).unwrap()
+        // Reuse the action within each fixture thread, without colliding with
+        // another test's identically named request while the fence is released.
+        thread_local! {
+            static ACTION_NAMESPACE: uuid::Uuid = uuid::Uuid::new_v4();
+        }
+        ACTION_NAMESPACE.with(|namespace| {
+            AgentActionId::new(format!("{}:{value}", namespace.simple())).unwrap()
+        })
     }
 
     fn test_agent_cwd(name: &str) -> String {
@@ -6059,6 +6586,7 @@ mod tests {
                 authorized_director_session: session(director),
                 expected_authorized_director_session: expected.map(|value| session(value.0)),
                 expected_authority_epoch: expected.map(|value| value.1),
+                workspace_root: expected.is_none().then(|| std::env::temp_dir().to_string_lossy().into_owned()),
             })
             .unwrap()
     }
@@ -6108,6 +6636,7 @@ mod tests {
                 authorized_director_session: session("other"),
                 expected_authorized_director_session: Some(session("old")),
                 expected_authority_epoch: Some(1),
+                workspace_root: None,
             }),
             Err(AgentManagementError::Conflict("stale_project_authority"))
         );
@@ -6425,7 +6954,7 @@ mod tests {
                     && detail.contains("unsupported_claude_launch_permissions")
         ));
         assert_eq!(
-            state.phase_events["agent-management:create-legacy:phase:3"].phase,
+            state.phase_events[&format!("agent-management:{}:phase:3", legacy.action_id.as_str())].phase,
             AgentActionPhase::NoWrite
         );
         // Replaying the released action returns its terminal NoWrite and
@@ -6464,13 +6993,14 @@ mod tests {
             }
             let retry = create_request("create-retry", "worker", AgentStartMode::BootstrapOnly);
             let response = provider.execute(&invocation("cutex.director"), &retry, &lifecycle);
+            let expected_action = format!("'{}'", legacy.action_id.as_str());
             assert!(
                 matches!(
                     response.outcome,
                     AgentManagementOutcome::NoWrite { ref code, ref detail }
                         if code == "unresolved_agent_reservation"
                             && detail.starts_with("unfinished action")
-                            && detail.contains("'create-legacy'")
+                            && detail.contains(&expected_action)
                             && detail.contains("phase owner_action_required")
                             && detail.contains("name 'worker'")
                             && detail.contains("reservation-reconciliation")
@@ -6721,6 +7251,69 @@ mod tests {
             AgentManagementResult::Created { agent, .. } => agent.clone(),
             other => panic!("expected created result, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn independent_provider_fixtures_can_hold_their_flight_keys_together() {
+        use super::super::host_hold::InFlight;
+        let request = || {
+            let lifecycle = FakeLifecycle::default();
+            let spec = spec("worker");
+            let id = lifecycle.adopt_native("native-1", &spec).unwrap();
+            assert_eq!(lifecycle.adopt_native("native-1", &spec).unwrap(), id);
+            let action_id = action("online");
+            assert_eq!(action("online"), action_id);
+            AgentManagementRequest {
+                schema: AgentManagementSchema::V1,
+                action_id,
+                project_id: Some(project()),
+                operation: AgentOperation::Online {
+                    cutex_session_id: id,
+                    allow_unlisted: false,
+                },
+            }
+        };
+
+        let other = std::thread::spawn(request);
+        let first = in_flight_keys(&request());
+        let second = in_flight_keys(&other.join().unwrap());
+        let _first = InFlight::try_register(first.clone()).unwrap().unwrap();
+        assert!(InFlight::try_register(first).unwrap().is_none());
+        let _second = InFlight::try_register(second).unwrap().unwrap();
+    }
+
+    #[test]
+    fn director_online_returns_receipt_without_sending_a_lifecycle_notice() {
+        let root = root("director-online-receipt");
+        let _instance = select_fixture_instance(&root);
+        let provider = AgentManagementProvider::open(&root).unwrap();
+        bind(&provider, "bind", "cutex.director", None);
+        let lifecycle = FakeLifecycle::default();
+        let caller = invocation("cutex.director");
+        let created = completed(provider.execute(&caller,
+            &create_request("create", "worker-online-receipt", AgentStartMode::BootstrapOnly), &lifecycle));
+        let agent = created_agent(&created);
+        let request = |id, operation| AgentManagementRequest {
+            schema: AgentManagementSchema::V1, action_id: action(id), project_id: Some(project()), operation,
+        };
+        completed(provider.execute(&caller, &request("offline", AgentOperation::Offline {
+            cutex_session_id: agent.cutex_session_id.clone(),
+        }), &lifecycle));
+        let online = completed(provider.execute(&caller, &request("online", AgentOperation::Online {
+            cutex_session_id: agent.cutex_session_id.clone(), allow_unlisted: false,
+        }), &lifecycle));
+        assert!(matches!(online.result, AgentManagementResult::Lifecycle { observation, .. }
+            if observation.app_server_runtime));
+        assert_eq!(lifecycle.message_count(), 0);
+        let db = rusqlite::Connection::open(root.join("roster.sqlite3")).unwrap();
+        let has_facts: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='operation_notice_facts')", [], |row| row.get(0)).unwrap();
+        if has_facts {
+            let count: i64 = db.query_row("SELECT count(*) FROM operation_notice_facts", [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0);
+        }
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -7177,6 +7770,7 @@ mod tests {
     #[test]
     fn readiness_owner_action_replay_queues_custom_message_once_after_group_repair() {
         let root = root("readiness-group-replay");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::with_extra_online_group("unexpected-extra");
@@ -7325,15 +7919,16 @@ mod tests {
                 ..
             }
         ));
+        let session_id = created_agent(&bootstrap_receipt).cutex_session_id;
         assert_eq!(
             lifecycle.log()[..6],
             [
-                "prepare:worker-a",
-                "bootstrap:Hi.",
-                "adopt:native-1",
-                "configure:cutex.agent-1",
-                "recover:cutex.agent-1",
-                "online:cutex.agent-1"
+                "prepare:worker-a".to_string(),
+                "bootstrap:Hi.".to_string(),
+                "adopt:native-1".to_string(),
+                format!("configure:{}", session_id.as_str()),
+                format!("recover:{}", session_id.as_str()),
+                format!("online:{}", session_id.as_str()),
             ]
         );
         assert_eq!(
@@ -7356,10 +7951,11 @@ mod tests {
             } => assert_eq!(message_id, "message-1"),
             other => panic!("unexpected result: {other:?}"),
         }
-        assert!(lifecycle.log().iter().any(
-            |entry| entry
-                == "message:agent-management:create-custom:start:requested_by=cutex.director:Frozen assignment."
-        ));
+        let expected_delivery = format!(
+            "message:agent-management:{}:start:requested_by=cutex.director:Frozen assignment.",
+            custom.action_id.as_str(),
+        );
+        assert!(lifecycle.log().contains(&expected_delivery));
 
         let mut changed = custom.clone();
         if let AgentOperation::Create { spec, .. } = &mut changed.operation {
@@ -7569,6 +8165,7 @@ mod tests {
     #[test]
     fn lifecycle_preserves_durable_and_native_identity_and_close_soft_archives() {
         let root = root("lifecycle");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -7621,6 +8218,7 @@ mod tests {
         use crate::management::control_plane::*;
         use crate::session::{model::CutexSessionRecord, store::save_cutex_session_store_to_path};
         let root = root("import-lifecycle");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let path = root.join("sessions.json");
@@ -7966,6 +8564,7 @@ mod tests {
         use crate::session::store::save_cutex_session_store_to_path;
         for legacy in [false, true] {
             let root = root("scope-timeout-real-child");
+            let _instance = select_fixture_instance(&root);
             let provider = AgentManagementProvider::open(&root).unwrap();
             bind(&provider, "bind", "cutex.director", None);
             let lifecycle = FakeLifecycle::default();
@@ -8031,6 +8630,13 @@ mod tests {
             };
             assert!(failure.detail.contains("scope_terminate_timeout"));
             assert!(!crate::platform::process::process_is_running(pid));
+            let mut evidence = provider.store().snapshot().unwrap();
+            let receipt = evidence.actions[&request.action_id].clone();
+            assert!(scope_failure_matches(&evidence, &receipt, &created.cutex_session_id));
+            evidence.failure_events.get_mut(&failure.event_id).unwrap().detail.push('!');
+            assert!(!scope_failure_matches(&evidence, &receipt, &created.cutex_session_id));
+            evidence.failure_events.remove(&failure.event_id);
+            assert!(!scope_failure_matches(&evidence, &receipt, &created.cutex_session_id));
             if legacy {
                 provider
                     .store()
@@ -8053,6 +8659,42 @@ mod tests {
                 AgentManagementOutcome::Complete { .. }
             ));
             assert_eq!(crate::session::store::session_store_json_bytes(&path).unwrap(), bytes);
+            lifecycle.state.lock().unwrap().scope_absence_unknown = false;
+            // Exercise both release windows of the real same-ID recovery.
+            // A different thread must be able to take the host and session
+            // locks. A changed receipt after a successful proof must prevent
+            // cleanup, even on the legacy capture path.
+            let check_free = || {
+                let roster = provider.store().clone();
+                let path = path.clone();
+                move || {
+                    assert!(!crate::agent_management::host_fence_registered());
+                    std::thread::spawn(move || {
+                        let _host = roster.try_lock_delivery_mutations().unwrap().expect("host fence free");
+                        assert!(crate::session::store::try_with_session_store_lock(&path, || Ok(())).unwrap().is_some());
+                    }).join().unwrap();
+                }
+            };
+            let check = check_free();
+            let roster = provider.store().clone();
+            let action_id = request.action_id.clone();
+            lifecycle.state.lock().unwrap().scope_observe_hook = Some(Box::new(check_free()));
+            lifecycle.state.lock().unwrap().scope_probe_hook = Some(Box::new(move || {
+                check();
+                roster.with_state(true, |mut state| {
+                    let action = state.actions.get_mut(&action_id).unwrap();
+                    assert!(action.historical_runtime_occurrence_fence.take().is_some());
+                    Ok((state, (), true))
+                }).unwrap();
+            }));
+            let replay = provider.execute(&invocation("cutex.director"), &request, &lifecycle);
+            assert!(!matches!(replay.outcome, AgentManagementOutcome::Complete { .. }));
+            assert!(lifecycle.state.lock().unwrap().scope_probe_hook.is_none());
+            assert!(lifecycle.state.lock().unwrap().scope_observe_hook.is_none());
+            assert_eq!(crate::session::store::session_store_json_bytes(&path).unwrap(), bytes);
+            // Restore the persisted receipt before testing further drift.
+            lifecycle.state.lock().unwrap().scope_absence_unknown = true;
+            let _ = provider.execute(&invocation("cutex.director"), &request, &lifecycle);
             lifecycle.state.lock().unwrap().scope_absence_unknown = false;
             let mut changed =
                 crate::session::store::load_cutex_session_store_from_path(&path).unwrap();
@@ -8124,6 +8766,7 @@ mod tests {
     #[test]
     fn exact_restart_replay_reconciles_historical_offline_revision_conflict_once() {
         let root = root("restart-revision-conflict-replay");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = Arc::new(FakeLifecycle::default());
@@ -8154,7 +8797,8 @@ mod tests {
                 let lifecycle = Arc::clone(&lifecycle);
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
-                    let provider = AgentManagementProvider::open(root).unwrap();
+                    let _instance = select_fixture_instance(&root);
+                    let provider = AgentManagementProvider::open(&root).unwrap();
                     barrier.wait();
                     provider.execute(&invocation("cutex.director"), &request, lifecycle.as_ref())
                 })
@@ -8350,6 +8994,7 @@ mod tests {
     #[test]
     fn historical_restart_rechecks_fence_before_any_runtime_recovery_effect() {
         let root = root("restart-revision-conflict-pre-recovery-race");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = Arc::new(FakeLifecycle::default());
@@ -8450,6 +9095,7 @@ mod tests {
     #[test]
     fn historical_restart_fences_ambiguous_and_unavailable_occurrence_before_effect() {
         let root = root("restart-revision-conflict-ambiguous-occurrence");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -8502,6 +9148,7 @@ mod tests {
     #[test]
     fn historical_revision_conflict_replay_fences_authority_and_identity_drift() {
         let root = root("restart-revision-conflict-fences");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -8554,6 +9201,7 @@ mod tests {
     #[test]
     fn online_recovers_exact_live_claim_without_launching_a_child() {
         let root = root("online-recover-live");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -8598,6 +9246,7 @@ mod tests {
     #[test]
     fn legacy_unmigrated_online_and_restart_refuse_before_any_write_or_recovery() {
         let root = root("online-legacy-unmigrated");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -8669,6 +9318,7 @@ mod tests {
     fn online_recovery_accepts_empty_or_changed_observed_profile() {
         for (label, observed_profile) in [("empty", ""), ("changed", "quince")] {
             let root = root(&format!("online-recover-profile-{label}"));
+            let _instance = select_fixture_instance(&root);
             let provider = AgentManagementProvider::open(&root).unwrap();
             bind(&provider, "bind", "cutex.director", None);
             let lifecycle = FakeLifecycle::default();
@@ -8712,6 +9362,7 @@ mod tests {
     #[test]
     fn online_fences_dead_claim_before_one_replacement_launch() {
         let root = root("online-recover-dead");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -8790,6 +9441,7 @@ mod tests {
     #[test]
     fn recovered_runtime_with_a_different_generation_fails_closed() {
         let root = root("online-recover-generation-mismatch");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -8830,6 +9482,7 @@ mod tests {
     #[test]
     fn restart_adopts_exact_claim_before_launching_one_new_generation() {
         let root = root("restart-recover-live");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -8870,6 +9523,69 @@ mod tests {
     }
 
     #[test]
+    fn member_scope_is_created_once_and_inherited_by_replacement() {
+        let root = root("member-scope-create");
+        let _instance = select_fixture_instance(&root);
+        let provider = AgentManagementProvider::open(&root).unwrap();
+        bind(&provider, "bind", "cutex.director", None);
+        let lifecycle = FakeLifecycle::default();
+        let director = invocation("cutex.director");
+        let create = create_request("with-scope", "worker-old", AgentStartMode::BootstrapOnly);
+        provider.store().with_state(true, |mut state| {
+            state.sparse_requests.insert(create.action_id.clone(), super::super::SparseRequestRecord {
+                sparse_sha256: super::super::store::request_sha256(&create)?,
+                caller_cutex_session: director.caller_cutex_session.clone(),
+                request: create.clone(),
+                recorded_at: now(),
+            });
+            super::super::member_scope::remember_initial(&mut state, &create.action_id, Some("Backend release"));
+            Ok((state, (), true))
+        }).unwrap();
+        let predecessor = created_agent(&completed(provider.execute(&director, &create, &lifecycle)));
+        let scope = |id: &CutexSessionId| super::super::member_scope::inherited(
+            &provider.store().snapshot().unwrap(), &project(), id,
+        );
+        assert_eq!(scope(&predecessor.cutex_session_id).as_deref(), Some("Backend release"));
+        provider.store().with_state(true, |mut state| {
+            super::super::member_scope::set(&mut state, &project(), &predecessor.cutex_session_id, Some("Backend validation".into()))?;
+            Ok((state, (), true))
+        }).unwrap();
+        completed(provider.execute(&director, &create, &lifecycle));
+        assert_eq!(scope(&predecessor.cutex_session_id).as_deref(), Some("Backend validation"));
+        let request = AgentManagementRequest {
+            schema: AgentManagementSchema::V1,
+            action_id: action("replace-with-scope"),
+            project_id: Some(project()),
+            operation: AgentOperation::Replace {
+                bootstrap_intent: None,
+                predecessor_cutex_session_id: predecessor.cutex_session_id,
+                policy: AgentReplacePolicy::CloseBeforeCreate,
+                successor: spec("worker-new"),
+                start_mode: AgentStartMode::BootstrapOnly,
+                frozen_message: None,
+            },
+        };
+        let applied = completed(provider.execute(&director, &request, &lifecycle));
+        let AgentManagementResult::Replaced { successor, .. } = applied.result else {
+            panic!("expected replacement");
+        };
+        assert_eq!(scope(&successor.cutex_session_id).as_deref(), Some("Backend validation"));
+        // An older daemon can change the membership without knowing about scopes.
+        provider.store().with_state(true, |mut state| {
+            state.current_project_memberships.insert(successor.cutex_session_id.clone(),
+                super::super::CurrentProjectMembership {
+                    cutex_session_id: successor.cutex_session_id.clone(),
+                    project_id: Some(project()),
+                    revision: 2,
+                    updated_at: now(),
+                });
+            Ok((state, (), true))
+        }).unwrap();
+        assert_eq!(scope(&successor.cutex_session_id), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn replace_is_policy_ordered_composition_without_seat_state() {
         let root = root("replace");
         let provider = AgentManagementProvider::open(&root).unwrap();
@@ -8897,9 +9613,10 @@ mod tests {
         completed(provider.execute(&invocation("cutex.director"), &replace, &lifecycle));
         let log = lifecycle.log();
         let steps = &log[before..];
-        assert!(steps[0].starts_with("offline:"));
-        assert!(steps[1].starts_with("archive:"));
-        assert_eq!(steps[2], "prepare:worker-new");
+        assert_eq!(steps[0], "prepare:worker-new");
+        assert_eq!(steps[1], "bootstrap:Hi.");
+        assert!(steps[2].starts_with("offline:"));
+        assert!(steps[3].starts_with("archive:"));
         let snapshot = provider.store().snapshot().unwrap();
         assert_eq!(
             snapshot.projects.get(&project()).unwrap().authority_epoch,
@@ -8922,8 +9639,147 @@ mod tests {
     }
 
     #[test]
+    fn member_startup_retries_typed_create_and_replace_capacity_before_native_effects() {
+        let root = root("native-start-capacity");
+        let provider = AgentManagementProvider::open(&root).unwrap();
+        bind(&provider, "bind", "cutex.director", None);
+        let lifecycle = FakeLifecycle::default();
+        let director = invocation("cutex.director");
+        let busy = crate::schedules::runtime::RuntimeOnlineFailure::StartBusy.code();
+        let refuse_once = || {
+            let mut state = lifecycle.state.lock().unwrap();
+            state.definite_pre_sid_code = Some(busy);
+            state.definite_pre_sid_bootstrap_failures = 1;
+        };
+        let create = create_request("create-with-capacity", "worker", AgentStartMode::BootstrapOnly);
+        refuse_once();
+        let before_wait = crate::agent_management::host_fence_releases();
+        let predecessor = created_agent(&completed(provider.execute(&director, &create, &lifecycle)));
+        assert!(crate::agent_management::host_fence_releases() > before_wait);
+        assert_eq!(lifecycle.bootstrap_count(), 2);
+
+        let replace = AgentManagementRequest {
+            schema: AgentManagementSchema::V1,
+            action_id: action("replace-with-capacity"),
+            project_id: Some(project()),
+            operation: AgentOperation::Replace {
+                bootstrap_intent: None,
+                predecessor_cutex_session_id: predecessor.cutex_session_id.clone(),
+                policy: AgentReplacePolicy::CloseBeforeCreate,
+                successor: spec("worker"),
+                start_mode: AgentStartMode::BootstrapOnly,
+                frozen_message: None,
+            },
+        };
+        refuse_once();
+        let response = provider.execute(&director, &replace, &lifecycle);
+        assert_eq!(response, provider.execute(&director, &replace, &lifecycle));
+        assert!(matches!(completed(response).result, AgentManagementResult::Replaced { .. }));
+        assert_eq!(lifecycle.bootstrap_count(), 4);
+        assert!(!lifecycle.observe(&predecessor.cutex_session_id).unwrap().active);
+    }
+
+    #[test]
+    fn member_settlement_keeps_the_predecessor_until_the_successor_is_prepared() {
+        let root = root("replacement-staged");
+        let _instance = select_fixture_instance(&root);
+        let provider = AgentManagementProvider::open(&root).unwrap();
+        bind(&provider, "bind", "cutex.director", None);
+        let lifecycle = FakeLifecycle::default();
+        let director = invocation("cutex.director");
+        let predecessor = created_agent(&completed(provider.execute(
+            &director, &create_request("old", "worker", AgentStartMode::BootstrapOnly), &lifecycle,
+        )));
+        let replace = AgentManagementRequest {
+            schema: AgentManagementSchema::V1,
+            action_id: action("staged-replace"),
+            project_id: Some(project()),
+            operation: AgentOperation::Replace {
+                bootstrap_intent: None,
+                predecessor_cutex_session_id: predecessor.cutex_session_id.clone(),
+                policy: AgentReplacePolicy::CloseBeforeCreate,
+                successor: spec("worker"),
+                start_mode: AgentStartMode::CustomMessage,
+                frozen_message: Some("Continue the review.".into()),
+            },
+        };
+        lifecycle.state.lock().unwrap().definite_pre_sid_bootstrap_failures = 1;
+        assert!(matches!(
+            provider.execute(&director, &replace, &lifecycle).outcome,
+            AgentManagementOutcome::OwnerActionRequired { .. }
+        ));
+        assert!(lifecycle.observe(&predecessor.cutex_session_id).unwrap().active);
+        let action = provider.store().action(&replace.action_id).unwrap().unwrap();
+        assert!(action.native_bootstrap_retryable);
+        assert!(action.known_successor_cutex_session.is_none());
+
+        lifecycle.state.lock().unwrap().online_bus_failures = 1;
+        let failed = provider.execute(&director, &replace, &lifecycle);
+        let AgentManagementOutcome::OwnerActionRequired { failure } = failed.outcome else {
+            panic!("expected a retained member after online failure");
+        };
+        let action = provider.store().action(&replace.action_id).unwrap().unwrap();
+        let successor = action.known_successor_cutex_session.unwrap();
+        assert_eq!(failure.target_cutex_session_id.as_ref(), Some(&successor));
+        assert!(failure.detail.contains("successor is already a member"));
+        assert_eq!(action.phase, AgentActionPhase::Configured);
+        assert!(action.response.is_none());
+        assert!(!lifecycle.observe(&predecessor.cutex_session_id).unwrap().active);
+        assert!(!lifecycle.observe(&successor).unwrap().app_server_runtime);
+        assert_eq!(lifecycle.message_count(), 0);
+        let bootstrap_count = lifecycle.bootstrap_count();
+
+        drop(provider);
+        let reopened = AgentManagementProvider::open(&root).unwrap();
+        let result = reopened.execute(&director, &replace, &lifecycle);
+        assert_eq!(result, reopened.execute(&director, &replace, &lifecycle));
+        let AgentManagementResult::Replaced { successor: agent, .. } = completed(result).result else {
+            panic!("expected replacement receipt");
+        };
+        assert_eq!(agent.cutex_session_id, successor);
+        assert_eq!(lifecycle.bootstrap_count(), bootstrap_count);
+        assert_eq!(lifecycle.message_count(), 1);
+    }
+
+    #[test]
+    fn member_settlement_accepts_equivalent_permission_aliases_and_reports_real_drift() {
+        let root = root("replacement-permissions");
+        let provider = AgentManagementProvider::open(&root).unwrap();
+        bind(&provider, "bind", "cutex.director", None);
+        let lifecycle = FakeLifecycle::default();
+        let mut agent = created_agent(&completed(provider.execute(
+            &invocation("cutex.director"), &create_request("old", "worker", AgentStartMode::BootstrapOnly),
+            &lifecycle,
+        )));
+        agent.spec.permissions = "danger-full-access".into();
+        agent.spec.sandbox_mode = "danger-full-access".into();
+        agent.spec.approval_policy = "never".into();
+        let mut observed = ready_observation(&agent);
+        observed.permissions = "full-access".into();
+        validate_managed_observation_identity(&agent, &observed).unwrap();
+        validate_ready(&agent, &observed).unwrap();
+
+        observed.permissions = "workspace-write".into();
+        observed.sandbox_mode = "workspace-write".into();
+        let error = validate_managed_observation_identity(&agent, &observed).unwrap_err().to_string();
+        assert!(error.contains("expected \"danger-full-access\", observed \"workspace-write\""), "{error}");
+    }
+
+    #[test]
     fn replace_close_policies_recover_after_process_loss_without_duplicate_successors_or_messages()
     {
+        if crate::test_support::test_runs_in_private_home(
+            "agent_management::provider::tests::replace_close_policies_recover_after_process_loss_without_duplicate_successors_or_messages",
+        ) {
+            return;
+        }
+        let mut profiles = crate::profiles::model::AccountsStore::default();
+        profiles.accounts.push(serde_json::from_value(serde_json::json!({
+            "id":"allowed-profile", "name":"Allowed Profile"
+        })).unwrap());
+        crate::config::atomic::write_private_pretty_json_atomic(
+            &crate::config::paths::accounts_path().unwrap(), &profiles, "replacement recovery test",
+        ).unwrap();
         for (label, policy) in [
             (
                 "replace-close-before-crash",
@@ -8991,6 +9847,22 @@ mod tests {
 
             drop(provider);
             let reopened = Arc::new(AgentManagementProvider::open(&root).unwrap());
+            crate::agent_management::profile_scope::save(
+                reopened.store(),
+                &project(),
+                crate::agent_management::profile_scope::Update {
+                    expected_revision: 0,
+                    allowed_profile_ids: vec!["allowed-profile".into()],
+                    default_profile_id: None,
+                    ultrafast_policies: None,
+                },
+            ).unwrap();
+            let fresh = create_request("new-after-scope-change", "different-worker", AgentStartMode::BootstrapOnly);
+            assert!(matches!(
+                reopened.execute(&invocation("cutex.director"), &fresh, lifecycle.as_ref()).outcome,
+                AgentManagementOutcome::NoWrite { ref code, .. }
+                    if code == crate::agent_management::profile_scope::OUTSIDE
+            ));
             let mut threads = Vec::new();
             for _ in 0..2 {
                 let provider = Arc::clone(&reopened);
@@ -9034,6 +9906,7 @@ mod tests {
     #[test]
     fn predecessor_close_reconciliation_fences_identity_changes() {
         let mismatch_root = root("replace-close-mismatch");
+        let _instance = select_fixture_instance(&mismatch_root);
         let mismatch_provider = AgentManagementProvider::open(&mismatch_root)
             .unwrap()
             .with_fail_after_predecessor_close_once();
@@ -9066,13 +9939,14 @@ mod tests {
                 .outcome,
             AgentManagementOutcome::OwnerActionRequired { .. }
         ));
-        assert_eq!(mismatch_lifecycle.bootstrap_count(), 1);
+        assert_eq!(mismatch_lifecycle.bootstrap_count(), 2);
         std::fs::remove_dir_all(mismatch_root).unwrap();
     }
 
     #[test]
     fn deterministic_pre_effect_no_write_releases_only_the_cross_action_reservation() {
         let root = root("pre-effect-no-write");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -9103,7 +9977,9 @@ mod tests {
         // The successor name collides with an active member: a deterministic
         // pre-effect rejection.
         let stale = replace("stale-replace", "worker-taken");
+        let before = crate::short_ids::FENCED_DISPLAY_READS.get();
         let first = provider.execute(&invocation("cutex.director"), &stale, &lifecycle);
+        assert_eq!(crate::short_ids::FENCED_DISPLAY_READS.get(), before, "Replace read the display index under HostHold");
         assert!(matches!(
             first.outcome,
             AgentManagementOutcome::NoWrite { ref code, .. } if code == "active_agent_name_taken"
@@ -9156,6 +10032,7 @@ mod tests {
     #[test]
     fn definite_active_collision_releases_reservation_for_a_corrected_fresh_action() {
         let root = root("active-collision-no-write");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -9239,6 +10116,25 @@ mod tests {
     }
 
     #[test]
+    fn active_name_collision_renders_only_the_recorded_holder() {
+        use crate::short_ids::{Entry, Index};
+        let holder = "cutex.018ab123-0000-7000-8000-000000abc123";
+        let hidden = "cutex.018ab123-0000-7000-8000-000001abc123";
+        let index = Index::new([Entry::id(holder), Entry::id(hidden)]);
+        let request = create_request("name-render", "worker", AgentStartMode::BootstrapOnly);
+        let prefix = name_collision_prefix("worker");
+        let tail = format!(", project {holder}); it is not visible to you");
+        let original = format!("{prefix}{holder}{tail}");
+        let mut response = no_write(&request.action_id, "active_agent_name_taken", &original);
+        let wrong = create_request("other-name", "other", AgentStartMode::BootstrapOnly);
+        render_name_collision(&wrong.operation, &mut response.outcome, |_| unreachable!());
+        assert_eq!(no_write_detail(&response).1, original);
+        render_name_collision(&request.operation, &mut response.outcome, |id| index.short(id, 6));
+        assert_eq!(no_write_detail(&response).1, format!("{prefix}cutex.…0abc123{tail}"));
+        render_name_collision(&request.operation, &mut response.outcome, |_| unreachable!());
+    }
+
+    #[test]
     fn active_name_collision_names_the_holder_and_suggests_a_free_name() {
         let root = root("name-taken-detail");
         let provider = AgentManagementProvider::open(&root).unwrap();
@@ -9261,11 +10157,13 @@ mod tests {
         if let AgentOperation::Create { spec, .. } = &mut same.operation {
             spec.cwd = test_agent_cwd("somewhere-else");
         }
+        let before = crate::short_ids::FENCED_DISPLAY_READS.get();
         let (code, detail) = no_write_detail(&provider.execute(
             &invocation("cutex.director-a"),
             &same,
             &lifecycle,
         ));
+        assert_eq!(crate::short_ids::FENCED_DISPLAY_READS.get(), before, "Create read the display index under HostHold");
         assert_eq!(code, "active_agent_name_taken");
         assert!(detail.starts_with("the name 'worker' is held by"), "{detail}");
         assert!(!detail.contains("conflict:") && !detail.contains("active_agent_name_taken"), "{detail}");
@@ -9292,7 +10190,12 @@ mod tests {
     }
 
     #[test]
-    fn replace_may_reuse_the_predecessor_name_only_when_closing_it_first() {
+    fn profile_collision_blocks_new_create_and_allows_same_name_close_first_replace() {
+        if crate::test_support::test_runs_in_private_home(
+            "agent_management::provider::tests::profile_collision_blocks_new_create_and_allows_same_name_close_first_replace",
+        ) {
+            return;
+        }
         let root = root("replace-same-name");
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
@@ -9302,6 +10205,23 @@ mod tests {
             &create_request("create-old", "worker", AgentStartMode::BootstrapOnly),
             &lifecycle,
         )));
+        // Seed a collision that a previous release allowed.
+        let mut profiles = crate::profiles::model::AccountsStore::default();
+        profiles.accounts.push(crate::profiles::lifecycle::base_account(
+            "WORKER", crate::profiles::model::CliKind::Dsh, "dsh",
+        ));
+        profiles.accounts.push(crate::profiles::lifecycle::base_account(
+            "RESERVED", crate::profiles::model::CliKind::Dsh, "dsh",
+        ));
+        crate::profiles::store::save_store(&profiles).unwrap();
+        let (code, detail) = no_write_detail(&provider.execute(
+            &invocation("cutex.director"),
+            &create_request("blocked-profile-name", "reserved", AgentStartMode::BootstrapOnly),
+            &lifecycle,
+        ));
+        assert_eq!(code, "name_is_profile");
+        assert!(detail.contains("reserved-2"), "{detail}");
+        assert_eq!(lifecycle.bootstrap_count(), 1);
         let replace = |action_id: &str, policy: AgentReplacePolicy| AgentManagementRequest {
             schema: AgentManagementSchema::V1,
             action_id: action(action_id),
@@ -9339,6 +10259,7 @@ mod tests {
     #[test]
     fn restart_and_replace_accept_a_verbatim_spelling_of_the_spec_cwd() {
         let root = root("verbatim-cwd");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -9399,6 +10320,7 @@ mod tests {
     #[test]
     fn replace_stopped_before_its_successor_releases_the_name() {
         let root = root("replace-release");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::default();
@@ -9652,6 +10574,7 @@ mod tests {
     #[test]
     fn uncertain_pre_sid_outcome_remains_fenced_and_never_relaunches() {
         let root = root("pre-sid-uncertain");
+        let _instance = select_fixture_instance(&root);
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
         let lifecycle = FakeLifecycle::fail_bootstrap_once_with_uncertain_sid();
@@ -10089,6 +11012,7 @@ mod tests {
             ),
         ] {
             let root = root(&format!("interrupted-{label}"));
+            let _instance = select_fixture_instance(&root);
             let provider = AgentManagementProvider::open(&root).unwrap();
             bind(&provider, "bind", "cutex.director", None);
             let request = create_request("create", "worker", AgentStartMode::CustomMessage);
@@ -11048,6 +11972,12 @@ mod tests {
 
     #[test]
     fn exact_project_operator_can_query_and_run_each_ordinary_lifecycle_operation() {
+        // The provider's runtime reference lock still lives in the default instance.
+        if crate::test_support::test_runs_in_private_home(
+            "agent_management::provider::tests::exact_project_operator_can_query_and_run_each_ordinary_lifecycle_operation",
+        ) {
+            return;
+        }
         let root = root("operator-positive-lifecycle");
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);

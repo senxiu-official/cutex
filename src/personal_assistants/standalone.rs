@@ -515,8 +515,8 @@ impl BatchPlan {
     fn read_delete_result(&self, store: &Store) -> anyhow::Result<Option<serde_json::Value>> {
         use rusqlite::OptionalExtension;
         let bytes: Option<String> = store.connection()?.query_row(
-            "SELECT p.reply FROM pa_actions p JOIN pa_audit a ON (p.actor,p.action)=(a.actor,a.action)
-             WHERE p.actor=?1 AND p.action=?2 AND a.assistant=?3 AND a.verb='standaloneBatchDeleted'",
+            "SELECT p.reply FROM pa_actions p WHERE p.actor=?1 AND p.action=?2 AND EXISTS (
+             SELECT 1 FROM pa_audit a WHERE a.actor=p.actor AND a.action=p.action AND a.assistant=?3 AND a.verb='standaloneBatchDeleted')",
             rusqlite::params![self.actor_session_id,self.result_key(),self.assistant_id], |row| row.get(0),
         ).optional()?;
         bytes

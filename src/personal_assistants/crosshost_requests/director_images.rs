@@ -26,8 +26,8 @@ pub(crate) fn read_for_director(store:&super::super::Store, caller:&str, id:&str
     require(role!=Role::Observe,"attachmentForwardDenied")?;
     super::super::host::with_directory(|dir| {
         require(super::super::host::seat(dir,&intent.target.project_id)?==intent.director,"request_not_found")?;
-        let bytes: Option<Vec<u8>> = db.query_row("SELECT CASE WHEN ?6 THEN b.bytes END FROM pa_delivered_owner_images b JOIN pa_crosshost_requests r
-            ON r.request_id=b.communication WHERE b.recipient=?1 AND b.communication=?2 AND b.ordinal=?3 AND b.sha256=?4
+        let bytes: Option<Vec<u8>> = db.query_row("SELECT CASE WHEN ?6 THEN b.bytes END FROM pa_delivered_owner_images b JOIN pa_crosshost_requests r ON r.request_id=b.communication WHERE b.recipient=?1
+            AND b.communication=?2 AND b.ordinal=?3 AND b.sha256=?4
             AND r.intent=?5 AND r.state IN ('queued','accepted','completed')",
             params![caller,id,ordinal as i64,image.sha256,body,include_bytes],|r|r.get(0)).optional()?.ok_or_else(missing)?;
         let mut result=json!({"requestId":id,"ownerImages":[{"attachmentRef":image.attachment_ref,

@@ -3,6 +3,9 @@
 //! a durable idempotency claim before admission.
 use super::{
     auth::AgentContext,
+    evidence,
+    edit_actions::ReceiptCheck,
+    files,
     model::*,
     results::Projection,
     state::{self, Binding, Relay, State},
@@ -140,7 +143,7 @@ pub struct Authority {
     // Holds only trusted credential/fence data, never model text or page data.
     pub current: Arc<dyn Fn() -> bool + Send + Sync>,
     // The same credential/runtime fence without active-turn equality. Only the
-    // trusted completion hook may use this for an owner-only final capture.
+    // trusted completion hook and an authenticated status lookup may use it.
     pub identity_current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 #[derive(Clone)]
@@ -149,6 +152,11 @@ pub struct Plan {
     pub generation: String,
     pub lease_id: Option<String>,
     pub operation: Value,
+    pub open_visibility_ignored: bool,
+    // Captured before the write reservation. A replacement document may
+    // reuse a ref string but cannot receive this response policy.
+    pub dialog_page: Option<u64>,
+    pub(super) file_fence: Option<files::Fence>,
 }
 pub struct Admission {
     pub key: String,
@@ -167,6 +175,8 @@ pub(crate) struct Cached {
     pub bytes: usize,
     pub page_generation: Option<u64>,
     pub refs: Vec<String>,
+    locator_refs: bool,
+    pub replaces_refs: bool,
 }
 pub(crate) struct Command {
     pub key: String,
@@ -178,6 +188,11 @@ pub(crate) struct Command {
     pub lease_id: Option<String>,
     pub operation: Value,
     pub operation_kind: String,
+    pub(super) file_fence: Option<files::Fence>,
+    pub(super) download_input: bool,
+    pub(super) cancel_download: Option<String>,
+    pub open_visibility_ignored: bool,
+    pub dialog_page: Option<u64>,
     pub title: String,
     pub purpose: &'static str,
     pub deadline: Instant,
@@ -189,7 +204,10 @@ pub(crate) struct Command {
     pub code: Option<RelayError>,
     /// The desktop's checked failure detail, kept only with its own code.
     pub detail: Option<Value>,
+    dialog: Option<Value>,
     pub body: Option<Cached>,
+    status_evidence: Option<Value>,
+    evidence_until: Option<Instant>,
     pub claim: Option<crate::management::v2::request_idempotency::RequestClaim>,
     pub late_results: u64,
     pub open_lease: Option<String>,
@@ -204,16 +222,31 @@ pub struct Receipt {
     pub key: String,
     pub status: Status,
     pub dispatched: bool,
+    pub mutating: bool,
     pub operation_kind: String,
     pub code: Option<RelayError>,
     pub detail: Option<Value>,
     pub content: Option<Arc<super::retained::Body>>,
     pub claim: Option<crate::management::v2::request_idempotency::RequestClaim>,
 }
+// The status remains available to its authenticated owner even when
+// observations expire. Duplicate delivery also needs the original cached body.
+struct ReceiptView {
+    metadata: Value,
+    retained: bool,
+}
+
+pub(super) fn only_waits(actions: &Value) -> bool {
+    actions.as_array().is_some_and(|batch| {
+        !batch.is_empty() && batch.iter().all(|action| action["kind"] == "wait")
+    })
+}
 pub fn has_side_effects(operation: &Value) -> bool {
     match operation["kind"].as_str() {
         Some("tab.snapshot" | "tab.find" | "tab.screenshot" | "tabs.list" | "identities.list") => false,
         Some("tab.act") => operation["action"]["kind"] != "wait",
+        Some("tab.actBatch") => !only_waits(&operation["actions"]),
+        Some(files::KIND) => operation["mode"] != "downloads",
         _ => true,
     }
 }
@@ -222,9 +255,21 @@ fn targetless_operation(kind: &str) -> bool {
 }
 fn operation(input: &AgentCommand) -> Result<Value> {
     Ok(match input.tool.as_str() {
-        "browser_read" => json!({"kind":"tab.snapshot"}),
+        "browser_read" => {
+            let mut snapshot = json!({"kind":"tab.snapshot"});
+            if let Some(content) = input.arguments.get("content") {
+                snapshot["content"] = content.clone();
+            }
+            snapshot
+        }
         "browser_find" => json!({"kind":"tab.find","query":input.arguments["query"]}),
+        "browser_act" if input.arguments.get("actions").is_some() => {
+            let mut batch = json!({"kind":"tab.actBatch","actions":input.arguments["actions"]});
+            if input.arguments["snapshot"] == true { batch["snapshot"] = json!(true); }
+            batch
+        }
         "browser_act" => json!({"kind":"tab.act","action":input.arguments["action"]}),
+        files::TOOL => files::operation(&input.arguments),
         "browser_navigate" => json!({"kind":"tab.navigate","url":input.arguments["url"]}),
         "browser_screenshot" => {
             let mut value = json!({"kind":"tab.screenshot"});
@@ -258,6 +303,11 @@ impl Relay {
                 state::preferred_device(&state).ok_or(RelayError::new("browser_unavailable"))?;
             let identity = device.identity.clone();
             let negotiated = device.registration.identities_v1();
+            let visibility = if input.tool == "browser_open" { input.arguments.get("visible") } else { None };
+            let visibility_supported = device.registration.capabilities.iter().any(|cap| cap == OPEN_VISIBILITY_V1);
+            if let Some(visible) = visibility.filter(|_| visibility_supported) {
+                operation["visible"] = visible.clone();
+            }
             if let Some(requested) = input.arguments.get("identity") {
                 if negotiated {
                     operation["identity"] = requested.clone();
@@ -282,6 +332,9 @@ impl Relay {
                 generation: device.generation.clone(),
                 lease_id: None,
                 operation,
+                dialog_page: None,
+                open_visibility_ignored: visibility.is_some() && !visibility_supported,
+                file_fence: None,
             };
             drop(state);
             identity.check()?;
@@ -311,11 +364,33 @@ impl Relay {
             .filter(|d| d.sender.is_some() && d.generation == lease.generation)
             .ok_or(RelayError::new("browser_unavailable"))?;
         let identity = device.identity.clone();
+        super::locator::check(device, lease, &operation)?;
+        let dialog_page = super::click_dialog::page(&operation, device, lease)?;
+        if let Some(query) = operation.get("content") {
+            super::content::check_target(device, lease, query)?;
+        }
+        super::edit_actions::preflight(device, lease, &operation)?;
+        let task_files = operation["kind"] == files::KIND;
+        if task_files && !files::negotiated(&device.registration) {
+            return Err(RelayError::new("unsupported_operation"));
+        }
+        let file_fence = if task_files {
+            let fence = files::Fence::capture(lease, device)?.require_document()?;
+            if operation["ref"].as_str().is_some_and(|reference| !fence.covers_refs(lease) || !lease.refs.contains(reference)) {
+                return Err(RelayError::new("stale_ref"));
+            }
+            Some(fence)
+        } else {
+            None
+        };
         let plan = Plan {
             target: lease.view.target.clone(),
             generation: device.generation.clone(),
             lease_id: Some(lease.view.lease_id.clone()),
             operation,
+            dialog_page,
+            open_visibility_ignored: false,
+            file_fence,
         };
         drop(state);
         identity.check()?;
@@ -331,8 +406,7 @@ impl Relay {
         if admission.deadline.saturating_duration_since(now) <= DISPATCH_FLOOR {
             return Err(RelayError::new("deadline_exceeded"));
         }
-        if admission.deadline.saturating_duration_since(now) > Duration::from_secs(30)
-            || !identifier(&admission.request_id)
+        if !identifier(&admission.request_id)
             || !display_text(&admission.title, 200)
             || !matches!(admission.purpose, "agent" | "owner-turn-shot")
         {
@@ -364,6 +438,23 @@ impl Relay {
         if device.registration.host_id != admission.plan.target.host_id {
             return Err(RelayError::new("permission_denied"));
         }
+        let max = if files::transfer_deadline(&device.registration, &admission.plan.operation) {
+            files::TRANSFER_TIMEOUT
+        } else {
+            Duration::from_secs(30)
+        };
+        if admission.deadline.saturating_duration_since(now) > max {
+            return Err(RelayError::new("invalid_request"));
+        }
+        let task_files = admission.plan.operation["kind"] == files::KIND;
+        if task_files && (!files::negotiated(&device.registration) || admission.purpose != "agent") {
+            return Err(RelayError::new("unsupported_operation"));
+        }
+        let download_input = admission.purpose == "agent" && files::negotiated(&device.registration)
+            && files::may_start_download(&admission.plan.operation);
+        let cancel_download = (task_files && admission.plan.operation["mode"] == "cancelDownload")
+            .then(|| admission.plan.operation["downloadId"].as_str().map(str::to_owned)).flatten();
+        let mut file_fence = None;
         if let Some(id) = &admission.plan.lease_id {
             let lease = state
                 .leases
@@ -375,6 +466,14 @@ impl Relay {
                         && l.generation == admission.plan.generation
                 })
                 .ok_or(RelayError::new("lease_revoked"))?;
+            super::locator::check(device, lease, &admission.plan.operation)?;
+            super::click_dialog::recheck(&admission.plan.operation, device, lease, admission.plan.dialog_page)?;
+            if let Some(query) = admission.plan.operation.get("content") {
+                super::content::check_target(device, lease, query)?;
+            }
+            if super::edit_actions::required(&admission.plan.operation) {
+                super::edit_actions::preflight(device, lease, &admission.plan.operation)?;
+            }
             let reference = admission
                 .plan
                 .operation
@@ -385,6 +484,15 @@ impl Relay {
                 .is_some_and(|r| !lease.refs.contains(r))
             {
                 return Err(RelayError::new("stale_ref"));
+            }
+            if task_files {
+                let current = files::Fence::capture(lease, device)?;
+                if Some(&current) != admission.plan.file_fence.as_ref() || reference.is_some() && !current.covers_refs(lease) {
+                    return Err(RelayError::new("stale_ref"));
+                }
+                file_fence = Some(current);
+            } else if download_input {
+                file_fence = files::Fence::capture(lease, device).ok();
             }
         } else if !admission.plan.operation["kind"].as_str().is_some_and(targetless_operation) {
             return Err(RelayError::new("permission_denied"));
@@ -442,6 +550,11 @@ impl Relay {
                 lease_id: admission.plan.lease_id,
                 operation: admission.plan.operation,
                 operation_kind: kind,
+                file_fence,
+                download_input,
+                cancel_download,
+                open_visibility_ignored: admission.plan.open_visibility_ignored,
+                dialog_page: admission.plan.dialog_page,
                 title: admission.title,
                 purpose: admission.purpose,
                 deadline: admission.deadline,
@@ -452,7 +565,10 @@ impl Relay {
                 ended: None,
                 code: None,
                 detail: None,
+                dialog: None,
                 body: None,
+                status_evidence: None,
+                evidence_until: None,
                 claim: admission.claim,
                 late_results: 0,
                 open_lease: None,
@@ -468,7 +584,7 @@ impl Relay {
     }
     pub fn prepare_frame(&self, binding: &Binding<'_>, marker: &Value) -> Result<Option<Value>> {
         binding.identity.check()?;
-        let (key, current) = {
+        let (key, current, task_files) = {
             let state = self
                 .state
                 .lock()
@@ -487,15 +603,77 @@ impl Relay {
             if request.status != Status::Accepted {
                 return Ok(None);
             }
-            (request.key.clone(), Arc::clone(&request.authority.current))
+            let task_files = (request.operation_kind == files::KIND)
+                .then(|| (request.authority.agent.clone(), request.operation.clone()));
+            (request.key.clone(), Arc::clone(&request.authority.current), task_files)
         };
-        let authorized = current();
+        let authorize = (|| {
+            if !current() {
+                return Err(RelayError::new("permission_denied"));
+            }
+            if let Some((agent, operation)) = &task_files {
+                files::check_pause(&agent.session)?;
+                if operation["mode"] == "set" {
+                    files::verify_selection(agent, operation)?;
+                    if !current() {
+                        return Err(RelayError::new("permission_denied"));
+                    }
+                }
+            }
+            Ok(())
+        })();
         binding.identity.check()?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| RelayError::new("browser_unavailable"))?;
         state::validate_binding(&state, binding)?;
+        let refused = authorize.err().or_else(|| state.requests.get(&key).and_then(|request| {
+            if request.operation_kind == files::KIND {
+                let checked = (|| {
+                    let fence = request.file_fence.as_ref().ok_or(RelayError::new("permission_denied"))?;
+                    fence.check(&state, request)?;
+                    if let Some(reference) = request.operation["ref"].as_str() {
+                        let lease = request.lease_id.as_ref().and_then(|id| state.leases.get(id))
+                            .ok_or(RelayError::new("lease_revoked"))?;
+                        let device = state.devices.get(binding.device_id)
+                            .ok_or(RelayError::new("stale_connection"))?;
+                        super::locator::check(device, lease, &request.operation)?;
+                        if !fence.covers_refs(lease) || !lease.refs.contains(reference) {
+                            return Err(RelayError::new("stale_ref"));
+                        }
+                    }
+                    Ok(())
+                })();
+                return checked.err();
+            }
+            let lease_id = request.lease_id.as_ref()?;
+            let Some(lease) = state.leases.get(lease_id) else { return Some(RelayError::new("lease_revoked")); };
+            let device = state.devices.get(binding.device_id)?;
+            if super::edit_actions::required(&request.operation) {
+                if lease.view.state != "active" || lease.generation != request.generation
+                    || lease.view.target != request.target || lease.view.cutex_session_id != request.authority.agent.session
+                {
+                    return Some(RelayError::new("lease_revoked"));
+                }
+                if let Err(error) = super::edit_actions::preflight(device, lease, &request.operation) {
+                    return Some(error);
+                }
+            }
+            // A newer snapshot or navigation can invalidate an admitted ref
+            // while the queue still contains only a dispatch marker.
+            if request.operation.pointer("/action/ref").and_then(Value::as_str)
+                .is_some_and(|reference| !lease.refs.contains(reference)) {
+                return Some(RelayError::new("stale_ref"));
+            }
+            if let Some(query) = request.operation.get("content") {
+                if let Err(error) = super::content::check_target(device, lease, query) {
+                    return Some(error);
+                }
+            }
+            super::locator::check(device, lease, &request.operation)
+                .and_then(|_| super::click_dialog::recheck(&request.operation, device, lease, request.dialog_page)).err()
+        }));
         let request = state
             .requests
             .get_mut(&key)
@@ -503,13 +681,8 @@ impl Relay {
         if request.status != Status::Accepted {
             return Ok(None);
         }
-        if !authorized {
-            finish(
-                request,
-                Status::Failed,
-                Some(RelayError::new("permission_denied")),
-                None,
-            );
+        if let Some(error) = refused {
+            finish(request, Status::Failed, Some(error), None);
             self.changed.notify_all();
             return Ok(None);
         }
@@ -548,12 +721,18 @@ impl Relay {
         result.validate()?;
         binding.identity.check()?;
         let settings = crate::config::browser::current();
-        let (key, kind, current) = {
+        let (key, kind, current, batch_len, batch_snapshot, open_visibility_ignored, click,
+            action_evidence, error_evidence, locator, expected_dialog, content_query, edit_receipt, task_files) = {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| RelayError::new("browser_unavailable"))?;
-            state::validate_binding(&state, binding)?;
+            let device = state::validate_binding(&state, binding)?;
+            let capabilities = &device.registration.capabilities;
+            let action_evidence = device.registration.executor == "inApp"
+                && capabilities.iter().any(|cap| cap == ACTION_EVIDENCE_V1);
+            let error_evidence = action_evidence && capabilities.iter().any(|cap| cap == ERROR_DETAIL_V1);
+            let readback = capabilities.iter().any(|cap| cap == ACTION_BATCH_READBACK_V1);
             let request = state
                 .requests
                 .values_mut()
@@ -596,12 +775,56 @@ impl Relay {
                 request.key.clone(),
                 request.operation_kind.clone(),
                 Arc::clone(&request.authority.current),
+                request.operation["actions"].as_array().map(Vec::len),
+                request.operation["snapshot"] == true,
+                request.open_visibility_ignored,
+                matches!(request.operation["action"]["kind"].as_str(), Some("click" | "dblclick")),
+                action_evidence && request.lease_id.is_some(),
+                error_evidence && request.lease_id.is_some()
+                    && matches!(request.operation_kind.as_str(), "tab.act" | "tab.actBatch"),
+                super::locator::query(&request.operation).cloned(),
+                super::click_dialog::bound_click(&request.operation)
+                    .and_then(|a| a["dialog"]["type"].as_str()).map(str::to_owned),
+                request.operation.get("content").cloned(),
+                super::edit_actions::check_receipt(&request.operation, result.result.as_ref(), readback),
+                (request.operation_kind == files::KIND).then(|| (
+                    request.authority.agent.clone(), request.lease_id.clone(), request.operation.clone(),
+                )),
             )
         };
-        let authorized = current();
-        let projection = if result.status == Status::Succeeded && result.metadata_only != Some(true)
+        let authorized = current() && task_files.as_ref().is_none_or(|(agent, _, _)| files::check_pause(&agent.session).is_ok());
+        let mut content_page = None;
+        let projection = if authorized && result.status == Status::Succeeded && result.metadata_only != Some(true)
         {
-            Some(super::results::project(result.result.unwrap(), &kind))
+            let mut raw = result.result.unwrap();
+            let projected = if let Some((agent, lease, operation)) = &task_files {
+                (|| {
+                    let lease = lease.as_deref().ok_or(RelayError::new("invalid_result"))?;
+                    files::validate_response(&mut raw, operation, |download, file| {
+                        crate::management::v2::file_data::bind_browser_download(agent, &result.target, lease, download, file)
+                    })?;
+                    super::results::project_with_visibility(raw, &kind, open_visibility_ignored)
+                })()
+            } else if let Some(query) = &content_query {
+                super::content::project_page(raw, query).map(|(projection, page)| {
+                    content_page = Some(page);
+                    projection
+                })
+            } else if kind == "tab.actBatch" && !batch_snapshot && raw.get("snapshot").is_some() {
+                Err(RelayError::new("invalid_result"))
+            } else {
+                super::results::project_scoped(raw, &kind, open_visibility_ignored, action_evidence,
+                    locator.as_ref(), expected_dialog.as_deref())
+            };
+            Some(projected.and_then(|projected| {
+                if edit_receipt == ReceiptCheck::Invalid || projected.click_navigation && !click {
+                    return Err(RelayError::new("invalid_result"));
+                }
+                if kind == "tab.actBatch" && (batch_len.is_none() || projected.batch_len != batch_len) {
+                    return Err(RelayError::new("invalid_result"));
+                }
+                Ok(projected)
+            }))
         } else {
             None
         };
@@ -634,26 +857,93 @@ impl Relay {
         let mutating = request.mutating;
         let mut status = result.status;
         let mut code = result.error.as_ref().map(|e| RelayError::provider(&e.code));
-        let device_code = code;
-        let mut detail = result
-            .error
-            .as_ref()
-            .and_then(|e| e.detail.as_ref())
-            .and_then(crate::agent_bus::mcp_browser::failure_details);
+        let response_lease = request.lease_id.clone();
+        let raw_detail = result.error.as_ref().and_then(|e| e.detail.as_ref());
+        // A malformed extension cannot certify a dispatched write's failure.
+        let checked_evidence = raw_detail.and_then(|detail| detail.get("evidence"))
+            .map(|value| evidence::checked(value, error_evidence && status != Status::Succeeded))
+            .transpose();
+        let mut detail = raw_detail.and_then(crate::agent_bus::mcp_browser::legacy_failure_details);
+        let mut device_code = code;
+        match checked_evidence {
+            Ok(Some(value)) => {
+                if mutating && status != Status::OutcomeUnknown
+                    && ["downAck", "upAck", "trustedEvent", "navigation"].into_iter().any(|field| value.get(field).is_some()) {
+                    // Even a nominal refusal cannot release this write for
+                    // retry when the desktop has acknowledged input.
+                    status = Status::OutcomeUnknown;
+                    code = Some(RelayError::new("outcome_unknown"));
+                    device_code = code;
+                }
+                if value.get("navigation").is_some() {
+                    if let Some(lease) = response_lease.as_ref().and_then(|id| state.leases.get_mut(id)) {
+                        lease.refs.clear();
+                        lease.cursors.clear();
+                    }
+                }
+                detail.get_or_insert_with(|| json!({}))["evidence"] = value;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                status = if mutating { Status::OutcomeUnknown } else { Status::Failed };
+                code = Some(if mutating { RelayError::new("outcome_unknown") } else { error });
+                detail = None;
+            }
+        }
+        let request = state.requests.get(&key).unwrap();
+        if status == Status::Failed && request.cancel_download.is_some()
+            && code.is_some_and(|value| value.code == "invalid_request")
+            && detail.as_ref().is_some_and(|details| details["reason"] == "unknown_download")
+        {
+            code = Some(RelayError::new("browser_download_not_found"));
+        }
         if request.authority.actor.is_none() && code.is_some_and(|value| matches!(value.code,
             "identity_not_allowed" | "identity_unknown" | "identity_ambiguous" | "no_matching_tab"))
         {
             return Err(RelayError::new("invalid_result"));
         }
-        if status == Status::Failed && kind == "tab.act" && request.authority.actor.is_some()
-            && code.is_some_and(|value| value.code == "approval_required")
+        let approval_required = status == Status::Failed
+            && code.is_some_and(|value| value.code == "approval_required");
+        let mut input_refused = false;
+        if let Some(details) = detail.as_mut() {
+            let refusal = code
+                .and_then(|error| super::click_dialog::InputRefusal::from_error(error.code, details))
+                .filter(|refusal| status == Status::Failed && refusal.applies_to(&request.operation));
+            if let Some(refusal) = refusal {
+                let bound_click_negotiated = crate::management::v2::capabilities::MANAGEMENT_FEATURES.iter()
+                    .any(|(feature, _)| *feature == CLICK_DIALOG_V1)
+                    && state.devices.get(binding.device_id).is_some_and(super::click_dialog::negotiated);
+                *details = refusal.details(bound_click_negotiated);
+                input_refused = true;
+            } else if let Some(detail) = details.as_object_mut() {
+                if matches!(detail.get("reason").and_then(Value::as_str),
+                    Some(DIALOG_ACCEPT_NEEDS_BOUND_CLICK | DIALOG_PROMPT_NEEDS_EXPLICIT_TEXT))
+                {
+                    detail.remove("reason");
+                }
+                if detail.get("rule").is_some_and(|rule| rule == CLICK_WITH_DIALOG_RULE) {
+                    detail.remove("rule");
+                }
+            }
+        }
+        if approval_required && !input_refused
+            && (kind == "tab.act" || kind == files::KIND && request.operation["mode"] == "set")
+            && request.authority.actor.is_some()
         {
             detail.get_or_insert_with(|| json!({}))["reason"] = json!("send_confirmation");
         }
+        let projection = projection.map(|projected| {
+            if let Some(fence) = &request.file_fence {
+                if task_files.is_some() {
+                    fence.check(&state, request)?;
+                }
+            }
+            projected
+        });
         let mut valid_projection = None;
         if let Some(projected) = projection {
             match projected {
-                Ok(projected) => {
+                Ok(mut projected) => {
                     let lease_id = request
                         .lease_id
                         .as_ref()
@@ -678,8 +968,14 @@ impl Relay {
                             code = Some(RelayError::new("outcome_unknown"));
                         }
                     }
+                    if let Some((query, page)) = content_query.as_ref().zip(content_page.as_ref()) {
+                        if let Err(error) = page.accept(&mut state, binding, lease_id.as_deref(), query) {
+                            status = Status::Failed;
+                            code = Some(error);
+                        }
+                    }
                     if status == Status::Succeeded {
-                        if let Some(lease) = lease_id.and_then(|id| state.leases.get_mut(&id)) {
+                        if let Some(lease) = lease_id.filter(|_| kind != files::KIND).and_then(|id| state.leases.get_mut(&id)) {
                             if projected
                                 .page_generation
                                 .zip(lease.page_generation)
@@ -699,8 +995,14 @@ impl Relay {
                                 if let Some(tab) = &projected.opened {
                                     lease.identity = tab.identity.clone();
                                 }
-                                if projected.page_generation != lease.page_generation {
+                                // A same-document transition or provisional load
+                                // can invalidate refs before the generation changes.
+                                if projected.click_navigation || projected.evidence_navigation
+                                    || projected.page_generation != lease.page_generation {
                                     lease.refs.clear();
+                                    if content_page.is_none() {
+                                        lease.cursors.clear();
+                                    }
                                 }
                                 lease.page_generation = projected.page_generation;
                                 // browser_list shows where the tab is now, not where it was granted.
@@ -710,6 +1012,11 @@ impl Relay {
                             }
                         }
                         if status == Status::Succeeded {
+                            if projected.batch_outcome_unknown || edit_receipt == ReceiptCheck::UncertainStep {
+                                status = Status::OutcomeUnknown;
+                                code = Some(RelayError::new("outcome_unknown"));
+                                projected.content = crate::agent_bus::mcp_browser::tag_request(projected.content, request_id);
+                            }
                             valid_projection = Some(projected);
                         }
                     }
@@ -726,6 +1033,14 @@ impl Relay {
                     } else {
                         error
                     });
+                }
+            }
+        }
+        if device_code.is_some_and(|error| error.code == "stale_ref") {
+            if let Some(cursor) = content_query.as_ref().and_then(|q| q["cursor"].as_str()) {
+                let lease_id = state.requests.get(&key).and_then(|r| r.lease_id.clone());
+                if let Some(lease) = lease_id.and_then(|id| state.leases.get_mut(&id)) {
+                    lease.cursors.forget(cursor);
                 }
             }
         }
@@ -768,6 +1083,10 @@ impl Relay {
             request.detail = detail;
         }
         finish(request, status, code, valid_projection);
+        if request.status_evidence.is_some()
+            || request.detail.as_ref().is_some_and(|detail| detail.get("evidence").is_some()) {
+            request.evidence_until = request.ended.map(|ended| ended + Duration::from_secs(settings.image_retain_secs));
+        }
         let rejected_open = if status != Status::Succeeded {
             request.open_lease.clone()
         } else {
@@ -799,12 +1118,16 @@ impl Relay {
         }
         let request = state
             .requests
-            .get(key)
+            .get_mut(key)
             .ok_or(RelayError::new("request_result_not_retained"))?;
+        if request.evidence_until.is_some_and(|expires| Instant::now() >= expires) {
+            request.clear_evidence();
+        }
         Ok(Receipt {
             key: key.into(),
             status: request.status,
             dispatched: request.dispatched,
+            mutating: request.mutating,
             operation_kind: request.operation_kind.clone(),
             code: request.code,
             detail: request.detail.clone(),
@@ -812,32 +1135,68 @@ impl Relay {
             claim: request.claim.clone(),
         })
     }
+    pub(super) fn check_file_delivery(&self, key: &str, result: Option<&mut Value>) -> Result<()> {
+        let lock = || self.state.lock().map_err(|_| RelayError::new("browser_unavailable"));
+        let (agent, target, lease, generation, current, cancel_target) = {
+            let state = lock()?;
+            let request = state.requests.get(key).ok_or(RelayError::new("request_result_not_retained"))?;
+            let fence = request.file_fence.as_ref().ok_or(RelayError::new("permission_denied"))?;
+            fence.check(&state, request)?;
+            (request.authority.agent.clone(), request.target.clone(), request.lease_id.clone(), request.generation.clone(),
+                Arc::clone(&request.authority.current), request.cancel_download.clone())
+        };
+        if !current() {
+            return Err(RelayError::new("permission_denied"));
+        }
+        files::check_pause(&agent.session)?;
+        self.check_device(&target.device_id, &generation)?;
+        if let Some(result) = result {
+            let text = result.pointer_mut("/content/0/text").ok_or(RelayError::new("invalid_result"))?;
+            let mut body: Value = text.as_str()
+                .and_then(|text| serde_json::from_str(text).ok()).ok_or(RelayError::new("invalid_result"))?;
+            let lease = lease.as_deref().ok_or(RelayError::new("invalid_result"))?;
+            files::recheck_downloads(&mut body, cancel_target.as_deref(), |download, file| {
+                crate::management::v2::file_data::bind_browser_download(&agent, &target, lease, download, file)
+            })?;
+            if !current() {
+                return Err(RelayError::new("permission_denied"));
+            }
+            *text = json!(body.to_string());
+        }
+        let state = lock()?;
+        let request = state.requests.get(key).ok_or(RelayError::new("request_result_not_retained"))?;
+        request.file_fence.as_ref().ok_or(RelayError::new("permission_denied"))?.check(&state, request)
+    }
     pub fn delivered(&self, key: &str) {
         if let Ok(mut state) = self.state.lock() {
             super::shots::mark_delivered(&mut state, key);
             let Some(request) = state.requests.get_mut(key) else {
                 return;
             };
+            // Like a successful action body, failure values need only survive
+            // long enough to deliver the live receipt.
+            if let Some(value) = request.detail.as_mut().and_then(|detail| detail.get_mut("evidence")) {
+                evidence::omit_values(value);
+            }
             let lease_id = request
                 .lease_id
                 .clone()
                 .or_else(|| request.open_lease.clone());
             let generation = request.generation.clone();
-            let replaces_refs =
-                matches!(request.operation_kind.as_str(), "tab.snapshot" | "tab.find");
             if let Some(body) = request.body.take() {
                 if let Some(lease) = lease_id.and_then(|id| state.leases.get_mut(&id)) {
                     if lease.generation == generation
                         && lease.page_generation == body.page_generation
-                        && replaces_refs
+                        && body.replaces_refs
                     {
+                        lease.locator_refs = body.locator_refs;
                         lease.refs = body.refs.into_iter().collect();
                     }
                 }
             }
         }
     }
-    pub fn cancel(&self, key: &str, code: &'static str) -> Result<()> {
+    pub fn cancel(&self, key: &str, code: &'static str) -> Result<bool> {
         let mut state = self
             .state
             .lock()
@@ -847,17 +1206,97 @@ impl Relay {
             .get_mut(key)
             .ok_or(RelayError::new("stale_request"))?;
         if request.status.terminal() {
-            return Ok(());
+            return Ok(false);
         }
         cancel_locked(&mut state, key, code);
         self.changed.notify_all();
-        Ok(())
+        Ok(true)
     }
     pub fn metadata(&self, key: &str) -> Result<Value> {
-        let receipt = self.receipt(key)?;
-        Ok(
-            json!({"requestId":self.state.lock().map_err(|_|RelayError::new("browser_unavailable"))?.requests.get(key).map(|r|r.request_id.clone()).ok_or(RelayError::new("stale_request"))?,"status":receipt.status,"resultRetained":receipt.content.is_some(),"error":receipt.code.map(|e|json!({"code":e.code}))}),
-        )
+        let view = self.receipt_view(&self.receipt(key)?)?;
+        let mut metadata = view.metadata;
+        metadata["resultRetained"] = json!(view.retained);
+        Ok(metadata)
+    }
+
+    pub(super) fn can_redeliver_action(&self, receipt: &Receipt) -> bool {
+        receipt.content.is_some() && self.receipt_view(receipt).is_ok_and(|view| view.retained)
+    }
+
+    // The authenticated request scope owns the status. Only live observation
+    // rights to the original tab allow a dialog, evidence or cached action body.
+    fn receipt_view(&self, receipt: &Receipt) -> Result<ReceiptView> {
+        let lock = || self.state.lock().map_err(|_| RelayError::new("browser_unavailable"));
+        let state = lock()?;
+        let request = state.requests.get(&receipt.key)
+            .ok_or(RelayError::new("request_result_not_retained"))?;
+        let mut out = ReceiptView {
+            metadata: json!({"requestId":request.request_id,"status":receipt.status,
+                "error":receipt.code.map(|e|json!({"code":e.code}))}),
+            retained: false,
+        };
+        let dialog = receipt.status == Status::Succeeded && request.dialog.is_some();
+        let action_body = receipt.content.is_some()
+            && matches!(receipt.operation_kind.as_str(), "tab.act" | "tab.actBatch");
+        if !dialog && request.status_evidence.is_none() && !action_body {
+            out.retained = receipt.content.is_some();
+            return Ok(out);
+        }
+        let current = Arc::clone(&request.authority.identity_current);
+        let sequence = request.sequence;
+        let device = request.target.device_id.clone();
+        let generation = request.generation.clone();
+        drop(state);
+        // Credential checks run outside the relay lock. A disconnect or
+        // revocation cannot turn a completed write into a preflight refusal.
+        if !current() || self.check_device(&device, &generation).is_err() {
+            return Ok(out);
+        }
+        let state = lock()?;
+        let Some(request) = state.requests.get(&receipt.key)
+            .filter(|r| r.generation == generation && r.sequence == sequence && r.target.device_id == device
+                && Arc::ptr_eq(&current, &r.authority.identity_current))
+        else { return Ok(out); };
+        let Some(lease) = request.lease_id.as_ref().and_then(|id| state.leases.get(id))
+            .filter(|l| l.view.state == "active" && l.view.target == request.target
+                && l.generation == generation && l.view.cutex_session_id == request.authority.agent.session)
+        else { return Ok(out); };
+        let Some(device) = state.devices.get(&device).filter(|d| d.generation == generation && d.sender.is_some())
+        else { return Ok(out); };
+        if super::script_capabilities::check_control(device, lease).is_err() {
+            return Ok(out);
+        }
+        if dialog {
+            if super::click_dialog::check_control(device, lease).is_err() {
+                return Ok(out);
+            }
+            out.metadata["dialog"] = json!(request.dialog);
+        }
+        // Delivery, eviction or revocation may have raced the checks above.
+        out.retained = request.body.as_ref().zip(receipt.content.as_ref())
+            .is_some_and(|(body, cached)| Arc::ptr_eq(&body.value, cached));
+        if super::script_capabilities::supported(device, lease, ACTION_EVIDENCE_V1) {
+            if let Some(fields) = request.status_evidence.as_ref().and_then(Value::as_object) {
+                out.metadata.as_object_mut().unwrap().extend(fields.clone());
+            }
+        }
+        Ok(out)
+    }
+}
+impl Command {
+    fn evidence_expired(&self, now: Instant, retention: Duration) -> bool {
+        self.ended.is_some_and(|ended| now.saturating_duration_since(ended) >= retention)
+    }
+
+    fn clear_evidence(&mut self) {
+        self.status_evidence = None;
+        self.evidence_until = None;
+        if let Some(fields) = self.detail.as_mut().and_then(Value::as_object_mut) {
+            fields.remove("evidence");
+            if fields.is_empty() {
+                self.detail = None;
+            }
+        }
     }
 }
 fn cancel_locked(state: &mut State, key: &str, code: &'static str) {
@@ -915,8 +1354,13 @@ fn finish(
     request.status = status;
     request.code = code;
     request.ended = Some(Instant::now());
+    let locator_refs = super::locator::query(&request.operation).is_some();
+    request.dialog = projection.as_ref().and_then(|p| p.dialog.clone());
     request.operation = Value::Null;
     request.title.clear();
+    request.status_evidence = projection.as_ref().and_then(|p| p.status_evidence.clone())
+        .or_else(|| request.detail.as_ref().and_then(|detail| detail.get("evidence"))
+            .and_then(evidence::flags).map(|flags| json!({"evidence":flags})));
     request.body = projection.and_then(|p| {
         let bytes = serde_json::to_vec(&p.content).map_or(MAX_MESSAGE_BYTES + 1, |v| v.len());
         let image = if request.purpose == "owner-turn-shot" {
@@ -937,6 +1381,8 @@ fn finish(
             at: Instant::now(),
             page_generation: p.page_generation,
             refs: p.refs,
+            locator_refs,
+            replaces_refs: p.replaces_refs,
         })
     });
     audit(request);
@@ -999,6 +1445,7 @@ pub(crate) fn abort_matching(
     let mut open_leases = Vec::new();
     for request in state.requests.values_mut().filter(|r| predicate(r)) {
         request.body = None;
+        request.clear_evidence();
         if !request.status.terminal() {
             if let Some(id) = &request.open_lease {
                 open_leases.push(id.clone());
@@ -1047,6 +1494,9 @@ pub(crate) fn sweep_commands(
         {
             request.body = None;
         }
+        if request.evidence_until.is_some() && request.evidence_expired(now, retention) {
+            request.clear_evidence();
+        }
     }
     let mut total: usize = state
         .requests
@@ -1069,7 +1519,21 @@ pub(crate) fn sweep_commands(
 }
 
 #[cfg(test)]
+#[path = "files_review_tests.rs"]
+mod files_review_tests;
+
+#[cfg(test)]
+#[path = "files_b1_tests.rs"]
+mod files_b1_tests;
+
+#[cfg(test)]
 mod tests {
+    mod action_evidence;
+    mod action_navigation;
+    mod click_dialog;
+    mod content_read;
+    mod edit_actions;
+    mod joint;
     #[test]
     fn browser_busy_admission_causes_are_distinct_and_metadata_only() {
         use super::*;
@@ -1099,10 +1563,16 @@ mod tests {
             Self::with_identities(false)
         }
         fn with_identities(negotiated: bool) -> Self {
-            let relay = Arc::new(Relay::new());
+            Self::with_capabilities(if negotiated { vec![IDENTITIES_V1.into()] } else { Vec::new() })
+        }
+        fn with_capabilities(capabilities: Vec<String>) -> Self {
+            Self::with_executor_and_host(capabilities, "inApp", true)
+        }
+        fn with_executor_and_host(capabilities: Vec<String>, executor: &str, file_host: bool) -> Self {
+            let relay = Arc::new(Relay { file_host, ..Relay::new() });
             let identity = DesktopIdentity {
                 id: "root:test".into(),
-                valid: Arc::new(|| true),
+                valid: Arc::new(|| Ok(true)),
             };
             let registration = relay
                 .register(
@@ -1111,8 +1581,8 @@ mod tests {
                         device_id: "d".into(),
                         host_id: "local".into(),
                         provider_id: "browser".into(),
-                        executor: "inApp".into(),
-                        capabilities: if negotiated { vec![IDENTITIES_V1.into()] } else { Vec::new() },
+                        executor: executor.into(),
+                        capabilities,
                     },
                     10000,
                     30000,
@@ -1187,6 +1657,9 @@ mod tests {
                         .into(),
                     lease_id: Some(self.lease.clone()),
                     operation,
+                    open_visibility_ignored: false,
+                    dialog_page: None,
+                    file_fence: None,
                 },
                 title: "Observe".into(),
                 deadline: Instant::now() + COMMAND_TIMEOUT,
@@ -1208,6 +1681,302 @@ mod tests {
             }
             serde_json::from_value(value).unwrap()
         }
+    }
+
+    include!("locator_command_tests.rs");
+
+    #[test]
+    fn browser_dialog_accept_keeps_only_the_applicable_approval_reason() {
+        let f = Fixture::with_capabilities(vec![IDENTITIES_V1.into(), ACTION_BATCH_V1.into()]);
+        let accept = json!({"kind":"dialog","response":"accept"});
+        let dismiss = json!({"kind":"dialog","response":"dismiss"});
+        for (id, operation, code, reason, expected) in [
+            ("single", json!({"kind":"tab.act","action":accept}), "permission_denied",
+                DIALOG_ACCEPT_NEEDS_BOUND_CLICK, DIALOG_ACCEPT_NEEDS_BOUND_CLICK),
+            ("batch", json!({"kind":"tab.actBatch","actions":[{"kind":"wait","ms":20},accept]}), "permission_denied",
+                DIALOG_ACCEPT_NEEDS_BOUND_CLICK, DIALOG_ACCEPT_NEEDS_BOUND_CLICK),
+            ("legacy-bound", json!({"kind":"tab.act","action":accept}), "approval_required",
+                DIALOG_ACCEPT_NEEDS_BOUND_CLICK, DIALOG_ACCEPT_NEEDS_BOUND_CLICK),
+            ("dismiss", json!({"kind":"tab.act","action":dismiss}), "approval_required",
+                DIALOG_ACCEPT_NEEDS_BOUND_CLICK, "send_confirmation"),
+            ("older-desktop", json!({"kind":"tab.act","action":accept}), "approval_required",
+                "send_confirmation", "send_confirmation"),
+        ] {
+            let mut admission = f.admission(id, operation);
+            admission.authority.actor = Some(Actor::Agent);
+            f.relay.enqueue(admission).unwrap();
+            let frame = f.dispatch();
+            let mut result = f.result(&frame, "failed", None);
+            result.error = Some(DeviceError {
+                code: code.into(), detail: Some(json!({"reason":reason})),
+            });
+            f.relay.accept_result(&f.binding(), id, result).unwrap();
+            let receipt = f.relay.receipt(id).unwrap();
+            assert_eq!(receipt.status, Status::Failed);
+            assert_eq!(receipt.code.unwrap().code, code);
+            assert_eq!(receipt.detail.unwrap()["reason"], expected);
+        }
+    }
+
+    #[test]
+    fn browser_files_relay_negotiation_replay_and_lease_fence() {
+        // File dispatch checks pause admission against the default ask store.
+        if crate::test_support::test_runs_in_private_home(
+            "browser_relay::commands::tests::browser_files_relay_negotiation_replay_and_lease_fence",
+        ) {
+            return;
+        }
+        let input = AgentCommand { request_id: "files-list".into(), tool: files::TOOL.into(), arguments: json!({
+            "title":"Downloads","guestId":"g","mode":"downloads"}) };
+        let old = Fixture::new();
+        let agent = old.admission("agent", Value::Null).authority.agent;
+        assert_eq!(old.relay.plan(&agent, &input).err().unwrap().code, "unsupported_operation");
+        assert!(old.stream.receiver.try_recv().is_err());
+        let old_read = AgentCommand { request_id: "read".into(), tool: "browser_read".into(),
+            arguments: json!({"title":"Read","guestId":"g"}) };
+        assert_eq!(old.relay.plan(&agent, &old_read).unwrap().operation, json!({"kind":"tab.snapshot"}));
+
+        // Emulate both host-side capability gaps and an executor that cannot
+        // handle task files. The registration still connects for old reads.
+        for (host, executor) in [
+            (&[(files::BINARY_CAPABILITY, "binary")][..], "inApp"),
+            (&[(files::CAPABILITY, "files")][..], "inApp"),
+            (&[(files::BINARY_CAPABILITY, "binary"), (files::CAPABILITY, "files")][..], "extension"),
+        ] {
+            let fixture = Fixture::with_executor_and_host(vec![files::CAPABILITY.into()], executor, files::host_supports(host));
+            assert_eq!(fixture.relay.plan(&agent, &input).err().unwrap().code, "unsupported_operation");
+            assert!(fixture.stream.receiver.try_recv().is_err());
+            assert!(fixture.relay.plan(&agent, &old_read).is_ok());
+        }
+
+        let current = Fixture::with_capabilities(vec![files::CAPABILITY.into()]);
+        current.relay.state.lock().unwrap().leases.get_mut(&current.lease).unwrap().page_generation = Some(7);
+        current.relay.state.lock().unwrap().leases.get_mut(&current.lease).unwrap().refs.insert("r1".into());
+        let admission = |id: &str| {
+            let mut admission = current.admission(id, Value::Null);
+            admission.plan = current.relay.plan(&agent, &input).unwrap();
+            admission
+        };
+        assert!(!has_side_effects(&admission("same").plan.operation));
+        assert_eq!(current.relay.enqueue(admission("same")).unwrap(), "same");
+        assert_eq!(current.relay.enqueue(admission("same")).unwrap(), "same");
+        let frame = current.dispatch();
+        assert_eq!(frame["operation"], json!({"kind":files::KIND,"mode":"downloads"}));
+        assert_eq!(frame["leaseId"], current.lease);
+        assert_eq!(frame["turnId"], "turn1");
+        assert!(current.stream.receiver.try_recv().is_err(), "duplicate forwarded to desktop");
+        let result = |frame: &Value| current.result(frame, "succeeded", Some(json!({"kind":files::KIND,"mode":"downloads","downloads":[]})));
+        assert!(!current.relay.accept_result(&current.binding(), "same", result(&frame)).unwrap());
+        assert_eq!(current.relay.receipt("same").unwrap().status, Status::Succeeded);
+        assert!(current.relay.state.lock().unwrap().leases[&current.lease].refs.contains("r1"));
+        assert!(current.relay.accept_result(&current.binding(), "same", result(&frame)).unwrap());
+
+        let mut shot = admission("shot");
+        shot.purpose = "owner-turn-shot";
+        assert_eq!(current.relay.enqueue(shot).unwrap_err().code, "unsupported_operation");
+        current.relay.enqueue(admission("queued")).unwrap();
+        let marker = current.stream.receiver.recv().unwrap();
+        current.relay.state.lock().unwrap().leases.get_mut(&current.lease).unwrap().page_generation = Some(8);
+        assert!(current.relay.prepare_frame(&current.binding(), &marker).unwrap().is_none());
+        let queued = current.relay.receipt("queued").unwrap();
+        assert!(!queued.dispatched);
+        assert_eq!(queued.code.unwrap().code, "stale_ref");
+
+        current.relay.enqueue(admission("revoked")).unwrap();
+        let frame = current.dispatch();
+        current.relay.owner_revoke(&current.binding(), &current.lease).unwrap();
+        assert!(current.relay.accept_result(&current.binding(), "revoked", result(&frame)).unwrap());
+        assert!(current.relay.receipt("revoked").unwrap().content.is_none());
+        assert!(current.relay.plan(&agent, &input).is_err());
+    }
+
+    #[test]
+    fn browser_files_data_authority_follows_trigger_and_stops_on_cancel_navigation_or_revoke() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fixture = Fixture::with_capabilities(vec![files::CAPABILITY.into()]);
+        let mut state = fixture.relay.state.lock().unwrap();
+        let lease = state.leases.get_mut(&fixture.lease).unwrap();
+        lease.page_generation = Some(7);
+        lease.refs.insert("link".into());
+        drop(state);
+        let id = "a".repeat(32);
+        let active = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&active);
+        let mut click = fixture.admission("input", json!({"kind":"tab.act","action":{"kind":"click","ref":"link"}}));
+        click.authority.current = Arc::new(move || flag.load(Ordering::Relaxed));
+        fixture.relay.enqueue(click).unwrap();
+        let authorize = |token, session, guest, lease, download| {
+            fixture.relay.authorize_browser_download(token, session, guest, lease, "input", download)
+        };
+        assert!(authorize(None, "cutex.s", "g", &fixture.lease, &id).is_err(), "queued is not input");
+        let frame = fixture.dispatch();
+        assert_eq!(authorize(None, "cutex.s", "g", &fixture.lease, &id).unwrap().turn, "turn1");
+        assert!(authorize(Some("other-device"), "cutex.s", "g", &fixture.lease, &id).is_err());
+        assert!(authorize(None, "cutex.other", "g", &fixture.lease, &id).is_err());
+        assert!(authorize(None, "cutex.s", "other-guest", &fixture.lease, &id).is_err());
+        assert!(authorize(None, "cutex.s", "g", "other-lease", &id).is_err());
+        let click = fixture.result(&frame, "succeeded", Some(json!({"kind":"tab.act","pageGeneration":7})));
+        fixture.relay.accept_result(&fixture.binding(), "input", click).unwrap();
+        assert!(authorize(None, "cutex.s", "g", &fixture.lease, &id).is_ok());
+        active.store(false, Ordering::Relaxed);
+        assert!(authorize(None, "cutex.s", "g", &fixture.lease, &id).is_err(), "turn or identity is no longer current");
+        active.store(true, Ordering::Relaxed);
+
+        let input = AgentCommand { request_id: "cancel".into(), tool: files::TOOL.into(), arguments: json!({
+            "title":"Cancel","guestId":"g","mode":"cancelDownload","downloadId":id}) };
+        let mut cancel = fixture.admission("cancel", Value::Null);
+        cancel.plan = fixture.relay.plan(&cancel.authority.agent, &input).unwrap();
+        fixture.relay.enqueue(cancel).unwrap();
+        assert!(authorize(None, "cutex.s", "g", &fixture.lease, &id).is_ok());
+        let _ = fixture.dispatch();
+        assert!(authorize(None, "cutex.s", "g", &fixture.lease, &id).is_err());
+        let other_id = "b".repeat(32);
+        assert!(authorize(None, "cutex.s", "g", &fixture.lease, &other_id).is_ok());
+        fixture.relay.state.lock().unwrap().leases.get_mut(&fixture.lease).unwrap().page_generation = Some(8);
+        assert_eq!(authorize(None, "cutex.s", "g", &fixture.lease, &other_id).unwrap_err().code, "stale_ref");
+        fixture.relay.owner_revoke(&fixture.binding(), &fixture.lease).unwrap();
+        assert!(authorize(None, "cutex.s", "g", &fixture.lease, &other_id).is_err());
+    }
+
+    #[test]
+    fn browser_files_extended_deadline_requires_a_current_device_and_real_selection() {
+        let setup = |features: Vec<String>, host| {
+            let f = Fixture::with_executor_and_host(features, "inApp", host);
+            {
+                let mut state = f.relay.state.lock().unwrap();
+                let lease = state.leases.get_mut(&f.lease).unwrap();
+                lease.page_generation = Some(7);
+                lease.refs.insert("r1".into());
+            }
+            f
+        };
+        let full = vec![files::CAPABILITY.into(), files::TRANSFER_DEADLINE.into()];
+        let current = setup(full.clone(), true);
+        let legacy = setup(vec![files::CAPABILITY.into()], true);
+        let missing_base = setup(vec![files::TRANSFER_DEADLINE.into()], true);
+        let old_host = setup(full, false);
+        let command = |mode: &str, check_only| {
+            let mut arguments = json!({"title":"File","guestId":"g","mode":mode});
+            if mode == "set" {
+                arguments["ref"] = json!("r1");
+                arguments["fileRefs"] = json!(["cutex:file/example"]);
+                arguments["checkOnly"] = json!(check_only);
+            }
+            AgentCommand { request_id: "file".into(), tool: files::TOOL.into(), arguments }
+        };
+        let selection = command("set", false);
+        let prepare = |f: &Fixture, input: &AgentCommand| {
+            let mut admission = f.admission("file", Value::Null);
+            admission.plan = f.relay.plan(&admission.authority.agent, input)?;
+            admission.deadline = Instant::now() + files::TRANSFER_TIMEOUT;
+            Ok::<_, RelayError>(admission)
+        };
+        for denied in [&missing_base, &old_host] {
+            assert_eq!(prepare(denied, &selection).err().unwrap().code, "unsupported_operation");
+        }
+        assert_eq!(legacy.relay.enqueue(prepare(&legacy, &selection).unwrap()).unwrap_err().code, "invalid_request");
+        for ordinary in [command("set", true), command("downloads", false)] {
+            assert_eq!(current.relay.enqueue(prepare(&current, &ordinary).unwrap()).unwrap_err().code, "invalid_request");
+        }
+        current.relay.enqueue(prepare(&current, &selection).unwrap()).unwrap();
+        let state = current.relay.state.lock().unwrap();
+        assert!(state.requests["file"].deadline > Instant::now() + Duration::from_secs(200));
+        assert_eq!(state.requests["file"].status, Status::Accepted);
+    }
+
+    #[test]
+    fn browser_files_owned_status_and_cancel_survive_navigation_and_pause() {
+        use crate::{browser_relay::agent_api, management::v2::request_idempotency::{BeginRequest, RequestIdempotencyRepository}};
+        let _home = crate::config::paths::test_home_env_lock();
+        let fixture = Fixture::with_capabilities(vec![files::CAPABILITY.into()]);
+        fixture.relay.state.lock().unwrap().leases.get_mut(&fixture.lease).unwrap().page_generation = Some(2);
+        let root = std::env::temp_dir().join(format!("browser-files-control-{}", uuid::Uuid::new_v4()));
+        let repo = RequestIdempotencyRepository::open(&root, "fixture".into()).unwrap();
+        let mut admission = fixture.admission("file-command", Value::Null);
+        let agent = admission.authority.agent.clone();
+        let profile = agent_api::provision_status_test_profile(&agent.session, &root);
+        let input = AgentCommand { request_id: "file-command".into(), tool: files::TOOL.into(),
+            arguments: json!({"title":"Cancel a download","guestId":"g","mode":"cancelDownload","downloadId":"a".repeat(32)}) };
+        admission.plan = fixture.relay.plan(&agent, &input).unwrap();
+        let scope = agent_api::scope(&agent, "d");
+        admission.key = format!("{scope}\0file-command");
+        let BeginRequest::Forward(claim) = repo.begin(&scope, &input.request_id, &input.arguments).unwrap()
+            else { panic!() };
+        admission.claim = Some(claim);
+        let key = fixture.relay.enqueue(admission).unwrap();
+        fixture.dispatch();
+        {
+            let mut state = fixture.relay.state.lock().unwrap();
+            state.leases.get_mut(&fixture.lease).unwrap().page_generation = Some(3);
+            state.devices.get_mut("d").unwrap().tab_observations = Some((Instant::now(), [(
+                fixture.lease.clone(), TabObservation { lease_id: fixture.lease.clone(), committed_url: None,
+                    pending_url: None, title: String::new(), page_generation: 3, loading: false,
+                    controller: TabController::Owner, availability: TabAvailability::Paused }
+            )].into_iter().collect()));
+        }
+        assert!(fixture.relay.check_file_delivery(&key, None).is_err());
+        let view = |cancel| agent_api::owned_status(&fixture.relay, &repo, &agent, "file-command", cancel).unwrap();
+        assert_eq!(view(false).value["status"], "dispatched");
+        assert_eq!(view(true).value["cancelled"], true);
+        assert_eq!(fixture.stream.receiver.recv().unwrap()["kind"], "cancel");
+        assert_eq!(view(false).value["status"], "outcome_unknown");
+        assert_eq!(view(true).value["cancelled"], false);
+        assert_eq!(repo.browser_lookup(&agent_api::prefix(&agent), "file-command").unwrap()[0].state, "outcome_unknown");
+        drop(profile);
+        drop(repo);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn browser_files_direct_download_navigation_can_settle_without_replaying() {
+        let fixture = Fixture::with_capabilities(vec![files::CAPABILITY.into()]);
+        fixture.relay.state.lock().unwrap().leases.get_mut(&fixture.lease).unwrap().page_generation = Some(7);
+        let admission = |id: &str| fixture.admission(id, json!({"kind":"tab.navigate","url":"http://localhost/download"}));
+        fixture.relay.enqueue(admission("navigate")).unwrap();
+        let frame = fixture.dispatch();
+        let response = DeviceResult::parse(&serde_json::to_vec(&json!({
+            "dispatchSeq":frame["dispatchSeq"], "target":frame["target"], "operationKind":"tab.navigate",
+            "status":"outcome_unknown", "error":{"code":"outcome_unknown"},
+        })).unwrap()).unwrap();
+        fixture.relay.accept_result(&fixture.binding(), "navigate", response).unwrap();
+        let download = "f".repeat(32);
+        let import = |request| fixture.relay.authorize_browser_download(None, "cutex.s", "g", &fixture.lease, request, &download);
+        assert!(import("navigate").is_ok());
+        assert_eq!(fixture.relay.receipt("navigate").unwrap().status, Status::OutcomeUnknown);
+        fixture.relay.enqueue(admission("navigate")).unwrap();
+        assert!(fixture.stream.receiver.try_recv().is_err());
+
+        fixture.relay.enqueue(admission("expired")).unwrap();
+        let _ = fixture.dispatch();
+        fixture.relay.cancel("expired", "deadline_exceeded").unwrap();
+        assert_eq!(fixture.relay.receipt("expired").unwrap().status, Status::OutcomeUnknown);
+        assert!(import("expired").is_err(), "host-aborted navigation cannot authorize an import");
+    }
+
+    #[test]
+    fn browser_open_forwards_explicit_visibility_only_to_a_negotiated_device() {
+        let old = Fixture::new();
+        let fresh = Fixture::with_capabilities(vec![OPEN_VISIBILITY_V1.into()]);
+        let agent = old.admission("agent", json!({})).authority.agent;
+        let mut input = AgentCommand {
+            request_id: "fixture".into(), tool: "browser_open".into(),
+            arguments: json!({"title":"Open","url":"about:blank"}),
+        };
+        let default = old.relay.plan(&agent, &input).unwrap();
+        assert!(default.operation.get("visible").is_none());
+        assert!(!default.open_visibility_ignored);
+        for visible in [true, false] {
+            input.arguments["visible"] = json!(visible);
+            let legacy = old.relay.plan(&agent, &input).unwrap();
+            assert!(legacy.operation.get("visible").is_none());
+            assert!(legacy.open_visibility_ignored);
+            let negotiated = fresh.relay.plan(&agent, &input).unwrap();
+            assert_eq!(negotiated.operation["visible"], json!(visible));
+            assert!(!negotiated.open_visibility_ignored);
+        }
+        input.arguments["visible"] = json!("true");
+        assert_eq!(fresh.relay.plan(&agent, &input).err().unwrap().code, "invalid_request");
     }
 
     #[test]
@@ -1416,6 +2185,78 @@ mod tests {
             "stale_connection"
         );
     }
+    #[test]
+    fn disconnected_wait_batches_do_not_exhaust_session_writes() {
+        use super::super::agent_api::{begin_command, settle_receipt};
+        use crate::management::v2::request_idempotency::{BeginRequest, RequestIdempotencyRepository};
+        let root = std::env::temp_dir().join(format!("browser-waits-{}", uuid::Uuid::new_v4()));
+        let repo = RequestIdempotencyRepository::open(&root, "fixture".into()).unwrap();
+        let prefix = format!("browser:{}:", "a".repeat(64));
+        let scope = format!("{prefix}session:{}:d", "b".repeat(64));
+        let f = Fixture::with_capabilities(vec![ACTION_BATCH_V1.into()]);
+        let wait = json!({"kind":"wait","condition":{"kind":"load","state":"load"}});
+        let mut statuses = Vec::new();
+        for n in 0..=16 {
+            let id = format!("step-{n}");
+            let end = if n == 16 { json!({"kind":"click","ref":"r1"}) } else { wait.clone() };
+            let input = AgentCommand {
+                request_id: id.clone(), tool: "browser_act".into(),
+                arguments: json!({"guestId":"g","title":"Observe","actions":[wait,end]}),
+            };
+            input.validate().unwrap();
+            let mut admission = f.admission(&id, Value::Null);
+            admission.plan = f.relay.plan(&admission.authority.agent, &input).unwrap();
+            let canonical = json!({"tool":input.tool,"arguments":input.arguments});
+            admission.claim = match begin_command(&repo, &scope, &input, false, &canonical).unwrap() {
+                BeginRequest::Forward(claim) => Some(claim),
+                BeginRequest::CapacityExceeded(full) => panic!("step {n}: {}", full.details()),
+                _ => panic!("unexpected replay"),
+            };
+            f.relay.enqueue(admission).unwrap();
+            f.dispatch();
+            f.relay.cancel(&id, "cancelled").unwrap();
+            f.stream.receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+            let receipt = f.relay.receipt(&id).unwrap();
+            settle_receipt(&repo, &receipt).unwrap();
+            statuses.push(receipt.status);
+        }
+        for (n, status) in statuses.iter().enumerate().take(16) {
+            assert_eq!(*status, Status::Cancelled);
+            assert!(repo.browser_lookup(&prefix, &format!("step-{n}")).unwrap().is_empty());
+        }
+        assert_eq!(statuses[16], Status::OutcomeUnknown);
+        assert_eq!(repo.browser_lookup(&prefix, "step-16").unwrap()[0].state, "outcome_unknown");
+        drop(repo);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn browser_action_batch_requires_opt_in_and_retains_partial_results() {
+        let command = AgentCommand {
+            request_id: "batch".into(),
+            tool: "browser_act".into(),
+            arguments: json!({"guestId":"g","title":"Fill form","actions":[
+                {"kind":"fill","ref":"r1","text":"a"},
+                {"kind":"click","ref":"r2"}
+            ]}),
+        };
+        let old = Fixture::new();
+        let agent = old.admission("batch", json!({})).authority.agent;
+        assert_eq!(old.relay.plan(&agent, &command).err().unwrap().code, "browser_action_batch_unavailable");
+        let capable = Fixture::with_capabilities(vec![ACTION_BATCH_V1.into()]);
+        let plan = capable.relay.plan(&agent, &command).unwrap();
+        assert_eq!(plan.operation["kind"], "tab.actBatch");
+        capable.relay.enqueue(capable.admission("batch", plan.operation)).unwrap();
+        let frame = capable.dispatch();
+        let result = capable.result(&frame, "succeeded", Some(json!({"kind":"tab.actBatch","steps":[
+            {"status":"done"},{"status":"failed","code":"approval_required"}
+        ]})));
+        capable.relay.accept_result(&capable.binding(), "batch", result).unwrap();
+        let receipt = capable.relay.receipt("batch").unwrap();
+        assert_eq!(receipt.status, Status::Succeeded);
+        assert!(receipt.content.is_some());
+    }
+
     #[test]
     fn browser_command_model_refs_only_activate_on_successful_delivery() {
         let f = Fixture::new();

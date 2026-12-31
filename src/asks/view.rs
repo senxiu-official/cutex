@@ -35,6 +35,65 @@ fn cleanup_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     super::parse_time(value)
 }
 
+pub(crate) struct CleanupBounds {
+    scope: Value,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    after: Option<(chrono::DateTime<chrono::Utc>, String)>,
+}
+
+impl CleanupBounds {
+    pub(crate) fn parse(
+        filter: &super::store::AskFilter, peer: Option<&str>, updated_before: Option<&str>,
+        cursor: Option<&str>, limit: usize,
+    ) -> Result<Self, super::store::AskError> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use super::store::AskError;
+        let invalid = |detail| AskError::new("invalid_request", detail);
+        if !(1..=1000).contains(&limit) {
+            return Err(invalid("limit must be 1..=1000"));
+        }
+        let cutoff = updated_before.map(|value| cleanup_time(value)
+            .ok_or_else(|| invalid("updatedBefore must be an RFC3339 timestamp"))).transpose()?;
+        let scope = json!({
+            "project": filter.project, "requester": filter.requester,
+            "target": filter.target, "state": filter.state, "involving": filter.involving,
+            "peer": peer, "updatedBefore": cutoff.map(|at| at.to_rfc3339()),
+        });
+        let after = cursor.map(|encoded| {
+            if encoded.is_empty() || encoded.len() > 8192 {
+                return Err(invalid("invalid asks cursor"));
+            }
+            let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid("invalid asks cursor"))?;
+            let decoded: CleanupCursor = serde_json::from_slice(&bytes)
+                .map_err(|_| invalid("invalid asks cursor"))?;
+            if decoded.version != 1 || decoded.scope != scope || decoded.ask_id.is_empty()
+                || decoded.ask_id.len() > 256 || decoded.ask_id.chars().any(char::is_control)
+            {
+                return Err(invalid("asks cursor does not match this query"));
+            }
+            let at = cleanup_time(&decoded.updated_at).ok_or_else(|| invalid("invalid asks cursor timestamp"))?;
+            if cutoff.is_some_and(|cutoff| at > cutoff) {
+                return Err(invalid("asks cursor exceeds updatedBefore"));
+            }
+            Ok((at, decoded.ask_id))
+        }).transpose()?;
+        Ok(Self { scope, cutoff, after })
+    }
+
+    pub(crate) fn includes(&self, at: chrono::DateTime<chrono::Utc>, id: &str) -> bool {
+        self.cutoff.is_none_or(|cutoff| at <= cutoff)
+            && self.after.as_ref().is_none_or(|(time, key)| (at, id) > (*time, key.as_str()))
+    }
+
+    pub(crate) fn encode(&self, at: chrono::DateTime<chrono::Utc>, id: &str) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let payload = CleanupCursor {
+            version: 1, updated_at: at.to_rfc3339(), ask_id: id.to_owned(), scope: self.scope.clone(),
+        };
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("cursor contains only JSON values"))
+    }
+}
+
 /// Oldest update first, ties by ask ID ascending. `updated_before` is an
 /// inclusive RFC3339 instant (desktop age >= minAge). All predicates and the
 /// exclusive cursor boundary apply BEFORE limit. A cursor carries its key,
@@ -49,37 +108,8 @@ pub fn cleanup_page<'a>(
     cursor: Option<&str>,
     limit: usize,
 ) -> Result<CleanupPage<'a>, super::store::AskError> {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use super::store::AskError;
-    let invalid = |detail| AskError::new("invalid_request", detail);
-    if !(1..=1000).contains(&limit) {
-        return Err(invalid("limit must be 1..=1000"));
-    }
-    let cutoff = updated_before.map(|value| cleanup_time(value)
-        .ok_or_else(|| invalid("updatedBefore must be an RFC3339 timestamp"))).transpose()?;
-    let scope = json!({
-        "project": filter.project, "requester": filter.requester,
-        "target": filter.target, "state": filter.state, "involving": filter.involving,
-        "peer": peer, "updatedBefore": cutoff.map(|at| at.to_rfc3339()),
-    });
-    let after = cursor.map(|encoded| {
-        if encoded.is_empty() || encoded.len() > 8192 {
-            return Err(invalid("invalid asks cursor"));
-        }
-        let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid("invalid asks cursor"))?;
-        let decoded: CleanupCursor = serde_json::from_slice(&bytes)
-            .map_err(|_| invalid("invalid asks cursor"))?;
-        if decoded.version != 1 || decoded.scope != scope || decoded.ask_id.is_empty()
-            || decoded.ask_id.len() > 256 || decoded.ask_id.chars().any(char::is_control)
-        {
-            return Err(invalid("asks cursor does not match this query"));
-        }
-        let at = cleanup_time(&decoded.updated_at).ok_or_else(|| invalid("invalid asks cursor timestamp"))?;
-        if cutoff.is_some_and(|cutoff| at > cutoff) {
-            return Err(invalid("asks cursor exceeds updatedBefore"));
-        }
-        Ok((at, decoded.ask_id))
-    }).transpose()?;
+    let bounds = CleanupBounds::parse(filter, peer, updated_before, cursor, limit)?;
     let mut rows = Vec::new();
     for ask in state.asks.values().filter(|ask| filter.matches(ask)) {
         if peer.is_some_and(|id| !ask.remote.as_ref().is_some_and(|remote| remote.peer_id == id)
@@ -89,11 +119,10 @@ pub fn cleanup_page<'a>(
         let Some(at) = super::parse_time(&ask.updated_at) else {
             // A malformed stored timestamp cannot satisfy an age filter.
             // Without an age filter report the bad row rather than omitting it.
-            if cutoff.is_some() { continue; }
+            if bounds.cutoff.is_some() { continue; }
             return Err(AskError::new("asks_unavailable", "ask has an invalid updatedAt timestamp"));
         };
-        if cutoff.is_some_and(|cutoff| at > cutoff)
-            || after.as_ref().is_some_and(|(time, id)| (at, ask.ask_id.as_str()) <= (*time, id.as_str())) {
+        if !bounds.includes(at, &ask.ask_id) {
             continue;
         }
         rows.push((at, ask));
@@ -103,9 +132,7 @@ pub fn cleanup_page<'a>(
     rows.truncate(limit);
     let next_cursor = if has_more {
         let (at, ask) = rows.last().expect("positive page limit");
-        let payload = CleanupCursor { version: 1, updated_at: at.to_rfc3339(), ask_id: ask.ask_id.clone(), scope };
-        Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)
-            .expect("cursor contains only JSON values")))
+        Some(bounds.encode(*at, &ask.ask_id))
     } else { None };
     Ok(CleanupPage { asks: rows.into_iter().map(|(_, ask)| &**ask).collect(), has_more, next_cursor })
 }
@@ -133,6 +160,24 @@ mod cleanup_tests {
             state.asks.insert(id.into(), ask.into());
         }
         state
+    }
+
+    #[test]
+    fn attention_summary_keeps_the_public_need_and_link_fields() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let state = fixture();
+        let mut ask = (**state.asks.values().next().unwrap()).clone();
+        for execution in [ExecutionState::PendingReview, ExecutionState::Failed, ExecutionState::Answered] {
+            ask.execution = execution;
+            let public = summary(&state, &ask);
+            let internal = attention_summary(&state, &ask);
+            for key in ["askId", "requester", "target", "execution", "closed", "attempt", "attempts",
+                "ownerQuestions", "holdSince", "title", "createdAt", "review", "projectId", "activityLink"] {
+                assert_eq!(internal.get(key), public.get(key), "{key}");
+            }
+            assert_eq!(crate::management::v2::summary::ask_events(&public),
+                crate::management::v2::summary::ask_events(&internal));
+        }
     }
 
     #[test]
@@ -386,7 +431,11 @@ pub fn owner_questions(state: &AskState, ask: &AskRecord) -> usize {
 /// Full owner view (`GET /v2/asks/{id}`): the record plus queue position,
 /// answer metadata, questions and attempt ids.
 pub fn peer_remote(ask: &AskRecord) -> Value {
-    ask.remote.as_ref().map(|r|json!({"peerId":r.peer_id,"label":crate::peers::wire::sanitize_name(&r.label),"targetName":crate::peers::wire::sanitize_name(&r.target_name),"syncState":r.sync.state,"lastError":r.sync.last_error.as_deref().map(crate::peers::model::sanitize_diagnostic),"interruptReason":r.sync.interrupt_reason,"remoteState":r.remote_state})).unwrap_or(Value::Null)
+    ask.remote.as_ref().map(|r|{
+        let mut value=json!({"peerId":r.peer_id,"label":crate::peers::wire::sanitize_name(&r.label),"targetName":crate::peers::wire::sanitize_name(&r.target_name),"syncState":r.sync.state,"lastError":r.sync.last_error.as_deref().map(crate::peers::model::sanitize_diagnostic),"interruptReason":r.sync.interrupt_reason,"remoteState":r.remote_state});
+        if let Some(limit)=crate::peers::receipt::rate_limit(ask) { value["rateLimit"]=limit; }
+        value
+    }).unwrap_or(Value::Null)
 }
 pub fn ask_requester(ask: &AskRecord) -> Value {
     let mut v=requester_value(&ask.requester);
@@ -468,7 +517,7 @@ fn activity_link(state: &AskState, ask: &AskRecord, summary: &Value) -> Value {
 // r290 P14: one privacy-safe wait projection for owner, phone and agent lists.
 // No child IDs, declaration text, proofs or action receipts belong in a list.
 pub fn continuation_wait(ask: &AskRecord) -> Value {
-    use super::continuation::{Phase, WakeCondition};
+    use super::continuation::Phase;
     if !ask.is_open() || ask.follow_up_ended {
         return Value::Null;
     }
@@ -493,12 +542,12 @@ pub fn continuation_wait(ask: &AskRecord) -> Value {
             Phase::Paused => "paused",
             _ => return Value::Null,
         };
-        let kind = match record.declaration.wake {
-            Some(WakeCondition::Children { .. }) => "children",
-            _ => "after",
-        };
+        let kind = super::continuation::view::wait_kind(record);
         let mut wait = json!({"state":state,"kind":kind,"since":record.declaration.yielded_at,
-            "nextWakeAt":if kind=="after" && !matches!(state,"limited"|"paused") {json!(record.next_wake_at)} else {Value::Null}});
+            "nextWakeAt":if matches!(kind,"after"|"interrupted") && !matches!(state,"limited"|"paused") {json!(record.next_wake_at)} else {Value::Null}});
+        if let Some(deadline) = super::continuation::view::deadline(record) {
+            wait["deadlineAt"] = json!(deadline);
+        }
         if record.state == Phase::Paused {
             wait["pauseReason"] = json!(record.limit_reason);
         }
@@ -525,11 +574,33 @@ pub fn owner_view(state: &AskState, ask: &AskRecord) -> Value {
 pub(crate) fn owner_view_at_position(state: &AskState, ask: &AskRecord, position: Option<u64>) -> Value {
     let mut value = serde_json::to_value(ask).unwrap_or(Value::Null);
     if let Some(object) = value.as_object_mut() {
-        if let Some(stages) = object.get_mut("boundedContinuation")
-            .and_then(|data| data["stages"].as_array_mut())
-        {
-            for row in stages.iter_mut().filter_map(Value::as_object_mut) {
-                row.remove("backgroundNotice");
+        object.insert("continuation".into(), json!(super::continuation::view::summary(state, ask)));
+        if let Some(data) = object.get_mut("boundedContinuation").and_then(Value::as_object_mut) {
+            // Preserve the legacy child-wait reader, never expose internal
+            // receipts, unscoped decision material or raw wake parameters.
+            data.retain(|key, _| matches!(key.as_str(),
+                "current" | "stages" | "childFacts" | "budgetResets" | "legacyLimitMigratedAt"));
+            if let Some(current) = data.get_mut("current").and_then(Value::as_object_mut) {
+                current.retain(|key, _| matches!(key.as_str(),
+                    "state" | "revision" | "budgetEpoch" | "roundNumber" | "startedAt" | "deadlineAt"
+                    | "emptyWakes" | "lastProgressAt" | "pausedAt" | "declaration" | "runningAttempt"
+                    | "nextWakeAt" | "blockedReason" | "wake" | "limitReason" | "limitNotice"
+                    | "cancelReason" | "reconciling"));
+                if let Some(record) = ask.bounded_continuation.current.as_ref() {
+                    current.insert("state".into(), json!(record.state));
+                }
+                if let (Some(declaration), Some(record)) = (
+                    current.get_mut("declaration").and_then(Value::as_object_mut),
+                    ask.bounded_continuation.current.as_ref(),
+                ) {
+                    declaration.retain(|key, _| matches!(key.as_str(), "source" | "note" | "revision" | "yieldedAt"));
+                    declaration.insert("wake".into(), super::continuation::view::waiting_for(record, true));
+                }
+            }
+            if let Some(stages) = data.get_mut("stages").and_then(Value::as_array_mut) {
+                for row in stages.iter_mut().filter_map(Value::as_object_mut) {
+                    row.remove("backgroundNotice");
+                }
             }
         }
         object.insert("queuePosition".into(), json!(position));
@@ -578,6 +649,20 @@ pub fn summary(state: &AskState, ask: &AskRecord) -> Value {
 }
 
 fn summary_at_position(state: &AskState, ask: &AskRecord, position: Option<u64>) -> Value {
+    let mut value = summary_fields(state, ask, position);
+    insert_control(&mut value, ask, false);
+    crate::peers::receipt::insert(&mut value, crate::peers::receipt::delegation(ask));
+    value
+}
+
+/// Internal input to host attention only. It needs the review references
+/// and activity link, but never displays queue positions, handover controls
+/// or peer receipts. In particular do not open the Director store per ask.
+pub(crate) fn attention_summary(state: &AskState, ask: &AskRecord) -> Value {
+    summary_fields(state, ask, None)
+}
+
+fn summary_fields(state: &AskState, ask: &AskRecord, position: Option<u64>) -> Value {
     let mut value = json!({
         "continuationWait": continuation_wait(ask), // r290 P14
         "askId": ask.ask_id,
@@ -623,8 +708,6 @@ fn summary_at_position(state: &AskState, ask: &AskRecord, position: Option<u64>)
     }
     insert_review_refs(&mut value, state, ask);
     value["activityLink"] = activity_link(state, ask, &value);
-    insert_control(&mut value, ask, false);
-    crate::peers::receipt::insert(&mut value, crate::peers::receipt::delegation(ask));
     value
 }
 

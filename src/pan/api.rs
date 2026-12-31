@@ -228,7 +228,7 @@ struct Start {
 
 fn events(stream: &mut TcpStream, service: &Arc<Service>) -> anyhow::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+    crate::http::server::write_sse_head(stream, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut ticks = 0;
     loop {
@@ -237,6 +237,7 @@ fn events(stream: &mut TcpStream, service: &Arc<Service>) -> anyhow::Result<()> 
         for task in tasks {
             let body = serde_json::to_string(&json!({"download":task}))?;
             if seen.get(&task.id) != Some(&body) {
+                let _push = crate::management::v2::control_timing::http::push();
                 writeln!(stream, "event: pan.download\ndata: {body}\n")?;
                 seen.insert(task.id.clone(), body);
             }

@@ -102,6 +102,16 @@ pub fn save_json(key: PathBuf, value: Value, bytes: usize) {
         }
     });
 }
+/// A second inspection in the same scope after this process changed state files (discarded undo records, an
+/// unselected component) must read them again.
+pub fn forget_reads() {
+    CURRENT.with(|c| {
+        if let Some(c) = c.borrow_mut().as_mut() {
+            c.json.clear();
+            c.json_bytes = 0;
+        }
+    });
+}
 #[cfg(test)]
 pub fn last_normalizations() -> usize {
     LAST.with(|c| *c.borrow())

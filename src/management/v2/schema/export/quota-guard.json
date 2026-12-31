@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:quota-guard",
+  "title": "QuotaGuard",
+  "description": "GET /v2/quota-guard[?sessionId=] → quotaGuardList; PUT /v2/quota-guard/{sessionId} quotaGuardPatch, DELETE /v2/quota-guard/{sessionId} and POST /v2/quota-guard/{sessionId}/resume → quotaGuardItem; host event cutex/quotaGuard/changed → quotaGuardChanged (capability quota-guard). The guard pause is an owner agentPause whose pauseId starts with quota-guard: (session pauseReasons agent entry source quotaGuard). Errors: 403 quota_guard_self / quota_guard_owner_set (Director tool only: a Director cannot change its own guard or one the owner set); 409 quota_guard_unsupported / quota_guard_not_paused.",
+  "anyOf": [
+    { "$ref": "#/$defs/quotaGuardList" },
+    { "$ref": "#/$defs/quotaGuardItem" },
+    { "$ref": "#/$defs/quotaGuardChanged" },
+    { "$ref": "#/$defs/quotaGuardPatch" }
+  ],
+  "$defs": {
+    "time": { "type": ["string", "null"], "description": "RFC 3339." },
+    "quotaGuard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cutexSessionId", "enabled", "usedPercent", "keepalive", "stopSubagents", "setBy", "setBySession", "setAt", "note", "accountId", "supported", "unsupportedReason", "window", "trip", "metering", "last"],
+      "properties": {
+        "cutexSessionId": { "type": "string" },
+        "enabled": { "type": "boolean", "description": "Per-agent opt-in, default false." },
+        "usedPercent": { "type": "integer", "minimum": 50, "maximum": 99, "description": "5-hour usage that trips the guard (default 98)." },
+        "keepalive": { "type": "boolean", "description": "Keep the prompt cache warm while paused (default true; only for a 1-hour cache that would not last until the resume)." },
+        "stopSubagents": { "type": "boolean", "description": "Stop running subagents when the guard pauses (default true)." },
+        "setBy": { "enum": ["owner", "director", null] },
+        "setBySession": { "type": ["string", "null"] },
+        "setAt": { "$ref": "#/$defs/time" },
+        "note": { "type": ["string", "null"] },
+        "accountId": { "type": ["string", "null"], "description": "Claude account of the agent; null for other runtimes." },
+        "supported": { "type": "boolean", "description": "Whether the guard applies: false when the account has no 5-hour window (PUT answers 409 quota_guard_unsupported)." },
+        "unsupportedReason": { "type": ["string", "null"], "description": "Why the guard does not apply: not_claude (no Claude account), api_key (API-key account), no_five_hour_window (the latest usage reading lists windows but no 5-hour one, for example Claude Ultra). Clients show unknown codes as they are. null while it applies." },
+        "window": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["usedPercent", "resetAt", "observedAt", "source", "current"],
+              "properties": {
+                "usedPercent": { "type": "number", "minimum": 0, "maximum": 100 },
+                "resetAt": { "$ref": "#/$defs/time" },
+                "observedAt": { "$ref": "#/$defs/time" },
+                "source": { "enum": ["runtime", "usage"], "description": "runtime: usage reported with a request; usage: the stored account reading." },
+                "current": { "type": "boolean", "description": "false once the observed window has reset." }
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "trip": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state", "pauseId", "usedPercent", "threshold", "resetAt", "trippedAt", "resumeAt", "keepalives", "estimatedCacheReadTokens", "lastKeepaliveAt", "cacheFreshAt", "keepaliveOff", "keepaliveFailures", "releasePending"],
+              "properties": {
+                "state": { "enum": ["placing", "paused", "overridden"], "description": "placing: the guard pause is being placed (left only by an interrupted placement; the next pass keeps or drops it); paused: the guard pause is current (a maintenance pause may be layered on it, an incoming review may borrow it); overridden: the owner resumed or took over the pause (no trip until resumeAt)." },
+                "pauseId": { "type": "string" },
+                "usedPercent": { "type": "number" },
+                "threshold": { "type": "integer" },
+                "resetAt": { "$ref": "#/$defs/time" },
+                "trippedAt": { "$ref": "#/$defs/time" },
+                "resumeAt": { "$ref": "#/$defs/time" },
+                "keepalives": { "type": "integer", "minimum": 0 },
+                "estimatedCacheReadTokens": { "type": "integer", "minimum": 0 },
+                "lastKeepaliveAt": { "$ref": "#/$defs/time" },
+                "cacheFreshAt": { "$ref": "#/$defs/time" },
+                "keepaliveOff": { "type": ["string", "null"], "description": "Why keepalive stopped for this trip: ttl_5m, unsupported, no_cache, or failed: <reason> after repeated failures (the pause is not affected)." },
+                "keepaliveFailures": { "type": "integer", "minimum": 0, "description": "Consecutive failed keepalives of this trip." },
+                "releasePending": { "enum": ["clear", "resumeNow", null], "description": "A recorded lift of the guard pause (guard disabled or resumeNow) that has not happened yet, e.g. while an incoming review holds the agent; the guard finishes it." }
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "metering": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["keepalives", "estCacheReadTokens"],
+              "properties": {
+                "keepalives": { "type": "integer", "minimum": 0 },
+                "estCacheReadTokens": { "type": "integer", "minimum": 0 }
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "last": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at", "result"],
+              "properties": {
+                "at": { "type": "string" },
+                "result": { "enum": ["tripped", "resumed", "overridden", "rescheduled", "enabled", "updated", "disabled", "failed"] },
+                "reason": { "type": "string" }
+              }
+            },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "quotaGuardList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hostId", "agents"],
+      "properties": {
+        "hostId": { "type": "string" },
+        "agents": { "type": "array", "items": { "$ref": "#/$defs/quotaGuard" } }
+      }
+    },
+    "quotaGuardItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["quotaGuard", "changed"],
+      "properties": {
+        "quotaGuard": { "$ref": "#/$defs/quotaGuard" },
+        "changed": { "type": "boolean" },
+        "resumed": { "type": "boolean", "description": "DELETE / resume: the guard pause was lifted." },
+        "releasePending": { "type": "boolean", "description": "DELETE / resume: the lift could not happen yet (an incoming review, a store error); it stays recorded and the guard finishes it." }
+      }
+    },
+    "quotaGuardPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "usedPercent": { "type": "integer", "minimum": 50, "maximum": 99 },
+        "keepalive": { "type": "boolean" },
+        "stopSubagents": { "type": "boolean" },
+        "note": { "type": "string", "maxLength": 300 }
+      }
+    },
+    "quotaGuardChanged": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cutexSessionId", "reason", "quotaGuard", "hostId"],
+      "properties": {
+        "cutexSessionId": { "type": "string" },
+        "reason": { "enum": ["enabled", "updated", "disabled", "tripped", "overridden", "ended", "rescheduled", "resumed", "keepalive", "releasePending"] },
+        "quotaGuard": { "$ref": "#/$defs/quotaGuard" },
+        "hostId": { "type": "string" }
+      }
+    }
+  }
+}

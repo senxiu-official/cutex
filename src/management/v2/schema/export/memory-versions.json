@@ -1,0 +1,308 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:memory-versions",
+  "title": "Owner project memory history and rewind protection",
+  "$defs": {
+    "version": {
+      "type": "object",
+      "required": [
+        "versionId",
+        "file",
+        "operation",
+        "source",
+        "createdAt",
+        "author",
+        "current",
+        "reason",
+        "redacted",
+        "canUndo",
+        "canForget",
+        "turnReverted"
+      ],
+      "properties": {
+        "versionId": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "author": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "current": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "redacted": {
+          "type": "boolean"
+        },
+        "canUndo": {
+          "type": "boolean"
+        },
+        "canForget": {
+          "type": "boolean"
+        },
+        "turnReverted": {
+          "type": "boolean"
+        }
+      }
+    },
+    "rewindResult": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "actionId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "ownerConfirmedStopped": {
+          "type": "boolean"
+        },
+        "externalWritesGuaranteed": {
+          "type": "boolean"
+        },
+        "uncertain": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "indexUpdated": {
+          "type": "boolean"
+        },
+        "writerVerified": {
+          "type": "boolean"
+        }
+      }
+    },
+    "pendingRewind": {
+      "type": "object",
+      "required": [
+        "actionId",
+        "files",
+        "result"
+      ],
+      "properties": {
+        "actionId": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "file",
+              "snapshotVersionId"
+            ],
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "snapshotVersionId": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/rewindResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "reason": {
+          "type": "string",
+          "description": "memory_rewind_outcome_unknown, memory_rewind_missing_executor or memory_rewind_pending. Allow future codes."
+        },
+        "writerStopped": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "True for verified exit, false for the same live process, null when unknown."
+        }
+      }
+    },
+    "list": {
+      "type": "object",
+      "required": [
+        "items",
+        "nextCursor",
+        "pendingRewinds"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/version"
+          }
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pendingRewinds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pendingRewind"
+          }
+        }
+      }
+    },
+    "releaseRequest": {
+      "type": "object",
+      "required": [
+        "confirmSdkStopped"
+      ],
+      "properties": {
+        "confirmSdkStopped": {
+          "const": true
+        },
+        "acknowledgeUnverifiedWriter": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "mutationReceipt": {
+      "type": "object",
+      "required": [
+        "contractVersion",
+        "projectId",
+        "file",
+        "change",
+        "indexUpdated"
+      ],
+      "properties": {
+        "contractVersion": {
+          "const": 2
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "change": {
+          "type": "string"
+        },
+        "indexUpdated": {
+          "type": "boolean"
+        },
+        "createdVersionId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Version appended by this mutation. Omitted if no new version was recorded."
+        }
+      }
+    },
+    "receiptItem": {
+      "type": "object",
+      "required": [
+        "id",
+        "file",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdVersionId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Version appended by this mutation. Omitted if no new version was recorded."
+        }
+      }
+    },
+    "memoryReceipt": {
+      "type": "object",
+      "required": [
+        "status",
+        "items",
+        "indexUpdated",
+        "notificationsQueued"
+      ],
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/receiptItem"
+          }
+        },
+        "indexUpdated": {
+          "type": "boolean"
+        },
+        "notificationsQueued": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "$ref": "#/$defs/list"
+    },
+    {
+      "$ref": "#/$defs/releaseRequest"
+    },
+    {
+      "$ref": "#/$defs/rewindResult"
+    },
+    {
+      "$ref": "#/$defs/mutationReceipt"
+    },
+    {
+      "$ref": "#/$defs/memoryReceipt"
+    }
+  ]
+}

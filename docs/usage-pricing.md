@@ -1,7 +1,6 @@
 # Usage cost estimates and profile provider categories
 
-Branch `feat/usage-pricing` (off `feat/desktop-api` de323a3). Capabilities:
-`profile-provider-category-v2`, `usage-price-catalog`, `usage-currency`.
+Capabilities: `profile-provider-category-v2`, `usage-price-catalog`, `usage-currency`.
 
 Every amount here is an **estimate** from published per-token prices, never a bill.
 
@@ -26,11 +25,14 @@ The older `provider` field (legacy display category `chatgpt|deepseek|glm|claude
 `PATCH /v2/profiles/{p}` `{"providerCategory": "<value>" | null}`; `null` returns to inference.
 
 Inference when unset (in order): ChatGPT login (`authKind = chatgpt`) → `codex`;
-Claude runtime (`cliKind = claude`) → `claude`; API base URL host (domain or subdomain):
-`bigmodel.cn` → glm, `z.ai` → zai, `moonshot.cn` / `moonshot.ai` / `kimi.com` → kimi,
-`deepseek.com` → deepseek, `anthropic.com` → claude, `openai.com` / `chatgpt.com` → codex;
-then the configured `model_provider` name (`glm`/`zhipu*` → glm, `zai`/`z.ai` → zai,
-`kimi`/`moonshot*` → kimi, `deepseek`, `anthropic`/`claude`, `openai`); else `other`.
+DeepSeek Harness runtime (`cliKind = dsh`) → `deepseek`; Claude runtime (`cliKind = claude`) →
+`claude`; API base URL host (domain or subdomain): `bigmodel.cn` → glm, `z.ai` → zai,
+`moonshot.cn` / `moonshot.ai` / `kimi.com` / `kimi.ai` → kimi, `deepseek.com` → deepseek,
+`anthropic.com` → claude, `openai.com` / `chatgpt.com` → codex; then the configured
+`model_provider` name, matched exactly (`glm` / `zhipu` / `zhipuai` / `bigmodel` → glm,
+`zai` / `z.ai` / `z-ai` → zai, `kimi` / `moonshot` / `moonshotai` / `kimi-code` → kimi,
+`deepseek`, `claude` / `anthropic` → claude, `openai` / `chatgpt` / `codex` → codex); else
+`other`.
 (`openai.com` → codex and the `model_provider` fallback go beyond the original list: an
 OpenAI API-key profile is Codex, and some profiles have no explicit base URL.)
 
@@ -60,8 +62,8 @@ TUI also clears `provider_category` when it changes the provider).
 |---|---|---|
 | `priceSource` | `litellm` | `litellm` \| `models.dev` \| `manual` (manual table only) |
 | `catalogRefreshHours` | `24` | 1 – 720 |
-| `catalogUrl` | absent | http(s) mirror of the selected library (same format); **loopback only** (403 `loopback_only` otherwise: the daemon fetches it) |
-| `displayCurrency` | `USD` | see §3 |
+| `catalogUrl` | absent | http(s) mirror of the selected library (same format); can be changed only through a loopback listener (403 `loopback_only` otherwise: the daemon fetches it) |
+| `displayCurrency` | `USD` | accepted and stored; reports are in USD (§3) |
 | `exchangeRates` | `{"AUD": 1.52, "CNY": 7.12}` | see §3 |
 | `exchangeRateAutoFetch` | `false` | see §3 |
 
@@ -108,6 +110,11 @@ Libraries:
    `priceSource = manual`).
 4. Otherwise unpriced.
 
+When the recorded model has no price and a sample has no explicit upstream model, a
+known historical alias or a documented proxy may use another model's API rates.
+This fallback is disabled in manual-only mode. The original model stays on the row
+and `pricedAs` identifies the rate used.
+
 Cached and cache-write input use their own rates when present, else the input rate.
 
 Model-name normalization (manual and library): ASCII-lowercase, drop a `[...]` suffix
@@ -122,14 +129,14 @@ Manual lookup: `<provider>/<model>`, then each normalized form as `<provider>/<f
 ### `GET /v2/usage` additions
 
 Rows and `totals` (all present whenever pricing is available):
-- `estimatedCost` — priced samples, in `currency` (was: manual table only, table currency).
+- `estimatedCost` — priced samples, in USD.
 - `unpricedTokens`, `unpricedRequests`.
 - `priceSources` — sorted subset of `manual`, `litellm`, `models.dev`, `builtin`, plus
   `unpriced` when some samples had no price.
 - `apiEquivalentUsd` — unchanged (built-in cards, USD).
 
 Top level:
-- `currency` — display currency (always present now).
+- `currency` — always `USD`.
 - `unpricedModels` — `[{provider, model, pricedAs?, requests, tokens}]` in the range
   (`pricedAs`: §2a).
 - `pricing` — `{priceSource, displayCurrency, exchangeRates: {USD: 1, AUD, CNY},
@@ -167,8 +174,8 @@ Response: `{contractVersion: 2, currency, models, currencies: ["USD","AUD","CNY"
 "Price model X as model Y": `modelMap: {"<from>": "<to>"}` next to `models` in
 `GET|PUT /v2/usage/prices`. The target's price comes from wherever Y has one (manual entry,
 the selected library, the built-in cards), so the owner never retypes a library price for a
-relay's renamed model (e.g. `gemini-3.8-flash-tiere` → `gemini-3.8-flash`) or for the bare
-Older Claude adapters recorded some Claude Code aliases (`sonnet` → `claude-sonnet-4-5`).
+relay's renamed model (e.g. `gemini-3.8-flash-tiere` → `gemini-3.8-flash`) or for bare Claude
+Code aliases that older Claude adapters recorded (`sonnet` → `claude-sonnet-4-5`).
 Generic owner-maintained data; nothing is provider-specific.
 
 - Matching: the sample's pricing model (`requestModel`, else `model`), then its `model`, each
@@ -208,8 +215,9 @@ These are format compatibility notes. Supported rollback still depends on the si
 
 ## 3. Currency (`usage-currency`)
 
-- Display currency `usage.displayCurrency`: USD (default), AUD, CNY. Libraries and built-in
-  cards are USD; manual entries in their own currency; everything converts through USD.
+- Usage reports and Claude API usage windows are in USD. `usage.displayCurrency`
+  is still accepted in pricing settings. Libraries and built-in cards are in
+  USD, and manual rates are converted from their declared currency.
 - `usage.exchangeRates`: units per 1 USD, owner-entered; defaults AUD 1.52, CNY 7.12
   (approximate, October 2026). `USD` may only be given as 1.
 - `usage.exchangeRateAutoFetch` (default **off**): daily fetch of
@@ -341,10 +349,64 @@ stored in its rows. Its rows already in `usage-ledger-external/<id>/` stay reada
 block until that cutex rewrites the state, which it never does for an unsupported source; a
 newer cutex resumes from it. No conversion is needed either way.
 
-## Requests and context per step (token audit 2026-10-22)
+## Requests and context per step
 
 Every `/v2/usage` row and `totals` carry `requests` (model requests; a Claude turn counts the SDK
 steps the adapter reports as `tokenUsage.modelRequests`, older adapters count 1 per turn) and
 `maxRequestInput` (the largest input one request re-read: for a Claude turn its average per step).
 Tokens per turn = `input / turns`, context per step = `input / requests`. A ledger sample stores
 `modelRequests` only when it covers more than one request.
+
+## Usage reports
+
+`GET /v2/usage` reports estimates in USD. A row with no matching price
+omits `estimatedCost`, and `unpricedTokens` and `priceSources` still describe
+the missing coverage. A priced zero has an explicit numeric amount.
+
+Rows and totals can carry `billingMode` (`subscription`, `api` or `mixed`).
+A subscription amount estimates equivalent API use. An API amount estimates
+the bill. Old items whose billing mode cannot be established omit the field.
+
+To set a relay-specific manual price, use the exact
+`profile/<profileId>/<model>` key in the existing manual price table. The
+account-specific price takes precedence over the shared provider/model price. Model
+keys can use the rate's original currency, including CNY. The report converts
+it to USD with the effective usage exchange rate.
+
+When a row or `totals` has priced samples in exactly one non-USD currency,
+`originalCost` contains `currency`, `amount`, `rate`, `rateSource`, and an
+optional `rateDate`. Only priced samples contribute. USD-only, mixed-currency
+and entirely unpriced amounts omit `originalCost`. The rate gives original
+currency units per USD. Every day in one report uses the same effective FX
+snapshot. `rateSource` is `auto` when that currency uses the cached provider
+rate, and `config` otherwise. `rateDate` is the provider's publication date
+when known. Configured rates omit it.
+
+`GET /v2/profiles/{profile}/quota` leaves `balance` in the provider currency.
+Balance gauges with a recognized currency can include `balanceCurrency`.
+Non-USD balances additionally include `balanceUsd` with `amount`, `rate`,
+`rateSource`, and optional `rateDate`. Unknown currencies and non-numeric
+balances have no USD estimate. This uses the existing quota readers and
+exchange-rate cache.
+
+### Provider price periods
+
+`GET /v2/usage/price-periods?profile=<id-or-name>&model=<id>` returns
+`{providers:[{provider, profileId?, profile?, period, discount, until,
+nextOffpeakAt?}]}`. Both filters are optional. `period` is `standard` or
+`offpeak`, `discount` is the price multiplier, and times are UTC. A `profile`
+filter returns an empty list if the account cannot be identified as official.
+
+DeepSeek Flash and V4 Pro are half price off-peak. Standard hours are
+01:00–04:00 and 06:00–10:00 UTC (09:00–12:00 and 14:00–18:00 in Beijing)
+on weekdays outside Chinese public holidays. The published holiday
+calendar is included through 2027. Outside the known calendar the report
+uses the standard rate and the endpoint omits the period.
+[DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/)
+
+Historical rows are estimated again on read. The existing selected tariff
+is treated as the standard rate for an identified official account; its
+multiplier follows each recorded timestamp beginning 2026-08-16 16:00 UTC.
+Custom relays and imported usage keep their existing estimates. The
+historical ledger and the separate public API-equivalent baseline are
+unchanged. The selected rate card itself is the current one.

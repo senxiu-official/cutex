@@ -7,6 +7,7 @@
 //! Unix: the child leads a new process group; stop sends SIGTERM to the group
 //! and SIGKILL after a grace period.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::Path;
 use std::process::Child;
 use std::process::Command;
@@ -19,9 +20,9 @@ use super::store::ServiceRecord;
 use super::store::ServiceRuntime;
 
 /// Environment variables never passed to service processes.
-fn inherited_env_blocked(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    upper.starts_with("CUTEX_") || upper.starts_with("CODEX_")
+fn inherited_env_blocked(key: &std::ffi::OsStr) -> bool {
+    crate::config::env::is_product_key(key)
+        || key.as_encoded_bytes().get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"CODEX_"))
 }
 
 fn substitute(value: &str, port: u16) -> String {
@@ -53,7 +54,7 @@ pub fn build_command(record: &ServiceRecord, default_cwd: &Path) -> anyhow::Resu
     let cwd = record.cwd.as_deref().map(Path::new).unwrap_or(default_cwd);
     builder.current_dir(cwd);
     for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(inherited_env_blocked) {
+        if inherited_env_blocked(&key) {
             builder.env_remove(&key);
         }
     }
@@ -67,8 +68,11 @@ pub fn build_command(record: &ServiceRecord, default_cwd: &Path) -> anyhow::Resu
     for (key, value) in &record.env {
         builder.env(key, substitute_arg(value));
     }
-    builder.env_remove(super::notifications::TOKEN_ENV)
-        .env_remove(super::notifications::PATH_ENV);
+    // Strip explicit overrides before the supervisor injects its own
+    // notification capability using the child's wire spelling.
+    for key in [crate::services::notifications::TOKEN_ENV, crate::services::notifications::PATH_ENV] {
+        crate::config::env::remove_child_env(&mut builder, key);
+    }
     builder
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -97,6 +101,7 @@ fn shell_command(line: &str) -> Command {
 /// Handle on a spawned service's whole process tree.
 pub struct ProcessTree {
     pid: u32,
+    birth: Option<u64>,
     exited: AtomicBool,
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
@@ -116,8 +121,18 @@ impl ProcessTree {
         self.job.is_some()
     }
 
+    #[cfg(windows)]
+    pub(super) fn job_handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        use std::os::windows::io::AsHandle;
+        self.job.as_ref().map(AsHandle::as_handle)
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub(super) fn matches_birth(&self, birth: u64) -> bool {
+        self.birth == Some(birth)
     }
 
     /// The root process was reaped: never signal its (reusable) ids again.
@@ -145,12 +160,12 @@ impl ProcessTree {
                 return;
             }
             if !self.has_exited() {
-                let _ = Command::new("taskkill")
+                let _ = checked_operation!(ProcessStart, Command::new("taskkill")
                     .args(["/T", "/F", "/PID", &self.pid.to_string()])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status();
+                    .status());
             }
         }
         #[cfg(unix)]
@@ -197,12 +212,13 @@ pub fn spawn(mut command: Command) -> anyhow::Result<(Child, ProcessTree)> {
                 );
             }
         }
-        let child = command.spawn()?;
+        let child = checked_operation!(ProcessStart, command.spawn())?;
         let job = job.filter(|job| unsafe {
             AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0
         });
         let tree = ProcessTree {
             pid: child.id(),
+            birth: super::resources::birth_at_spawn(&child),
             exited: AtomicBool::new(false),
             job,
         };
@@ -212,9 +228,10 @@ pub fn spawn(mut command: Command) -> anyhow::Result<(Child, ProcessTree)> {
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
-        let child = command.spawn()?;
+        let child = checked_operation!(ProcessStart, command.spawn())?;
         let tree = ProcessTree {
             pid: child.id(),
+            birth: super::resources::birth_at_spawn(&child),
             exited: AtomicBool::new(false),
         };
         Ok((child, tree))
@@ -286,7 +303,7 @@ pub fn login_link_path(
     };
     let Some(status) = status else {
         tree.kill();
-        let _ = child.wait();
+        let _ = checked_operation!(ProcessWait, child.wait());
         tree.mark_exited();
         return Err(LoginLinkError::Timeout);
     };
@@ -295,10 +312,10 @@ pub fn login_link_path(
     let output = {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(reader.join().unwrap_or_default());
+            let _ = sender.send(checked_operation!(ThreadWait, reader.join()).unwrap_or_default());
         });
-        receiver
-            .recv_timeout(std::time::Duration::from_secs(2))
+        checked_operation!(ThreadWait, receiver
+            .recv_timeout(std::time::Duration::from_secs(2)))
             .unwrap_or_default()
     };
     if !status.success() {
@@ -377,8 +394,10 @@ mod tests {
             notification_instance: None,
             stopped: false,
             idle_stop_preset: Default::default(),
+            idle_policy_migrated: true,
             stopped_idle_at: None,
             idle_wake_failed_at: None,
+            idle_wake_failure_code: None,
             restart_requested_at: None,
             port_allocated: false,
             ceiling: None,
@@ -387,6 +406,26 @@ mod tests {
             tile_path: None,
             created_at: String::new(),
             updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn service_environment_blocks_aliases_and_notification_spoofing() {
+        for key in ["CUTEX_AGENT_BUS_TOKEN", "Tethys_Une_Desktop_SECRET", "Codex_HOME"] {
+            assert!(inherited_env_blocked(key.as_ref()));
+        }
+        assert!(!inherited_env_blocked("HOME".as_ref()));
+        let mut service = record(ServiceCommand::Shell("unused".into()));
+        for key in [crate::services::notifications::TOKEN_ENV, crate::services::notifications::PATH_ENV] {
+            for name in crate::config::env::names(key) {
+                service.env.insert(name, "forged".into());
+            }
+        }
+        let cmd = build_command(&service, Path::new(".")).unwrap();
+        for key in [crate::services::notifications::TOKEN_ENV, crate::services::notifications::PATH_ENV] {
+            for name in crate::config::env::names(key) {
+                assert!(cmd.get_envs().any(|(k, v)| k == name.as_str() && v.is_none()));
+            }
         }
     }
 

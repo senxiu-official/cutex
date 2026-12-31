@@ -50,9 +50,10 @@ pub fn host_profile_launch_command(
     // placed first, so an explicit per-profile / per-session
     // `-c features.instant_interrupt=...` later on the command line still
     // wins (evaluation only). Foreground owner CLI runs are passed through.
-    let mut base = LaunchCommand::new(cli_program(&account.cli_kind));
+    let mut base = LaunchCommand::new(cli_program(&account.cli_kind)).isolate_adapter();
     if agent_mode && account.cli_kind == CliKind::Codex {
-        base = base.args(instant_interrupt_off_args());
+        base = base.args(instant_interrupt_off_args())
+            .args(crate::launch::native_features::privacy_args());
     }
     let launch = apply_profile_launch_envs(
         base.args(codex_args.iter().cloned()),

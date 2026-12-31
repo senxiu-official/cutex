@@ -22,7 +22,7 @@ from pathlib import Path
 import re
 import time
 
-from .safety_grants import BLOCKED_EVENT, UPDATED_EVENT
+from .safety_grants import BLOCKED_EVENT, SHELL_TOOLS, UPDATED_EVENT, completed_result, grant_key, shell_cwd
 from . import permission_rules
 from .approvals import is_allowed
 
@@ -35,14 +35,12 @@ from .approvals import is_allowed
 # config dir, so one session registry) without cutex's project boundary,
 # identity or approvals. Agents talk through the cutex tools only. The real
 # switch is CLAUDE_CODE_HARBOR_KITE=0 in the subscription env (it also closes
-# the inbox); this list is defence in depth. Foreground Agent/Task delegation is
-# enabled; SendMessage stays disabled because it also addresses peer sessions.
+# the inbox). The bridge admits SendMessage only for a verified local resume.
 UNSUPPORTED = ['EnterPlanMode', 'ExitPlanMode',
                'ScheduleWakeup', 'CronCreate', 'CronDelete', 'CronList', 'RemoteTrigger',
                'Monitor', 'Workflow', 'EnterWorktree', 'ExitWorktree',
-               'SendMessage', 'ListAgents', 'SendFile']
+               'ListAgents', 'SendFile']
 
-SHELL_TOOLS = {'Bash', 'PowerShell'}
 COMMAND_TOOLS = SHELL_TOOLS | {'Read', 'Grep', 'Glob', 'LS'}
 EDIT_TOOLS = {'Edit', 'MultiEdit', 'Write', 'NotebookEdit'}
 TODO_TOOL = 'TodoWrite'
@@ -56,6 +54,8 @@ TURN_DIFF_BYTES = 4 * 1024 * 1024
 
 def exclusions(settings):
     result = list(UNSUPPORTED)
+    if not getattr(settings, 'can_resume_subagents', True):
+        result.append('SendMessage')
     if not settings.allow_write:
         result += ['Write', 'Edit', 'MultiEdit', 'NotebookEdit']
     if not settings.allow_exec:
@@ -468,7 +468,7 @@ class NativeTools:
                 'arguments': preview(arguments), 'status': 'inProgress', 'contentItems': None,
                 'success': None, 'durationMs': None}
 
-    async def start(self, name, arguments, call_id, *, observation=False):
+    async def start(self, name, arguments, call_id, *, observation=False, cwd=None):
         b = self.bridge
         external = external_mcp_tool(b.engine.settings, name)
         if not observation and (name in exclusions(b.engine.settings) or (name.startswith('mcp__') and not external)):
@@ -484,18 +484,23 @@ class NativeTools:
             # A repeated completed ID is rejected by PreToolUse. Its canonical
             # observation must not replace the original successful timeline row.
             return {}
-        if call_id in self.seen:
-            return {}  # SDK owns retries; observation never authorizes an execution.
-        self.seen.add(call_id)
         binding = b.binding
+        cwd = None if observation else shell_cwd(name, cwd)
+        if call_id in self.seen:
+            if cwd is not None:
+                call = self.calls.get(call_id)
+                if call is not None and call[:3] == (binding, name, arguments) and call[5] is None:
+                    self.calls[call_id] = (*call[:5], cwd)
+            return {}
+        self.seen.add(call_id)
         if name in PLAN_TOOLS:
             # Checklist tools render as turn/plan/updated, not as a timeline row.
-            self.calls[call_id] = (binding, name, deepcopy(arguments), None, time.monotonic())
+            self.calls[call_id] = (binding, name, deepcopy(arguments), None, time.monotonic(), cwd)
             return {}
         if name in EDIT_TOOLS and self.turn_diff is not None:
             self.turn_diff.track(str(arguments.get('notebook_path' if name == 'NotebookEdit' else 'file_path', '')))
         item = self.item_for(name, arguments, call_id)
-        self.calls[call_id] = (binding, name, deepcopy(arguments), item, time.monotonic())
+        self.calls[call_id] = (binding, name, deepcopy(arguments), item, time.monotonic(), cwd)
         b.engine.open_tools.setdefault(binding[0], {})[call_id] = item
         b.engine.store.put_item(binding[0], item)
         await b.engine.emit(b.tid, 'item/started', {'threadId':b.tid,'turnId':binding[0],'item':item})
@@ -518,12 +523,13 @@ class NativeTools:
         if not call or not b.accepting or call[:3] != (b.binding, name, arguments):
             return {'allow': False, 'session': False, 'interrupt': False, 'message': STALE_PERMISSION}
         item = call[3]
+        cwd = call[5]
         reason = getattr(context, 'title', None) or getattr(context, 'decision_reason', None)
         reason = reason if isinstance(reason, str) and reason.strip() else None
         approvals = b.engine.permissions
         if approvals.effective_mode(b.tid) == 'bypassPermissions':
             safety = getattr(b.engine, 'safety_grants', None)
-            used = safety.consume(b.tid, name, arguments, call_id) if safety is not None else None
+            used = safety.consume(b.tid, name, arguments, call_id, cwd=cwd) if safety is not None else None
             if used is not None:
                 # The owner granted exactly this call once: it runs, the grant is gone.
                 await b.engine.emit(b.tid, UPDATED_EVENT, {'threadId': b.tid, 'block': used})
@@ -533,19 +539,25 @@ class NativeTools:
             if safety is not None:
                 command = item['command'] if item is not None and item['type'] == 'commandExecution' else (
                     f"{name} {json.dumps(preview(arguments, 2048), ensure_ascii=False)}")
-                block = safety.record(b.tid, call[0][0], call_id, name, arguments, command,
-                                      reason or 'Claude Code asked for approval of this tool call.')
+                block = await safety.record(b.tid, call[0][0], call_id, name, arguments, command,
+                                      reason or 'Claude Code asked for approval of this tool call.', cwd=cwd)
                 await b.engine.emit(b.tid, BLOCKED_EVENT, {'threadId': b.tid, 'turnId': call[0][0],
                                                           'itemId': call_id, 'block': block})
             return {'allow': False, 'session': False, 'interrupt': False, 'message': message}
         # "Always allow in this project" (cutex keeps the chosen rules per workspace).
         rules = permission_rules.offered(name, arguments, context, b.engine.settings.workspace)
+        # A shell session approval keeps only the exact command: clients do not show a wider
+        # runtime suggestion next to that option, so it is not offered without an exact rule.
+        shell = name in SHELL_TOOLS
+        suggested = [] if shell else permission_rules.suggested(name, context)
+        allow_session = not shell or permission_rules.shell_rule(name, arguments) is not None
         if item is not None and item['type'] == 'fileChange':
             request = approvals.request_file_change(b.tid, call[0][0], call_id, reason, rules)
         else:
             command = item['command'] if item is not None and item['type'] == 'commandExecution' else (
                 f"{name} {json.dumps(preview(arguments, 2048), ensure_ascii=False)}")
-            request = approvals.request_command(b.tid, call[0][0], call_id, command, reason, rules)
+            request = approvals.request_command(b.tid, call[0][0], call_id, command, reason, rules,
+                                                allow_session=allow_session)
         task = asyncio.create_task(request)
         b.host_tasks.add(task)
         try:
@@ -560,18 +572,23 @@ class NativeTools:
         # What the model reads: only an owner's answer may say the owner refused.
         message = None if allowed else (OWNER_STOPPED if decision == 'cancel' else OWNER_DECLINED
                                         if decision == 'decline' else UNANSWERED_PERMISSION)
-        return {'allow': allowed, 'session': decision == 'acceptForSession', 'interrupt': decision == 'cancel',
+        session = allow_session and decision == 'acceptForSession'
+        return {'allow': allowed, 'session': session, 'interrupt': decision == 'cancel',
+                **({'sessionRules': suggested} if session and suggested else {}),
                 **({'rules': kept} if kept else {}), **({'message': message} if message else {})}
 
-    async def finish(self, call_id, result, success, *, declined=False):
+    async def finish(self, call_id, result, success, *, declined=False, confirmed=False):
         call = self.calls.pop(call_id, None)
         b = self.bridge
         if not call or call[0] != b.binding or not b.accepting:
             return
-        binding, name, arguments, item, started = call
+        binding, name, arguments, item, started, cwd = call
         duration = int((time.monotonic() - started) * 1000)
-        if name in {'Agent', 'Task'} and getattr(b.engine, 'subagents', None) is not None:
-            await b.engine.subagents.finished(call_id, success, declined=declined)
+        if name in {'Agent', 'Task'}:
+            if not success and b.background_spawns.get(call_id) == binding:
+                b.background_spawns.pop(call_id)
+            if getattr(b.engine, 'subagents', None) is not None:
+                await b.engine.subagents.finished(call_id, success, declined=declined)
         if name in SHELL_TOOLS and success and isinstance(result, dict):
             task_id = result.get('backgroundTaskId') or result.get('task_id') or result.get('background_task_id')
             owner = getattr(b.engine.driver, 'owners', {}).get(b.tid)
@@ -618,6 +635,9 @@ class NativeTools:
                         contentItems=[{'type':'inputText','text':text}], durationMs=duration)
         b.engine.store.put_item(binding[0], item)
         b.engine.open_tools.get(binding[0], {}).pop(call_id, None)
+        safety = getattr(b.engine, 'safety_grants', None)
+        if safety is not None and confirmed and success and completed_result(result, shell=name in SHELL_TOOLS):
+            await safety.tool_succeeded(b.tid, grant_key(name, arguments, cwd=cwd))
         await b.engine.emit(b.tid, 'item/completed', {'threadId':b.tid,'turnId':binding[0],'item':item})
         if kind == 'fileChange' and success and self.turn_diff is not None:
             diff = self.turn_diff.render()
@@ -628,9 +648,11 @@ class NativeTools:
         call_id = tool_use_id or data.get('tool_use_id')
         if not b.callback_valid(data, call_id):
             return {}
-        failed = data.get('hook_event_name') == 'PostToolUseFailure'
+        event = data.get('hook_event_name')
+        failed = event == 'PostToolUseFailure'
         await self.finish(call_id,
-                          data.get('error') if failed else data.get('tool_response'), not failed)
+                          data.get('error') if failed else data.get('tool_response'), not failed,
+                          confirmed=event == 'PostToolUse')
         return {}
 
     async def message(self, message):

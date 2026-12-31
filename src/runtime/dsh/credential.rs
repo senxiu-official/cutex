@@ -29,7 +29,8 @@ pub(super) fn secret_env(record: &CutexSessionRecord, session: &DshSession) -> a
         Some("env") | None => {
             ensure!(
                 session.api_key_env != DSH_STORED_KEY_ENV,
-                "this DSH agent was created with a stored profile key but its launch binding is missing; create a new agent"
+                "this DSH agent was created with a stored {} key but its launch binding is missing; create a new agent",
+                crate::profiles::model_check::configuration_noun(),
             );
             if let Some(name) = binding.and_then(|binding| binding.credential.env_name.as_deref()) {
                 ensure!(name == session.api_key_env, "DSH session binding and launch record disagree about the key variable");
@@ -72,8 +73,9 @@ pub(super) fn endpoint_env(record: &CutexSessionRecord) -> anyhow::Result<Vec<(S
         }
         Ok(None) => Ok(Vec::new()),
         Err(code) => bail!(
-            "{code}: profile {} uses a relay base URL and has no DSH (DeepSeek Anthropic-compatible) address; set it in the profile settings",
-            account.name
+            "{code}: {noun} {} uses a relay base URL and has no DSH (DeepSeek Anthropic-compatible) address; set it in the {noun} settings",
+            account.name,
+            noun = crate::profiles::model_check::configuration_noun(),
         ),
     }
 }
@@ -111,6 +113,12 @@ mod tests {
     /// profile's DSH address; a relay main address without one refuses.
     #[test]
     fn endpoint_env_carries_the_profile_dsh_address() {
+        // TestHome replaces process HOME while preparing the fake profile.
+        if crate::test_support::test_runs_in_private_home(
+            "runtime::dsh::credential::tests::endpoint_env_carries_the_profile_dsh_address",
+        ) {
+            return;
+        }
         use crate::profiles::interface_urls::{BASE_URL_MISSING, DEEPSEEK_ANTHROPIC_BASE_URL};
         let _home = crate::profiles::lifecycle::tests::TestHome::new();
         let create = |body: &str| -> String {
@@ -130,6 +138,12 @@ mod tests {
         let relay = create(r#"{"name":"DS relay","preset":"deepseek","baseUrl":"https://relay.example/v1","apiKey":"sk-fake-r267-b"}"#);
         let error = format!("{:#}", env(&relay).unwrap_err());
         assert!(error.starts_with(BASE_URL_MISSING) && !error.contains("sk-fake"), "{error}");
+        assert!(error.contains("profile DS relay"));
+        {
+            let _scope = crate::profiles::model_check::RequestScope::enter_agent(false);
+            let error = env(&relay).unwrap_err().to_string();
+            assert!(error.starts_with(BASE_URL_MISSING) && error.contains("account DS relay"), "{error}");
+        }
         let patch = crate::management::v2::profiles_api::parse_patch(
             br#"{"interfaceBaseUrls":{"deepseekNative":"https://relay.example/anthropic"}}"#).unwrap();
         crate::profiles::settings_api::update_profile(&relay, &patch).unwrap();
@@ -141,6 +155,12 @@ mod tests {
 
     #[test]
     fn stored_and_env_sources_never_fall_back_to_each_other() {
+        // Keep the temporary profile HOME out of concurrent restore checks.
+        if crate::test_support::test_runs_in_private_home(
+            "runtime::dsh::credential::tests::stored_and_env_sources_never_fall_back_to_each_other",
+        ) {
+            return;
+        }
         let _home = crate::profiles::lifecycle::tests::TestHome::new();
         let created = crate::management::v2::profiles_api::create_from_body(
             br#"{"name":"DSH stored","kind":"dsh","apiKey":"sk-fake-r265-dsh-a"}"#).unwrap();

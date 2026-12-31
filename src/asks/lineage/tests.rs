@@ -23,6 +23,7 @@ fn real_store_child_creation_racing_stop_cannot_leave_a_runnable_descendant(){
     use crate::asks::{scheduler::{self,tests::{world,FakeRuntime}},store::tests::{temp_store,TARGET,REQUESTER},model::Requester};
     let (world,world_dir)=world("lineage-stop-race");
     let (store,store_dir)=temp_store("lineage-stop-race");
+    let _instance = crate::asks::store::tests::private_authority(&store_dir);
     let runtime=FakeRuntime::idle(&[TARGET]);
     let now=Utc::now();
     let root=store.with_state(|s|s.create_ask(new_ask("race-root","work"),now).unwrap().0.ask_id).unwrap();

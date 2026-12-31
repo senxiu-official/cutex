@@ -200,6 +200,24 @@ fn terminal(
     Some((DeliveryState::Failed, reason))
 }
 
+fn waits_for_limit(sync: &super::model::Sync) -> bool {
+    // After acceptance last_error can hold a peer's own diagnostic text.
+    !sync.accepted && sync.last_error.as_deref() == Some("peer_rate_limited")
+}
+
+fn current_rate_limit(ask: &AskRecord) -> Option<&super::model::RateLimit> {
+    let sync = &ask.remote.as_ref()?.sync;
+    // Closed or delivered delegations no longer wait for this limit.
+    sync.rate_limit
+        .as_ref()
+        .filter(|_| ask.is_open() && !sync.local_terminal && waits_for_limit(sync))
+}
+
+/// Receiver usage for a delegation that waits for that host's inbound limit.
+pub(crate) fn rate_limit(ask: &AskRecord) -> Option<Value> {
+    current_rate_limit(ask).map(super::model::RateLimit::view)
+}
+
 fn outbound(ask: &AskRecord, remote: &super::model::Remote) -> (DeliveryState, Option<Reason>) {
     use DeliveryState::*;
     let sync = &remote.sync;
@@ -233,6 +251,9 @@ fn outbound(ask: &AskRecord, remote: &super::model::Remote) -> (DeliveryState, O
         };
         return (Failed, Some(reason));
     }
+    // A host that applies its limit is reachable. crossHost has a closed reason
+    // set, so remote.rateLimit carries the explanation.
+    let limited = current_rate_limit(ask);
     let reason = match ask.hold {
         Some(Hold::PeerIdentityChanged) => Some(Reason::PeerIdentityChanged),
         Some(Hold::PeerVersionMismatch) => Some(Reason::PeerVersionMismatch),
@@ -245,6 +266,7 @@ fn outbound(ask: &AskRecord, remote: &super::model::Remote) -> (DeliveryState, O
         {
             Some(Reason::PeerCredentialRefused)
         }
+        Some(Hold::PeerUnreachable) if waits_for_limit(sync) => None,
         Some(Hold::PeerUnreachable) if sync.failures > 0 => Some(Reason::PeerUnreachable),
         _ if source_routing_held(sync) => Some(Reason::SourceRoutingRefused),
         _ => None,
@@ -260,7 +282,7 @@ fn outbound(ask: &AskRecord, remote: &super::model::Remote) -> (DeliveryState, O
         };
         return (state, reason);
     }
-    if sync.state == "createOutcomeUnknown" {
+    if sync.state == "createOutcomeUnknown" && !limited.is_some_and(|limit| limit.not_created) {
         return (
             OutcomeUnknown,
             Some(reason.unwrap_or(Reason::OutcomeUnknown)),
@@ -398,5 +420,100 @@ mod tests {
             serde_json::from_value::<super::super::model::Sync>(old).unwrap(),
             sync
         );
+    }
+
+    fn refusal(limit: Value) -> Error {
+        let mut error = Error::new("peer_rate_limited", 429);
+        error.details = json!({"rateLimit": limit});
+        error
+    }
+
+    fn hourly() -> Value {
+        json!({"kind":"asksPerHour","scope":"peerSender","peerId":super::super::instance_id(),
+            "senderSessionId":"director","limit":60,"count":61,"windowSecs":3600,"retryAfterSecs":90,
+            "resetAt":"2026-12-27T13:00:00+01:00","settingsPath":"/elsewhere","settingsField":"other"})
+    }
+
+    #[test]
+    fn rate_limit_requires_this_host_and_sender_and_rebuilds_the_settings_target() {
+        use super::super::model::RateLimit;
+        let accept = |value: Value| RateLimit::from_refusal(&refusal(value), "director", true);
+        let view = accept(hourly()).unwrap().view();
+        let id = super::super::instance_id();
+        assert_eq!(view["settingsPath"], format!("/v2/peers/{id}"));
+        assert_eq!(view["settingsField"], "policy.inbound.asksPerHour");
+        assert_eq!(view["resetAt"], "2026-12-27T12:00:00.000Z");
+        assert_eq!(view["senderSessionId"], "director");
+        assert_eq!(view["windowSecs"], 3600);
+        for (key, value) in [
+            ("peerId", json!("ci-00000000000000000000000000000000")),
+            ("senderSessionId", json!("someone-else")),
+            ("scope", json!("peer")),
+            ("kind", json!("tellWakesPerHour")),
+            ("count", json!(59)),
+            ("limit", json!(0)),
+            ("retryAfterSecs", Value::Null),
+            ("retryAfterSecs", json!(3601)),
+            ("resetAt", Value::Null),
+        ] {
+            let mut changed = hourly();
+            changed[key] = value;
+            assert!(accept(changed).is_none(), "{key}");
+        }
+        let open = accept(json!({"kind":"maxOpenAsks","scope":"peer","peerId":id,"limit":20,"count":20}))
+            .unwrap()
+            .view();
+        assert_eq!(open["settingsField"], "policy.inbound.maxOpenAsks");
+        assert!(open["retryAfterSecs"].is_null() && open["resetAt"].is_null());
+        assert!(open.get("senderSessionId").is_none() && open.get("windowSecs").is_none());
+        let mut other = refusal(hourly());
+        other.code = "peer_request_failed".into();
+        assert!(RateLimit::from_refusal(&other, "director", true).is_none());
+    }
+
+    #[test]
+    fn rate_limited_delegation_waits_at_source_until_delivery_or_close() {
+        use super::super::model::{RateLimit, Sync};
+        let (_, mut ask, peer) = super::super::tests::remote_record();
+        let limit = RateLimit::from_refusal(&refusal(hourly()), "director", true).unwrap();
+        ask.hold = Some(Hold::PeerUnreachable);
+        let sync = &mut ask.remote.as_mut().unwrap().sync;
+        sync.state = "createOutcomeUnknown".into();
+        sync.failures = 1;
+        sync.last_error = Some("peer_rate_limited".into());
+        sync.rate_limit = Some(limit.clone());
+        let view = crate::asks::view::peer_remote(&ask);
+        assert_eq!(view["rateLimit"], limit.view());
+        assert_eq!(view["lastError"], "peer_rate_limited");
+        let cross = to_value(delegation(&ask)).unwrap();
+        assert_eq!(cross["peer"]["instanceId"], peer.peer_id);
+        assert_eq!(cross["receipt"], json!({"state":"queuedAtSource","reason":null,"confirmedAt":null}));
+
+        // An earlier attempt with an unknown outcome may still have a copy.
+        let mut earlier = ask.clone();
+        earlier.remote.as_mut().unwrap().sync.rate_limit.as_mut().unwrap().not_created = false;
+        assert_eq!(to_value(delegation(&earlier)).unwrap()["receipt"]["state"], "outcomeUnknown");
+        assert_eq!(to_value(delegation(&earlier)).unwrap()["receipt"]["reason"], "outcomeUnknown");
+
+        let mut other = ask.clone();
+        other.remote.as_mut().unwrap().sync.last_error = Some("peer_unreachable".into());
+        assert_eq!(to_value(delegation(&other)).unwrap()["receipt"]["reason"], "peerUnreachable");
+        let mut delivered = ask.clone();
+        delivered.remote.as_mut().unwrap().sync.accepted = true;
+        let mut closed = ask.clone();
+        closed.closed = Some(CloseOutcome::Cancelled);
+        for hidden in [other, delivered, closed] {
+            assert!(crate::asks::view::peer_remote(&hidden).get("rateLimit").is_none());
+        }
+
+        // Rows from older and newer builds stay readable.
+        let sync = ask.remote.unwrap().sync;
+        let mut stored = to_value(&sync).unwrap();
+        assert_eq!(serde_json::from_value::<Sync>(stored.clone()).unwrap(), sync);
+        stored["rateLimit"]["kind"] = json!("futureLimit");
+        assert!(serde_json::from_value::<Sync>(stored.clone()).unwrap().rate_limit.is_none());
+        stored.as_object_mut().unwrap().remove("rateLimit");
+        let old = serde_json::from_value::<Sync>(stored).unwrap();
+        assert!(old.rate_limit.is_none() && to_value(&old).unwrap().get("rateLimit").is_none());
     }
 }

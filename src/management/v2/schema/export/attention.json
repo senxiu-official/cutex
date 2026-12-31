@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:cutex:management-v2:attention",
   "title": "PersonalAttention",
-  "description": "Attention snapshot, mutations and summary SSE attentionChanged data (attention-state-v1).",
+  "description": "Attention snapshot, mutations and summary SSE attentionChanged data (attention-state-v1). Owner turn fields require attention-turn-origin-v1.",
   "anyOf": [
     {
       "$ref": "#/$defs/snapshot"
@@ -92,6 +92,9 @@
         },
         "through": {
           "$ref": "#/$defs/through"
+        },
+        "ownerInput": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -109,6 +112,10 @@
           "$ref": "#/$defs/agentId"
         },
         "unreadTurns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unreadOwnerTurns": {
           "type": "integer",
           "minimum": 0
         },
@@ -130,7 +137,8 @@
               "required": ["turnId", "observedAt"],
               "properties": {
                 "turnId": { "type": "string" },
-                "observedAt": { "type": ["string", "null"] }
+                "observedAt": { "type": ["string", "null"] },
+                "ownerInput": { "type": "boolean" }
               },
               "additionalProperties": false
             },

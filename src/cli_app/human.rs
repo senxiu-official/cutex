@@ -19,7 +19,7 @@ pub(super) fn resolve_id(selector: &str) -> anyhow::Result<String> {
     if native.len() == 1 {
         return Ok(native[0].cutex_session_id.clone());
     }
-    ensure!(native.is_empty(), "native session ID is bound to multiple durable sessions; use a full Cutex ID");
+    ensure!(native.is_empty(), "native session ID is bound to multiple durable sessions; use a full TethysUNE Core ID");
     ensure!(!selector.trim().eq_ignore_ascii_case("director"), "director is a role address; select a Project or use its full Director session ID");
     let directory=cutex::asks::directory::Directory::load()
         .map_err(|error|anyhow::anyhow!("{}",error.to_json()))?;
@@ -75,6 +75,10 @@ pub(super) fn run_command(command: HumanCommand) -> anyhow::Result<()> {
                     Some(json!({"url":url,"code":code,"label":label})),
                 ),
                 PeerCommand::List => ("GET", "/v2/peers".to_string(), None),
+                PeerCommand::Relay { peer_id, url, clear: _ } => {
+                    ensure!(cutex::peers::valid_id(&peer_id), "invalid peer ID");
+                    ("PATCH", format!("/v2/peers/{peer_id}"), Some(json!({"relayUrl":url})))
+                }
                 PeerCommand::Remove { peer_id } => ("DELETE", format!("/v2/peers/{peer_id}"), None),
             };
             let bytes = body.map(|b| serde_json::to_vec(&b)).transpose()?;
@@ -164,7 +168,7 @@ pub(super) fn run_command(command: HumanCommand) -> anyhow::Result<()> {
                 item.animation = Some(spec);
                 Ok(())
                 })?;
-                eprintln!("Saved Cutex Welcome animation; reopen the foreground TUI to apply.");
+                eprintln!("Saved TethysUNE Core Welcome animation; reopen the foreground TUI to apply.");
             }
             println!(
                 "{}",
@@ -856,7 +860,7 @@ fn print_runtime_result(
 ) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(&receipt)?);
     ensure!(receipt.stage == cutex::agent_management::StockRuntimeStage::Ready && receipt.error.is_none(),
-        "{}; inspect with cutex human action {}",
+        "{}; inspect with tethys-une-core human action {}",
         receipt.error.as_deref().unwrap_or("runtime readiness incomplete"),receipt.action_id.as_str());
     Ok(())
 }

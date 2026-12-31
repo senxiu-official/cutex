@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use cutex::cli::args::PanCommand;
 use serde_json::{json, Value};
 
@@ -43,9 +44,9 @@ pub(crate) fn run(command: PanCommand, as_json: bool) -> anyhow::Result<()> {
         )),
         cutex::pan::api::BUS_PATH
     );
-    let mut reply=ureq::Agent::config_builder().proxy(None).max_redirects(0).http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(90))).build().new_agent()
+    let mut reply=checked_operation!(Http, ureq::Agent::config_builder().proxy(None).max_redirects(0).http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(90))).build().new_agent()
         .post(&url).header("Authorization",format!("Bearer {token}")).header("x-cutex-agent-id",&agent.id)
-        .send_json(&body).map_err(|_|anyhow::anyhow!("Pan daemon request failed; a timed-out download may have started. Check status or retry with the same --request-id"))?;
+        .send_json(&body)).map_err(|_|anyhow::anyhow!("Pan daemon request failed; a timed-out download may have started. Check status or retry with the same --request-id"))?;
     let success = reply.status().is_success();
     let result: Value = reply
         .body_mut()
@@ -80,14 +81,24 @@ mod tests {
         config.agent_bus_port = Some(port);
         config.agent_bus_token = Some("private-test-root".into());
         cutex::config::store::save_codez_config(&config).unwrap();
+        let _aliases = crate::cli_app::fixture_env::Aliases::legacy_only(&["CUTEX_AGENT_ID"]);
         let old = std::env::var_os("CUTEX_AGENT_ID");
         std::env::set_var("CUTEX_AGENT_ID", "stock.pan-cli");
+        let root = cutex::agent_bus::service_identity::service_root().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let identity = cutex::agent_bus::service_identity::ServiceIdentity::of_directory(&root).unwrap();
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            // Respond to the initial health probe using the real Bus protocol.
+            let (mut socket, _) = listener.accept().unwrap();
+            cutex::agent_bus::server::handle_agent_bus_request(
+                &mut socket, &Default::default(), Some("private-test-root"), None,
+                crate::cli_app::agent_bus_server::request_handlers(), Some(identity),
+            ).unwrap();
+            drop(socket);
+            for _ in 0..2 {
                 let (mut socket, _) = listener.accept().unwrap();
                 let request = cutex::http::server::read_simple_http_request(&mut socket).unwrap();
                 let result = match request.path.as_str() {
-                    "/" => json!("ok"),
                     "/api/agents" => {
                         json!([{"id":"stock.pan-cli","name":"pan-cli","cutex_session_id":"cutex.pan-cli","profile":"test","cwd":".","pid":1,"last_seen_epoch_secs":1}])
                     }

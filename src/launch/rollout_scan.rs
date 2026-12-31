@@ -170,14 +170,15 @@ fn scan_chain<S: LineScanner>(
     if scan_segment(file, 0, end, scanner, budget)? {
         return Ok(());
     }
-    let mut segment = super::native_history::history_base(home, current)?;
+    let mut chain = super::native_history::HistoryChain::new(home);
+    let mut segment = chain.base(current)?;
     while let Some((path, end)) = segment {
         ensure!(seen.insert(path.clone()), "cyclic native history reference");
         let mut file = std::fs::File::open(&path)?;
         if scan_segment(&mut file, 0, end, scanner, budget)? {
             break;
         }
-        segment = super::native_history::history_base(home, &path)?;
+        segment = chain.base(&path)?;
     }
     Ok(())
 }

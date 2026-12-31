@@ -3,9 +3,9 @@ use super::*;
 #[test]
 fn isolated_rendering_keeps_full_mode_and_raw_content_and_does_not_nest_ask_locks() {
     const CHILD: &str = "CUTEX_SHORT_IDS_RENDER_CHILD";
-    if std::env::var_os(CHILD).is_none() {
+    if crate::config::env::var_os(CHILD).is_none() {
         let home = std::path::PathBuf::from(
-            std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private test home"),
+            crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private test home"),
         )
         .join(format!("render-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&home).unwrap();
@@ -23,7 +23,7 @@ fn isolated_rendering_keeps_full_mode_and_raw_content_and_does_not_nest_ask_lock
         .unwrap();
         let mut child=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","short_ids::render_tests::isolated_rendering_keeps_full_mode_and_raw_content_and_does_not_nest_ask_locks","--nocapture"])
-            .env("HOME",&home).env("CUTEX_TEST_PRIVATE_HOME",&home).env(CHILD,"1").spawn().unwrap();
+            .env("HOME",&home).env_remove("TETHYS_UNE_TEST_PRIVATE_HOME").env("CUTEX_TEST_PRIVATE_HOME",&home).env_remove(crate::config::env::current_name(CHILD).as_ref()).env(CHILD,"1").spawn().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -53,7 +53,7 @@ fn isolated_rendering_keeps_full_mode_and_raw_content_and_does_not_nest_ask_lock
         model::{CutexSessionRecord, CutexSessionStore},
         store::save_cutex_session_store,
     };
-    let home = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
+    let home = std::path::PathBuf::from(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
     let mut sessions = CutexSessionStore::default();
     for (id, name) in [(REQUESTER, "Lead"), (TARGET, "Worker")] {
         let mut record = CutexSessionRecord::new_at(
@@ -163,7 +163,7 @@ fn isolated_rendering_keeps_full_mode_and_raw_content_and_does_not_nest_ask_lock
         cwd: home.to_string_lossy().into(),
         cutex_tools: true,
         role: None,
-        profile: None,
+        account: None,
     };
     let harness = crate::memory::harness::render_cutex_harness_with(&harness_facts);
     assert!(harness.contains("- Name: Lead (id cutex.…0000a1)"));

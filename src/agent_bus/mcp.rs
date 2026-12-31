@@ -1,4 +1,5 @@
 //! Narrow outbound MCP protocol adapter. Authority and receipts remain in Cutex.
+use crate::platform::lock_accounting::checked_operation;
 use crate::role_revision::RuntimeAgentId;
 use anyhow::{bail, Context};
 use serde_json::{json, Value};
@@ -11,6 +12,11 @@ mod management;
 mod services;
 #[path = "mcp_result.rs"]
 mod result_projection;
+#[path = "mcp_account.rs"]
+pub(crate) mod account;
+#[path = "mcp_tool_catalog.rs"]
+mod tool_catalog;
+pub(crate) use tool_catalog::ToolCatalog;
 #[path = "action_receipts.rs"]
 pub mod action_receipts;
 #[path = "archive_mcp.rs"]
@@ -21,12 +27,43 @@ pub const GENERATION_HEADER: &str = "x-cutex-mcp-generation";
 
 /// Notes are separate MCP text, never extra fields in a strict business
 /// receipt. Its JSON text stays byte-for-byte the ordinary serialization.
-fn result_with_name_notes(result: Value, failed: bool, notes: &[crate::agent_names::RenameNote]) -> Value {
-    let mut content=vec![json!({"type":"text","text":result.to_string()})];
+fn result_with_name_notes(mut result: Value, failed: bool, notes: &[crate::agent_names::RenameNote]) -> Value {
+    let mut content = Vec::new();
+    let object = result.as_object_mut();
+    let (read, send, publish) = object.map(|fields| (
+        fields.remove("versionNotice"), fields.remove("artifactVersionNotices"), fields.remove("artifactPublishNotice")))
+        .unwrap_or_default();
+    if let Some(text) = read.as_ref().and_then(Value::as_str) {
+        content.push(json!({"type":"text","text":text}));
+    }
+    content.push(json!({"type":"text","text":result.to_string()}));
+    if let Some(text) = publish.as_ref().and_then(Value::as_str) {
+        content.push(json!({"type":"text","text":text}));
+    }
+    if let Some(lines) = send.as_ref().and_then(Value::as_array) {
+        let text = lines.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        if !text.is_empty() { content.push(json!({"type":"text","text":text})); }
+    }
     if !notes.is_empty() {
         content.push(json!({"type":"text","text":notes.iter().map(|note|note.text()).collect::<Vec<_>>().join("\n")}));
     }
     json!({"isError":failed,"content":content})
+}
+
+#[cfg(test)]
+#[test]
+fn artifact_notices_do_not_change_the_business_receipt_or_content() {
+    let value = result_with_name_notes(json!({
+        "ok": true, "text": "original bytes", "versionNotice": "Read note",
+        "artifactVersionNotices": ["Send note"], "artifactPublishNotice": "Publish note"
+    }), false, &[]);
+    let content = value["content"].as_array().unwrap();
+    assert_eq!(content.len(), 4);
+    assert_eq!(content[0]["text"], "Read note");
+    let payload: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload, json!({"ok": true,"text":"original bytes"}));
+    assert_eq!(content[2]["text"], "Publish note");
+    assert_eq!(content[3]["text"], "Send note");
 }
 
 #[derive(Clone, Debug)]
@@ -126,8 +163,16 @@ fn normalize_bus_rejection(result: Value) -> Value {
         .chars()
         .take(1000)
         .collect();
-    json!({"ok":false,"status":"no_write","code":code,"http_status":status,
-        "detail":format!("Nothing was done: {detail}")})
+    let mut normalized = json!({"ok":false,"status":"no_write","code":code,"http_status":status,
+        "detail":format!("Nothing was done: {detail}")});
+    if status == 409 && matches!(code, "pin_revision_conflict" | "revision_conflict") {
+        if let Some(revision) = error["details"]["currentRevision"].as_u64()
+            .filter(|revision| *revision <= crate::role_revision::MAX_JSON_SAFE_INTEGER)
+        {
+            normalized["currentRevision"] = json!(revision);
+        }
+    }
+    normalized
 }
 
 /// The short-ID preflight is read-only: a raw Bus rejection gets the usual
@@ -145,17 +190,36 @@ fn preflight_rejection(result: Value) -> Value {
     normalized
 }
 
-/// `tools/list` for this agent: only the tools its roles admit (asked from
-/// the Agent Bus once per list). If the Bus cannot answer (an older daemon,
-/// or not reachable yet), every tool is listed: calls are still authorised
-/// server-side, so this only affects visibility.
-fn listed_tools(port: u16, token: &str, runtime: &RuntimeAgentId) -> Value {
-    let mut list = tools();
+fn tool_is_listed(toolset: &Value, name: &str) -> bool {
+    toolset["ok"] == true
+        && toolset["tools"].as_array().is_some_and(|tools| {
+            tools.iter().any(|tool| tool.as_str() == Some(name))
+        })
+}
+
+fn fetch_listing(port: u16, token: &str, runtime: &RuntimeAgentId) -> Option<Value> {
     for _ in 0..2 {
         let Ok(toolset) = crate::agent_bus::client::fetch_mcp_toolset(port, token, runtime) else {
             continue;
         };
-        if let (true, Some(names)) = (toolset["ok"] == true, toolset["tools"].as_array()) {
+        if toolset["ok"] == true && toolset["tools"].is_array() {
+            return Some(toolset);
+        }
+    }
+    None
+}
+
+fn catalog_state(toolset: &Value) -> Value {
+    json!({
+        "catalogRevision": toolset["catalogRevision"],
+        "maintenanceGrantRevision": toolset["maintenanceGrantRevision"],
+    })
+}
+
+/// `tools/list` for this agent: only the tools its live roles admit.
+fn listed_tools(toolset: Option<&Value>) -> Value {
+    if let Some(toolset) = toolset {
+        if let Some(names) = toolset["tools"].as_array() {
             let allowed: Vec<String> = names
                 .iter()
                 .filter_map(|name| name.as_str().map(str::to_string))
@@ -164,16 +228,37 @@ fn listed_tools(port: u16, token: &str, runtime: &RuntimeAgentId) -> Value {
             // descriptor); the toolset omits delegation_wait when the
             // profile turned it off, and the descriptions follow.
             let wait = allowed.iter().any(|name| name == crate::asks::tools::DELEGATION_WAIT);
-            list = tools_for(crate::asks::tools::ToolRuntime::Codex, wait);
+            let mut list = tools_for(crate::asks::tools::ToolRuntime::Codex, wait);
+            if let Some(tools) = list["tools"].as_array_mut() {
+                tools.extend(crate::maintenance::mcp::definitions());
+                #[cfg(feature = "external-subagents")]
+                tools.extend(crate::external_subagents::tools::definitions());
+                if allowed.iter().any(|name| name == crate::owner_variables::TOOL) {
+                    tools.push(crate::owner_variables::tool_definition());
+                }
+            }
             crate::agent_bus::tool_policy::retain_tools(&mut list, &allowed);
+            if let Some(scope)=toolset.get("agendaSurface").and_then(|v|serde_json::from_value(v.clone()).ok()){
+                crate::project_agendas::tools::project_listing(&mut list,scope);
+            }
+            list["_meta"] = json!({"cutex.dev/roleCatalogV1": true});
+            if let Some(revision) = toolset["catalogRevision"].as_str() {
+                list["_meta"]["cutex.dev/catalogRevision"] = json!(revision);
+            }
+            if let Some(revision) = toolset["maintenanceGrantRevision"].as_u64() {
+                list["_meta"]["cutex.dev/maintenanceGrantRevision"] = json!(revision);
+            }
             return list;
         }
     }
-    // Fail closed for opt-in tools when the Bus cannot say.
+    // A transient failure cannot reveal a tool requiring an established role.
+    let mut list = tools_for(crate::asks::tools::ToolRuntime::Codex, false);
+    super::tool_policy::remove_project_role_tools(&mut list);
     super::mcp_browser::filter_listing(&mut list, None);
+    super::tool_policy::retain_tools_except(&mut list, &[crate::management::v2::file_data::TASK_FILE_READ_TOOL]);
     crate::agent_bus::tool_policy::retain_tools_except(&mut list, crate::personal_assistants::tools::ASSISTANT);
     crate::agent_bus::tool_policy::retain_tools_except(&mut list, crate::personal_assistants::tools::DIRECTOR);
-    crate::agent_bus::tool_policy::retain_tools_except(&mut list, &[super::web_search::TOOL, crate::launch::scoped_mcp::registered::AGENT_TOOL]);
+    crate::agent_bus::tool_policy::retain_tools_except(&mut list, &[super::web_search::TOOL, crate::launch::scoped_mcp::registered::AGENT_TOOL, crate::owner_notify::tool::OWNER_NOTIFY]);
     list
 }
 
@@ -200,6 +285,7 @@ pub fn tools() -> Value {
     // Artifacts (served on the delegation route too).
     tools.extend(crate::artifacts::tools::definitions(crate::asks::tools::ToolRuntime::Codex));
     tools.extend(super::mcp_browser::definitions());
+    tools.push(crate::management::v2::file_data::task_file_read_definition());
     // Workflows (served on the delegation route too).
     tools.extend(crate::workflows::tools::definitions());
     // Search-only provider request (profile `searchTool`).
@@ -210,7 +296,7 @@ pub fn tools() -> Value {
 
 fn add_name_scope_fields(tools:&mut [Value]) {
     for tool in tools {
-        if matches!(tool["name"].as_str(),Some("agent_delegate"|"agent_tell"|"agent_pause"|"agent_resume"|"alarm_set"|"agent_archive"|"agent_restore"|"member_runtime"|"member_replace")) {
+        if matches!(tool["name"].as_str(),Some("agent_delegate"|"agent_tell"|"agent_pause"|"agent_resume"|"quota_guard"|"alarm_set"|"agent_archive"|"agent_restore"|"member_runtime"|"member_replace")) {
             tool["inputSchema"]["properties"]["targetScope"]=crate::agent_names::scope_schema();
         }
     }
@@ -294,15 +380,6 @@ fn legacy_call<'a>(name: &'a str, args: Value) -> Result<(&'a str, Value), ToolR
             None => Err(removed(legacy::MANAGEMENT_OTHER)),
         },
     }
-}
-
-/// Alarm by complete id to an agent the caller may message without seeing it
-/// (an external agent granted to a project answering that project's agents;
-/// see `agent_bus::boundary`). Host-wide mode keeps the group roster rule.
-/// Fails closed when the boundary cannot be loaded.
-fn reply_alarm_allowed(caller: &str, target: &str) -> bool {
-    crate::agent_bus::boundary::AgentBoundary::load()
-        .is_ok_and(|boundary| !boundary.host_wide() && boundary.may_message(caller, target))
 }
 
 /// External clients need not implement cute-codex's per-call metadata extension.
@@ -432,6 +509,43 @@ fn rpc_error(id: &Value, error: &anyhow::Error) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Cutex rejected operation, caller metadata, or authenticated service request"}})
 }
 
+fn watch_tools(
+    port: u16,
+    token: std::sync::Arc<String>,
+    runtime: RuntimeAgentId,
+    output: std::sync::Arc<std::sync::Mutex<std::io::Stdout>>,
+    listed_catalog: Value,
+) -> std::sync::mpsc::Sender<()> {
+    use std::io::Write;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let (stop, stopped) = channel();
+    std::thread::spawn(move || {
+        // Start with the response already sent to this client, so a concurrent
+        // authority change between tools/list and registering the watch is seen.
+        let mut catalog = listed_catalog;
+        loop {
+            if let Ok(revision) = crate::agent_bus::client::fetch_catalog_revision(port, &token, &runtime) {
+                let current = catalog_state(&revision);
+                if catalog != current {
+                    let Ok(mut output) = output.lock() else { break };
+                    if writeln!(output, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}}")
+                        .and_then(|()| output.flush()).is_err() {
+                        break;
+                    }
+                    catalog = current;
+                }
+            }
+            let interval = std::time::Duration::from_secs(
+                if catalog["maintenanceGrantRevision"].as_u64().is_some_and(|revision| revision != 0) { 2 } else { 10 },
+            );
+            if stopped.recv_timeout(interval) != Err(RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+    });
+    stop
+}
+
 pub fn run() -> anyhow::Result<()> {
     use std::io::{BufRead, Read, Write};
     // r290 P8/P12: each MCP process installs the live five-hour attribution reader.
@@ -439,17 +553,17 @@ pub fn run() -> anyhow::Result<()> {
         use crate::management::v2::usage::quota_attribution::{live, Selector, WindowKind};
         live(&Selector::Profile(profile.into()), WindowKind::FiveHour).ok()
     });
-    let runtime = RuntimeAgentId::new(std::env::var("CUTEX_AGENT_ID")?)
+    let runtime = RuntimeAgentId::new(crate::config::env::var("CUTEX_AGENT_ID")?)
         .map_err(|_| anyhow::anyhow!("invalid runtime ID"))?;
-    let generation: u64 = std::env::var("CUTEX_RUNTIME_GENERATION")?.parse()?;
+    let generation: u64 = crate::config::env::var("CUTEX_RUNTIME_GENERATION")?.parse()?;
     if generation == 0 {
         bail!("current runtime generation required");
     }
-    let bound_thread = std::env::var("CUTEX_MCP_THREAD_ID").ok()
+    let bound_thread = crate::config::env::var("CUTEX_MCP_THREAD_ID").ok()
         .map(|value| crate::session::identity::normalize_codex_session_id(&value))
         .transpose()?;
-    let token = std::env::var("CUTEX_AGENT_BUS_TOKEN")?;
-    let url = url::Url::parse(&std::env::var("CUTEX_AGENT_BUS_URL")?)?;
+    let token = crate::config::env::var("CUTEX_AGENT_BUS_TOKEN")?;
+    let url = url::Url::parse(&crate::config::env::var("CUTEX_AGENT_BUS_URL")?)?;
     if url.scheme() != "http"
         || url.host_str() != Some("127.0.0.1")
         || url.path() != "/"
@@ -462,7 +576,7 @@ pub fn run() -> anyhow::Result<()> {
     let port = url.port().context("explicit local Bus port required")?;
     // Native stdio servers are shared by parent/child threads. Resolve only the
     // authenticated runtime's root; per-call child ancestry is verified later.
-    let env_child=std::env::var(super::native_subagent::CHILD_ENV).ok();
+    let env_child=crate::config::env::var(super::native_subagent::CHILD_ENV).ok();
 
     // approval-wait: cutex opts this façade in (Codex launch config, Claude
     // adapters declaring features.approvalWait); then gated service and
@@ -470,9 +584,9 @@ pub fn run() -> anyhow::Result<()> {
     // approval_required at once. A Claude adapter runs one façade per call
     // and names the calling turn.
     let approval_wait = crate::approvals::parse_wait_secs(
-        std::env::var(crate::approvals::APPROVAL_WAIT_ENV).ok().as_deref(),
+        crate::config::env::var(crate::approvals::APPROVAL_WAIT_ENV).ok().as_deref(),
     );
-    let env_turn = std::env::var(crate::approvals::TURN_ENV)
+    let env_turn = crate::config::env::var(crate::approvals::TURN_ENV)
         .ok()
         .filter(|turn| !turn.trim().is_empty());
     let mut input = std::io::stdin().lock();
@@ -482,6 +596,7 @@ pub fn run() -> anyhow::Result<()> {
     let token = std::sync::Arc::new(token);
     let mut calls: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let process = std::sync::Arc::new(uuid::Uuid::new_v4().simple().to_string());
+    let mut tool_watch = None;
     loop {
         let mut bytes = Vec::new();
         let count = input.by_ref().take(262145).read_until(b'\n', &mut bytes)?;
@@ -496,9 +611,11 @@ pub fn run() -> anyhow::Result<()> {
             continue;
         };
         let concurrent = message["method"] == "tools/call";
+        let start_tool_watch = matches!(message["method"].as_str(), Some("tools/list" | "cutex/catalogRevision"))
+            && tool_watch.is_none() && env_child.is_none();
         let respond = {
             let (token, runtime, bound_thread, output, process, env_turn, env_child) = (token.clone(), runtime.clone(), bound_thread.clone(), output.clone(), process.clone(), env_turn.clone(),env_child.clone());
-            move || -> anyhow::Result<()> {
+            move || -> anyhow::Result<Option<Value>> {
         let id = &id;
         let mut timing = (message["method"] == "tools/call").then(|| {
             let mut trace = crate::management::v2::control_timing::Trace::new(
@@ -508,18 +625,30 @@ pub fn run() -> anyhow::Result<()> {
             trace
         });
         let mut resolution_notes:Vec<crate::agent_names::RenameNote>=Vec::new();
+        let mut watch_seed = None;
         let result = match message["method"].as_str() {
             Some("initialize") => Ok(
-                json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"cutex-outbound-prototype","version":"1"}}),
+                json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"cutex-outbound-prototype","version":"1"}}),
             ),
             Some("ping") => Ok(json!({})),
+            Some("cutex/catalogRevision") if env_child.is_none() => {
+                crate::agent_bus::client::fetch_catalog_revision(port, &token, &runtime).map(|revision| {
+                    if start_tool_watch {
+                        watch_seed = Some(catalog_state(&revision));
+                    }
+                    catalog_state(&revision)
+                })
+            }
             Some("tools/list") => {
-                let list=listed_tools(port,&token,&runtime);
-                let root=current_parent_binding(bound_thread.as_deref(),||
-                    crate::agent_bus::client::fetch_mcp_toolset(port,&token,&runtime).ok().and_then(|value|
+                let toolset = fetch_listing(port, &token, &runtime);
+                if start_tool_watch {
+                    watch_seed = Some(toolset.as_ref().map_or(Value::Null, catalog_state));
+                }
+                let list = listed_tools(toolset.as_ref());
+                let root=current_parent_binding(bound_thread.as_deref(),||toolset.as_ref().and_then(|value|
                         value["parentThreadId"].as_str().and_then(|id|crate::session::identity::normalize_codex_session_id(id).ok())));
                 let child=env_child.is_some() || caller_scope(&message["params"],root.as_deref(),None).is_ok_and(|(_,child)|child.is_some());
-                Ok(if child {super::native_subagent::filter_tools(list)} else {list})
+                Ok(account::catalog(if child {super::native_subagent::filter_tools(list)} else {list}))
             },
             Some(method) if empty_listing(method).is_some() => Ok(empty_listing(method).unwrap_or_default()),
             Some("tools/call") => (|| -> anyhow::Result<Value> {
@@ -528,6 +657,13 @@ pub fn run() -> anyhow::Result<()> {
                 let root=current_parent_binding(bound_thread.as_deref(),||
                     crate::agent_bus::client::fetch_mcp_toolset(port,&token,&runtime).ok().and_then(|value|
                         value["parentThreadId"].as_str().and_then(|id|crate::session::identity::normalize_codex_session_id(id).ok())));
+                #[cfg(feature = "external-subagents")]
+                if message["params"]["name"].as_str().is_some_and(|n|crate::external_subagents::tools::NAMES.contains(&n)) {
+                    let body=crate::external_subagents::tools::wire(&message["params"],root.as_deref(),env_child.as_deref(),runtime.as_str(),generation)?;
+                    let fence=CallerFence{thread_id:root.context("parent_required")?,generation};
+                    return crate::agent_bus::client::submit_mcp_control(port,&token,&runtime,&fence,
+                        crate::external_subagents::tools::PATH,&body).map(normalize_bus_rejection);
+                }
                 let (thread, child) = caller_scope(&message["params"], root.as_deref(),env_child.as_deref())?;
                 let name = message["params"]["name"]
                     .as_str()
@@ -537,14 +673,29 @@ pub fn run() -> anyhow::Result<()> {
                     thread_id: thread,
                     generation,
                 };
-                let (name, mut args) = legacy_call(name, args).map_err(anyhow::Error::msg)?;
+                let original_name = name;
+                let (name, args) = legacy_call(name, args).map_err(anyhow::Error::msg)?;
+                let (name, mut args) = account::request(name, args).map_err(anyhow::Error::msg)?;
                 if let Some(child)=child {
                     if !super::native_subagent::allowed(name) {return Ok(super::native_subagent::refusal());}
                     return crate::agent_bus::client::submit_native_child_read(port,&token,&runtime,&fence,&child,
                         &json!({"tool":name,"arguments":args}));
                 }
 
-                if (matches!(name, "agent_create" | "agent_delegate" | "agent_tell" | "agent_pause" | "agent_resume")
+                // Check the live catalog before routing a request that may have
+                // been made using a historical tool reference. Providers still
+                // validate the bound caller and the requested operation.
+                if super::tool_policy::requires_project_role(name) {
+                    let toolset = crate::agent_bus::client::fetch_mcp_toolset(port, &token, &runtime)?;
+                    if !tool_is_listed(&toolset, name) {
+                        return Err(anyhow::Error::msg(ToolRefusal {
+                            code: "tool_unavailable",
+                            detail: "This tool is unavailable under your current permissions. Refresh tools/list.".into(),
+                        }));
+                    }
+                }
+
+                if (matches!(name, "agent_create" | "agent_delegate" | "agent_tell" | "agent_pause" | "agent_resume" | "quota_guard")
                     || management::is_tool(name) || archive_mcp::is_tool(name)) && args.get("action_id").is_none_or(Value::is_null) {
                     let key = receipt_action_id(&message["params"], &rpc_call_key(&process, id),
                         &runtime, generation, &fence.thread_id, name);
@@ -561,7 +712,7 @@ pub fn run() -> anyhow::Result<()> {
                     let request = super::mcp_browser::request_id(&process, id)?;
                     return Ok(super::mcp_browser::invoke(&token, &runtime, &fence, &request, name, &args));
                 }
-                if (crate::asks::tools::is_tool(name) && name != action_receipts::TOOL) || management::is_tool(name) || archive_mcp::is_tool(name) || name == ALARM_SET {
+                if (crate::asks::tools::is_tool(name) && !matches!(name, action_receipts::TOOL | crate::owner_variables::TOOL)) || management::is_tool(name) || archive_mcp::is_tool(name) || name == ALARM_SET {
                     if let Some(trace) = timing.as_mut() { trace.stage(crate::management::v2::control_timing::Stage::ContextRead); }
                     let resolved = crate::agent_bus::client::submit_mcp_control(
                         port, &token, &runtime, &fence, crate::asks::short_ids::PATH,
@@ -576,7 +727,10 @@ pub fn run() -> anyhow::Result<()> {
                     }
                 }
                 if let Some(trace) = timing.as_mut() { trace.stage(crate::management::v2::control_timing::Stage::Dispatch); }
-                let mut result = if crate::personal_assistants::tools::is_tool(name) {
+                let mut result = if crate::maintenance::mcp::NAMES.contains(&name) {
+                    crate::agent_bus::client::submit_mcp_control(port, &token, &runtime, &fence,
+                        crate::maintenance::mcp::PATH, &json!({"tool":name,"arguments":args}))?
+                } else if crate::personal_assistants::tools::is_tool(name) {
                     crate::agent_bus::client::submit_mcp_control(port,&token,&runtime,&fence,crate::personal_assistants::tools::PATH,&json!({"tool":name,"arguments":args}))?
                 } else if crate::asks::tools::is_tool(name) || name == crate::owner_notify::tool::OWNER_NOTIFY || crate::owner_pins::tool::is_tool(name) || crate::workflows::tools::is_tool(name) {
                     let action_id = args["action_id"].as_str().map(str::to_owned).unwrap_or_else(||
@@ -641,6 +795,9 @@ pub fn run() -> anyhow::Result<()> {
                         body["turn_id"] = json!(turn);
                     }
                     crate::agent_bus::client::submit_mcp_control(port, &token, &runtime, &fence, super::web_search::PATH, &body)?
+                } else if name == crate::management::v2::file_data::TASK_FILE_READ_TOOL {
+                    let port = super::mcp_browser::endpoint_port()?;
+                    crate::agent_bus::client::read_task_file(port, &token, &runtime, &fence, &args)?
                 } else if services::is_tool(name) {
                     match services::request_body(name, args) {
                         Ok(body) => crate::agent_bus::client::submit_mcp_control_with_wait(
@@ -648,7 +805,12 @@ pub fn run() -> anyhow::Result<()> {
                         )?,
                         Err(error) => json!({"ok":false,"code":"invalid_arguments","detail":error.to_string()}),
                     }
-                } else if matches!(name, ALARM_SET | ALARM_LIST | ALARM_CANCEL | SCHEDULE_LIST | "profile_list") { // r290 P5/P12.
+                } else if name == ALARM_SET {
+                    crate::agent_bus::client::submit_mcp_control(
+                        port, &token, &runtime, &fence, crate::asks::tools::PATH,
+                        &json!({"tool":name,"arguments":args,"action_id":"alarm_set"}),
+                    )?
+                } else if matches!(name, ALARM_LIST | ALARM_CANCEL | SCHEDULE_LIST | "profile_list") { // r290 P5/P12.
                     let roster = crate::agent_bus::client::submit_mcp_control(
                         port, &token, &runtime, &fence,
                         crate::agent_bus::agent_auth::MCP_AGENT_LIST_PATH, &json!({}))?;
@@ -657,19 +819,6 @@ pub fn run() -> anyhow::Result<()> {
                         let owner = crate::agent_bus::alarms::caller_owner(runtime.as_str())?;
                         if name == "profile_list" {return crate::profile_quota_agents::list(&owner,&args)} // r290 P12.
                         match name {
-                            ALARM_SET => {
-                                let a: crate::agent_bus::alarms::SetArgs=serde_json::from_value(args)?;
-                                if a.to.eq_ignore_ascii_case("director") {
-                                    return crate::agent_bus::alarms::set_director(&owner,a);
-                                }
-                                if crate::agent_bus::routing::is_full_durable_cutex_session_id(&a.to) {
-                                    let listed = roster["agents"].as_array().is_some_and(|rows| rows.iter().any(|r| r["cutex_session_id"].as_str()==Some(&a.to)));
-                                    anyhow::ensure!(listed || reply_alarm_allowed(&owner, &a.to), "Target not visible to caller");
-                                } else {
-                                    anyhow::bail!("Canonical alarm target unavailable");
-                                }
-                                crate::agent_bus::alarms::set(&owner,a)
-                            }
                             ALARM_LIST => {
                                 anyhow::ensure!(args.as_object().is_some_and(|a|a.is_empty()),"Expected empty arguments");
                                 crate::agent_bus::alarms::list(Some(&owner))
@@ -684,13 +833,18 @@ pub fn run() -> anyhow::Result<()> {
                     match outcome { Ok(value)=>json!({"ok":true,"result":value}),Err(e)=>json!({"ok":false,"code":"alarm_rejected","detail":e.to_string()}) }
                 } else {
                     return Err(anyhow::Error::msg(ToolRefusal {
-                        code: "unknown_tool",
-                        detail: format!("Nothing was sent: {} is not a cutex tool; use the tools in tools/list.", name.chars().take(80).collect::<String>()),
+                        code: "tool_unavailable",
+                        detail: "This tool is unavailable under your current permissions. Refresh tools/list.".into(),
                     }));
                 };
                 if matches!(name, ALARM_SET | ALARM_LIST | ALARM_CANCEL | SCHEDULE_LIST) {
                     if let Ok(index)=crate::short_ids::session_index() {
                         crate::short_ids::render_value(&mut result,&index,crate::short_ids::settings());
+                    }
+                }
+                if account::bus_name(original_name) != name {
+                    if let Ok(caller) = crate::agent_bus::alarms::caller_owner(runtime.as_str()) {
+                        super::deprecated_tools::annotate(&mut result, &caller, original_name, name);
                     }
                 }
                 result_projection::slim(name, &mut result);
@@ -700,6 +854,9 @@ pub fn run() -> anyhow::Result<()> {
                 super::mcp_browser::failure("permission_denied")
             } else { call_failure(&error) }))
             .map(|mut result: Value| {
+                if let Some(name) = message["params"]["name"].as_str() {
+                    account::reply(name, &mut result);
+                }
                 if message["params"]["name"].as_str().is_some_and(super::mcp_browser::is_tool) {
                     return super::mcp_browser::validate_result(result).unwrap_or_else(|_| super::mcp_browser::failure("invalid_result"));
                 }
@@ -742,11 +899,15 @@ pub fn run() -> anyhow::Result<()> {
         if let Some(trace) = timing.as_mut() { trace.stage(crate::management::v2::control_timing::Stage::LockWait); }
         let mut output = output.lock().map_err(|_| anyhow::anyhow!("MCP output lock poisoned"))?;
         if let Some(trace) = timing.as_mut() { trace.stage(crate::management::v2::control_timing::Stage::ResponseWrite); }
-        serde_json::to_writer(&mut *output, &response)?;
+        if message["method"] == "tools/list" {
+            serde_json::to_writer(&mut *output, &ToolCatalog(&response))?;
+        } else {
+            serde_json::to_writer(&mut *output, &response)?;
+        }
         output.write_all(b"\n")?;
         output.flush()?;
         if let Some(trace) = timing.as_mut() { trace.status(timing_status); }
-        Ok(())
+        Ok(watch_seed)
             }
         };
         if concurrent {
@@ -755,11 +916,13 @@ pub fn run() -> anyhow::Result<()> {
                 let _ = respond();
             }));
         } else {
-            respond()?;
+            if let Some(catalog) = respond()? {
+                tool_watch = Some(watch_tools(port, token.clone(), runtime.clone(), output.clone(), catalog));
+            }
         }
     }
     for call in calls {
-        let _ = call.join();
+        let _ = checked_operation!(ThreadWait, call.join());
     }
     Ok(())
 }
@@ -767,6 +930,33 @@ pub fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreachable_bus_fallback_lists_delegation_without_wait() {
+        let runtime = RuntimeAgentId::new("unreachable-bus-fixture").unwrap();
+        // Port zero is reserved and cannot address a live Agent Bus listener.
+        let fallback = listed_tools(fetch_listing(0, "test-token", &runtime).as_ref());
+        let tools = fallback["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool["name"] == crate::asks::tools::AGENT_DELEGATE));
+        assert!(tools.iter().all(|tool| {
+            !tool["name"].as_str().is_some_and(|name| crate::maintenance::mcp::NAMES.contains(&name))
+        }));
+        assert!(!fallback.to_string().contains(crate::asks::tools::DELEGATION_WAIT));
+        assert!(!tools.iter().any(|tool| tool["name"] == crate::owner_notify::tool::OWNER_NOTIFY));
+        assert!(tools.iter().all(|tool| {
+            !tool["name"].as_str().is_some_and(super::super::tool_policy::requires_project_role)
+        }));
+    }
+
+    #[test]
+    fn privileged_call_requires_current_catalog_membership() {
+        let listed = json!({"ok": true, "tools": ["agent_pause"]});
+        let revoked = json!({"ok": true, "tools": ["agent_list"]});
+        let failed = json!({"ok": false, "tools": ["agent_pause"]});
+        assert!(tool_is_listed(&listed, "agent_pause"));
+        assert!(!tool_is_listed(&revoked, "agent_pause"));
+        assert!(!tool_is_listed(&failed, "agent_pause"));
+    }
 
     #[test]
     fn rename_notes_leave_strict_business_receipt_json_unchanged() {
@@ -1160,6 +1350,30 @@ mod tests {
         assert!(!server.to_string().contains("C:/x"));
         let fine = json!({"ok":true});
         assert_eq!(normalize_bus_rejection(fine.clone()), fine);
+    }
+
+    #[test]
+    fn mcp_preserves_only_numeric_current_revision_for_revision_conflicts() {
+        let result = |status, code, revision| normalize_bus_rejection(json!({
+            "http_status":status,
+            "error":{"error":{"code":code,"message":"Reload first",
+                "details":{"currentRevision":revision,"unrelated":"internal data"}}}
+        }));
+        for code in ["pin_revision_conflict", "revision_conflict"] {
+            let conflict = result(409, code, json!(7));
+            assert_eq!(conflict["code"], code);
+            assert_eq!(conflict["currentRevision"], 7);
+            assert!(conflict.get("details").is_none());
+            let response = result_with_name_notes(conflict, true, &[]);
+            let payload: Value = serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(response["isError"], true);
+            assert_eq!(payload["currentRevision"], 7);
+            for invalid in [json!("7"), json!(-1), json!(1.5), json!(crate::role_revision::MAX_JSON_SAFE_INTEGER + 1)] {
+                assert!(result(409, code, invalid).get("currentRevision").is_none());
+            }
+        }
+        assert!(result(409, "other_conflict", json!(7)).get("currentRevision").is_none());
+        assert!(result(400, "pin_revision_conflict", json!(7)).get("currentRevision").is_none());
     }
 
     #[test]

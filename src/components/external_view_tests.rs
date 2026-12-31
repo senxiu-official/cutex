@@ -320,6 +320,11 @@ impl Fixture {
 
 #[test]
 fn saved_signed_candidate_has_external_view_before_download_but_no_local_versions() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::external_view_tests::saved_signed_candidate_has_external_view_before_download_but_no_local_versions",
+    ) {
+        return;
+    }
     for name in ["dsh-runtime", "kimi-runtime"] {
         let f = Fixture::new(name);
         let exec = Probe::default();
@@ -360,6 +365,11 @@ fn saved_signed_candidate_has_external_view_before_download_but_no_local_version
 
 #[test]
 fn raw_overrides_are_distinct_from_resolved_paths_and_null_clear_restores_discovery() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::external_view_tests::raw_overrides_are_distinct_from_resolved_paths_and_null_clear_restores_discovery",
+    ) {
+        return;
+    }
     for name in ["dsh-runtime", "kimi-runtime"] {
         let mut f = Fixture::new(name);
         let exec = Probe::default();
@@ -442,6 +452,11 @@ fn raw_overrides_are_distinct_from_resolved_paths_and_null_clear_restores_discov
 
 #[test]
 fn multiline_probe_failure_is_short_on_wire_with_full_diagnostics_and_unchanged_internal_cache() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::external_view_tests::multiline_probe_failure_is_short_on_wire_with_full_diagnostics_and_unchanged_internal_cache",
+    ) {
+        return;
+    }
     for name in ["dsh-runtime", "kimi-runtime"] {
         let f = Fixture::new(name);
         let exec = Probe {

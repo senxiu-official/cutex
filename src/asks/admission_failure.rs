@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 
 pub(super) fn permanent(code: &str) -> bool {
     use RoutingError::*;
-    [RootClosed, ScopeMismatch, InvalidIdentifier, InvalidGrant, GrantNotFound,
+    code == "director_request_required" || [RootClosed, ScopeMismatch, InvalidIdentifier, InvalidGrant, GrantNotFound,
         GrantRevoked, GrantExpired, GrantExhausted, GrantStale, TargetNotGranted,
         ActionPayloadConflict, DigestMismatch]
         .into_iter().any(|error| error.code() == code)

@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 fn create() -> model::Create {
     let mut value = model::Create {
         mention_grant_id: None,
+        assistant_member: None,
         requester: model::Requester {
             cutex_session_id: "director".into(),
             name: Some("Director".into()),
@@ -157,7 +158,10 @@ fn unknown_enum_values_are_preserved_without_becoming_local_decisions() {
         assert!(internal
             .unknown_state_message()
             .unwrap()
-            .contains("本机版本不认识"));
+            .starts_with("[remoteStateUnknown]"));
+        let old = format!("对端状态：{}（本机版本不认识）", decoded.unknown_states().join(", "));
+        assert!(internal.matches_legacy_unknown_state(&old));
+        assert!(!internal.matches_legacy_unknown_state("对端状态：different（本机版本不认识）"));
         assert_eq!(decoded, WireSnapshotV1::from(&internal));
     }
     let mut encoded = serde_json::to_value(WireSnapshotV1::from(&snapshot())).unwrap();
@@ -245,6 +249,27 @@ fn event_snapshot_boundary_is_independent_and_tolerant() {
     value["snapshot"]["futureSnapshotField"] = Value::Bool(true);
     let decoded: WireEventV1 = serde_json::from_value(value).unwrap();
     assert_eq!(event, model::Event::from(decoded));
+}
+
+#[test]
+fn pa_member_delegation_cannot_be_downgraded_to_an_ordinary_wire_create() {
+    let mut request = create();
+    let ordinary_digest = request.digest();
+    request.assistant_member = Some(serde_json::from_value(json!({
+        "scope":{"assistantId":"pa","destination":"host","epoch":"paired","revision":4},
+        "sender":"director","target":"worker","project":"blue","since":2
+    })).unwrap());
+    request.request_sha256 = request.digest();
+    assert_ne!(request.request_sha256, ordinary_digest);
+    let persisted = serde_json::to_value(&request).unwrap();
+    assert_eq!(serde_json::from_value::<model::Create>(persisted).unwrap(), request);
+    let wire = WireCreateV1::from(&request);
+    assert_ne!(wire.request_sha256, wire.digest());
+    let downgraded = model::Create::try_from(wire).unwrap();
+    assert!(downgraded.assistant_member.is_none());
+    assert_ne!(downgraded.request_sha256, downgraded.digest());
+    request.assistant_member.as_mut().unwrap().project = "green".into();
+    assert_ne!(request.request_sha256, request.digest());
 }
 
 #[test]

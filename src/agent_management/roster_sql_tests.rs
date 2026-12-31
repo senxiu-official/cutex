@@ -686,6 +686,13 @@ fn tool_receipts_are_rows_and_the_export_folds_them_back() {
 /// serialises the whole roster. Prints `ROSTER_EQUAL_WORK` per scale.
 #[test]
 fn roster_point_read_page_and_one_row_write_do_equal_work_at_1x_and_10x() {
+    // A warm authority cache is part of this comparison. Other fixtures
+    // can evict the measured store even when its database has a private path.
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::roster_sql::tests::roster_point_read_page_and_one_row_write_do_equal_work_at_1x_and_10x",
+    ) {
+        return;
+    }
     use crate::management::control_plane::{
         HumanManagementPresentationSchema, HumanManagementPresentationUpdateRequest, HumanManagementPrincipal,
     };
@@ -815,7 +822,7 @@ fn roster_point_read_page_and_one_row_write_do_equal_work_at_1x_and_10x() {
 #[test]
 #[ignore = "explicit private copy of a real roster"]
 fn real_roster_copy_round_trips_byte_for_byte() {
-    let Some(sample) = std::env::var_os("CUTEX_ROSTER_SQL_SAMPLE") else { return };
+    let Some(sample) = crate::config::env::var_os("CUTEX_ROSTER_SQL_SAMPLE") else { return };
     let fixture = Fixture::new("sample");
     std::fs::copy(sample, fixture.legacy()).unwrap();
     let original = std::fs::read(fixture.legacy()).unwrap();
@@ -834,7 +841,7 @@ fn real_roster_copy_round_trips_byte_for_byte() {
 #[test]
 #[ignore = "binary R1 rehearsal step"]
 fn rehearsal_step_write_previous_fixture() {
-    let Some(root) = std::env::var_os("CUTEX_ROSTER_SQL_REHEARSAL_ROOT") else { return };
+    let Some(root) = crate::config::env::var_os("CUTEX_ROSTER_SQL_REHEARSAL_ROOT") else { return };
     let root = PathBuf::from(root);
     std::fs::create_dir_all(&root).unwrap();
     crate::config::atomic::write_private_pretty_json_atomic(&root.join(LEGACY_FILE), &eva_roster(1), "fixture").unwrap();
@@ -848,7 +855,7 @@ fn rehearsal_step_write_previous_fixture() {
 #[test]
 #[ignore = "binary R1 rehearsal step"]
 fn rehearsal_step_new_writes() {
-    let Some(root) = std::env::var_os("CUTEX_ROSTER_SQL_REHEARSAL_ROOT") else { return };
+    let Some(root) = crate::config::env::var_os("CUTEX_ROSTER_SQL_REHEARSAL_ROOT") else { return };
     let root = PathBuf::from(root);
     assert!(is_authoritative(&database_path(&root)).unwrap(), "run roster-import first");
     let store = AgentManagementStore::open(&root).unwrap();
@@ -888,6 +895,13 @@ fn rehearsal_step_new_writes() {
 
 #[test]
 fn startup_recovery_and_selected_witnesses_do_not_load_unrelated_history() {
+    // Both scales must start with the same cache ownership. A private
+    // database path alone does not prevent eviction by concurrent fixtures.
+    if crate::test_support::test_runs_in_private_home(
+        "agent_management::roster_sql::tests::startup_recovery_and_selected_witnesses_do_not_load_unrelated_history",
+    ) {
+        return;
+    }
     let mut measured = Vec::new();
     for scale in [1,10] {
         let fixture = Fixture::new("real-startup");

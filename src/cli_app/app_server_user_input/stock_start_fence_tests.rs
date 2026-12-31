@@ -85,7 +85,8 @@ impl StockFenceFixture {
         let cold_context = matches!(case, StockProbeCase::ModelContext);
         let config = cutex::config::paths::config_dir().unwrap();
         let directory = |path: &Path| {
-            std::fs::create_dir_all(path).unwrap();
+            // Auth custody checks every ancestor, including config/profiles.
+            cutex::profiles::materialize::create_private_dir_all(path).unwrap();
             #[cfg(unix)]
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
             #[cfg(windows)]

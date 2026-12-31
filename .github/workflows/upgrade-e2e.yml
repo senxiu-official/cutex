@@ -45,10 +45,10 @@ on:
       from_repo:
         description: "Repository of the installed release's source"
         required: false
-        default: senxiu-official/cutex
+        default: senxiu-official/tethys-une-core
         type: string
       from_ref:
-        description: "Tag / commit of the installed release (0.2.1 = tag cutex-0.2.1 of senxiu-official/cutex)"
+        description: "Tag / commit of the installed release (0.2.1 = tag cutex-0.2.1 of senxiu-official/tethys-une-core, called cutex before 0.3.0)"
         required: false
         default: cutex-0.2.1
         type: string

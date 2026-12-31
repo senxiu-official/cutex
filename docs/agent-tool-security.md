@@ -1,8 +1,6 @@
 # Agent tool security: identity, project boundary, roles, envelopes, approvals
 
-Design decisions from the review of the cutex agent-facing tools (findings S1–S4, C2, C4,
-C7, U1; the internal review notes are not part of this repository). This document
-describes what is implemented and what is left.
+The security model of the cutex agent-facing tools: what is implemented and what is left.
 
 ## 1. Trust model in one paragraph
 
@@ -52,11 +50,11 @@ mutual cooperation; see §4),
 `clamp_or_refuse` the envelope check, `ApprovalStore::gate` the approval gate, and a new
 tool gets one row in `CUTEX_TOOL_RULES`.
 
-## 3. Per-agent credentials (S1)
+## 3. Per-agent credentials
 
 ### Format and verification
 
-```
+```text
 cxa1.<hex HMAC-SHA256(root, "cutex-agent-bus-credential-v1\0" | runtime_agent_id | "\0" | cutex_session_id)>.<cutex_session_id>
 ```
 
@@ -70,7 +68,7 @@ cxa1.<hex HMAC-SHA256(root, "cutex-agent-bus-credential-v1\0" | runtime_agent_id
   runtime is registered on the bus (MCP startup precedes registration).
 - An agent credential is accepted only on the routes the cutex MCP adapter uses
   (`MCP_ROUTE_PATHS`, each with the MCP caller fence headers) and on the unfenced
-  `POST /api/mcp/v1/toolset`. Everything else (registration, polling, acks, group
+  `POST /api/mcp/v1/toolset` and `POST /api/pan/v1`. Everything else (registration, polling, acks, group
   updates, federation writes) stays root-only (403).
 - On fenced MCP routes the bus additionally checks that the fenced durable session and
   runtime are the ones the credential was issued for
@@ -103,17 +101,17 @@ can still read the app-server's `/proc/<pid>/environ`, and Claude API accounts
 (`ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` in the Claude Code process env) are
 inherited by Claude Code's Bash tool.
 
-A future native (r53) will never pass the active provider's `env_key` to model-reachable
-child processes and can read the key from the launch-selected `--auth-file` instead.
-cutex still exports the key and keeps the `-c` override for every native: **r52 and older
-agents need the exported key** (no auth-file fallback) and the override, so neither may be
-dropped while any agent can run on r52.
+Provider-key isolation must be checked for the selected native: a runtime supporting
+the launch-selected `--auth-file` can read it without exposing the provider key to
+model-reachable child processes. Older pinned natives can still require the exported
+key and the `-c` shell override. Do not remove either compatibility mechanism while
+an agent remains pinned to a native that depends on it.
 
 Debug builds only: `CUTEX_DEBUG_SHARED_AGENT_BUS_TOKEN=1` in the daemon environment makes
 every launch path hand out the root token again (for debugging old adapters). Release
 builds ignore it.
 
-## 4. Project boundary (S4 and the coordinator refinement)
+## 4. Project boundary
 
 ### Domains
 
@@ -128,7 +126,7 @@ Two agents may interact when they are the same agent, share a domain, or their d
 linked by the owner. With `crossProjectAccess = "host"` every agent may interact with
 every other (the pre-upgrade behaviour).
 
-### External agent grants (owner decision 2026-10-07)
+### External agent grants
 
 Projects stay isolated; the owner can give one project visibility of **specific** external
 agents without linking whole domains: `externalAgents: [{project, agent}]`. A grant is
@@ -144,9 +142,9 @@ directional:
 - The grant names the agent, not its creator tree or project: X's children, X's project
   and its other members stay invisible to P.
 - Only agents currently in P benefit; a member that leaves P loses the grant.
-- Because X cannot list the sender, a message from P to X carries a header line (r208, agent messaging v2):
+- Because X cannot list the sender, a message from P to X carries a header line (agent messaging v2):
   `Reply: this sender is not in your agent_list; answer with agent_tell to="<sender cutex_session_id>"`
-  (before r208 it was a line appended to the text). Clients see `replyOnly: true`.
+  (the older encoding appended a line to the text). Clients see `replyOnly: true`.
 - Removing the grant (PATCH without it) cuts both directions on the next bus request.
   Alarms already set keep their target (as for links).
 - A grant whose agent is already inside P is harmless (P sees it anyway).
@@ -166,7 +164,7 @@ target in the caller's list, or by complete id when `may_message` holds
 |---|---|
 | fenced agent list (`/api/agents`) | only agents the caller may see (`may_see`; replaces group visibility for MCP callers) |
 | `/api/messages/send` (fenced bus route) | recipient must be a durable session the caller may message (`may_message`); else HTTP 403 `recipient_outside_boundary` |
-| `alarm_set` to another agent | target must be in the caller's (boundary-filtered) list, or a complete id the caller may message |
+| `alarm_set` to another agent | the authenticated host checks the same contact, authority and wake-chain limits as `agent_tell(wake=true)` at creation and delivery, and identifies the setter in the recipient's message |
 | `service_list` | own services, services owned by agents the caller may see, services of its own and linked projects, and the owner's unassigned host services. `command`, `cwd`, `envKeys` and `process` only for the caller's own services |
 
 Not (yet) filtered: federation routes (`/api/federation/*`), Human/Management v2 views
@@ -198,18 +196,23 @@ or agent simply matches nothing). Applies to the next bus request (no restart, n
 `agent_security: {cross_project, links, external_agents: [{project, agent}]}`, each
 omitted while default.
 
-## 5. Role → tool table (decision 2)
+## 5. Role → tool table
 
 `src/agent_bus/tool_policy.rs::CUTEX_TOOL_RULES` is the single table. Every tool the MCP
 adapter defines must have exactly one row (unit test).
+
+Agent-facing tools use account vocabulary (`src/agent_bus/mcp_account.rs`): the Bus keeps its
+`profile` wire spelling, and the MCP boundary presents `profile_list` as `account_list` and
+fields and codes such as `profile`, `profileId` and `profile_requires_approval` as `account`,
+`accountId` and `account_requires_approval`.
 
 | Tool | Audience |
 |---|---|
 | asks tools (`agent_list`, … see the table in code) | everyone |
 | `alarm_set`, `alarm_list`, `alarm_cancel` | everyone |
-| `service_register`, `service_update`, `service_restart`, `service_unregister`, `service_list` | everyone |
+| `service_register`, `service_update`, `service_restart`, `service_stop`, `service_touch`, `service_unregister`, `service_list` | everyone |
 | `web_search` | everyone whose profile has `searchTool` on (Codex API-key profiles; also the owner's quick chats), see `docs/PROFILE-SEARCH-TOOL.md` |
-| `agent_create`, `agent_archive`, `member_runtime`, `member_replace` | project managers: the project's Director or an Agent Operator grant |
+| `agent_create`, `agent_archive`, `member_runtime`, `member_replace` | project managers: the project's Director or a Deputy grant |
 
 `agent_list` is a compact tool projection of the existing communication boundary. By default it
 lists online members of the caller's own project **and directly, explicitly linked projects**,
@@ -231,22 +234,28 @@ directly linked projects are also expanded. An explicit link from a project to a
 has no project to label and remains in `other_agents` counts. Yourself, archived/disabled agents
 and native subagents are excluded from lists; a concrete `name` may look up your own enabled agent.
 
-List rows have `name`, `id`, `profile`, `model`, `status`, `queue`, `project` for another project, plus `is_director` when true
-and `agent_pause` / `pauseReasons` when set. `name` (concrete name/full or short ID) uses the same
-resolver as a delegate target, returning one agent's full allowed fields, including first-message
-and activity details. `project` also scopes name candidates. Cross-domain profile/model redaction
-is unchanged. Unknown or invisible targets are not exposed by the query.
+List rows have `name`, `id`, `status`, `queue`, and `project` for another project. Same-domain
+rows also have `account` (Bus field `profile`), `model`, and, when known, `reasoning` and non-default `serviceTier`.
+The tool displays Native `priority` as `fast`. Missing account and model values are omitted.
+Active members can see assigned `scope` within their project. An active project member with a
+current Deputy grant can see these fields for visible local members of that project.
+The current Director alone can set scope with `member_settings` and receives `scopeMissing` on
+an eligible local member without a scope. Role and pause fields appear when applicable. `name` (concrete name/full or
+short ID) uses the delegate target resolver and adds first-message and activity details.
+`project` also scopes name candidates. Avatar data is on the session and peer Management API.
+See the [directory row schema](../src/asks/agent_list.schema.json).
 
 `limit` defaults to 50 (maximum 200); repeat `next_cursor` with the same project/include_offline/host
 filters. `otherHosts` contains per-host counts and capability/status metadata, without previews;
 `host` lists one host's compact page, and `name@host` or `host` + `name` returns one full exported
-agent. Peer directory wire formats, caches and HTTP agent/session APIs remain unchanged, including
+agent. The tool keeps account and model values supplied by the peer. Peer directory wire formats,
+caches and HTTP agent/session APIs remain unchanged, including
 compatibility with older peers. Open delegations, incoming delegations, questions, unclaimed
 results and pending Director reviews are retained; finalized/superseded/aborted Director changes
 and resolved reviews are omitted. Unknown review states remain visible rather than being hidden.
 
 
-`director_rotate` (Directors only) was removed in r219 together with the Director seat copy and the
+`director_rotate` (Directors only) was removed with the legacy Task Service together with the Director seat copy and the
 legacy `cutex-director` / `cutex-release` seats (see `docs/r219-removals.md`): the Director role comes
 only from the Agent Management project authority (`authorized_director_session`), and a
 `director_rotate` call answers `tool_removed`.
@@ -265,10 +274,10 @@ tools have none). Old names are never listed.
   tool except the opt-in browser tools and `web_search`: listing is not authority, every
   call is still authorised by the bus and its providers.
 - Claude runtimes get the same filtered list in `cutex-mcp-tools.json` at adapter start.
-- cute-codex caches `tools/list` at startup, so roles are evaluated at launch. After an
-  operator grant or a Director change, restart the agent to refresh its tools.
+- cute-codex caches `tools/list` at startup, so roles are evaluated at launch. After a
+  Deputy grant or a Director change, restart the agent to refresh its tools.
 
-## 6. Child ⊆ creator (decision 3)
+## 6. Child ⊆ creator
 
 `agent_management::envelope::clamp_or_refuse(creator, requested)` is the one check for
 every agent-initiated launch: Agent Management `create`, `replace`
@@ -296,8 +305,8 @@ policy `never`, and because a gate must hold whatever adapter made the call.
 
 | Kind | When | Reason code |
 |---|---|---|
-| `managed_service` | `service_register` with `runtime: managed`, or `service_update` changing runtime/command/cwd/env of a managed service, by an agent that does not itself run with `danger-full-access` + approval `never` (S3: cutex runs managed commands unsandboxed as the owner). Q21: judged like `browser_open` from the live native thread settings of the caller's current runtime (the runtime manager writes their permission fields to `<cutex runtime dir>/live-thread-settings/<cutex session id>.json` for the Agent Bus; used only for the record's current runtime generation and thread), so switching a running agent to full access (完全访问) needs no card; without live settings, the record's stored launch permissions. External services, identical re-registers and updates whose effective runtime, command, cwd and env (after the env merge) equal the stored record are not gated; nor is `service_restart` (same command, the earlier grant covers restarts). | `outside_caller_envelope` |
-| `agent_profile` | `agent_create` / `member_replace` with a profile marked `agentUseRequiresApproval` | `profile_requires_approval` |
+| `managed_service` | `service_register` with `runtime: managed`, or `service_update` changing runtime/command/cwd/env of a managed service, by an agent that does not itself run with `danger-full-access` + approval `never` (cutex runs managed commands unsandboxed as the owner). Judged like `browser_open` from the live native thread settings of the caller's current runtime (the runtime manager writes their permission fields to `<cutex runtime dir>/live-thread-settings/<cutex session id>.json` for the Agent Bus; used only for the record's current runtime generation and thread), so switching a running agent to full access needs no card; without live settings, the record's stored launch permissions. External services, identical re-registers and updates whose effective runtime, command, cwd and env (after the env merge) equal the stored record are not gated; nor is `service_restart` (same command, the earlier grant covers restarts). | `outside_caller_envelope` |
+| `agent_profile` | `agent_create` / `member_replace` with an account marked `agentUseRequiresApproval` | `profile_requires_approval` (agents see `account_requires_approval`) |
 | `ask_delivery` | an agent's `agent_delegate` (asks) whose target can do more than the requester: `caps(target) ⊄ caps(requester)` (below) | `target_capabilities_not_subset` |
 
 `ask_delivery` compares (`src/asks/caps.rs::subset_differences`, called by `src/asks/gate.rs`):
@@ -316,9 +325,9 @@ allocates, a scratch dir another session also works in) and every root of the re
 compared as before. The exempt path is part of the target capabilities digest (`targetCaps` in the
 snapshot versions), so another session starting to work in it makes an earlier review stale.
 
-Claude agents' tool switches count too (2026-10-18, r243 acceptance). A Claude agent has no OS
-sandbox: its sandbox label only names the composer preset (完全访问 / 自动 record
-`danger-full-access`, 每次询问 `read-only`, 自动编辑 `workspace-write`), so a Claude requester with
+Claude agents' tool switches count too. A Claude agent has no OS
+sandbox: its sandbox label only names the composer preset (Full access / Auto record
+`danger-full-access`, Ask first `read-only`, Accept edits `workspace-write`), so a Claude requester with
 command execution off looked like a superset of any Codex target. Now a Claude agent whose next
 start has command execution off (Profile rule, or the session's own rule;
 `runtime::claude::effective_tools`) carries `noCommandExecution`, and one with neither file editing
@@ -339,9 +348,9 @@ The owner decides in a client. The agent retries the **same** call (same argumen
 digest of its canonical JSON; env values are part of the digest but only env keys are
 stored. Canonical store: `<cutex runtime dir>/approvals/approvals.sqlite3`
 (private StoreDb, indexed rows and transactional writers). The previous
-`approvals.json` is retained for one-time import and explicit stopped-writer R1
+`approvals.json` is retained for one-time import and explicit stopped-writer
 export; it is not read again during ordinary operation. See
-[S10 storage and pages](management/owner-store-pages.md).
+[owner store pages](management/owner-store-pages.md).
 Fail closed: without a readable store the call answers `approvals_unavailable` /
 `persistence_unavailable`.
 
@@ -362,7 +371,7 @@ Management v2 (root credential only):
 - Event `cutex/approvals/changed` `{reason: "requested"|"approved"|"denied"|"consumed"|"expired"|"waiting"|"wait_ended", approval}`
   on the host event stream (`cutexSessionId` = the services host event session id). Most
   requests come from the Agent Bus process, whose appends never reach Management's live
-  subscribers, so Management serve watches the store (2 s metadata check) and publishes every
+  subscribers, so Management serve watches the store (a bounded change cursor every 2 s) and publishes every
   state change it did not publish itself (capability `approvals-live`).
 
 `ApprovalRecord` (camelCase): `approvalId`, `kind`, `reason`, `requesterCutexSessionId`,
@@ -378,15 +387,15 @@ gate of `agent_create` / `member_replace` hold the agent's tool call up to **120
 
 | Outcome within the hold | The tool call returns |
 |---|---|
-| owner approves | the normal success result plus `approval {decision: "approved", waitedSecs, approvalId, detail}` and `detail` led by "The owner approved this request after N s; it has been carried out." (Q21; `approvals::attach_approval_note`; Agent Management results only for façades whose `X-Cutex-Facade` lists `approval-note=1`, and only on a complete receipt); the approval is consumed by this call (no retry, no decision notice) |
+| owner approves | the normal success result plus `approval {decision: "approved", waitedSecs, approvalId, detail}` and `detail` led by "The owner approved this request after N s; it has been carried out." (`approvals::attach_approval_note`; Agent Management results only for façades whose `X-Cutex-Facade` lists `approval-note=1`, and only on a complete receipt); the approval is consumed by this call (no retry, no decision notice) |
 | owner denies | `approval_denied` (no notice) |
-| no decision | `approval_required` exactly as before (the detail adds "the owner did not decide while this call waited"); the request stays pending on 审批 and the decision notice follows the later decision |
+| no decision | `approval_required` exactly as before (the detail adds "the owner did not decide while this call waited"); the request stays pending under Approvals and the decision notice follows the later decision |
 
 Opt-in, so older callers keep the immediate answer:
 
 - Façade: env `CUTEX_MCP_APPROVAL_WAIT_SECS` (1–120). cutex writes it into the Codex
   launch's `mcp_servers.cutex.env` (Codex's own MCP tool timeout is 300 s) and passes it to
-  Claude adapters that declare `features.approvalWait` (claude-r16+) through the descriptor's
+  Claude adapters that declare `features.approvalWait` through the descriptor's
   `approvalWaitSecs`; such an adapter gives the façade the hold and a 150 s timeout to
   `service_register`, `service_update`, `agent_create`, `member_replace` (and `delegation_wait`,
   whose Bus wait is 120 s). A pinned older façade or adapter ignores it.
@@ -420,14 +429,13 @@ workflow runs do not hold.
 
 After a decision on a request the agent retries itself (`managed_service`,
 `service_lifetime`, `static_root`, `agent_profile`, `browser_open`), the requester gets a short cutex
-message through the alarm scheduler (owner `cutex.approvals`, a cutex system notice; since 023 a
-busy agent reads it at its **next step** with no wait, in decision order, one notice per approval
-and outcome; Claude adapters without `soon` and releases before 023: after the turn; the agent's
-ordinary alarms follow the configured busy-wake wait): approved → retry the same call now; denied →
+message through the alarm scheduler (owner `cutex.approvals`, a cutex system notice; a busy agent
+reads it at its **next step** with no wait, in decision order, one notice per approval and
+outcome; Claude adapters without `soon`: after the turn; the agent's ordinary alarms follow the configured busy-wake wait): approved → retry the same call now; denied →
 do not retry (with the owner's note). Capability `approval-decision-notice`. Ask deliveries,
 workflow runs and browser claims act on the decision themselves and get no such message.
 
-## 8. Native subagents per profile (decision 4)
+## 8. Native subagents per profile
 
 Profile option `nativeSubagents` (Codex profiles only):
 
@@ -447,17 +455,17 @@ long-lived work, agents the owner should see and talk to, or another provider/mo
 profile; native subagents for short parallel subtasks inside the agent's own task or for
 small projects.
 
-## 9. Tool text and result shapes (C2, C4, C7)
+## 9. Tool text and result shapes
 
-- `send` (removed 2026-10-07; use `agent_delegate` / `agent_tell`) had `delivery_mode` `after_turn | soon | passive`;
-  `interrupt` is no longer offered and answers `unsupported_delivery_mode`. The description
-  says replies arrive as a new turn (`[message from <name>]`) and not to poll.
-- `agent_tell {to, text, wake?}` (r208): a note by default (`passive`, starts no turn). `wake: true` sends
+- `send` was removed (2026-10-07); use `agent_delegate` / `agent_tell`.
+- `agent_tell {to, text, wake?}`: a note by default (`passive`, starts no turn). `wake: true` sends
   `after_turn` and is allowed only where `agent_delegate` to that target would run without owner review
   (target visible in `agent_list`, agent-enabled, delegation gate not required); otherwise `wake_not_allowed`
   and nothing is sent. Loop guard: a wake back to the agent whose wake started the caller's current turn
-  continues that chain (`wakeChain` + 1); a chain above 3 is sent as a note (`wakeDowngraded: true`). The
-  result is `{ok, to, name, messageId?, deliveryKind, recipientState, wakeDowngraded?, detail}`; `detail` says what
+  continues that chain (`wakeChain` + 1) until an owner operation on either agent resets it.
+  A chain above the host's configured limit (default 5) is sent as a note.
+  The result includes `deliveryKind`, `wakeDowngraded: true`, and `wakeDowngradedReason: "loop_guard"` on downgrade.
+  The result also carries `ok`, `to`, `name`, optional `messageId`, `recipientState`, and `detail` which says what
   will happen given the recipient's state (busy / idle / offline) at send time.
   For local plain notes and delegation revisions, `messageId` is the bus send receipt's `id`, equal to
   that send's `cutex/agentBus/messageSent.params.messageId`. Replaying the same `action_id` returns the
@@ -491,8 +499,7 @@ small projects.
   Removed tools answer `no_write` / `tool_removed` naming the replacement. Transport
   diagnostics and 5xx bodies are never shown. Management
   results keep their own receipt shape.
-- C7: the agent list description no longer talks about a "prototype" or "A4"; the
-  `CUTEX_AGENT_HINT` text names the real tools (`agent_list`, `agent_delegate`, `agent_tell`).
+- The `CUTEX_AGENT_HINT` text names the real tools (`agent_list`, `agent_delegate`, `agent_tell`).
 - Services tool texts describe the boundary, the redaction and the managed-service
   approval.
 
@@ -519,11 +526,7 @@ Migration:
 5. **Behaviour change:** a `workspace-write` Director can no longer create a
    `workspace-write` member whose cwd is outside its own writable roots, nor any member more
    permissive than itself.
-6. Rollback hazard: profile options are parsed with `deny_unknown_fields`. A profile that
-   has `native_subagents` or `agent_use_requires_approval` set makes an older cutex refuse
-   the accounts store. Clear both (PATCH `null` / `false`) before rolling back. The same
-   applies to the Claude profile option `agent_turn_questions` (`agentTurnQuestions`).
-   `agent_security` in `config.json` is safe: `CodezConfig` has no `deny_unknown_fields`,
+6. Rollback: `agent_security` in `config.json` is safe: `CodezConfig` has no `deny_unknown_fields`,
    so an older cutex ignores it (and drops it on its next config save). The same holds for
   `agent_security.external_agents` on a cutex that knows `agent_security` but not grants
   (`AgentSecurityConfig` tolerates unknown fields): the grants are ignored, i.e. revoked.
@@ -536,8 +539,6 @@ Migration:
   whose sandbox allows reading the cutex home). Per-agent credentials remove the token
   from the environment, not from disk. A real fix is a separate OS user or a
   root-token-less agent channel.
-- The Agent Bus is started with `--token <root>` on its command line
-  (`cli_app/agent_bus_runtime.rs`): visible to same-user process listings.
 - `/api/federation/*` routes are unauthenticated; a local process can still spoof a
   federated sender.
 - A Claude agent can read its own `cutex-mcp-binding.json` (its own credential only).
@@ -550,19 +551,16 @@ Migration:
   cwd is not confined to the caller's workspace — the owner sees it in the request.
 - Roles are evaluated at launch for tool listing; enforcement is per call.
 
-## 12. Deferred (owner is designing the ask primitive)
+## 12. Deferred
 
-These stay proposals; `agent_ask` / `agent_wait` / `agent_start` / `agent_tell` will
-replace `send` (the Task Service tools were removed in r219, see `docs/r219-removals.md`):
+The legacy Task Service tools were removed (see `docs/r219-removals.md`). Open points:
 
-- U4 (naming): done 2026-10-07 — `<object>_<verb>` without the `cutex_` prefix
-  (see §5), old names
-  as aliases for one release.
-- C5 (alarms): move alarms behind a bus route (no MCP-side file writer, no file lock held
-  during delivery), list only pending + recent, RFC 3339 or `in_seconds` only, show
-  `set by <name>` to the recipient.
-- S2 per-tool `approval_mode` in the launch config is superseded by the server-side gate
-  above; the remaining `prompt` candidates (e.g. `close`) are owner policy questions.
+- Naming: done — `<object>_<verb>` without the `cutex_` prefix (see §5); old names are still
+  accepted as aliases.
+- Alarms: creation runs behind a bus route and identifies the setter. Listing only pending +
+  recent and restricting time formats remain proposals.
+- Per-tool `approval_mode` in the launch config is superseded by the server-side gate above;
+  the remaining `prompt` candidates (e.g. `close`) are owner policy questions.
 - New tools get one row in `CUTEX_TOOL_RULES`, call `clamp_or_refuse` when they launch
   agents, `may_message` when they address agents (`may_see` when they show them), and
   `ApprovalStore::gate` when they exceed the caller's envelope.

@@ -117,7 +117,7 @@ pub fn observe_item(state: &mut AskState, ask_id: &str, attempt: u32, item: &Val
         .update_ask(ask_id, now, |ask| bind(ask, &job_id, JobSource::Auto, attempt, action_id, now))
         .unwrap_or(false);
     if !bound {
-        eprintln!("asks: delegation {ask_id} has {MAX_JOBS} jobs; job {job_id} is not bound");
+        eprintln!("delegation: delegation {ask_id} has {MAX_JOBS} jobs; job {job_id} is not bound");
         return None;
     }
     Some(job_id)
@@ -239,7 +239,7 @@ pub fn wake(state: &mut AskState, ask_id: &str, now: DateTime<Utc>) -> Option<Re
         // Owner tracking ended, not physical execution. No ResumeRecord or
         // synthetic completion/ANSWER may be created from this fact.
         if let Err(error)=super::tools::close_in_state(state,None,ask_id,"followUpEnded",false,now) {
-            eprintln!("asks: could not settle job follow-up: {error}");
+            eprintln!("delegation: could not settle job follow-up: {error}");
         }
         return None;
     }
@@ -374,6 +374,12 @@ pub fn reopen(state: &mut AskState, ask_id: &str, requester: Option<&str>, note:
         ask.closed = None;
         ask.closed_at = None;
         ask.terminal_cause=None;
+        // Explicit reopen starts a fresh continuation epoch. Prior stage
+        // notes and action receipts remain available.
+        if ask.bounded_continuation.current.as_ref().is_some_and(|plan| plan.state == super::continuation::Phase::Cancelled) {
+            ask.bounded_continuation.current = None;
+            ask.bounded_continuation.approval = None;
+        }
         to_resume(ask, ResumeReason::Reopened, Some(by), Some(note.clone()), now);
     });
     // The controller decided about the answer: pending items about it are
@@ -1133,6 +1139,7 @@ mod flow {
     fn failure_wakes_then_all_complete_then_answer_and_reopen() {
         let (world, dir) = world("await-flow");
         let (store, store_dir) = temp_store("await-flow");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let mut review = new_ask("a", "build and test the branch");
@@ -1235,6 +1242,7 @@ mod flow {
     fn duplicate_turn_ends_keep_one_stage_and_the_continuation_answer() {
         let (world, dir) = world("await-dup-ends");
         let (store, store_dir) = temp_store("await-dup-ends");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask_id = store.with_state(|state| state.create_ask(new_ask("a", "build"), now).unwrap().0.ask_id).unwrap();
@@ -1300,6 +1308,7 @@ mod flow {
     fn long_reopen_notes_reach_the_handler_whole_or_with_a_pointer() {
         let (world, dir) = world("await-long-note");
         let (store, store_dir) = temp_store("await-long-note");
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let mut review = new_ask("a", "implement the parser");

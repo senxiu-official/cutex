@@ -82,6 +82,7 @@ impl Fixture {
         a.closed = closed.then_some(CloseOutcome::Completed);
         a.closed_at = closed.then(super::now);
         a.peer_inbound = Some(model::Inbound {
+            hourly_exempt: false,
             request,
             dead_letters: vec![],
             queued_at: None,
@@ -168,34 +169,40 @@ fn request(stream: &mut TcpStream) -> (String, Value) {
 fn server(
     mut reply: impl FnMut(usize, &str, &Value) -> (u16, Value) + Send + 'static,
     count: usize,
-) -> (String, std::thread::JoinHandle<Vec<String>>) {
+) -> (String, impl FnOnce() -> std::thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let thread = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut calls = Vec::new();
-        for index in 0..count {
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "missing request {index}");
-                        std::thread::sleep(Duration::from_millis(5));
+    // Fixture setup may wait on the shared test HOME lock. Bind the port for
+    // the fixture, then start the request deadline when the test is ready to send.
+    let start = move || {
+        let early = listener.accept().expect_err("unexpected connection before the send phase");
+        assert_eq!(early.kind(), std::io::ErrorKind::WouldBlock);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut calls = Vec::new();
+            for index in 0..count {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "missing request {index}");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept: {error}"),
                     }
-                    Err(error) => panic!("accept: {error}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            let (line, body) = request(&mut stream);
-            let (status, response) = reply(index, &line, &body);
-            let text = response.to_string();
-            write!(stream, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{text}", text.len()).unwrap();
-            calls.push(line);
-        }
-        calls
-    });
-    (url, thread)
+                };
+                stream.set_nonblocking(false).unwrap();
+                let (line, body) = request(&mut stream);
+                let (status, response) = reply(index, &line, &body);
+                let text = response.to_string();
+                write!(stream, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{text}", text.len()).unwrap();
+                calls.push(line);
+            }
+            calls
+        })
+    };
+    (url, start)
 }
 
 fn snapshot(line: &str, closed: bool) -> Value {
@@ -325,7 +332,7 @@ fn unrelated_history_and_future_retries_do_not_repeat_policy_reads() {
 
 #[test]
 fn one_incompatible_create_fails_only_that_ask_and_later_work_is_sent() {
-    let (url, server) = server(
+    let (url, start_server) = server(
         |index, line, _| {
             assert!(line.starts_with("PUT /peer/v1/asks/"));
             if index == 0 {
@@ -341,6 +348,7 @@ fn one_incompatible_create_fails_only_that_ask_and_later_work_is_sent() {
     records.extend([f.outgoing(1, true), f.outgoing(2, true)]);
     f.seed(records);
     worker::take_send_store_reads();
+    let server = start_server();
     worker::send_peer(&f.peers, &f.asks, &f.peer.peer_id).unwrap();
     assert_eq!(server.join().unwrap().len(), 2);
     assert_eq!(worker::take_send_store_reads(), 3);
@@ -361,7 +369,7 @@ fn one_incompatible_create_fails_only_that_ask_and_later_work_is_sent() {
 
 #[test]
 fn one_incompatible_event_dead_letters_only_that_ask_and_later_events_are_sent() {
-    let (url, server) = server(
+    let (url, start_server) = server(
         |index, line, data| {
             assert!(line.starts_with("POST /peer/v1/events "));
             if index == 0 {
@@ -377,6 +385,7 @@ fn one_incompatible_event_dead_letters_only_that_ask_and_later_events_are_sent()
     );
     let f = Fixture::new(&url);
     f.seed(vec![f.incoming(1, true), f.incoming(2, true)]);
+    let server = start_server();
     worker::send_peer(&f.peers, &f.asks, &f.peer.peer_id).unwrap();
     assert_eq!(server.join().unwrap().len(), 2);
     let state = f.asks.snapshot().unwrap();
@@ -399,7 +408,7 @@ fn one_incompatible_event_dead_letters_only_that_ask_and_later_events_are_sent()
 #[test]
 fn policy_is_reloaded_after_a_slow_request_before_the_next_request() {
     let (sender, receiver) = std::sync::mpsc::channel::<Store>();
-    let (url, server) = server(
+    let (url, start_server) = server(
         move |_, line, _| {
             receiver
                 .recv()
@@ -413,6 +422,7 @@ fn policy_is_reloaded_after_a_slow_request_before_the_next_request() {
     let f = Fixture::new(&url);
     f.seed(vec![f.outgoing(1, true), f.outgoing(2, true)]);
     sender.send(f.peers.clone()).unwrap();
+    let server = start_server();
     worker::send_peer(&f.peers, &f.asks, &f.peer.peer_id).unwrap();
     assert_eq!(server.join().unwrap().len(), 1);
     let state = f.asks.snapshot().unwrap();
@@ -429,7 +439,7 @@ fn policy_is_reloaded_after_a_slow_request_before_the_next_request() {
 #[test]
 fn disable_keeps_a_durable_close_that_flushes_after_reenable_and_restart() {
     for global in [false, true] {
-        let (url, server) = server(
+        let (url, start_server) = server(
             |_, line, data| {
                 assert!(line.starts_with("POST /peer/v1/asks/") && line.contains("/ops "));
                 assert_eq!(data["op"], "close");
@@ -481,6 +491,7 @@ fn disable_keeps_a_durable_close_that_flushes_after_reenable_and_restart() {
                 .unwrap();
         }
         let restarted = AskStore::at(f.asks.dir().to_path_buf());
+        let server = start_server();
         worker::send_peer(&f.peers, &restarted, &f.peer.peer_id).unwrap();
         assert_eq!(server.join().unwrap().len(), 1);
         let state = restarted.snapshot().unwrap();
@@ -506,9 +517,10 @@ fn response_decode_errors_and_rejected_credentials_still_stop_the_peer_pass() {
             "credentialRejected",
         ),
     ] {
-        let (url, server) = server(move |_, _, _| (status, response.clone()), 1);
+        let (url, start_server) = server(move |_, _, _| (status, response.clone()), 1);
         let f = Fixture::new(&url);
         f.seed(vec![f.outgoing(1, true), f.outgoing(2, true)]);
+        let server = start_server();
         worker::send_peer(&f.peers, &f.asks, &f.peer.peer_id).unwrap();
         assert_eq!(server.join().unwrap().len(), 1);
         let peer = f.peers.get(&f.peer.peer_id).unwrap();
@@ -622,7 +634,7 @@ fn maintenance_rechecks_contact_and_outbox_age_after_concurrent_updates() {
 
 #[test]
 fn incompatible_terminal_close_is_removed_without_redelivery_or_blocking_later_work() {
-    let (url, server) = server(
+    let (url, start_server) = server(
         |index, line, _| {
             if index == 0 {
                 assert!(line.starts_with("POST /peer/v1/asks/") && line.contains("/ops "));
@@ -639,6 +651,7 @@ fn incompatible_terminal_close_is_removed_without_redelivery_or_blocking_later_w
     let id = format!("ask-{:032x}", 1);
     worker::fail(&f.asks, &id, "peerDisabled", true).unwrap();
     let before = f.asks.snapshot().unwrap();
+    let server = start_server();
     worker::send_peer(&f.peers, &f.asks, &f.peer.peer_id).unwrap();
     assert_eq!(server.join().unwrap().len(), 2);
     let after = f.asks.snapshot().unwrap();

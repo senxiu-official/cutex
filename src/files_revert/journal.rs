@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,24 +32,43 @@ fn finished_journal_expired(status: &State, now: chrono::DateTime<chrono::Utc>) 
 }
 
 pub struct ExecutionLock {
-    _local: MutexGuard<'static, ()>,
     _file: File,
+    _local: MutexGuard<'static, ()>,
 }
 
-pub fn lock(home: &Path) -> Result<ExecutionLock, String> {
-    let local = EXECUTION.lock().map_err(|_| "file revert lock poisoned")?;
-    private_dir(home)?;
+#[derive(Debug)]
+pub enum LockError {
+    Busy,
+    Unavailable(String),
+}
+
+// A caller holds its session input lane here. Never queue it behind a
+// revert in another session or daemon, even when their paths overlap.
+pub fn try_lock(home: &Path) -> Result<ExecutionLock, LockError> {
+    let local = EXECUTION.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => LockError::Busy,
+        TryLockError::Poisoned(_) => LockError::Unavailable("file revert lock poisoned".into()),
+    })?;
+    private_dir(home).map_err(LockError::Unavailable)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(home.join(".lock"))
-        .map_err(|e| e.to_string())?;
-    fs2::FileExt::lock_exclusive(&file).map_err(|e| e.to_string())?;
+        .map_err(|e| LockError::Unavailable(e.to_string()))?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock
+            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+        {
+            LockError::Busy
+        } else {
+            LockError::Unavailable(error.to_string())
+        }
+    })?;
     Ok(ExecutionLock {
-        _local: local,
         _file: file,
+        _local: local,
     })
 }
 
@@ -535,6 +554,36 @@ mod tests {
         let plan = plan::build(&root, &changes, None).unwrap();
         (root, home, plan)
     }
+
+    #[test]
+    fn execution_lock_reports_cross_process_contention() {
+        use std::{process::Command, sync::mpsc, time::Duration};
+
+        const CHILD_HOME: &str = "CUTEX_TEST_FILES_REVERT_LOCK_CHILD_HOME";
+        const TEST: &str = "files_revert::journal::tests::execution_lock_reports_cross_process_contention";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            assert!(matches!(try_lock(Path::new(&home)), Err(LockError::Busy)));
+            return;
+        }
+
+        let (root, home, _) = setup();
+        let lock = try_lock(&home).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_HOME, &home);
+        let (finished, result) = mpsc::channel();
+        let waiter = std::thread::spawn(move || finished.send(child.output().unwrap()).unwrap());
+        let before_unlock = result.recv_timeout(Duration::from_secs(10));
+        drop(lock);
+        waiter.join().unwrap();
+        let output = before_unlock.expect("cross-process contention must return before unlock");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(try_lock(&home).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// NTFS keeps the spelling a rename gives: restoring `README.md` through a
     /// lowercased path would rename it. Names keep their on-disk / history case.
     #[cfg(windows)]

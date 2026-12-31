@@ -43,9 +43,10 @@ pub fn check(ask: &AskRecord, requester: &str, supersedes: Option<&str>) -> Resu
 /// The header line put before the revision text.
 pub fn header(ask_id: &str, id: &str, supersedes: Option<&str>, requester: &str) -> String {
     let ask_id = crate::short_ids::display(ask_id);
+    let requester = crate::agent_bus::delivery::sender_header_field(requester);
     match supersedes {
-        Some(previous) => format!("[delegation {ask_id} · revision {id} (supersedes {previous})] from {requester}"),
-        None => format!("[delegation {ask_id} · revision {id}] from {requester}"),
+        Some(previous) => format!("[delegation {ask_id} · revision {id} (supersedes {previous})] from agent {requester}"),
+        None => format!("[delegation {ask_id} · revision {id}] from agent {requester}"),
     }
 }
 

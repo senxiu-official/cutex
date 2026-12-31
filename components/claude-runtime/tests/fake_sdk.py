@@ -54,6 +54,7 @@ def make_sdk():
             self.readers = self.query_count = self.interrupt_count = self.disconnect_count = 0
             self.messages = []
             self.controls = []
+            self.control_timeouts = []
             self.drop_interrupt = False
             self.connected = asyncio.Event()
             self._transport = SimpleNamespace(_process=None)
@@ -64,8 +65,12 @@ def make_sdk():
             self._query = SimpleNamespace(_send_control_request=self._control_request)
             clients.append(self)
 
-        async def _control_request(self, request):
+        async def _control_request(self, request, timeout=None):
             self.controls.append(('control', request))
+            if request.get('subtype') == 'side_question':
+                # Claude Code 2.1.354's reply (cache_keepalive.py); nothing reaches the transcript.
+                self.control_timeouts.append(timeout)
+                return {'response': 'OK', 'synthetic': False}
             if request.get('subtype') == 'apply_flag_settings':
                 settings = request['settings']
                 env = {**self.flag_settings.get('env', {}), **settings.get('env', {})}
@@ -74,10 +79,13 @@ def make_sdk():
                     self.flag_settings['env'] = env
                 if 'effortLevel' in settings:
                     self.options.effort = settings['effortLevel']
+                if 'model' in settings:
+                    self.options.model = settings['model']
             return None
 
         async def set_permission_mode(self, mode):
             self.options.permission_mode = mode
+            return {'mode': mode}
 
         async def set_model(self, model):
             self.options.model = model

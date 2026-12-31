@@ -96,7 +96,7 @@ pub fn recover_project(
     let store = Store::open_default()?;
     let asks = AskStore::open_default()
         .map_err(store::unavailable)?
-        .snapshot()
+        .shared()
         .map_err(store::unavailable)?;
     store.plan_recovery(&asks, project, previous, current, change_id)?;
     Ok(store
@@ -207,7 +207,7 @@ impl Store {
         trusted_retired: bool,
         change_id: &str,
     ) -> Result<Vec<String>, AskError> {
-        let snapshot = asks.snapshot().map_err(store::unavailable)?;
+        let snapshot = asks.shared().map_err(store::unavailable)?;
         let ownership = self.snapshot()?;
         let mut target_permissions = std::collections::BTreeMap::new();
         let eligible: std::collections::BTreeSet<_> = snapshot

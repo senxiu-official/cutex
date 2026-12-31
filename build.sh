@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Simple build script for cutex (Linux)
+# Build TethysUNE Core for Linux
 # Usage:
-#   cd /path/to/cutex
-#   bash build.sh
+#   cd /path/to/tethys-une-core
+#   bash build.sh [--package tethys-une-core] [--bin tethys-une-core]
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "cargo not found. If you installed Rust with rustup, run:"
@@ -13,11 +13,30 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
-cargo build --release
+# The public name and legacy Cargo selectors describe the same artifact.
+# Installing command aliases belongs to the installer, never to this build.
+args=()
+while (( $# )); do
+  case "$1" in
+    -p|--package|--bin)
+      if (( $# < 2 )); then echo "Missing value for $1" >&2; exit 2; fi
+      flag=$1
+      name=$2
+      shift 2 ;;
+    --package=*|--bin=*)
+      flag=${1%%=*}
+      name=${1#*=}
+      shift ;;
+    *) args+=("$1"); shift; continue ;;
+  esac
+  if [[ $name == tethys-une-core ]]; then name=cutex; fi
+  args+=("$flag" "$name")
+done
+cargo build --release "${args[@]}"
 
-BIN="$(pwd)/target/release/cutex"
+BIN="${CARGO_TARGET_DIR:-$(pwd)/target}/release/cutex"
 if [ -x "$BIN" ]; then
-  echo "Build succeeded. Binary: $BIN"
+  echo "TethysUNE Core build succeeded. Binary: $BIN"
 else
   echo "Build finished but binary not found at $BIN" >&2
   exit 1

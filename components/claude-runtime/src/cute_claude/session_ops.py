@@ -19,6 +19,7 @@ from functools import wraps
 
 from .errors import RpcError, require, text
 from .history import History, decode, encode, thread_wire
+from .memory_writes import RewindWindow, observed_paths, require_separate_rewind
 from .sdk_runtime import NativeSessionLease
 from .store import Store, dump, identifier
 
@@ -159,6 +160,27 @@ class SessionOperations:
             candidates = [e for e in entries if e.get('type') == 'user' and not e.get('isMeta') and prompt(e) == expected]
         require(len(candidates) == 1, 'no unambiguous native prompt checkpoint for this turn; no history was changed', -32009)
         return candidates[0]
+
+    def memory_rewind_preview(self, tid: str, before_turn_id: str, directory: Path) -> dict:
+        try:
+            self.idle(tid)
+            if before_turn_id not in {turn['id'] for turn in self.visible_turns(tid)} or not directory.is_dir():
+                return {'status': 'unavailable', 'paths': []}
+            api = self.api()
+            native_id = self.engine.session(tid)['session_id']
+            path = api.transcript(native_id)
+            if path is None:
+                return {'status': 'unavailable', 'paths': []}
+            if path.stat().st_size > 16 * 1024 * 1024:
+                return {'status': 'unknown', 'paths': []}
+            entries = api.entries(native_id)
+            checkpoint = self.checkpoint(tid, before_turn_id, entries)
+            paths = observed_paths(directory, self.engine.settings.workspace, entries[entries.index(checkpoint):])
+        except (OSError, ValueError, TypeError, KeyError, RpcError):
+            return {'status': 'unavailable', 'paths': []}
+        # The main transcript does not prove the absence of child, shell, or
+        # checkpoint-only changes. A positive match is evidence of overlap.
+        return {'status': 'overlap' if paths else 'unknown', 'paths': paths}
 
     def prefix(self, tid, turns, keep_count, entries):
         if not keep_count:
@@ -327,6 +349,7 @@ class SessionOperations:
             mapping = {e.get('forkedFrom', {}).get('messageUuid'): e['uuid'] for e in api.entries(result['sessionId'])} if keep else {}
             self._copy_projection(target_store, tid, target_id, turns[:keep], result['sessionId'], bool(keep), params, mapping)
             return self.audit(action_id, {'threadId': target_id, 'nativeSessionId': result['sessionId'],
+                'cwd': target_store.thread(target_id)['cwd'],
                 'stateDir': str(target_store.directory), 'forkedThroughTurnId': ids[keep - 1] if keep else None,
                 'sourceThreadId': tid, 'sourceRuntime': None, 'sourceRuntimeUntouched': True,
                 'fileCheckpointsCopied': False})
@@ -375,6 +398,7 @@ class SessionOperations:
             self._copy_projection(target_store, tid, target_id, turns[:keep], result['sessionId'], bool(keep), params, mapping)
             source_runtime = await self.restore_runtime(tid, online, offline)
             receipt = self.audit(action_id, {'threadId': target_id, 'nativeSessionId': result['sessionId'],
+                'cwd': target_store.thread(target_id)['cwd'],
                 'stateDir': str(target_store.directory), 'forkedThroughTurnId': ids[keep - 1] if keep else None,
                 'sourceThreadId': tid, 'sourceRuntime': source_runtime, 'fileCheckpointsCopied': False})
             return receipt
@@ -393,7 +417,8 @@ class SessionOperations:
         with target.transaction():
             require(target.db.execute('SELECT 1 FROM threads WHERE id=?', (new_id,)).fetchone() is None, 'target thread already exists', -32009)
             target.db.execute('INSERT INTO threads(id,model,cwd,created,updated,instructions,name) VALUES(?,?,?,?,?,?,?)',
-                (new_id, params.get('launchDefaults', {}).get('model') or params.get('model') or source['model'], source['cwd'], now, now,
+                (new_id, params.get('launchDefaults', {}).get('model') or params.get('model') or source['model'],
+                 params.get('targetCwd', source['cwd']), now, now,
                  params.get('instructions', source['instructions']), params.get('name') or source['name']))
             props = self.store.thread_properties(tid)
             props.update(forkedFromId=tid)
@@ -437,8 +462,15 @@ class SessionOperations:
                     target.db.execute('INSERT OR REPLACE INTO thread_efforts VALUES(?,?)', (new_id, launch['effort']))
 
     @structural
-    async def revert(self, tid: str, before_turn_id: str, *, rewind_files=False) -> dict:
+    async def revert(self, tid: str, before_turn_id: str, *, rewind_files=False,
+                     memory_window: RewindWindow | None = None) -> dict:
         self.idle(tid)
+        if rewind_files:
+            if memory_window is None:
+                require_separate_rewind(self.store)
+            elif memory_window.protection == 'clear':
+                if self.memory_rewind_preview(tid, before_turn_id, memory_window.directory)['status'] != 'clear':
+                    require_separate_rewind(self.store, memory_window.directory)
         api = self.api()
         turns = self.visible_turns(tid)
         ids = [t['id'] for t in turns]
@@ -458,8 +490,15 @@ class SessionOperations:
             if rewind_files:
                 # The SDK owns file-history validation. A missing checkpoint is
                 # an error, never reported as a successful file rewind.
-                await self.engine.runtime_control(tid, 'rewind_files', user_message_id=checkpoint['uuid'])
-                data['filesRewound'] = True
+                started = time.monotonic()
+                try:
+                    await self.engine.runtime_control(tid, 'rewind_files', user_message_id=checkpoint['uuid'])
+                    data['filesRewound'] = True
+                finally:
+                    if memory_window is not None:
+                        after = memory_window.after()
+                        after['sdkElapsedMs'] = round((time.monotonic() - started) * 1000)
+                        data['memoryRewindAfter'] = after
                 # File rollback is an independent native operation. Retain its
                 # acknowledgement before any close/fork/projection can fail.
                 self.store.db.execute('UPDATE session_operations SET data=? WHERE id=?', (dump(data), action_id))
@@ -503,9 +542,16 @@ class SessionOperations:
                         'reason': warning['code'], 'outcomeUnknown': True, 'actionId': action_id,
                         'filesRewound': True, 'historyCommitted': data['historyCommitted'],
                         'receiptPath': receipt['receiptPath'], 'receipt': receipt,
+                        **({'memoryRewindAfter': data['memoryRewindAfter']} if 'memoryRewindAfter' in data else {}),
                         'causeType': type(exc).__name__}) from None
             else:
                 self.audit(action_id, data, 'failed')
+                if 'memoryRewindAfter' in data and isinstance(exc, Exception):
+                    details = exc.data if isinstance(exc, RpcError) and isinstance(exc.data, dict) else {}
+                    raise RpcError(exc.code if isinstance(exc, RpcError) else -32009,
+                                   exc.message if isinstance(exc, RpcError) else 'Claude file rewind failed',
+                                   {**details, 'outcomeUnknown': True, 'historyCommitted': False,
+                                    'memoryRewindAfter': data['memoryRewindAfter']}) from None
             raise
 
     @structural

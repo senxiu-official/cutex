@@ -29,6 +29,10 @@
 //! found again from that home. A session never changes account: a profile
 //! change that would resolve to another account is refused
 //! ([`check_profile_change`], error code `claude_account_mismatch`).
+mod ownership;
+pub(crate) use ownership::{same_path, session_launch_config};
+
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -364,6 +368,13 @@ pub fn load_cached() -> ClaudeAccountsFile {
 
 /// Read-modify-write under the registry file lock.
 pub fn update_registry<T>(change: impl FnOnce(&mut ClaudeAccountsFile) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    update_registry_then(change, Ok)
+}
+
+fn update_registry_then<T, U>(
+    change: impl FnOnce(&mut ClaudeAccountsFile) -> anyhow::Result<T>,
+    finish: impl FnOnce(T) -> anyhow::Result<U>,
+) -> anyhow::Result<U> {
     static IN_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
     let lock = lock_path()?;
@@ -385,8 +396,7 @@ pub fn update_registry<T>(change: impl FnOnce(&mut ClaudeAccountsFile) -> anyhow
         registry.version = FILE_VERSION;
         write_private_pretty_json_atomic(&registry_path()?, &registry, "Claude accounts")?;
     }
-    drop(file);
-    Ok(result)
+    finish(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -526,7 +536,9 @@ impl std::fmt::Debug for AccountPatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountPatch")
             .field("label", &self.label)
-            .field("base_url", &self.base_url)
+            .field("base_url", &match &self.base_url {
+                Change::Set(_) => "set", Change::Clear => "clear", Change::Unchanged => "unchanged",
+            })
             .field("key_env", &self.key_env)
             .field("env", &self.env)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
@@ -543,6 +555,15 @@ impl AccountPatch {
 /// Change an added account (label; API settings and key of an API account).
 /// API settings apply when a session's adapter starts next.
 pub fn update(id: &str, patch: AccountPatch) -> anyhow::Result<ClaudeAccount> {
+    update_inner(id, patch, false)
+}
+
+/// Management editors can echo a public view. CLI edits are explicit.
+pub(crate) fn update_from_view(id: &str, patch: AccountPatch) -> anyhow::Result<ClaudeAccount> {
+    update_inner(id, patch, true)
+}
+
+fn update_inner(id: &str, mut patch: AccountPatch, from_view: bool) -> anyhow::Result<ClaudeAccount> {
     ensure!(id != DEFAULT_ACCOUNT_ID, "the default account has no editable settings");
     validate_id(id)?;
     let label = patch.label.as_deref().map(validate_label).transpose()?;
@@ -559,6 +580,12 @@ pub fn update(id: &str, patch: AccountPatch) -> anyhow::Result<ClaudeAccount> {
             .iter_mut()
             .find(|account| account.id == id)
             .with_context(|| format!("no Claude account {id}"))?;
+        if let Change::Set(url) = &patch.base_url {
+            let current = account.api.as_ref().and_then(|api| api.base_url.as_deref());
+            if from_view && crate::profiles::interface_urls::display_echo(current, url)? {
+                patch.base_url = Change::Unchanged;
+            }
+        }
         if patch.touches_api() {
             ensure!(account.kind == ClaudeAccountKind::Api, "baseUrl, keyEnv, env and apiKey apply to API accounts only");
             let mut api = account.api.clone().unwrap_or_default();
@@ -625,22 +652,32 @@ pub fn profiles_using(store: &AccountsStore, id: &str) -> Vec<ProfileRef> {
 
 /// Every account's usage in one pass over the profile and session stores.
 pub fn usage_by_account(registry: &ClaudeAccountsFile) -> BTreeMap<String, AccountUsage> {
+    account_usage(registry, false).unwrap_or_default()
+}
+
+fn account_usage(registry: &ClaudeAccountsFile, strict: bool) -> anyhow::Result<BTreeMap<String, AccountUsage>> {
     let mut out: BTreeMap<String, AccountUsage> = BTreeMap::new();
     out.insert(DEFAULT_ACCOUNT_ID.to_string(), AccountUsage::default());
     for account in &registry.accounts {
         out.insert(account.id.clone(), AccountUsage::default());
     }
-    if let Ok(store) = crate::profiles::settings_api::load_store() {
-        for (id, usage) in out.iter_mut() {
+    match crate::profiles::settings_api::load_store() {
+        Ok(store) => for (id, usage) in out.iter_mut() {
             usage.profiles = profiles_using(&store, id);
-        }
+        },
+        Err(error) if strict => return Err(error),
+        Err(_) => {}
     }
-    let _ = crate::session::store::with_cutex_session_store(|sessions| {
+    let sessions = crate::session::store::with_cutex_session_store(|sessions| -> anyhow::Result<()> {
         for record in sessions.sessions.values() {
             let Some(session) = &record.claude_session else {
                 continue;
             };
-            let account = account_id_for_home(registry, &session.deployment.claude_home);
+            let account = match ownership::checked_id(registry, &session.deployment.claude_home) {
+                Ok(id) => id,
+                Err(error) if strict => return Err(error),
+                Err(_) => continue,
+            };
             let Some(usage) = out.get_mut(&account) else {
                 continue;
             };
@@ -655,8 +692,12 @@ pub fn usage_by_account(registry: &ClaudeAccountsFile) -> BTreeMap<String, Accou
                 online: record.runtime_pid.is_some() && !record.is_retired(),
             });
         }
+        Ok(())
     });
-    out
+    if strict {
+        sessions??;
+    }
+    Ok(out)
 }
 
 #[derive(Debug)]
@@ -683,6 +724,8 @@ impl std::fmt::Display for RemoveError {
     }
 }
 
+impl std::error::Error for RemoveError {}
+
 impl From<anyhow::Error> for RemoveError {
     fn from(error: anyhow::Error) -> Self {
         Self::Other(error)
@@ -700,8 +743,8 @@ pub struct RemoveOutcome {
 
 /// Deregister an account and delete its API key. Refused while a profile is
 /// bound to it or an active (not archived) session runs on it. The home
-/// (login, native Claude history) is kept unless `delete_home`: archived
-/// sessions on it can still start after a restore while it exists.
+/// (login, native Claude history) is kept unless `delete_home`. An archived
+/// session requires a confirmed account registration before relaunch.
 pub fn remove(id: &str, delete_home: bool) -> Result<RemoveOutcome, RemoveError> {
     if id == DEFAULT_ACCOUNT_ID {
         return Err(RemoveError::IsDefault);
@@ -709,72 +752,49 @@ pub fn remove(id: &str, delete_home: bool) -> Result<RemoveOutcome, RemoveError>
     if validate_id(id).is_err() {
         return Err(RemoveError::NotFound);
     }
-    let registry = load()?;
-    if registry.find(id).is_none() {
-        return Err(RemoveError::NotFound);
-    }
-    let usage = usage_by_account(&registry).remove(id).unwrap_or_default();
-    if !usage.profiles.is_empty() || usage.sessions.iter().any(|s| s.lifecycle == "active") {
-        return Err(RemoveError::InUse(usage));
-    }
-    let removed = update_registry(|registry| {
+    let _profile_guard = crate::profiles::lifecycle::lock();
+    update_registry_then(|registry| {
         let index = registry
             .accounts
             .iter()
             .position(|account| account.id == id)
-            .context("Claude account removed concurrently")?;
+            .ok_or(RemoveError::NotFound)?;
+        ensure!(registry.accounts.iter().filter(|a| a.id == id).count() == 1, "ambiguous Claude account");
+        ownership::check_files(id, registry.accounts[index].kind == ClaudeAccountKind::Api)?;
+        let usage = account_usage(registry, true)?.remove(id).unwrap_or_default();
+        if !usage.profiles.is_empty() || usage.sessions.iter().any(|s| s.lifecycle == "active") {
+            return Err(RemoveError::InUse(usage).into());
+        }
         Ok(registry.accounts.remove(index))
-    })?;
-    match std::fs::remove_file(key_path(id)?) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(RemoveError::Other(anyhow::Error::from(error).context("remove the API key"))),
-    }
-    let home = account_home(id)?;
-    let mut home_deleted = false;
-    if delete_home && home.exists() {
-        std::fs::remove_dir_all(&home).with_context(|| format!("delete {}", home.display()))?;
-        home_deleted = true;
-    }
-    Ok(RemoveOutcome {
-        removed,
-        kept_home: (!home_deleted && home.exists()).then_some(home),
-        home_deleted,
-    })
+    }, |removed| {
+        let api = removed.kind == ClaudeAccountKind::Api;
+        ownership::check_files(id, api)?;
+        if api {
+            match std::fs::remove_file(key_path(id)?) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(anyhow::Error::from(error).context("remove the API key")),
+            }
+        }
+        let home = account_home(id)?;
+        let home_deleted = delete_home && home.try_exists()?;
+        if home_deleted {
+            std::fs::remove_dir_all(&home).with_context(|| format!("delete {}", home.display()))?;
+        }
+        Ok(RemoveOutcome {
+            removed, kept_home: (!home_deleted && home.exists()).then_some(home), home_deleted,
+        })
+    }).map_err(|error| error.downcast::<RemoveError>().unwrap_or_else(RemoveError::Other))
 }
 
 // ---------------------------------------------------------------------------
 // Resolution
 // ---------------------------------------------------------------------------
 
-pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
-        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
-        norm(a) == norm(b)
-    } else {
-        a == b || a.to_string_lossy().trim_end_matches('/') == b.to_string_lossy().trim_end_matches('/')
-    }
-}
-
-/// The account a frozen session home belongs to: a registered account, a
-/// removed one (`removed:<id>`, a home under the accounts dir no longer
-/// registered; it matches nothing else), or `default` (any other home: the
-/// deployment homes every session used before accounts existed).
+/// Unresolved ownership must match neither a deployment nor another profile.
+/// Destructive operations use the checked resolver and propagate the error.
 pub fn account_id_for_home(registry: &ClaudeAccountsFile, home: &Path) -> String {
-    if let Ok(root) = homes_root() {
-        for account in &registry.accounts {
-            if same_path(&root.join(&account.id), home) {
-                return account.id.clone();
-            }
-        }
-        if let Some(parent) = home.parent() {
-            if same_path(parent, &root) {
-                let name = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                return format!("removed:{name}");
-            }
-        }
-    }
-    DEFAULT_ACCOUNT_ID.to_string()
+    ownership::checked_id(registry, home).unwrap_or_else(|_| "removed:unresolved".into())
 }
 
 /// Account of a Claude session (None for other sessions).
@@ -842,6 +862,21 @@ pub fn home_for_profile(profile: Option<&str>, default_home: &Path) -> anyhow::R
     }
     let store = crate::profiles::settings_api::load_store()?;
     let account = profile_account_id(&store, profile).unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+    home_for_login(account, profile.unwrap_or_default(), default_home)
+}
+
+/// A workflow has already selected its account. Never fall back to a login
+/// selected via the old display name if that name has been reassigned.
+pub(super) fn workflow_home(
+    selected: &crate::profiles::model::StoredAccount,
+    default_home: &Path,
+) -> anyhow::Result<(String, PathBuf)> {
+    ensure!(selected.cli_kind == CliKind::Claude, "expected a Claude workflow account");
+    let login = selected.claude_account.clone().unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+    home_for_login(login, &selected.id, default_home)
+}
+
+fn home_for_login(account: String, profile: &str, default_home: &Path) -> anyhow::Result<(String, PathBuf)> {
     if account == DEFAULT_ACCOUNT_ID {
         return Ok((account, default_home.to_path_buf()));
     }
@@ -849,7 +884,7 @@ pub fn home_for_profile(profile: Option<&str>, default_home: &Path) -> anyhow::R
     ensure!(
         registry.find(&account).is_some(),
         "profile {} uses Claude account {account}, which is not registered on this host (cutex human claude account list)",
-        profile.unwrap_or_default()
+        profile
     );
     let home = account_home(&account)?;
     ensure!(home.is_dir(), "Claude account {account} home is missing: {}", home.display());
@@ -871,23 +906,14 @@ pub fn home_for(id: &str) -> anyhow::Result<PathBuf> {
 pub fn api_launch_config(home: &Path) -> anyhow::Result<Option<Value>> {
     // Deployment homes (every session before accounts existed) never read
     // the registry: its state cannot affect them.
-    let root = homes_root()?;
-    if !home.parent().is_some_and(|parent| same_path(parent, &root)) {
-        return Ok(None);
-    }
-    let registry = load()?;
-    let id = account_id_for_home(&registry, home);
-    if let Some(removed) = id.strip_prefix("removed:") {
-        // A deregistered subscription home keeps working while it exists;
-        // an API account without its registration has no key.
-        if std::path::Path::new(&crate::config::paths::config_dir()?.join(KEYS_DIR).join(format!("{removed}.json"))).exists() {
-            bail!("Claude account {removed} is no longer registered");
-        }
-        return Ok(None);
-    }
-    let Some(account) = registry.find(&id) else {
+    let Some(id) = ownership::added_id(home)? else {
         return Ok(None);
     };
+    let registry = load()?;
+    let account = registry.find(&id).context("Claude account is no longer registered")?;
+    ensure!(registry.accounts.iter().filter(|a| a.id == id).count() == 1, "ambiguous Claude account");
+    ownership::check_files(&id, account.kind == ClaudeAccountKind::Api)?;
+    ensure!(home.is_dir(), "Claude account home is missing");
     if account.kind != ClaudeAccountKind::Api {
         return Ok(None);
     }
@@ -906,25 +932,57 @@ pub fn api_launch_config(home: &Path) -> anyhow::Result<Option<Value>> {
         "keyFile": key_path(&account.id)?,
         "keyEnv": api.key_env.as_str(),
         "baseUrl": api.base_url,
-        "env": api.env,
+        "env": super::privacy::claude_account(api.env),
     })))
 }
 
 /// Per-launch copy of an API account key in the session state dir (r265).
 pub const BOUND_API_KEY_FILE: &str = "claude-api-key.bound.json";
 
+/// Publish the account identity before its key. An interrupted first launch
+/// can then retry under the same frozen home. A legacy key with no ownership
+/// evidence still fails session_launch_config, even if the key happens to match.
+pub(super) fn bind_session_api_account(
+    home: &Path,
+    state: &Path,
+    supported: bool,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(config) = session_launch_config(home, state)? else {
+        return Ok(None);
+    };
+    ensure!(
+        supported,
+        "this session's Claude account is an API account; its adapter does not declare features.apiAccounts (needs claude-r7 or newer: cutex human claude repin)"
+    );
+    let path = state.join(API_ACCOUNT_CONFIG_FILE);
+    bind_launch_key_with(config, state, |launch| {
+        write_private_pretty_json_atomic(&path, launch, "Claude API account")
+    })?;
+    Ok(Some(path))
+}
+
 /// Copy the account key named by `config.keyFile` to the session's private
 /// state dir and point `keyFile` there: a later key write (rotation) applies
 /// to runtimes started afterwards, never to this running one.
 pub fn bind_launch_key(config: &mut Value, state_dir: &Path) -> anyhow::Result<()> {
+    *config = bind_launch_key_with(config.clone(), state_dir, |_| Ok(()))?;
+    Ok(())
+}
+
+fn bind_launch_key_with(
+    mut config: Value,
+    state_dir: &Path,
+    publish_config: impl FnOnce(&Value) -> anyhow::Result<()>,
+) -> anyhow::Result<Value> {
     let source = config["keyFile"].as_str().map(PathBuf::from).context("API account launch config has no keyFile")?;
     let raw = std::fs::read(&source).map_err(|error| anyhow::anyhow!("read Claude API account key: {}", error.kind()))?;
     let key: Value = serde_json::from_slice(&raw).map_err(|_| anyhow::anyhow!("Claude API account key file is not valid JSON"))?;
     let key = key.get("apiKey").and_then(Value::as_str).context("Claude API account key file holds no apiKey")?;
     let bound = state_dir.join(BOUND_API_KEY_FILE);
-    write_private_pretty_json_atomic(&bound, &json!({ "apiKey": key }), "Claude API account key (bound)")?;
     config["keyFile"] = json!(bound);
-    Ok(())
+    publish_config(&config)?;
+    write_private_pretty_json_atomic(&bound, &json!({ "apiKey": key }), "Claude API account key (bound)")?;
+    Ok(config)
 }
 
 // ---------------------------------------------------------------------------
@@ -932,11 +990,12 @@ pub fn bind_launch_key(config: &mut Value, state_dir: &Path) -> anyhow::Result<(
 // ---------------------------------------------------------------------------
 
 fn official_command(cli: &Path, home: &Path) -> Command {
-    let mut command = Command::new(cli);
+    let mut command = crate::launch::command::external_command(cli);
     for key in CONFLICTING_ENV {
         command.env_remove(key);
     }
-    command.env("CLAUDE_CONFIG_DIR", home);
+    command.env("CLAUDE_CONFIG_DIR", home)
+        .envs(super::privacy::CLAUDE.iter().copied());
     command
 }
 
@@ -964,7 +1023,7 @@ pub fn parse_auth_status(payload: &Value) -> ClaudeAccountStatus {
     }
 }
 
-fn run_auth_status(cli: &Path, home: &Path) -> anyhow::Result<ClaudeAccountStatus> {
+pub(crate) fn run_auth_status(cli: &Path, home: &Path) -> anyhow::Result<ClaudeAccountStatus> {
     let mut command = official_command(cli, home);
     command
         .args(["auth", "status"])
@@ -976,7 +1035,7 @@ fn run_auth_status(cli: &Path, home: &Path) -> anyhow::Result<ClaudeAccountStatu
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn().with_context(|| format!("run {} auth status", cli.display()))?;
+    let mut child = checked_operation!(ProcessStart, command.spawn()).with_context(|| format!("run {} auth status", cli.display()))?;
     let mut stdout = child.stdout.take().context("auth status stdout")?;
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -989,13 +1048,13 @@ fn run_auth_status(cli: &Path, home: &Path) -> anyhow::Result<ClaudeAccountStatu
             break;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
             bail!("claude auth status did not finish in {}s", STATUS_TIMEOUT.as_secs());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let out = reader.join().unwrap_or_default();
+    let out = checked_operation!(ThreadWait, reader.join()).unwrap_or_default();
     // Logged out exits 1 with the same JSON shape.
     let payload: Value = serde_json::from_slice(&out)
         .map_err(|_| anyhow::anyhow!("unexpected claude auth status output (withheld); check the Claude CLI version"))?;
@@ -1105,15 +1164,19 @@ pub fn login_command(id: &str) -> anyhow::Result<Value> {
         .map(|deployment| deployment.claude_cli)
         .unwrap_or_else(|_| PathBuf::from("claude"));
     let (home_text, cli_text) = (home.to_string_lossy(), cli.to_string_lossy());
+    let powershell = super::privacy::CLAUDE.iter()
+        .map(|(key, value)| format!("$env:{key} = '{value}'; ")).collect::<String>();
+    let posix = super::privacy::CLAUDE.iter()
+        .map(|(key, value)| format!("{key}={value} ")).collect::<String>();
     Ok(json!({
         "cutex": format!("cutex human claude account login {id}"),
         "powershell": format!(
-            "$env:CLAUDE_CONFIG_DIR = {}; & {} auth login --claudeai",
+            "& (Get-Process -Id $PID).Path -NoProfile -Command {{ {powershell}$env:CLAUDE_CONFIG_DIR = {}; & {} auth login --claudeai }}",
             quote_powershell(&home_text),
             quote_powershell(&cli_text)
         ),
         "posix": format!(
-            "CLAUDE_CONFIG_DIR={} {} auth login --claudeai",
+            "{posix}CLAUDE_CONFIG_DIR={} {} auth login --claudeai",
             quote_posix(&home_text),
             quote_posix(&cli_text)
         ),
@@ -1135,7 +1198,7 @@ pub fn run_login(id: &str, email: Option<&str>) -> anyhow::Result<ClaudeAccountS
         );
         command.arg("--email").arg(email);
     }
-    let status = command.status().with_context(|| format!("run {} auth login", cli.display()))?;
+    let status = checked_operation!(ProcessStart, command.status()).with_context(|| format!("run {} auth login", cli.display()))?;
     ensure!(status.success(), "claude auth login exited {status}");
     check_status(id)
 }
@@ -1156,7 +1219,7 @@ pub fn run_logout(id: &str) -> anyhow::Result<ClaudeAccountStatus> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let status = command.status().with_context(|| format!("run {} auth logout", cli.display()))?;
+    let status = checked_operation!(ProcessStart, command.status()).with_context(|| format!("run {} auth logout", cli.display()))?;
     ensure!(status.success(), "claude auth logout exited {status}");
     check_status(id)
 }
@@ -1194,7 +1257,7 @@ pub fn item_json(registry: &ClaudeAccountsFile, id: &str, usage: Option<&Account
     let account = registry.find(id)?;
     let api = account.api.as_ref().map(|api| {
         json!({
-            "baseUrl": api.base_url,
+            "baseUrl": api.base_url.as_deref().and_then(crate::profiles::interface_urls::public_base_url),
             "keyEnv": api.key_env.as_str(),
             "env": api.env,
             "apiKeyPresent": api_key_present(&account.id),

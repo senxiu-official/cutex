@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
@@ -52,11 +53,11 @@ pub(crate) fn record_cutex_session_user_action(
 ) -> anyhow::Result<()> {
     let mut store = load_cutex_session_store()?;
     let key = cutex_session_key_for_user_id(&store, id)
-        .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session is not known: {id}"))?;
     let record = store
         .sessions
         .get_mut(&key)
-        .ok_or_else(|| anyhow!("cutex session disappeared while recording user action: {key}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while recording user action: {key}"))?;
     let timestamp = Utc::now().to_rfc3339();
     record.last_user_selected_at = Some(timestamp.clone());
     record.last_user_action = Some(action);
@@ -65,6 +66,7 @@ pub(crate) fn record_cutex_session_user_action(
 }
 
 pub(crate) fn cmd_session_takeover(id: &str) -> anyhow::Result<()> {
+    let _maintenance = cutex::maintenance::reserve_dispatch()?;
     let store = load_cutex_session_store()?;
     if let Some(key) = cutex_session_key_for_user_id(&store, id) {
         if store.sessions[&key].explicit_launch.is_some() {
@@ -85,7 +87,7 @@ pub(crate) fn cmd_session_takeover(id: &str) -> anyhow::Result<()> {
     }
 
     anyhow::bail!(
-        "No live cute-alden runtime found for {trimmed}. Try `cutex session duplicate-check {trimmed}` or `cutex session list`."
+        "No live cute-alden runtime found for {trimmed}. Try `tethys-une-core session duplicate-check {trimmed}` or `tethys-une-core session list`."
     );
 }
 
@@ -97,14 +99,15 @@ pub(crate) fn cmd_session_resume_alden_with_profile(
     id: &str,
     launch_profile: Option<&str>,
 ) -> anyhow::Result<()> {
+    let _maintenance = cutex::maintenance::reserve_dispatch()?;
     let store = load_cutex_session_store()?;
     let key = cutex_session_key_for_user_id(&store, id)
-        .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session is not known: {id}"))?;
     let record = store
         .sessions
         .get(&key)
         .cloned()
-        .ok_or_else(|| anyhow!("cutex session disappeared while preparing resume: {key}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while preparing resume: {key}"))?;
     if record.runtime_backend != CutexSessionRuntimeBackend::CuteAlden {
         return cmd_session_resume_foreground_with_profile(&record, None, launch_profile);
     }
@@ -132,7 +135,7 @@ pub(crate) fn cmd_session_resume_alden_with_profile(
         .sessions
         .get(&key)
         .cloned()
-        .ok_or_else(|| anyhow!("cutex session disappeared after online: {key}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session disappeared after online: {key}"))?;
     let alden_sessions = cute_alden_sessions().unwrap_or_default();
     if !cutex::session::projection::cutex_session_is_attachable(&record, &alden_sessions) {
         anyhow::bail!(
@@ -161,7 +164,7 @@ pub(crate) fn cmd_session_duplicate_check(id: &str, json: bool) -> anyhow::Resul
             response.alden_pid,
         ) {
             println!(
-                "  {DIM}session{RESET} {display_name}  {DIM}cutex{RESET} {cutex_session_id}  {DIM}pid{RESET} {alden_pid}"
+                "  {DIM}session{RESET} {display_name}  {DIM}Session ID{RESET} {cutex_session_id}  {DIM}pid{RESET} {alden_pid}"
             );
         }
         if let Some(cwd) = response.cwd.as_deref() {
@@ -263,7 +266,7 @@ fn cmd_session_close_and_wait_with_output(
                 RUNTIME_CLOSE_WAIT_TIMEOUT.as_secs()
             );
         }
-        std::thread::sleep(RUNTIME_CLOSE_POLL_INTERVAL);
+        checked_operation!(RetrySleep, std::thread::sleep(RUNTIME_CLOSE_POLL_INTERVAL));
     }
 }
 
@@ -313,11 +316,11 @@ fn cmd_session_lifecycle_action_with_payload_and_output(
     let config = load_codez_config();
     let store = load_cutex_session_store()?;
     let key = cutex_session_key_for_user_id(&store, id)
-        .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session is not known: {id}"))?;
     let record = store
         .sessions
         .get(&key)
-        .ok_or_else(|| anyhow!("cutex session disappeared while preparing lifecycle request"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while preparing lifecycle request"))?;
     if action_type == "session.online" && record.explicit_launch.is_some() && cutex_session_host_is_local(&record.host_id, &current_host_name()) {
         let profile = launch_profile_from_payload(&payload)?;
         validate_managed_launch_overrides(record, None, profile.as_deref())?;
@@ -410,7 +413,7 @@ fn cmd_session_lifecycle_action_with_payload_and_output(
 /// CUTEX_AGENT_ID) says so, so the owner sees who stopped the runtime. The
 /// stop itself is the same.
 pub(super) fn stop_requested_by() -> Option<serde_json::Value> {
-    stop_requested_by_from(std::env::var(cutex::config::env::CUTEX_AGENT_ID_ENV_VAR).ok().as_deref())
+    stop_requested_by_from(cutex::config::env::var(cutex::config::env::CUTEX_AGENT_ID_ENV_VAR).ok().as_deref())
 }
 
 fn stop_requested_by_from(agent_id: Option<&str>) -> Option<serde_json::Value> {
@@ -465,7 +468,7 @@ fn management_endpoint_for_record(
     let token = management_api_token(config, None);
     let current_host = current_host_name();
     if cutex_session_host_is_local(&record.host_id, &current_host) {
-        if let Ok(base_url) = std::env::var("CUTEX_MANAGEMENT_URL") {
+        if let Ok(base_url) = cutex::config::env::var("CUTEX_MANAGEMENT_URL") {
             cutex::config::instance::management_url_override(config)?;
             let url = url::Url::parse(&base_url)?;
             anyhow::ensure!(
@@ -473,7 +476,7 @@ fn management_endpoint_for_record(
                     && url.host_str().is_some()
                     && url.username().is_empty()
                     && url.password().is_none(),
-                "CUTEX_MANAGEMENT_URL must be an http endpoint without embedded credentials"
+                "TETHYS_UNE_MANAGEMENT_URL (or CUTEX_MANAGEMENT_URL) must be an http endpoint without embedded credentials"
             );
             return Ok((base_url, token.map(str::to_string)));
         }
@@ -482,7 +485,7 @@ fn management_endpoint_for_record(
                 config,
                 cutex::management::service::management_port(config),
             )
-            .context("A cutex management v2 service is required for lifecycle operations")?;
+            .context("A TethysUNE Core management v2 service is required for lifecycle operations")?;
         }
         return Ok((
             management_base_url(cutex::management::service::management_port(config)),
@@ -525,12 +528,12 @@ pub(crate) fn cmd_session_foreground_with_profile(
 ) -> anyhow::Result<()> {
     let store = load_cutex_session_store()?;
     let key = cutex_session_key_for_user_id(&store, id)
-        .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session is not known: {id}"))?;
     let record = store
         .sessions
         .get(&key)
         .cloned()
-        .ok_or_else(|| anyhow!("cutex session disappeared while starting foreground: {key}"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while starting foreground: {key}"))?;
     let launch_cwd = cutex_session_launch_cwd(&record).to_string();
     record_cutex_session_user_action(&key, CutexSessionUserAction::ResumeManaged)?;
     cmd_session_resume_foreground_with_profile(&record, Some(launch_cwd.as_str()), launch_profile)
@@ -556,8 +559,8 @@ fn validate_managed_launch_overrides(
     cwd: Option<&str>,
     profile: Option<&str>,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(profile.is_none(), "one-launch profile overrides are unavailable for managed runtimes; choose the saved profile with cutex session profile set {} <profile>", record.cutex_session_id);
-    anyhow::ensure!(cwd.is_none_or(|cwd| cwd == cutex_session_launch_cwd(record)), "managed runtime cwd belongs to its saved configuration; update it with cutex human config set {} cwd=<path>", record.cutex_session_id);
+    anyhow::ensure!(profile.is_none(), "one-launch profile overrides are unavailable for managed runtimes; choose the saved profile with tethys-une-core session profile set {} <profile>", record.cutex_session_id);
+    anyhow::ensure!(cwd.is_none_or(|cwd| cwd == cutex_session_launch_cwd(record)), "managed runtime cwd belongs to its saved configuration; update it with tethys-une-core human config set {} cwd=<path>", record.cutex_session_id);
     Ok(())
 }
 
@@ -566,20 +569,21 @@ fn cmd_session_resume_foreground_inner(
     cwd_override: Option<&str>,
     launch_profile: Option<&str>,
 ) -> anyhow::Result<()> {
+    let _maintenance = cutex::maintenance::reserve_dispatch()?;
     if record.explicit_launch.is_some() {
         validate_managed_launch_overrides(record, cwd_override, launch_profile)?;
         return super::stock_lifecycle::attach(&record.cutex_session_id);
     }
     if cutex::agent_management::agent_execution_blocked(&record) {
         anyhow::bail!(
-            "cannot resume retired cutex session {}; restore it first",
+            "cannot resume retired TethysUNE Core session {}; restore it first",
             record.cutex_session_id
         );
     }
     let codex_session_id = record
         .codex_session_id
         .as_deref()
-        .ok_or_else(|| anyhow!("cutex session has no Codex session id"))?;
+        .ok_or_else(|| anyhow!("TethysUNE Core session has no Codex session id"))?;
     if record.runtime_backend == CutexSessionRuntimeBackend::CuteAlden {
         return cmd_session_resume_alden_with_profile(codex_session_id, launch_profile);
     }
@@ -707,9 +711,9 @@ fn cmd_session_attach_host_foreground_tui(
             )?;
             let store = load_cutex_session_store()?;
             let key = cutex_session_key_for_user_id(&store, id)
-                .ok_or_else(|| anyhow!("cutex session disappeared after session.online: {id}"))?;
+                .ok_or_else(|| anyhow!("TethysUNE Core session disappeared after session.online: {id}"))?;
             store.sessions.get(&key).cloned().ok_or_else(|| {
-                anyhow!("cutex session disappeared after app-server startup: {key}")
+                anyhow!("TethysUNE Core session disappeared after app-server startup: {key}")
             })?
         };
     let layout = host_foreground_app_server_layout(&record)?.ok_or_else(|| {

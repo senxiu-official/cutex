@@ -48,10 +48,11 @@ function streamFrames(ctx) {
       send({ type: 'delta', ...base, kind: frame.chunk.type === 'text-delta' ? 'text' : 'reasoning', text: frame.chunk.text });
     }
   });
+  return send;
 }
 
 export function apply(ctx, config = {}) {
-  streamFrames(ctx);
+  const send = streamFrames(ctx);
   const instructions = readInstructions(config?.instructionsFile);
   if (instructions) ctx.inject(['agents'], inner => {
     const fibers = new Map();
@@ -74,8 +75,14 @@ export function apply(ctx, config = {}) {
   if (preset) ctx.inject(['permissionPresets', 'sessions'], inner => {
     const align = session => {
       if (!topLevel(session)) return;
-      try { inner.permissionPresets.set(session, preset); }
-      catch (error) { inner.logger?.warn?.(`cutex-bridge: permission preset not applied: ${error?.message ?? error}`); }
+      try {
+        inner.permissionPresets.set(session, preset);
+        if (inner.permissionPresets.current(session) !== preset) throw new Error('preset mismatch');
+      } catch {
+        send?.({ type: 'permissionPreset', sessionId: session.id, preset: null });
+        throw new Error('cutex-bridge: permission preset not applied');
+      }
+      send?.({ type: 'permissionPreset', sessionId: session.id, preset });
     };
     inner.on('session/created', align);
     for (const session of inner.sessions.list()) align(session);

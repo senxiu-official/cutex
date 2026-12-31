@@ -8,7 +8,23 @@ use rusqlite::OptionalExtension;
 
 const EVENT_COLUMNS: &str = "sequence,event_id,request_id,session_id,old_name,new_name,scope_json,committed_at,actor,previous_revision,revision";
 
+fn formal_names(connection: &Connection) -> anyhow::Result<Vec<String>> {
+    let mut query = connection.prepare_cached("SELECT formal_agent_name FROM sessions WHERE formal_agent_name IS NOT NULL")?;
+    let rows = query.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(in crate::session::store) fn formal_names_at(path: &Path) -> anyhow::Result<Vec<String>> {
+    let Some(db) = ensure_ready(path, false, false)? else {
+        return Ok(Vec::new());
+    };
+    with_connection(&db, |connection| formal_names(connection))
+}
+
 pub(in crate::session::store) fn install(connection: &mut Connection) -> anyhow::Result<()> {
+    // Also upgrade homes that already have the v1 name ledger.
+    connection.execute_batch("CREATE INDEX IF NOT EXISTS sessions_active_name_nocase
+        ON sessions(formal_agent_name COLLATE NOCASE,cutex_session_id) WHERE archive_state='active'")?;
     let installed: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM meta WHERE key='agent_names_v1')",
         [],
@@ -189,12 +205,7 @@ pub(super) fn validate_session_change(
     // name check. Serialize publication against a concurrent owner rename;
     // imported legacy rows remain grandfathered, never silently rewritten.
     if after.creation_action.is_some()||restores||name_changed {
-        let mut query=connection.prepare_cached("SELECT cutex_session_id FROM sessions WHERE archive_state='active' AND formal_agent_name=?1 COLLATE NOCASE AND cutex_session_id<>?2 ORDER BY cutex_session_id")?;
-        let holders=query.query_map(params![name,after.cutex_session_id],|row|row.get::<_,String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if !holders.is_empty() {
-            return Err(conflict("agent_name_conflict","that formal name belongs to another active agent on this host",holders));
-        }
+        assert_host_name_available(connection, name, &after.cutex_session_id)?;
     }
     assert_available(
         connection,
@@ -202,6 +213,19 @@ pub(super) fn validate_session_change(
         name,
         Some(&after.cutex_session_id),
     )?;
+    Ok(())
+}
+
+const ACTIVE_NAME_HOLDERS: &str = "SELECT cutex_session_id FROM sessions WHERE archive_state='active'
+    AND formal_agent_name=?1 COLLATE NOCASE AND cutex_session_id<>?2 ORDER BY cutex_session_id";
+
+fn assert_host_name_available(connection: &Connection, name: &str, own: &str) -> anyhow::Result<()> {
+    let mut query = connection.prepare_cached(ACTIVE_NAME_HOLDERS)?;
+    let holders = query.query_map(params![name, own], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !holders.is_empty() {
+        return Err(conflict("agent_name_conflict", "that formal name belongs to another active agent on this host", holders));
+    }
     Ok(())
 }
 
@@ -214,15 +238,18 @@ pub(in crate::session::store) fn rename_locked(
     scope: &NameScope,
     director: Option<&str>,
     actor: &str,
+    profile_check: anyhow::Result<()>,
 ) -> anyhow::Result<RenameCommit> {
     request.validate_typed()?;
     let db = database_path(path);
     let digest = crate::management::v2::native_requests::canonical_request_sha256(
         &serde_json::json!({"sessionId":session_id,"request":request}),
     )?;
+    let timing = RefreshSite::SessionName.wait();
     let _refresh = REFRESH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _held_timing = timing.acquired();
     let result = with_connection(&db, |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous: Option<(String, String)> = transaction
@@ -278,22 +305,10 @@ pub(in crate::session::store) fn rename_locked(
                 NameError::new("agent_name_unchanged", "the formal name is unchanged").into(),
             );
         }
-        let mut current = transaction.prepare_cached(
-            "SELECT cutex_session_id FROM sessions WHERE archive_state='active' AND formal_agent_name=?1 COLLATE NOCASE AND cutex_session_id<>?2 ORDER BY cutex_session_id",
-        )?;
-        let holders = current
-            .query_map(params![request.name, session_id], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(current);
-        if !holders.is_empty() {
-            return Err(conflict(
-                "agent_name_conflict",
-                "that formal name belongs to another active agent on this host",
-                holders,
-            ));
+        if crate::agent_names::profile_name_key(&old) != crate::agent_names::profile_name_key(&request.name) {
+            profile_check?;
         }
+        assert_host_name_available(&transaction, &request.name, session_id)?;
         assert_available(&transaction, scope, &request.name, Some(session_id))?;
         let previous_revision = record.durable_revision();
         record.formal_agent_name = Some(request.name.clone());
@@ -433,6 +448,11 @@ pub(in crate::session::store) fn available_at(
     })
 }
 
+pub(in crate::session::store) fn host_name_available_at(path: &Path, name: &str, own: &str) -> anyhow::Result<()> {
+    let db = ensure_ready(path, true, false)?.context("session database missing")?;
+    with_connection(&db, |connection| assert_host_name_available(connection, name, own))
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingRenameNote {
     pub event_id: String,
@@ -495,3 +515,22 @@ pub(in crate::session::store) fn delivered_at(
 #[cfg(test)]
 #[path = "name_ledger_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn active_name_lookup_upgrades_existing_catalog_to_case_insensitive_seek() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE sessions(cutex_session_id TEXT,formal_agent_name TEXT,archive_state TEXT);
+        CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);
+        INSERT INTO meta VALUES ('agent_names_v1','1');
+        INSERT INTO sessions VALUES ('other','Ada','active'),('old','Beta','retired');").unwrap();
+    install(&mut db).unwrap();
+    assert!(assert_host_name_available(&db, "ADA", "mine").is_err());
+    assert_host_name_available(&db, "ADA", "other").unwrap();
+    assert_host_name_available(&db, "beta", "mine").unwrap();
+    let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {ACTIVE_NAME_HOLDERS}")).unwrap();
+    let plan = stmt.query_map(["Ada", "mine"], |r| r.get::<_, String>(3)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert!(plan.iter().any(|s| s.contains("SEARCH") && s.contains("sessions_active_name_nocase")), "{plan:?}");
+    assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")), "{plan:?}");
+}

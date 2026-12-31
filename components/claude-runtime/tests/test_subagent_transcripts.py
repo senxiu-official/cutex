@@ -1,4 +1,6 @@
 """Foreground subagent transcripts (features.subagentTranscripts); fake SDK, no model calls."""
+import pytest
+
 from cute_claude import subagent_transcripts
 from cute_claude.subagent_transcripts import SubagentTranscripts, parse_reference
 from test_persistent import ph, until  # noqa: F401  (fixture)
@@ -27,6 +29,33 @@ def child_messages(owner, call_id='agent-call', tool_id='child-read'):
 
 def views(ph, ref):
     return [m for m in ph.out if isinstance(m.get('params'), dict) and m['params'].get('threadId') == ref]
+
+
+async def test_account_scope_transfer_preserves_native_child_lineage(ph, tmp_path):
+    tid, _, bridge = await begin(ph)
+    await spawn(bridge)
+    lineage = ph.engine.subagents
+    driver = ph.engine.driver
+    original_home = driver.config_dir
+    original_scope = lineage.account_scope()
+    ph.store.db.execute("UPDATE subagent_runs SET account_scope=?, resume_state='interrupted' WHERE call_id=?",
+                        (original_scope, 'agent-call'))
+    target = tmp_path / 'another-account'
+    target.mkdir()
+    with pytest.MonkeyPatch.context() as changes:
+        changes.setattr(driver, 'config_dir', target)
+        target_scope = lineage.account_scope()
+        assert target_scope != original_scope
+        with pytest.raises(ValueError, match='does not match'):
+            lineage.rebind_account_scope(tid, 'wrong-native-session', original_scope)
+        assert lineage._row('agent-call')['account_scope'] == original_scope
+        assert lineage.rebind_account_scope(tid, bridge.sid, original_scope) == 1
+        assert lineage.rebind_account_scope(tid, bridge.sid, original_scope) == 0
+        row = lineage._row('agent-call')
+        assert (row['session_id'], row['account_scope'], row['resume_state']) == (bridge.sid, target_scope, 'interrupted')
+    assert driver.config_dir == original_home
+    assert lineage.rebind_account_scope(tid, bridge.sid, target_scope) == 1
+    assert lineage._row('agent-call')['account_scope'] == original_scope
 
 
 async def test_transcript_is_stored_streamed_and_read_with_parent_lineage(ph):

@@ -1,12 +1,104 @@
+use super::{provider::needs_auth, store::AUTH_LOCK};
 use super::*;
 use fs2::FileExt;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
+mod range;
+use range::{Outcome, Source};
+
 const CHUNK: u64 = 8 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 4;
+const LINK_MAX_AGE: Duration = Duration::from_secs(8 * 3600 - 60);
+
+fn download_connections(config: Option<&str>) -> usize {
+    config
+        .and_then(|value| value.parse().ok())
+        .filter(|count| (1..=MAX_CONNECTIONS).contains(count))
+        .unwrap_or(1)
+}
+
+struct Partial {
+    file: fs::File,
+    offset: u64,
+    hash: Sha256,
+}
+
+impl Partial {
+    fn open(mut file: fs::File, expected: u64) -> Result<Self> {
+        let offset = file.metadata().map_err(Error::storage)?.len();
+        if offset > expected {
+            return Err(Error::new(
+                "pan_source_changed",
+                "Partial file exceeds expected length",
+                false,
+            ));
+        }
+        let hash = hash_prefix(&mut file, offset)?;
+        Ok(Self { file, offset, hash })
+    }
+
+    fn append(
+        &mut self,
+        receive: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<Outcome>,
+    ) -> Result<Outcome> {
+        let mut bytes = 0u64;
+        let mut hash = self.hash.clone();
+        let result = receive(&mut |chunk| {
+            self.file.write_all(chunk).map_err(Error::storage)?;
+            hash.update(chunk);
+            bytes += chunk.len() as u64;
+            Ok(())
+        });
+        if matches!(result, Ok(Outcome::Complete)) {
+            if let Err(error) = self.file.sync_data() {
+                self.file.set_len(self.offset).map_err(Error::storage)?;
+                return Err(Error::storage(error));
+            }
+            self.offset += bytes;
+            self.hash = hash;
+        } else {
+            self.file.set_len(self.offset).map_err(Error::storage)?;
+            self.file
+                .seek(SeekFrom::Start(self.offset))
+                .map_err(Error::storage)?;
+            self.file.sync_data().map_err(Error::storage)?;
+        }
+        result
+    }
+
+    fn verify(mut self, expected: u64) -> Result<()> {
+        self.file.sync_all().map_err(Error::storage)?;
+        if self.file.metadata().map_err(Error::storage)?.len() != expected
+            || hash_prefix(&mut self.file, expected)?.finalize() != self.hash.finalize()
+        {
+            return Err(Error::new(
+                "pan_integrity_error",
+                "Downloaded file failed integrity verification",
+                false,
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn hash_prefix(file: &mut fs::File, mut remaining: u64) -> Result<Sha256> {
+    file.seek(SeekFrom::Start(0)).map_err(Error::storage)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 128 * 1024];
+    while remaining > 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n]).map_err(Error::storage)?;
+        hash.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hash)
+}
 fn safe_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     !name.is_empty()
@@ -100,6 +192,13 @@ impl Service {
         if let Some(task) = self.request_task(&caller, request_id)? {
             return same_request(task, remote, &target_dir);
         }
+        let connection_id = {
+            let _account = self.lock(AUTH_LOCK)?;
+            self.live_secrets()?
+                .token
+                .ok_or_else(|| needs_auth().at_stage("resolvePath"))?
+                .connection_id
+        };
         let f = self.meta(remote)?;
         if f.is_dir {
             return Err(Error::invalid(
@@ -111,13 +210,13 @@ impl Service {
                 "The remote filename cannot be saved safely on this host",
             ));
         }
-        let _account = self.lock("auth.lock")?;
-        if self.secrets()?.token.is_none() {
-            return Err(Error::new(
-                "pan_needs_auth",
-                "Connect the Baidu account again",
-                false,
-            ));
+        let account = self.lock(AUTH_LOCK)?;
+        if !self
+            .live_secrets()?
+            .token
+            .is_some_and(|t| t.connection_id == connection_id)
+        {
+            return Err(needs_auth());
         }
         let id = uuid::Uuid::new_v4().to_string();
         let task = Download {
@@ -137,7 +236,7 @@ impl Service {
             fingerprint: fingerprint(&f),
         };
         let task = same_request(self.insert_task(task, &f.name)?, remote, &target_dir)?;
-        drop(_account);
+        drop(account);
         self.ensure_worker();
         Ok(task)
     }
@@ -146,7 +245,12 @@ impl Service {
         let task = self.mutate(id, |t| {
             match (action, t.state.as_str()) {
                 ("pause", "queued" | "downloading" | "paused") => t.state = "paused".into(),
-                ("resume", "paused" | "failed" | "queued") => {
+                ("resume", "paused" | "failed" | "queued")
+                    if !t
+                        .error
+                        .as_ref()
+                        .is_some_and(|error| error.code == "pan_integrity_error") =>
+                {
                     t.state = "queued".into();
                     t.error = None;
                 }
@@ -239,6 +343,15 @@ impl Service {
         Ok(self.task(id)?.state == "downloading")
     }
     fn transfer(&self, id: &str) -> Result<()> {
+        let config = crate::config::env::var("CUTEX_PAN_DOWNLOAD_CONNECTIONS").ok();
+        self.transfer_with_limits(id, download_connections(config.as_deref()), CHUNK)
+    }
+    pub(super) fn transfer_with_limits(
+        &self,
+        id: &str,
+        connections: usize,
+        chunk: u64,
+    ) -> Result<()> {
         let task = self.task(id)?;
         let state = self.mutate(id, |t| {
             if t.state == "queued" {
@@ -273,226 +386,77 @@ impl Service {
                 return Err(Error::invalid("Part file is not a regular file"));
             }
         }
-        let mut file = directory.open_part(
+        let file = directory.open_part(
             part.file_name()
                 .ok_or_else(|| Error::invalid("Invalid partial file name"))?,
         )?;
-        let mut offset = file.metadata().map_err(Error::storage)?.len();
-        if offset > meta.size {
-            return Err(Error::new(
-                "pan_source_changed",
-                "Partial file exceeds expected length",
-                false,
-            ));
-        }
-        file.seek(SeekFrom::Start(offset)).map_err(Error::storage)?;
-        let initial = offset;
+        let mut partial = Partial::open(file, meta.size)?;
+        let initial = partial.offset;
         let started = Instant::now();
-        let mut last = Instant::now();
-        let mut checked = Instant::now() - Duration::from_secs(1);
         self.mutate(id, |t| {
-            t.downloaded_bytes = offset;
+            t.downloaded_bytes = initial;
             t.total_bytes = Some(meta.size);
         })?;
-        let mut dlink = link;
-        let mut renewed_link = false;
-        while offset < meta.size {
-            if !self.active(id)? {
-                file.sync_all().map_err(Error::storage)?;
-                self.mutate(id, |t| t.downloaded_bytes = offset)?;
-                return Ok(());
+        let agent = self.provider.transfer_agent()?;
+        let mut link = link;
+        let mut issued = Instant::now();
+        let mut renewed_at = None;
+        let mut expired = false;
+        while partial.offset < meta.size && self.active(id)? {
+            if expired || issued.elapsed() >= LINK_MAX_AGE {
+                if renewed_at == Some(partial.offset) {
+                    return Err(Error::new(
+                        "pan_permission_denied",
+                        "Baidu refused the refreshed download link",
+                        false,
+                    ));
+                }
+                renewed_at = Some(partial.offset);
+                let (current, fresh) = self.metadata(&task.remote, Some("refreshDownloadLink"))?;
+                if fingerprint(&current) != task.fingerprint {
+                    return Err(Error::new(
+                        "pan_source_changed",
+                        "Remote file changed during download",
+                        false,
+                    ));
+                }
+                link = fresh;
+                issued = Instant::now();
             }
             let token = self.access_token()?;
-            let raw = dlink.as_ref().ok_or_else(|| {
+            let raw = link.as_deref().ok_or_else(|| {
                 Error::new(
                     "pan_provider_error",
                     "Baidu returned no download link",
                     false,
                 )
             })?;
-            let mut url = self.provider.download_url(raw, Some(&token))?;
-            let end = (offset + CHUNK - 1).min(meta.size - 1);
-            let range = format!("bytes={offset}-{end}");
-            let agent = self.provider.agent()?;
-            let mut redirects = 0;
-            let mut response = loop {
-                let r = agent
-                    .get(url.as_str())
-                    .header("User-Agent", "pan.baidu.com")
-                    .header("Range", &range)
-                    .call()
-                    .map_err(|_| {
-                        Error::new(
-                            "pan_network_error",
-                            "Download connection failed or timed out; resume to retry",
-                            true,
-                        )
-                    })?;
-                if r.status().is_redirection() {
-                    redirects += 1;
-                    if redirects > 5 {
-                        return Err(Error::new(
-                            "pan_provider_error",
-                            "Too many download redirects",
-                            false,
-                        ));
-                    }
-                    let location = r
-                        .headers()
-                        .get("location")
-                        .and_then(|v| v.to_str().ok())
-                        .ok_or_else(|| {
-                            Error::new("pan_provider_error", "Invalid download redirect", false)
-                        })?;
-                    let next = url.join(location).map_err(|_| {
-                        Error::new("pan_provider_error", "Invalid download redirect", false)
-                    })?;
-                    // Never add an OAuth token to a redirect. Only carry the
-                    // provider-signed target's own query after validating origin.
-                    url = self.provider.download_url(next.as_str(), None)?;
-                    continue;
-                }
-                break r;
+            let url = self.provider.download_url(raw, Some(&token))?;
+            let source = Source {
+                agent: &agent,
+                provider: &self.provider,
+                url: &url,
+                size: meta.size,
             };
-            if response.status().as_u16() == 403 {
-                // Refresh a stale link once, without replaying a rotating
-                // OAuth refresh or spinning on account/permission failures.
-                if !renewed_link {
-                    renewed_link = true;
-                    let (current, fresh) = self.metadata(&task.remote, Some("refreshDownloadLink"))?;
-                    if fingerprint(&current) != task.fingerprint {
-                        return Err(Error::new(
-                            "pan_source_changed",
-                            "Remote file changed during download",
-                            false,
-                        ));
-                    }
-                    if fresh != dlink {
-                        dlink = fresh;
-                        continue;
-                    }
+            let outcome = self.transfer_batch(id, &source, &mut partial, connections, chunk)?;
+            let speed = ((partial.offset - initial) as f64
+                / started.elapsed().as_secs_f64().max(0.001)) as u64;
+            self.mutate(id, |t| {
+                t.downloaded_bytes = partial.offset;
+                if t.state == "downloading" {
+                    t.bytes_per_second = speed;
                 }
-                return Err(Error::new(
-                    "pan_permission_denied",
-                    "Baidu refused the download",
-                    false,
-                ));
+            })?;
+            match outcome {
+                Outcome::Complete => expired = false,
+                Outcome::Expired => expired = true,
+                Outcome::Stopped => return Ok(()),
             }
-            if response.status().as_u16() == 429 {
-                return Err(Error::new(
-                    "pan_rate_limited",
-                    "Baidu download quota exceeded",
-                    true,
-                ));
-            }
-            let mut expected = end - offset + 1;
-            let status = response.status().as_u16();
-            if status == 206 {
-                let range = response
-                    .headers()
-                    .get("content-range")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let parsed = (|| -> Option<(u64, u64, u64)> {
-                    let (span, total) = range.strip_prefix("bytes ")?.split_once('/')?;
-                    let (a, b) = span.split_once('-')?;
-                    Some((a.parse().ok()?, b.parse().ok()?, total.parse().ok()?))
-                })();
-                match parsed {
-                    Some((a, b, total))
-                        if a == offset && b >= a && b <= end && total == meta.size =>
-                    {
-                        expected = b - a + 1
-                    }
-                    _ => {
-                        return Err(Error::new(
-                            "pan_range_mismatch",
-                            "Download range does not match the partial file",
-                            false,
-                        ))
-                    }
-                }
-            } else if status != 200 || offset != 0 || meta.size > CHUNK {
-                return Err(Error::new(
-                    "pan_range_mismatch",
-                    "Baidu did not honor the requested byte range",
-                    false,
-                ));
-            }
-            if let Some(n) = response
-                .headers()
-                .get("content-length")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                if n != expected {
-                    return Err(Error::new(
-                        "pan_range_mismatch",
-                        "Download response length does not match its range",
-                        false,
-                    ));
-                }
-            }
-            let mut reader = response.body_mut().as_reader();
-            let mut remaining = expected;
-            let mut buf = [0u8; 65536];
-            while remaining > 0 {
-                if checked.elapsed() >= Duration::from_millis(200) {
-                    if !self.active(id)? {
-                        file.sync_all().map_err(Error::storage)?;
-                        self.mutate(id, |t| t.downloaded_bytes = offset)?;
-                        return Ok(());
-                    }
-                    checked = Instant::now();
-                }
-                let cap = (remaining as usize).min(buf.len());
-                let n = reader.read(&mut buf[..cap]).map_err(|_| {
-                    Error::new(
-                        "pan_network_error",
-                        "Download interrupted; resume to retry",
-                        true,
-                    )
-                })?;
-                if n == 0 {
-                    return Err(Error::new(
-                        "pan_network_error",
-                        "Download ended before the expected length; resume to retry",
-                        true,
-                    ));
-                }
-                file.write_all(&buf[..n]).map_err(Error::storage)?;
-                offset += n as u64;
-                remaining -= n as u64;
-                if last.elapsed() >= Duration::from_secs(1) {
-                    let speed = ((offset - initial) as f64
-                        / started.elapsed().as_secs_f64().max(0.001))
-                        as u64;
-                    self.mutate(id, |t| {
-                        t.downloaded_bytes = offset;
-                        if t.state == "downloading" {
-                            t.bytes_per_second = speed;
-                        }
-                    })?;
-                    last = Instant::now();
-                }
-            }
-            let mut extra = [0u8; 1];
-            if reader
-                .read(&mut extra)
-                .map_err(|_| Error::new("pan_network_error", "Download framing failed", true))?
-                != 0
-            {
-                return Err(Error::new(
-                    "pan_range_mismatch",
-                    "Download exceeded the expected range",
-                    false,
-                ));
-            }
-            file.sync_all().map_err(Error::storage)?;
-            self.mutate(id, |t| t.downloaded_bytes = offset)?;
         }
-        file.sync_all().map_err(Error::storage)?;
-        drop(file);
+        if !self.active(id)? {
+            return Ok(());
+        }
+        partial.verify(meta.size)?;
         let mut completion = Ok(());
         self.mutate(id, |t| {
             if t.state != "downloading" {
@@ -529,6 +493,83 @@ impl Service {
         }
         Ok(())
     }
+    fn transfer_batch(
+        &self,
+        id: &str,
+        source: &Source<'_>,
+        partial: &mut Partial,
+        connections: usize,
+        chunk: u64,
+    ) -> Result<Outcome> {
+        let start = partial.offset;
+        let end = (start + chunk).min(source.size) - 1;
+        let read_front = |partial: &mut Partial| {
+            partial.append(|consume| source.read(start, end, || self.active(id), consume))
+        };
+        if connections == 1 || end + 1 == source.size {
+            return read_front(partial);
+        }
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let mut next = end + 1;
+            let mut later = Vec::with_capacity(connections - 1);
+            for _ in 1..connections {
+                if next == source.size {
+                    break;
+                }
+                let from = next;
+                let to = (from + chunk).min(source.size) - 1;
+                next = to + 1;
+                let stop = &stop;
+                later.push((
+                    from,
+                    scope.spawn(move || {
+                        let mut data = Vec::with_capacity((to - from + 1) as usize);
+                        let outcome = source.read(
+                            from,
+                            to,
+                            || Ok(!stop.load(Ordering::Relaxed) && self.active(id)?),
+                            |bytes| {
+                                data.extend_from_slice(bytes);
+                                Ok(())
+                            },
+                        )?;
+                        Ok::<_, Error>((outcome, data))
+                    }),
+                ));
+            }
+            let result = (|| {
+                let front = read_front(partial)?;
+                if front != Outcome::Complete {
+                    return Ok(front);
+                }
+                for (from, reader) in later {
+                    // A CDN may serve a shorter valid range. Keep the
+                    // contiguous prefix and request the gap in the next batch.
+                    if from != partial.offset {
+                        return Ok(Outcome::Complete);
+                    }
+                    let (outcome, data) = reader.join().map_err(|_| {
+                        Error::new("pan_network_error", "Download range worker failed", true)
+                    })??;
+                    if outcome != Outcome::Complete {
+                        return Ok(outcome);
+                    }
+                    if !self.active(id)? {
+                        return Ok(Outcome::Stopped);
+                    }
+                    partial.append(|consume| {
+                        consume(&data)?;
+                        Ok(Outcome::Complete)
+                    })?;
+                }
+                Ok(Outcome::Complete)
+            })();
+            stop.store(true, Ordering::Relaxed);
+            result
+        })
+    }
 }
 fn same_request(task: Download, remote: &str, target: &str) -> Result<Download> {
     if task.remote != remote || task.target_dir != target {
@@ -539,4 +580,41 @@ fn same_request(task: Download, remote: &str, target: &str) -> Result<Download> 
         ));
     }
     Ok(task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_connections_are_opt_in_and_bounded() {
+        for invalid in [None, Some(""), Some("0"), Some("5"), Some("bad")] {
+            assert_eq!(download_connections(invalid), 1);
+        }
+        assert_eq!(download_connections(Some("2")), 2);
+        assert_eq!(download_connections(Some("4")), 4);
+    }
+
+    #[test]
+    fn download_integrity_checks_written_bytes_against_stream_hash() {
+        let path =
+            std::env::temp_dir().join(format!("cutex-pan-integrity-{}", uuid::Uuid::new_v4()));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut partial = Partial::open(file, 4).unwrap();
+        partial
+            .append(|consume| {
+                consume(b"good")?;
+                Ok(Outcome::Complete)
+            })
+            .unwrap();
+        partial.file.seek(SeekFrom::Start(0)).unwrap();
+        partial.file.write_all(b"bad!").unwrap();
+        assert_eq!(partial.verify(4).unwrap_err().code, "pan_integrity_error");
+        fs::remove_file(path).unwrap();
+    }
 }

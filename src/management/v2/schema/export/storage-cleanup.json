@@ -29,7 +29,9 @@
         "old-backups",
         "old-logs",
         "vacuum",
-        "stock-tmp"
+        "stock-tmp",
+        "native-cache",
+        "history-reverts"
       ]
     },
     "actor": {
@@ -83,6 +85,12 @@
           "type": "integer",
           "minimum": 1,
           "description": "Optional age filter; server enforces action-specific minimums and the 7/30/90 log choices."
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "nextCursor of an earlier stock-tmp preview. Returns the items after it as a separate preview. Cannot be combined with items. Send it only to a server that returned nextCursor."
         }
       },
       "additionalProperties": false,
@@ -141,8 +149,17 @@
         "sessionId": {
           "type": "string",
           "minLength": 1,
-          "description": "For a stock-tmp item with a recorded launch, the owning Cutex session ID."
+          "description": "Owning session of a recorded launch, Native cache or revert backup."
         },
+        "agentName": { "type": "string" },
+        "configIssue": {
+          "description": "Redacted cause for an unverified Native cache configuration.",
+          "enum": ["path_list", "named_pipe", "invalid_path", "unknown_value"]
+        },
+        "revertId": { "type": "string" },
+        "beforeTurnId": { "type": "string" },
+        "removedTurns": { "type": "integer", "minimum": 1 },
+        "revertedAt": { "type": "string", "format": "date-time" },
         "generation": {
           "type": "integer",
           "minimum": 0,
@@ -153,6 +170,7 @@
             "stock_temp_held",
             "stock_temp_replaced",
             "stock_temp_unknown",
+            "protected_content",
             "unreadable"
           ],
           "description": "For a blocked stock-tmp item, the final machine-readable code after inspection."
@@ -202,7 +220,7 @@
         },
         "complete": {
           "type": "boolean",
-          "description": "False when only a bounded subset was fully inspected; freeableBytes is then a lower bound, never a complete total."
+          "description": "False when this response covers only some of the items, including every response to a cursor; freeableBytes then covers those items, never the complete total."
         },
         "partialReason": {
           "enum": [
@@ -211,9 +229,30 @@
             "entry_limit"
           ]
         },
+        "nextCursor": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Present when more stock-tmp items follow. Opaque; pass it as cursor to continue. Absent once the listing has reached the end."
+        },
+        "moreEligible": {
+          "type": "boolean",
+          "description": "Accompanies nextCursor. False when every item that follows can only be listed, not cleaned."
+        },
         "inspectedItems": {
           "type": "integer",
           "minimum": 0
+        },
+        "configIssueCounts": {
+          "description": "Native cache directories with unverified configuration on this page, by cause.",
+          "type": "object",
+          "required": ["path_list", "named_pipe", "invalid_path", "unknown_value"],
+          "properties": {
+            "path_list": { "type": "integer", "minimum": 0 },
+            "named_pipe": { "type": "integer", "minimum": 0 },
+            "invalid_path": { "type": "integer", "minimum": 0 },
+            "unknown_value": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
         },
         "elapsedMs": {
           "type": "integer",

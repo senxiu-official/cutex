@@ -42,7 +42,7 @@ pub(crate) fn new_session(profile: Option<&str>) -> anyhow::Result<()> {
     let store = load_store_read_only()?;
     let account = find_account(&store, &selected)?.ok_or_else(|| anyhow!("Profile not found"))?;
     anyhow::ensure!(!account.default_cli_args.iter().any(|arg| matches!(arg.as_str(), "resume" | "fork")),
-        "Profile default arguments resume/fork an existing session; use cutex run or remove those defaults before cutex new");
+        "Profile default arguments resume/fork an existing session; use tethys-une-core run or remove those defaults before tethys-une-core new");
     run_profile(&selected, vec![], LaunchOutput::Human, false, false, vec![], None, None)
 }
 
@@ -51,7 +51,7 @@ pub(super) fn select_new_profile(profile: Option<&str>) -> anyhow::Result<Option
         profile.to_owned()
     } else {
         let store = load_store_read_only()?;
-        anyhow::ensure!(!store.accounts.is_empty(), "No profiles configured; use cutex profile add");
+        anyhow::ensure!(!store.accounts.is_empty(), "No profiles configured; use tethys-une-core profile add");
         let state = load_quick_state();
         let config = load_codez_config();
         let cwd = std::env::current_dir()?;
@@ -110,7 +110,7 @@ pub(crate) fn quick_run(
     let store = load_store()?;
     if store.accounts.is_empty() {
         output.line(format_args!(
-            "No accounts configured. Use `cutex add --from-auth <path> --name <name>` to add one."
+            "No accounts configured. Use `tethys-une-core add --from-auth <path> --name <name>` to add one."
         ));
         return Ok(());
     }

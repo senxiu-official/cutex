@@ -92,6 +92,7 @@
         "id": {
           "type": "string"
         },
+        "continuation": { "$ref": "#/$defs/optionalSummary" },
         "delegationId": {
           "type": "string"
         },
@@ -251,28 +252,79 @@
           "type": "object",
           "properties": {
             "projectId": { "type": "null" },
+            "continuation": { "$ref": "#/$defs/optionalSummary" },
             "continuationApproval": { "$ref": "#/$defs/treeApprovalCard" }
           }
         }
       }
     },
+    "utcOrNull": {
+      "type": ["string", "null"],
+      "format": "date-time",
+      "pattern": "(Z|[+]00:00)$"
+    },
+    "notification": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["recipientLabel", "state", "at"],
+      "properties": {
+        "recipientLabel": { "type": ["string", "null"] },
+        "state": { "enum": ["pending", "peerAccepted", "queued", "delivered", "blocked", "failed"] },
+        "at": { "$ref": "#/$defs/utcOrNull" }
+      },
+      "description": "Only delivered indicates delivery to the recipient. No state implies a read receipt."
+    },
+    "continuationSummary": {
+      "type": "object",
+      "required": ["state", "revision", "budgetEpoch", "waitKind", "deadlineAt", "lastProgressAt", "pausedAt",
+        "pauseReason", "emptyWakes", "stallThreshold", "notification", "nextWakeAt", "limitReason"],
+      "properties": {
+        "state": { "enum": ["declared", "waiting", "ready", "resuming", "limited", "paused", "cancelled"] },
+        "revision": { "type": "integer", "minimum": 1 },
+        "budgetEpoch": { "type": "integer", "minimum": 1 },
+        "waitKind": { "enum": [null, "after", "children", "command", "processExit", "file", "http", "interrupted"] },
+        "deadlineAt": { "$ref": "#/$defs/utcOrNull", "description": "External condition deadline only." },
+        "lastProgressAt": { "$ref": "#/$defs/utcOrNull" },
+        "pausedAt": { "$ref": "#/$defs/utcOrNull" },
+        "pauseReason": { "$ref": "#/$defs/continuationSummary/properties/limitReason" },
+        "limitReason": { "enum": [null, "elapsed", "rounds", "stall", "quota"] },
+        "emptyWakes": { "type": "integer", "minimum": 0 },
+        "stallThreshold": { "type": "integer", "minimum": 1 },
+        "nextWakeAt": { "$ref": "#/$defs/utcOrNull" },
+        "notification": { "$ref": "#/$defs/notification" }
+      }
+    },
+    "optionalSummary": {
+      "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/continuationSummary" }]
+    },
+    "askDetail": {
+      "type": "object",
+      "required": ["ask"],
+      "properties": {
+        "ask": {
+          "type": "object",
+          "required": ["continuation"],
+          "properties": { "continuation": { "$ref": "#/$defs/optionalSummary" } }
+        }
+      }
+    },
     "treeContinuation": {
       "type": "object",
+      "allOf": [
+        { "$ref": "#/$defs/continuationSummary" },
+        {
+          "if": { "properties": { "canResume": { "const": true } } },
+          "then": { "properties": { "resumeBlockedReason": { "type": "null" } } },
+          "else": { "properties": { "resumeBlockedReason": { "type": "string" } } }
+        }
+      ],
+      "required": ["canResume", "resumeBlockedReason", "approval"],
       "properties": {
-        "state": {
-          "enum": ["declared", "waiting", "ready", "resuming", "limited", "paused", "cancelled"]
+        "canResume": {
+          "type": "boolean",
+          "description": "Alias of allowedActions.resumeContinuation. Use the approval card revision, digest and authorityEpoch for the owner decision."
         },
-        "limitReason": {
-          "enum": [null, "elapsed", "rounds", "stall", "quota"]
-        },
-        "emptyWakes": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "stallThreshold": {
-          "type": "integer",
-          "minimum": 1
-        },
+        "resumeBlockedReason": { "$ref": "#/$defs/treeAllowedActions/properties/resumeContinuationBlockedReason" },
         "legacyLimitMigratedAt": {
           "type": ["string", "null"],
           "format": "date-time"
@@ -314,7 +366,8 @@
             "leaseHeld",
             "projectPaused",
             "admissionBlocked",
-            "noApprovalAuthority"
+            "noApprovalAuthority",
+            "remoteUnsupported"
           ]
         }
       },

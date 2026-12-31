@@ -1,5 +1,6 @@
 //! Cross-platform process liveness and termination helpers.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashSet;
 #[cfg(unix)]
 use std::io;
@@ -133,8 +134,10 @@ pub fn system_boot_time() -> anyhow::Result<DateTime<Utc>> {
     }
 }
 
+/// Equality-only process identity within this boot. Re-read the process
+/// every time, without translating ticks through the system-wide CPU report.
 #[cfg(target_os = "linux")]
-fn linux_process_started_at(pid: u32) -> anyhow::Result<DateTime<Utc>> {
+pub fn process_start_ticks(pid: u32) -> anyhow::Result<u64> {
     let stat_path = format!("/proc/{pid}/stat");
     let stat = std::fs::read_to_string(&stat_path)
         .with_context(|| format!("failed to read process identity {stat_path}"))?;
@@ -145,27 +148,38 @@ fn linux_process_started_at(pid: u32) -> anyhow::Result<DateTime<Utc>> {
         .split_whitespace()
         .collect::<Vec<_>>();
     // The slice begins at field 3 (`state`); starttime is field 22.
-    let start_ticks = fields
+    fields
         .get(19)
         .context("process stat omitted starttime")?
         .parse::<u64>()
-        .context("process stat starttime is invalid")?;
-    let boot_time = std::fs::read_to_string("/proc/stat")?
-        .lines()
-        .find_map(|line| line.strip_prefix("btime "))
-        .context("/proc/stat omitted btime")?
-        .trim()
-        .parse::<i64>()
-        .context("/proc/stat btime is invalid")?;
+        .context("process stat starttime is invalid")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_started_at(pid: u32) -> anyhow::Result<DateTime<Utc>> {
+    linux_start_time(process_start_ticks(pid)?, system_boot_time()?, linux_clock_hz()?)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_clock_hz() -> anyhow::Result<u64> {
     let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     if ticks_per_second <= 0 {
         anyhow::bail!("sysconf(_SC_CLK_TCK) returned {ticks_per_second}");
     }
-    let ticks_per_second = ticks_per_second as u64;
-    let seconds = boot_time
-        .checked_add((start_ticks / ticks_per_second) as i64)
+    Ok(ticks_per_second as u64)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_start_time(
+    start_ticks: u64,
+    boot_time: DateTime<Utc>,
+    ticks_per_second: u64,
+) -> anyhow::Result<DateTime<Utc>> {
+    anyhow::ensure!(ticks_per_second > 0, "invalid clock frequency");
+    let seconds = boot_time.timestamp()
+        .checked_add(i64::try_from(start_ticks / ticks_per_second)?)
         .context("process creation time overflow")?;
-    let nanos = ((start_ticks % ticks_per_second) * 1_000_000_000 / ticks_per_second) as u32;
+    let nanos = (u128::from(start_ticks % ticks_per_second) * 1_000_000_000 / u128::from(ticks_per_second)) as u32;
     DateTime::from_timestamp(seconds, nanos).context("process creation time is out of range")
 }
 
@@ -214,6 +228,7 @@ pub fn terminate_process_and_wait(
     pid: u32,
     force: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessStop);
     if pid == 0 {
         anyhow::bail!("invalid runtime pid: 0");
     }
@@ -350,6 +365,7 @@ pub fn any_process_is_running(pids: &[u32]) -> bool {
 }
 
 fn wait_for_processes_exit(pids: &[u32], timeout: Duration) -> bool {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessWait);
     let started = Instant::now();
     while started.elapsed() < timeout {
         if !any_process_is_running(pids) {
@@ -401,12 +417,12 @@ fn terminate_process(pid: u32, force: bool) -> anyhow::Result<()> {
             let script = format!(
                 "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Stop-Process -Id {pid} -Force -ErrorAction Stop }}"
             );
-            let status = Command::new("powershell")
+            let status = checked_operation!(ProcessStart, Command::new("powershell")
                 .args(["-NoProfile", "-Command", &script])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
+                .status())
                 .with_context(|| format!("Failed to start Stop-Process for runtime pid {pid}"))?;
             if status.success() || !process_is_running(pid) {
                 return Ok(());
@@ -457,10 +473,10 @@ while ($changed) {{
 $known | Sort-Object
 "#
     );
-    let output = Command::new("powershell")
+    let output = checked_operation!(ProcessStart, Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
         .stdin(Stdio::null())
-        .output()
+        .output())
         .context("Failed to query Windows process tree")?;
     if !output.status.success() {
         anyhow::bail!(
@@ -591,7 +607,7 @@ fn running_process_ids_with_fallback(
 }
 
 #[cfg(windows)]
-fn windows_process_is_running_without_tasklist(pid: u32) -> Option<bool> {
+pub(crate) fn windows_process_is_running_without_tasklist(pid: u32) -> Option<bool> {
     use windows_sys::Win32::System::Threading::PROCESS_QUERY_INFORMATION;
     use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 
@@ -639,7 +655,7 @@ fn windows_fallback_running_process_ids() -> Option<HashSet<u32>> {
 }
 
 #[cfg(windows)]
-fn windows_snapshot_running_process_ids() -> Option<HashSet<u32>> {
+pub(crate) fn windows_snapshot_running_process_ids() -> Option<HashSet<u32>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -669,10 +685,10 @@ fn windows_snapshot_running_process_ids() -> Option<HashSet<u32>> {
 
 #[cfg(windows)]
 fn windows_tasklist_running_process_ids() -> Option<HashSet<u32>> {
-    let output = Command::new("tasklist")
+    let output = checked_operation!(ProcessStart, Command::new("tasklist")
         .args(["/FO", "CSV", "/NH"])
         .stdin(Stdio::null())
-        .output()
+        .output())
         .ok()?;
     if !output.status.success() {
         return None;

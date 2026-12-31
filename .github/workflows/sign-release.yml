@@ -18,6 +18,14 @@
 # read on cute-codex, only if GITHUB_TOKEN cannot download the native_run's artifacts.
 #
 # dry_run (default): download, check and sign, print the gh commands instead of uploading.
+# phase (default stage; docs/release/RUNBOOK.md "Staged publication"):
+#   stage: publish native, components and cutex-<label> (never latest), then stop. The human release
+#          stays a draft and channel-release is untouched: no installed cutex or desktop sees the release,
+#          yet every tag URL the bootstrap launcher and fixed-version clients use is downloadable.
+#   open:  after the pre-release check passed. Needs resume_sign_run = the stage run (or a later dry run
+#          that resumed it): the same signed bytes; the published releases are verified, not uploaded
+#          again. Publishes the human release as latest and channel-release last.
+#   all:   both in one run (no pre-release check).
 name: Sign release
 
 on:
@@ -61,6 +69,15 @@ on:
         required: false
         default: ""
         type: string
+      phase:
+        description: "stage = publish the files, keep the release a draft and the channel unchanged; open = finish a staged release (needs resume_sign_run); all = both"
+        required: true
+        default: stage
+        type: choice
+        options:
+          - stage
+          - open
+          - all
       dry_run:
         description: "Dry run: sign and check, print the upload commands, upload nothing"
         required: false
@@ -122,9 +139,13 @@ jobs:
           RELEASE: ${{ inputs.release }}
           PREVIOUS_CAPABILITIES: ${{ inputs.previous_capabilities }}
           DESKTOP_TAG: ${{ inputs.desktop_tag }}
+          PHASE: ${{ inputs.phase }}
+          RESUME_RUN: ${{ inputs.resume_sign_run }}
         run: |
           set -euo pipefail
-          [ "${GITHUB_REPOSITORY#*/}" = cutex ] || { echo "::error::this workflow signs cutex, not $GITHUB_REPOSITORY"; exit 1; }
+          # Backend releases are signed only in tethys-une-core (0.3.0 rename); the archived cutex stub repo
+          # only mirrors signed bytes and never signs.
+          [ "${GITHUB_REPOSITORY#*/}" = tethys-une-core ] || { echo "::error::this workflow signs tethys-une-core, not $GITHUB_REPOSITORY"; exit 1; }
           [ -f .github/ci/sign-and-upload.sh ] && [ -f .github/ci/cutex-release.pub ] || { echo "::error::missing .github/ci/sign-and-upload.sh or cutex-release.pub"; exit 1; }
           [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run_id must be a number"; exit 1; }
           [[ "$TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::bad tag"; exit 1; }
@@ -132,6 +153,10 @@ jobs:
           [[ "$NATIVE_RUN" =~ ^[0-9]*$ ]] || { echo "::error::native_run must be a number"; exit 1; }
           [[ "$RELEASE" =~ ^[A-Za-z0-9._-]*$ ]] || { echo "::error::bad release label"; exit 1; }
           [[ "$DESKTOP_TAG" =~ ^(v[0-9][A-Za-z0-9._-]*)?$ ]] || { echo "::error::bad desktop_tag"; exit 1; }
+          [[ "$PHASE" =~ ^(stage|open|all)$ ]] || { echo "::error::phase must be stage, open or all"; exit 1; }
+          [[ "$RESUME_RUN" =~ ^([1-9][0-9]*)?$ ]] || { echo "::error::resume_sign_run must be a run ID"; exit 1; }
+          # open publishes what stage signed: a new signing pass would change manifest.json and every signature.
+          [ "$PHASE" != open ] || [ -n "$RESUME_RUN" ] || { echo "::error::phase open needs resume_sign_run (the stage run)"; exit 1; }
           for f in "$META" "$PREVIOUS_CAPABILITIES"; do
             [ -z "$f" ] && continue
             [[ "$f" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.json$ ]] || { echo "::error::$f: a file name in .github/ci/release-meta"; exit 1; }
@@ -144,13 +169,13 @@ jobs:
         run: |
           set -euo pipefail
           # Anonymous download: a draft release's assets are not public.
-          base="https://github.com/${GITHUB_REPOSITORY%%/*}/cutex-desktop/releases/download/$DESKTOP_TAG"
+          base="https://github.com/${GITHUB_REPOSITORY%%/*}/tethys-une/releases/download/$DESKTOP_TAG"
           d="$RUNNER_TEMP/desktop-check"
           mkdir -p "$d"
           curl -fsSL -o "$d/SHA256SUMS" "$base/SHA256SUMS"
           curl -fsSL -o "$d/SHA256SUMS.minisig" "$base/SHA256SUMS.minisig"
           minisign -V -q -P "$(sed -n 2p .github/ci/cutex-release.pub)" -m "$d/SHA256SUMS"
-          echo "cutex-desktop $DESKTOP_TAG is public; SHA256SUMS ($(wc -l < "$d/SHA256SUMS") files) verifies"
+          echo "tethys-une $DESKTOP_TAG is public; SHA256SUMS ($(wc -l < "$d/SHA256SUMS") files) verifies"
       - name: Write the signing key
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
@@ -173,8 +198,11 @@ jobs:
           set -euo pipefail
           [[ "$RESUME_RUN" =~ ^[1-9][0-9]*$ ]] || exit 1
           gh run download "$RESUME_RUN" -R "$GITHUB_REPOSITORY" -n "sign-release-$RESUME_RUN" -D "$RUNNER_TEMP/resume-sign"
+          # cutex-<label> carries the manifest before the human release does (stage publishes only it).
+          label="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cutex"]["release"])' "$RUNNER_TEMP/resume-sign/sign/release/manifest.json")"
+          [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad release label in the retained manifest"; exit 1; }
           mkdir "$RUNNER_TEMP/published-before-resume"
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p manifest.json -D "$RUNNER_TEMP/published-before-resume"
+          gh release download "cutex-$label" -R "$GITHUB_REPOSITORY" -p manifest.json -D "$RUNNER_TEMP/published-before-resume"
           cmp "$RUNNER_TEMP/resume-sign/sign/release/manifest.json" "$RUNNER_TEMP/published-before-resume/manifest.json"
       - name: Sign and upload
         env:
@@ -190,10 +218,11 @@ jobs:
           PREVIOUS_CAPABILITIES: ${{ inputs.previous_capabilities }}
           DRY_RUN: ${{ inputs.dry_run }}
           RESUME_RUN: ${{ inputs.resume_sign_run }}
+          PHASE: ${{ inputs.phase }}
         run: |
           set -euo pipefail
-          args=(cutex --run "$RUN_ID" --tag "$TAG" --sequence "$SEQUENCE" --key "$RUNNER_TEMP/minisign-release.key"
-            --password-env MINISIGN_PASSWORD --owner "${GITHUB_REPOSITORY%%/*}" --dir "$RUNNER_TEMP/sign")
+          args=(cutex --run "$RUN_ID" --tag "$TAG" --sequence "$SEQUENCE" --phase "$PHASE" --key "$RUNNER_TEMP/minisign-release.key"
+            --password-env MINISIGN_PASSWORD --owner "${GITHUB_REPOSITORY%%/*}" --repo "${GITHUB_REPOSITORY#*/}" --dir "$RUNNER_TEMP/sign")
           [ -z "$NATIVE_RUN" ] || args+=(--native-run "$NATIVE_RUN")
           [ -z "$META" ] || args+=(--meta ".github/ci/release-meta/$META")
           [ -z "$RELEASE" ] || args+=(--release "$RELEASE")
@@ -207,6 +236,8 @@ jobs:
           bash .github/ci/sign-and-upload.sh "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/sign.log"
           {
             if [ "$DRY_RUN" = true ]; then echo "### Dry run: nothing uploaded"; else echo "### Signed and uploaded"; fi
+            echo "Phase: $PHASE"
+            [ "$PHASE" != stage ] || echo "$TAG stays a draft and channel-release is unchanged: run phase open with resume_sign_run=$GITHUB_RUN_ID after the pre-release check."
             echo '```'
             tail -n 80 "$RUNNER_TEMP/sign.log"
             echo '```'

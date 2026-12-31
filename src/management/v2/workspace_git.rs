@@ -3,6 +3,7 @@
 //! responses are relative to the workspace root, which may be a
 //! subdirectory of the repository.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -20,7 +21,6 @@ use super::workspace::WorkspaceError;
 use super::workspace::WorkspaceResult;
 
 const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
-const UNTRACKED_COUNT_LIMIT: u64 = 1024 * 1024;
 const IGNORE_TIMEOUT: Duration = Duration::from_millis(500);
 
 // r290 integration: real-Git semantics fixtures retain a bounded test budget;
@@ -110,37 +110,47 @@ impl Drop for GitDeadline { fn drop(&mut self) { STATUS_DEADLINE.set(self.0); } 
 // own a kill-on-close job for descendants (see docs/security/workspace-git.md).
 fn git_output(mut command: Command, input: Option<&[u8]>) -> std::io::Result<Output> {
     let Some(deadline) = STATUS_DEADLINE.get() else {
-        if input.is_none() { return command.output(); }
-        command.stdin(Stdio::piped());
-        let mut child = command.spawn()?;
-        let mut stdin = child.stdin.take().expect("piped stdin");
+        if input.is_none() { return checked_operation!(ProcessStart, command.output()); }
+        let (stdin_child, mut stdin) = std::io::pipe()?;
+        command.stdin(stdin_child);
         let bytes = input.unwrap_or_default().to_vec();
-        let writer = std::thread::spawn(move || { let _ = stdin.write_all(&bytes); });
-        let output = child.wait_with_output();
-        let _ = writer.join();
+        let writer = std::thread::Builder::new().spawn(move || { let _ = stdin.write_all(&bytes); })?;
+        let mut child = checked_operation!(ProcessStart, command.spawn())?;
+        drop(command);
+        let output = checked_operation!(ProcessWait, child.wait_with_output());
+        let _ = checked_operation!(ThreadWait, writer.join());
         return output;
     };
     if Instant::now() >= deadline {
         return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "git scan timed out"));
     }
-    if input.is_some() { command.stdin(Stdio::piped()); }
-    let mut child = command.spawn()?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let out = std::thread::spawn(move || { let mut bytes = Vec::new(); stdout.read_to_end(&mut bytes).map(|_| bytes) });
-    let err = std::thread::spawn(move || { let mut bytes = Vec::new(); stderr.read_to_end(&mut bytes).map(|_| bytes) });
-    let writer = input.map(|input| {
-        let mut stdin = child.stdin.take().expect("piped stdin");
+    // On Windows, Stdio::piped uses overlapped parent handles. These workers
+    // use blocking Read/Write, which require the synchronous std::io::pipe
+    // handles. Set up the workers before starting Git so a failed worker
+    // allocation cannot leave a child running without an output reader.
+    let (stdout, stdout_child) = std::io::pipe()?;
+    let (stderr, stderr_child) = std::io::pipe()?;
+    command.stdout(stdout_child).stderr(stderr_child);
+    let out = git_pipe_reader(stdout)?;
+    let err = git_pipe_reader(stderr)?;
+    let writer = if let Some(input) = input {
+        let (stdin_child, mut stdin) = std::io::pipe()?;
+        command.stdin(stdin_child);
         let bytes = input.to_vec();
-        std::thread::spawn(move || { let _ = stdin.write_all(&bytes); })
-    });
+        Some(std::thread::Builder::new().spawn(move || { let _ = stdin.write_all(&bytes); })?)
+    } else {
+        None
+    };
+    let mut child = checked_operation!(ProcessStart, command.spawn())?;
+    // Command retains the child-side handles and would otherwise prevent EOF.
+    drop(command);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(10))),
             result => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = checked_operation!(ProcessStop, child.kill());
+                let _ = checked_operation!(ProcessWait, child.wait());
                 break match result {
                     Err(error) => Err(error),
                     _ => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "git scan timed out")),
@@ -148,38 +158,112 @@ fn git_output(mut command: Command, input: Option<&[u8]>) -> std::io::Result<Out
             }
         }
     };
-    if let Some(writer) = writer { let _ = writer.join(); }
-    let stdout = out.join().map_err(|_| std::io::Error::other("git stdout reader panicked"))??;
-    let stderr = err.join().map_err(|_| std::io::Error::other("git stderr reader panicked"))??;
+    if let Some(writer) = writer { let _ = checked_operation!(ThreadWait, writer.join()); }
+    let stdout = checked_operation!(ThreadWait, out.join()).map_err(|_| std::io::Error::other("git stdout reader panicked"))??;
+    let stderr = checked_operation!(ThreadWait, err.join()).map_err(|_| std::io::Error::other("git stderr reader panicked"))??;
     Ok(Output { status: status?, stdout, stderr })
+}
+
+fn git_pipe_reader(mut pipe: std::io::PipeReader) -> std::io::Result<std::thread::JoinHandle<std::io::Result<Vec<u8>>>> {
+    std::thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
 }
 
 /// Run git in `dir`; `input` is written to stdin when present.
 pub(super) fn run_git(dir: &Path, args: &[&str], input: Option<&[u8]>) -> std::io::Result<Output> {
+    run_git_with(dir, args, input, git_command, false)
+}
+
+pub(super) fn run_worktree_git(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
+    run_git_with(dir, args, None, |dir| {
+        let mut command = git_command(dir);
+        // A daemon may have been launched from a shell inside another worktree.
+        for key in [
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_QUARANTINE_PATH", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE",
+            "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE",
+        ] {
+            command.env_remove(key);
+        }
+        command.env("GIT_NO_REPLACE_OBJECTS", "1");
+        command
+    }, true)
+}
+
+pub(super) fn inspect_worktree_git(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
+    let _deadline = GitDeadline::within(Duration::from_secs(5));
+    run_worktree_git(dir, args)
+}
+
+pub(super) fn checkout_worktree_git(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
+    let _deadline = GitDeadline::within(Duration::from_secs(120));
+    run_worktree_git(dir, args)
+}
+
+pub(super) fn worktree_status(bytes: &[u8]) -> (Option<String>, Option<String>, usize) {
+    let status = parse_porcelain_v2(bytes, "");
+    let count = status.files.iter().map(|entry| &entry.path).collect::<HashSet<_>>().len();
+    (status.branch, status.oid, count)
+}
+
+pub(super) fn git_repository_missing(output: &Output) -> bool {
+    output.status.code() == Some(128)
+        && output.stderr.starts_with(b"fatal: not a git repository")
+}
+
+#[derive(Debug)]
+pub(super) struct GitRepositoryMissing;
+
+impl std::fmt::Display for GitRepositoryMissing {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Git repository is missing")
+    }
+}
+
+impl std::error::Error for GitRepositoryMissing {}
+
+fn run_git_with(
+    dir: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    command_for: impl Fn(&Path) -> Command,
+    disable_all_filters: bool,
+) -> std::io::Result<Output> {
     crate::artifacts::paths::validate_resolved_local_path(dir).map_err(|_|std::io::ErrorKind::PermissionDenied)?;
     crate::artifacts::paths::validate_resolved_local_path(&dir.join(".git")).map_err(|_|std::io::ErrorKind::PermissionDenied)?;
-    let mut command = git_command(dir);
+    let mut command = command_for(dir);
     // These reads execute in the daemon, outside the agent's sandbox. Git
     // status/diff may otherwise run repository-defined clean/process filters.
     // Config inspection itself invokes no filters or hooks. Override every
     // driver, including drivers brought in through config includes.
-    let mut inspect = git_command(dir);
+    let mut inspect = command_for(dir);
     inspect.args([
         "config", "--null", "--show-scope", "--name-only", "--get-regexp",
         r"^filter\..*\.(clean|smudge|process|required)$",
     ]);
     let config = git_output(inspect, None)?;
     if !config.status.success() && config.status.code() != Some(1) {
+        if disable_all_filters && git_repository_missing(&config) {
+            return Err(std::io::Error::other(GitRepositoryMissing));
+        }
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
             "cannot inspect Git filter configuration"));
     }
     let records=config.stdout.split(|byte|*byte==0).filter(|field|!field.is_empty()).collect::<Vec<_>>();
     if records.len()%2!=0 {return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid scoped Git configuration"));}
     let mut overrides=fixed_git_config();
+    #[cfg(windows)]
+    if disable_all_filters {
+        overrides.push(("core.longpaths".into(), "true".into()));
+    }
     for record in records.chunks_exact(2) {
         // Global/system filters (e.g. owner-installed LFS) are trusted. Included
         // files inherit their including scope; local/worktree includes are blocked.
-        if record[0]!=b"local" && record[0]!=b"worktree" {continue;}
+        if !disable_all_filters && record[0]!=b"local" && record[0]!=b"worktree" {continue;}
         let key=std::str::from_utf8(record[1]).map_err(|_|std::io::Error::new(
             std::io::ErrorKind::InvalidData,"invalid Git filter configuration key"))?;
         let value=if key.ends_with(".required"){"false"}else{""};
@@ -310,21 +394,6 @@ fn numstat(root: &Path, cached: bool) -> HashMap<String, (Option<u64>, Option<u6
     map
 }
 
-fn count_lines(path: &Path) -> Option<u64> {
-    if STATUS_DEADLINE.get().is_some_and(|deadline| Instant::now() >= deadline) { return None; }
-    super::host_files::refuse_root_credential_file(path).ok()?;
-    let meta = path.metadata().ok()?;
-    if !meta.is_file() || meta.len() > UNTRACKED_COUNT_LIMIT {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.contains(&0) {
-        return None;
-    }
-    let newlines = bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
-    Some(newlines + u64::from(!bytes.is_empty() && !bytes.ends_with(b"\n")))
-}
-
 /// `GET {scope}/git/status`.
 pub fn status_resource(root: &ResolvedRoot) -> WorkspaceResult<std::sync::Arc<Value>> {
     let _credentials = super::host_files::credential_request();
@@ -386,7 +455,9 @@ fn status_scan(root: &ResolvedRoot) -> WorkspaceResult<Value> {
         .iter()
         .map(|file| {
             let counts = if file.status == "untracked" {
-                (count_lines(&dir.join(&file.path)), Some(0))
+                // Porcelain already reports the path. Leave additions
+                // unknown until the caller requests this file's diff.
+                (None, Some(0))
             } else if file.staged {
                 staged.get(&file.path).copied().unwrap_or((None, None))
             } else {
@@ -719,7 +790,7 @@ mod tests {
     #[test]
     fn git_status_ignore_probe_timeout_is_conservative_and_restores_deadline() {
         const CHILD: &str = "CUTEX_GIT_IGNORE_TIMEOUT_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        if crate::config::env::var_os(CHILD).is_some() {
             std::thread::sleep(Duration::from_secs(5));
             return;
         }
@@ -728,6 +799,7 @@ mod tests {
         let ignored = check_ignored_with(&["target/build.out"], |_| {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command.args(["git_status_ignore_probe_timeout_is_conservative_and_restores_deadline", "--nocapture"])
+                .env_remove(crate::config::env::current_name(CHILD).as_ref())
                 .env(CHILD, "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             #[cfg(windows)] {
                 use std::os::windows::process::CommandExt;
@@ -752,12 +824,13 @@ mod tests {
     #[test]
     fn git_status_process_deadline_reaps_its_own_child() {
         const CHILD: &str = "CUTEX_GIT_TIMEOUT_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        if crate::config::env::var_os(CHILD).is_some() {
             std::thread::sleep(Duration::from_secs(10));
             return;
         }
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.args(["git_status_process_deadline_reaps_its_own_child", "--nocapture"])
+            .env_remove(crate::config::env::current_name(CHILD).as_ref())
             .env(CHILD, "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)] {
             use std::os::windows::process::CommandExt;
@@ -769,6 +842,37 @@ mod tests {
         STATUS_DEADLINE.set(prior);
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn git_deadline_captures_large_stdout_and_stderr_with_stdin() {
+        const CHILD: &str = "CUTEX_GIT_CAPTURE_TEST_CHILD";
+        const SIZE: usize = 128 * 1024;
+        if crate::config::env::var_os(CHILD).is_some() {
+            let mut input = Vec::new();
+            std::io::stdin().read_to_end(&mut input).unwrap();
+            assert_eq!(input, vec![b'i'; SIZE]);
+            std::io::stdout().write_all(&vec![b'o'; SIZE]).unwrap();
+            std::io::stderr().write_all(&vec![b'e'; SIZE]).unwrap();
+            return;
+        }
+        for timed in [true, false] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["git_deadline_captures_large_stdout_and_stderr_with_stdin", "--nocapture"])
+                .env_remove(crate::config::env::current_name(CHILD).as_ref())
+                .env(CHILD, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)] {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            }
+            let _deadline = timed.then(|| GitDeadline::within(Duration::from_secs(10)));
+            let output = git_output(command, Some(&vec![b'i'; SIZE])).unwrap();
+            assert!(output.status.success());
+            assert!(output.stdout.windows(SIZE).any(|chunk| chunk.iter().all(|byte| *byte == b'o')));
+            assert_eq!(output.stderr, vec![b'e'; SIZE]);
+        }
     }
 
     #[test]
@@ -898,6 +1002,97 @@ mod tests {
         )
         .unwrap();
         (dir, root)
+    }
+
+    #[test]
+    fn untracked_status_budget_does_not_depend_on_body_size() {
+        // Isolate process I/O counters from concurrent lib tests.
+        #[cfg(any(windows, target_os = "linux"))]
+        if crate::config::env::var_os("CUTEX_TEST_GIT_STATUS_IO_CHILD").is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::untracked_status_budget_does_not_depend_on_body_size");
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let child = cmd
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env_remove("TETHYS_UNE_TEST_GIT_STATUS_IO_CHILD")
+                .env("CUTEX_TEST_GIT_STATUS_IO_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && stdout.contains("untracked-io"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            println!("{stdout}");
+            return;
+        }
+        #[cfg(windows)]
+        use crate::asks::overview_cost::io_bytes as reads;
+        #[cfg(target_os = "linux")]
+        fn reads() -> u64 {
+            std::fs::read_to_string("/proc/self/io")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("rchar: "))
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        fn reads() -> u64 {
+            0
+        }
+        use crate::asks::overview_cost::cpu_us;
+        let (dir, root) = temp_repo("status-budget");
+        let contents = b"x\n".repeat(512 * 1024);
+        for index in 0..16 {
+            std::fs::write(dir.join(format!("{index}.txt")), &contents).unwrap();
+        }
+        // Same uncached Git commands in both passes. Reproduce r339's
+        // additional file probe only on the private fixture.
+        let scan = |baseline: bool| {
+            let _credentials = super::super::host_files::credential_request();
+            let start = cpu_us();
+            let prior = reads();
+            let status = status_uncached(&root).unwrap();
+            let files = status["files"].as_array().unwrap();
+            assert_eq!(files.len(), 16);
+            let mut bytes = 0usize;
+            for row in files {
+                assert_eq!(row["status"], "untracked");
+                assert!(row["added"].is_null());
+                assert_eq!(row["deleted"], 0);
+                if baseline {
+                    let path = dir.join(row["path"].as_str().unwrap());
+                    super::super::host_files::refuse_root_credential_file(&path).unwrap();
+                    assert_eq!(path.metadata().unwrap().len(), 1024 * 1024);
+                    let body = std::fs::read(path).unwrap();
+                    bytes += body.len();
+                    assert!(!body.contains(&0));
+                    assert_eq!(body.iter().filter(|b| **b == b'\n').count(), 512 * 1024);
+                }
+            }
+            (cpu_us() - start, reads() - prior, bytes)
+        };
+        let old = scan(true);
+        let new = scan(false);
+        assert_eq!(old.2, 16 * 1024 * 1024);
+        assert_eq!(new.2, 0);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            assert!(old.1 >= 16 * 1024 * 1024);
+            assert!(new.1 < 1024 * 1024, "status read too much: {new:?}");
+        }
+        // Average over multiple passes to resolve sub-tick thread CPU.
+        let total = new.0 + (1..12).map(|_| scan(false).0).sum::<u64>();
+        println!("untracked-io (thread-us, process-read-bytes, payload-bytes) r339={old:?} status={new:?} new_mean_us={}",total/12);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1035,7 +1230,8 @@ mod tests {
         assert_eq!(find("a.txt")["added"], 2);
         assert_eq!(find("a.txt")["deleted"], 1);
         assert_eq!(find("new.txt")["status"], "untracked");
-        assert_eq!(find("new.txt")["added"], 2);
+        assert!(find("new.txt")["added"].is_null());
+        assert_eq!(find("new.txt")["deleted"], 0);
         assert_eq!(find("staged.txt")["staged"], true);
         assert_eq!(find("staged.txt")["status"], "added");
         assert_eq!(find("staged.txt")["added"], 1);

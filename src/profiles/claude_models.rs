@@ -1,5 +1,6 @@
 //! Offline profile choices from the selected adapter's shared reference data.
 //! No SDK runtime, account credentials, session catalogs or network are read.
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -362,6 +363,7 @@ fn probe_version(path: &Path) -> Result<String, CatalogError> {
     let _scratch = Cleanup(scratch.clone());
     let mut command = Command::new(path);
     command.arg("--version").env_clear().current_dir(&scratch)
+        .envs(crate::runtime::privacy::CLAUDE.iter().copied())
         .env("HOME", &scratch).env("USERPROFILE", &scratch).env("CLAUDE_CONFIG_DIR", &scratch)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     for name in ["SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"] {
@@ -371,7 +373,7 @@ fn probe_version(path: &Path) -> Result<String, CatalogError> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn().map_err(|_| CatalogError("claude_cli_probe_failed"))?;
+    let mut child = checked_operation!(ProcessStart, command.spawn()).map_err(|_| CatalogError("claude_cli_probe_failed"))?;
     let stdout = child.stdout.take().ok_or(CatalogError("claude_cli_probe_failed"))?;
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -383,15 +385,15 @@ fn probe_version(path: &Path) -> Result<String, CatalogError> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Err(_) => { let _ = child.kill(); let _ = child.wait(); return Err(CatalogError("claude_cli_probe_failed")); }
+            Err(_) => { let _ = checked_operation!(ProcessStop, child.kill()); let _ = checked_operation!(ProcessWait, child.wait()); return Err(CatalogError("claude_cli_probe_failed")); }
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill(); let _ = child.wait(); return Err(CatalogError("claude_cli_probe_timeout"));
+                let _ = checked_operation!(ProcessStop, child.kill()); let _ = checked_operation!(ProcessWait, child.wait()); return Err(CatalogError("claude_cli_probe_timeout"));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
         }
     };
     if !status.success() { return Err(CatalogError("claude_cli_probe_failed")); }
-    let output = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    let output = checked_operation!(ThreadWait, receive.recv_timeout(deadline.saturating_duration_since(Instant::now())))
         .map_err(|_| CatalogError("claude_cli_probe_timeout"))?
         .map_err(|_| CatalogError("claude_cli_probe_failed"))?;
     if output.len() > 4096 { return Err(CatalogError("claude_cli_version_invalid")); }
@@ -417,6 +419,29 @@ mod tests {
     fn models(cli: Result<&str, CatalogError>, selected: Option<&str>, account: &str) -> NativeModels {
         let bytes = reference();
         render(parse_catalog(&bytes).unwrap(), &bytes, Path::new("private/reference.json"), account, selected, cli.map(str::to_string))
+    }
+
+    #[test]
+    fn opus_56_reference_reaches_the_profile_catalog_with_r79() {
+        let bytes = include_bytes!("../../components/claude-runtime/src/cute_claude/model_catalog.json");
+        let catalog = |cli: &str| {
+            render(parse_catalog(bytes).unwrap(), bytes, Path::new(CATALOG_PATH), "default", None, Ok(cli.into()))
+        };
+        let model = "claude-opus-5-6";
+        assert!(!catalog("2.1.353").rows.iter().any(|row| row["slug"] == model));
+        let models = catalog("2.1.354");
+        let row = models.rows.iter().find(|row| row["slug"] == model).unwrap();
+        assert_eq!(row["context_window"], 1_000_000);
+        assert_eq!(row["accountAvailability"], "unknown");
+        let levels = crate::launch::selected_profile::row_efforts(row);
+        assert_eq!(levels, ["low", "medium", "high", "xhigh", "max"]);
+
+        let mut handshake = ModelHandshake::default();
+        handshake.resolved_models.insert("opus".into(), model.into());
+        handshake.supported_effort_levels.insert(model.into(), levels);
+        let effort = super::super::reasoning::resolve_claude(None, "opus", None, Some(&handshake)).unwrap();
+        assert_eq!(effort.resolution.value.as_deref(), Some("medium"));
+        assert_eq!(effort.resolution.source_version.as_deref(), Some("2.1.354"));
     }
 
     #[test]
@@ -541,7 +566,7 @@ mod tests {
     #[test]
     #[ignore = "requires CUTEX_CLAUDE_REFERENCE_FIXTURE from the independently shipped adapter"]
     fn deployed_shared_catalog_contract() {
-        let path = PathBuf::from(std::env::var_os("CUTEX_CLAUDE_REFERENCE_FIXTURE").expect("explicit private adapter catalog fixture"));
+        let path = PathBuf::from(crate::config::env::var_os("CUTEX_CLAUDE_REFERENCE_FIXTURE").expect("explicit private adapter catalog fixture"));
         let bytes = std::fs::read(&path).unwrap();
         let catalog = parse_catalog(&bytes).unwrap();
         assert!(catalog.models.iter().any(|model| model.kind == "pinned"));
@@ -555,7 +580,7 @@ mod tests {
     #[test]
     #[ignore = "requires CUTEX_CLAUDE_VERSION_FIXTURE pointing to the private Claude CLI fixture"]
     fn private_cli_version_process_probe() {
-        let path = PathBuf::from(std::env::var_os("CUTEX_CLAUDE_VERSION_FIXTURE").expect("explicit private CLI fixture"));
+        let path = PathBuf::from(crate::config::env::var_os("CUTEX_CLAUDE_VERSION_FIXTURE").expect("explicit private CLI fixture"));
         assert!(path.is_absolute() && path.is_file());
         assert_eq!(cli_version(&path).unwrap(), "2.1.292");
         assert_eq!(cli_version(&path).unwrap(), "2.1.292");

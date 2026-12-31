@@ -81,7 +81,7 @@ pub(super) fn run(account: &StoredAccount, args: &[String], managed: bool) -> an
         defaults.model = model;
     }
     let r = create(account, &name, &std::env::current_dir()?, false, defaults, (None, None))?;
-    println!("Created Cutex Session: {}", r.cutex_session_id);
+    println!("Created TethysUNE Core Session: {}", r.cutex_session_id);
     super::claude_runtime::lifecycle(&r.cutex_session_id, true).with_context(|| {
         format!(
             "Session {} exists; retry Online for this identity",

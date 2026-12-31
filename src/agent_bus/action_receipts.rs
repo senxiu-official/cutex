@@ -3,6 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
+use crate::agent_management::{
+    AgentActionId, AgentActionPhase, AgentManagementOutcome, AgentManagementStore, AgentOperationKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -10,6 +13,10 @@ pub const TOOL: &str = "action_status";
 pub const HEADER: &str = "x-cutex-action-receipt";
 pub const SCHEMA: &str = "cutex.tool-action-receipt.v1";
 const RECEIPTS_EXTENSION: &str = "tool_action_receipts_v1";
+const SHORT_ACTION_TOOLS: &[&str] = &["agent_create", "agent_delegate"];
+const MANAGEMENT_ACTION_TOOLS: &[&str] = &["member_replace", "member_runtime"];
+const SHORT_ACTION_ID_LIMIT: usize = 128;
+const MANAGEMENT_ACTION_ID_LIMIT: usize = 256;
 #[path = "action_receipt_dispatch.rs"]
 pub mod dispatch;
 
@@ -22,17 +29,27 @@ pub struct Query {
 
 impl Query {
     pub fn valid(&self) -> bool {
-        matches!(self.tool.as_str(), "agent_create" | "agent_delegate")
-            && !self.action_id.is_empty() && self.action_id.len() <= 128
+        let limit = if SHORT_ACTION_TOOLS.contains(&self.tool.as_str()) {
+            SHORT_ACTION_ID_LIMIT
+        } else if MANAGEMENT_ACTION_TOOLS.contains(&self.tool.as_str()) {
+            MANAGEMENT_ACTION_ID_LIMIT
+        } else {
+            return false;
+        };
+        !self.action_id.is_empty() && self.action_id.len() <= limit
             && self.action_id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._:-/@".contains(&c))
     }
 }
 
 pub fn definition() -> Value {
-    json!({"name":TOOL,"description":"Read the outcome of your agent_create or agent_delegate by its exact action_id. Read-only: never starts, retries or resumes work. Unknown/notFound is not proof that nothing happened. running means the daemon is still handling this call; completed means the tool operation finished (not that delegated work finished); awaitingApproval (approval_id) means the owner must approve: result.approval.state says whether the owner has decided (approved: repeat the identical call now with the same action_id; denied or expired answer failed), and a delegation under owner review shows its current state once reviewed.",
+    let tools: Vec<_> = SHORT_ACTION_TOOLS.iter().chain(MANAGEMENT_ACTION_TOOLS).copied().collect();
+    json!({"name":TOOL,"description":"Read your agent_create, agent_delegate, member_replace or member_runtime outcome by exact action_id. Read-only: never starts, retries or resumes work. Unknown/notFound is not proof that nothing happened. running means the daemon is still handling this call. For member_replace, completed confirms the replacement and the optional task receipt is reported separately. awaitingApproval (approval_id) means owner review: result.approval.state shows the decision (approved: repeat the identical call with the same action_id).",
         "annotations":{"readOnlyHint":true},
         "inputSchema":{"type":"object","additionalProperties":false,"required":["action_id","tool"],
-            "properties":{"action_id":{"type":"string","minLength":1,"maxLength":128},"tool":{"type":"string","enum":["agent_create","agent_delegate"]}}}})
+            "properties":{"action_id":{"type":"string","minLength":1,"maxLength":MANAGEMENT_ACTION_ID_LIMIT},
+                "tool":{"type":"string","enum":tools}},
+            "allOf":[{"if":{"properties":{"tool":{"enum":SHORT_ACTION_TOOLS}}},
+                "then":{"properties":{"action_id":{"maxLength":SHORT_ACTION_ID_LIMIT}}}}]}})
 }
 
 pub fn valid_response(value: &Value, tool: &str, action_id: &str) -> bool {
@@ -90,6 +107,9 @@ fn refused(q: &Query, code: &str) -> Value {
 // permit until the worker actually exits. No queue and no thread per rejected key.
 const MAX_WORKERS: usize = 8;
 const MAX_CALLER_WORKERS: usize = 2;
+// Two creates can own Native startup permits. Let a third create reach the
+// provider's bounded admission wait, while retaining the global worker cap.
+const MAX_CALLER_CREATE_WORKERS: usize = MAX_CALLER_WORKERS + 1;
 const MAX_CACHED_RESULTS: usize = 256;
 /// How long an explicit start (or same-digest retry) waits for its worker
 /// before answering running. Below every façade's client timeout (the oldest
@@ -135,7 +155,7 @@ fn key(caller: &str, q: &Query) -> Key { (caller.into(), q.tool.clone(), q.actio
 /// durable idempotency layer, never through an unfenced direct business closure.
 pub fn start(caller: &str, q: Query, digest: String,
     run: impl FnOnce() -> anyhow::Result<Value> + Send + 'static) -> Value {
-    start_in(Arc::clone(calls()),START_WAIT,caller,q,digest,run)
+    project_member_routing(caller, start_in(Arc::clone(calls()),START_WAIT,caller,q,digest,run))
 }
 
 /// Ends a worker's row even if the worker unwinds past catch_unwind, then
@@ -178,6 +198,7 @@ fn start_in(cache: SharedCache, wait: Duration, caller: &str, q: Query, digest: 
     if let Some(row) = &previous {
         if row.digest != digest { return refused(&q,"idempotency_conflict"); }
         if row.result.as_ref().is_none_or(|r| !matches!(r["status"].as_str(),Some("unknown"|"awaitingApproval"))
+            && !crate::agent_management::runtime_start_busy_reply(&r["result"])
             && r["result"]["outcome"]["receipt"]["result"]["delegation"]["ok"] != false) {
             // Same-digest retry: replay a final result, or wait on the running worker.
             if let Some(result)=&row.result {return result.clone();}
@@ -186,8 +207,9 @@ fn start_in(cache: SharedCache, wait: Duration, caller: &str, q: Query, digest: 
     }
     let active=state.rows.iter().filter(|(_,r)|r.result.is_none()).count();
     let caller_active=state.rows.iter().filter(|(k,r)|k.0==caller && r.result.is_none()).count();
+    let caller_limit = if q.tool == "agent_create" { MAX_CALLER_CREATE_WORKERS } else { MAX_CALLER_WORKERS };
     let denied=if active>=MAX_WORKERS {Some("action_worker_capacity")}
-        else if caller_active>=MAX_CALLER_WORKERS {Some("action_caller_capacity")} else {None};
+        else if caller_active>=caller_limit {Some("action_caller_capacity")} else {None};
     if let Some(code)=denied {
         // The retry wasn't admitted, but the original action may have effects.
         return not_admitted(&q,code,previous.as_ref().and_then(|r|r.result.clone()));
@@ -222,7 +244,27 @@ pub fn query(caller: &str, args: Value) -> Value {
         Ok(q) if Query::valid(&q)=>q,
         _=>return json!({"ok":false,"status":"no_write","code":"invalid_arguments"}),
     };
-    query_with(calls(),caller,&q,||durable_query(caller,&q),live_approval)
+    project_member_routing(caller, query_with(calls(),caller,&q,||durable_query(caller,&q),live_approval))
+}
+
+// Scope is rebuilt after reading the action cache. It follows the caller's
+// current authorization and is never saved in a business receipt.
+fn project_member_routing(caller: &str, mut envelope: Value) -> Value {
+    if envelope["tool"] == "agent_create" {
+        if let Some(reply) = envelope.get_mut("result") {
+            crate::agent_management::member_scope::attach_creation_hint(reply);
+        }
+    } else if envelope["tool"] == "agent_delegate" && envelope["result"]["ok"] == true
+        && envelope["result"]["remote"].is_null()
+    {
+        let action_id = envelope["action_id"].as_str().unwrap_or_default();
+        let source = crate::asks::store::AskStore::open_default().ok().and_then(|store|
+            crate::asks::tools::live_delegation_view(&store, caller, action_id).ok().flatten());
+        if let Some(source) = source.as_ref() {
+            crate::asks::tools::attach_target_scope(caller, &mut envelope["result"], Some(source));
+        }
+    }
+    envelope
 }
 
 #[cfg(test)]
@@ -269,7 +311,12 @@ fn query_with(cache: &SharedCache, caller: &str, q: &Query,
         }
         return with_approval(value,&approval);
     }
-    let value=if authoritative["status"]=="notFound" && cached.is_some() {
+    let busy = cached.as_ref().and_then(|row| row.result.as_ref())
+        .filter(|reply| crate::agent_management::runtime_start_busy_reply(&reply["result"]))
+        .filter(|_| matches!(authoritative["status"].as_str(), Some("notFound" | "unknown")));
+    let value=if let Some(reply) = busy {
+        reply.clone()
+    } else if authoritative["status"]=="notFound" && cached.is_some() {
         let old=cached.as_ref().and_then(|r|r.result.as_ref()).unwrap();
         let old=old.get("result").cloned().map(|r|completed(q,r)).unwrap_or_else(||old.clone());
         if old["status"]=="failed" {old} else {envelope(q,"unknown",true,None)} // Missing evidence never proves no effects.
@@ -354,7 +401,13 @@ fn durable_query(caller: &str, q: &Query) -> anyhow::Result<Value> {
         let store = crate::asks::store::AskStore::open_default()?;
         return delegation_query(&store, caller, q);
     }
-    let store = crate::agent_management::AgentManagementStore::open_default()?;
+    let store = AgentManagementStore::open_default()?;
+    if matches!(q.tool.as_str(), "member_replace" | "member_runtime") {
+        return member_lifecycle_query(&store, caller, q, |child| {
+            let asks = crate::asks::store::AskStore::open_default()?;
+            delegation_query(&asks, caller, child)
+        });
+    }
     let snapshot = store.snapshot()?;
     let value = management_query(&snapshot,caller,q)?;
     if value["status"]!="notFound" {return Ok(value);}
@@ -363,6 +416,103 @@ fn durable_query(caller: &str, q: &Query) -> anyhow::Result<Value> {
         store.list(true,chrono::Utc::now()).ok()?.into_iter()
             .find(|record| record.requester_cutex_session_id==caller && record.request_sha256==digest)
     }).unwrap_or(value))
+}
+
+fn member_lifecycle_query(
+    store: &AgentManagementStore,
+    caller: &str,
+    q: &Query,
+    read_child: impl FnOnce(&Query) -> anyhow::Result<Value>,
+) -> anyhow::Result<Value> {
+    let id = AgentActionId::new(&q.action_id)?;
+    let action = store.action(&id)?.filter(|action| {
+        action.caller_cutex_session.as_str() == caller
+            && matches!(
+                (q.tool.as_str(), action.operation),
+                ("member_replace", AgentOperationKind::Replace)
+                    | ("member_runtime", AgentOperationKind::Online | AgentOperationKind::Offline | AgentOperationKind::Restart)
+            )
+    });
+    let Some(action) = action else {
+        return Ok(envelope(q, "notFound", true, None));
+    };
+    let response = action.response.as_ref();
+    if let Some(response) = response {
+        anyhow::ensure!(response.action_id == id, "action response identity changed");
+        if let AgentManagementOutcome::Complete { receipt } = &response.outcome {
+            anyhow::ensure!(
+                receipt.action_id == id && receipt.operation == action.operation
+                    && receipt.request_sha256 == action.request_sha256
+                    && receipt.project_id == action.project_id,
+                "receipt does not match its action"
+            );
+            let mut result = serde_json::to_value(response)?;
+            if let Some(policy) = store.action_ultrafast_policy(&id)? {
+                result["ultrafastPolicy"] = policy;
+            }
+            if action.operation == AgentOperationKind::Replace {
+                if let Some(sparse) = store.sparse_request(&id)? {
+                    anyhow::ensure!(
+                        sparse.caller_cutex_session == action.caller_cutex_session
+                            && crate::agent_management::full_sha256(&sparse.request).as_ref() == Some(&action.request_sha256),
+                        "sparse request does not match its action"
+                    );
+                    result["outcome"]["receipt"]["request_sha256"] = json!(sparse.sparse_sha256);
+                }
+                let child = Query {
+                    action_id: crate::asks::create_task::delegation_action_id(&q.action_id),
+                    tool: "agent_delegate".into(),
+                };
+                // A delegation receipt is separate evidence. A missing child or
+                // unavailable AskStore cannot erase the committed replacement.
+                let task = read_child(&child).ok();
+                let attachment = task.as_ref().and_then(|task| task.get("result"));
+                if let Some(attachment) = attachment {
+                    let mut attachment = attachment.clone();
+                    if task.as_ref().is_some_and(|task| task["outcomeUnknown"] == true) {
+                        attachment["outcomeUnknown"] = json!(true);
+                    }
+                    result["outcome"]["receipt"]["result"]["delegation"] = attachment;
+                } else {
+                    result["completionScope"] = json!("replacementOnly");
+                }
+                result["taskReceiptAvailable"] = json!(attachment.is_some());
+            }
+            return Ok(envelope(q, "completed", false, Some(result)));
+        }
+        if matches!(response.outcome, AgentManagementOutcome::NoWrite { .. }) {
+            return Ok(completed(q, serde_json::to_value(response)?));
+        }
+    }
+    let failures = store.failure_events_for_action(&id)?;
+    let failures: Vec<_> = failures.iter().filter(|failure| {
+        failure.action_id == id && failure.project_id == action.project_id
+            && failure.operation == action.operation
+    }).take(16).map(|failure| {
+        let mut reference = json!({"eventId":failure.event_id,"code":failure.code,"createdAt":failure.created_at});
+        if let Some((reason, retry)) = failure_reason(&failure.detail) {
+            reference["reasonCode"] = json!(reason);
+            if retry {
+                reference["retry"] = json!("exact");
+            }
+        }
+        reference
+    }).collect();
+    let mut context = json!({
+        "phase":action.phase,
+        "phaseSequence":action.phase_sequence,
+        "knownSuccessorCutexSession":action.known_successor_cutex_session,
+        "knownNativeSessionId":action.known_native_session_id,
+        "failures":failures,
+    });
+    if action.operation == AgentOperationKind::Replace {
+        let events = store.phase_events_for_action(&id)?;
+        context["predecessorCloseRecorded"] = json!(events.iter().any(|event| {
+            event.action_id == id && event.project_id == action.project_id
+                && event.operation == action.operation && event.phase == AgentActionPhase::PredecessorClosed
+        }));
+    }
+    Ok(envelope(q, "unknown", true, Some(json!({"durableContext":context}))))
 }
 
 fn management_query(snapshot: &crate::agent_management::AgentManagementSnapshot, caller: &str, q: &Query) -> anyhow::Result<Value> {
@@ -430,6 +580,12 @@ fn management_query_with(snapshot: &crate::agent_management::AgentManagementSnap
         };
         serde_json::to_value(response)?
     };
+    if result["outcome"]["status"] == "complete" {
+        let policy_key = crate::agent_management::profile_scope::ultrafast_receipt_key(&action.action_id);
+        if let Some(policy) = snapshot.tool_action_receipt(&policy_key) {
+            result["ultrafastPolicy"] = policy.clone();
+        }
+    }
     if let Some(sparse)=snapshot.sparse_requests.get(&action.action_id) {
         if let Some(digest)=result.pointer_mut("/outcome/receipt/request_sha256") {*digest=json!(sparse.sparse_sha256.as_str());}
     }
@@ -530,6 +686,128 @@ fn delegation_query(store: &crate::asks::store::AskStore, caller: &str, q: &Quer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_lifecycle_receipt_queries_accept_the_new_tool_selectors() {
+        for tool in ["member_replace", "member_runtime"] {
+            let q = Query { tool: tool.into(), action_id: "managed-1".into() };
+            assert!(q.valid(), "{tool}");
+            assert!(definition()["inputSchema"]["properties"]["tool"]["enum"]
+                .as_array().unwrap().contains(&json!(tool)));
+        }
+    }
+
+    #[test]
+    fn member_settlement_receipt_schema_matches_each_tool_id_limit() {
+        let definition = definition();
+        let schema = jsonschema::validator_for(&definition["inputSchema"]).unwrap();
+        for (tool, limit) in [
+            ("agent_create", 128), ("agent_delegate", 128), ("member_replace", 256), ("member_runtime", 256),
+        ] {
+            for (len, valid) in [(limit, true), (limit + 1, false)] {
+                let input = json!({"tool":tool,"action_id":"a".repeat(len)});
+                assert_eq!(schema.is_valid(&input), valid, "{tool}, length {len}");
+                assert_eq!(serde_json::from_value::<Query>(input).unwrap().valid(), valid);
+            }
+        }
+    }
+
+    #[test]
+    fn member_lifecycle_receipt_survives_reopening_and_is_private_to_the_requester() {
+        use crate::agent_management::{AgentActionRecord, AgentManagementRequest, SparseRequestRecord};
+
+        let root = std::env::temp_dir().join(format!("member-receipt-{}", uuid::Uuid::new_v4()));
+        let store = AgentManagementStore::open(&root).unwrap();
+        let caller = "cutex.00000000-0000-0000-0000-0000000000a1";
+        let predecessor = "cutex.00000000-0000-0000-0000-0000000000a2";
+        let successor = "cutex.00000000-0000-0000-0000-0000000000a3";
+        let now = "2026-12-21T00:00:00Z";
+        let q = Query { tool: "member_replace".into(), action_id: "same-name-replace".into() };
+        let spec = json!({"name":"fixture","cwd":root,"profile":"fixture","runtime_backend":"codex",
+            "model":"fixture","reasoning":"medium","permissions":"fixture","approval_policy":"never",
+            "sandbox_mode":"read-only","groups":[]});
+        let request: AgentManagementRequest = serde_json::from_value(json!({
+            "schema":"cutex/agent-management/v1","action_id":q.action_id,"project_id":"alpha",
+            "operation":"replace","predecessor_cutex_session_id":predecessor,"policy":"close_before_create",
+            "successor":spec,"start_mode":"bootstrap_only"
+        })).unwrap();
+        let digest = crate::agent_management::full_sha256(&request).unwrap();
+        let agent = json!({"project_id":"alpha","created_by_director_session":caller,"cutex_session_id":successor,
+            "native_session_id":"fixture-native","spec":spec,"created_at":now});
+        let observation = json!({"cutex_session_id":successor,"native_session_id":"fixture-native","active":true,
+            "cwd":root,"profile":"fixture","runtime_backend":"codex","model":"fixture","reasoning":"medium",
+            "permissions":"fixture","approval_policy":"never","sandbox_mode":"read-only","groups":[],
+            "runtime_generation":1,"app_server_runtime":true});
+        let finished = json!({"schema":"cutex/agent-management/v1","action_id":q.action_id,"outcome":{
+            "status":"complete","receipt":{"schema":"cutex/agent-management-receipt/v1","action_id":q.action_id,
+                "request_sha256":digest,"operation":"replace","project_id":"alpha","completed_at":now,
+                "archiveKind":"soft","restorable":true,"result":{"kind":"replaced",
+                    "predecessor_cutex_session_id":predecessor,"successor":agent,"observation":observation}}
+        }});
+        let action: AgentActionRecord = serde_json::from_value(json!({
+            "action_id":q.action_id,"request_sha256":digest,"operation":"replace","project_id":"alpha",
+            "caller_cutex_session":caller,"phase":"complete","response":finished,"created_at":now,"updated_at":now
+        })).unwrap();
+        let runtime_action: AgentActionRecord = serde_json::from_value(json!({
+            "action_id":"runtime-a","request_sha256":digest,"operation":"restart","project_id":"alpha",
+            "caller_cutex_session":caller,"phase":"no_write","created_at":now,"updated_at":now,
+            "response":{"schema":"cutex/agent-management/v1","action_id":"runtime-a",
+                "outcome":{"status":"no_write","code":"runtime_busy","detail":"The session is busy."}}
+        })).unwrap();
+        let mut unfinished = action.clone();
+        unfinished.action_id = AgentActionId::new("partial-replace").unwrap();
+        unfinished.phase = AgentActionPhase::Configured;
+        unfinished.phase_sequence = 7;
+        unfinished.known_successor_cutex_session =
+            Some(crate::role_revision::CutexSessionId::new(successor).unwrap());
+        unfinished.response = None;
+        let sparse_hash = "1".repeat(64);
+        let sparse: SparseRequestRecord = serde_json::from_value(json!({
+            "sparse_sha256":sparse_hash,"caller_cutex_session":caller,"request":request,"recorded_at":now
+        })).unwrap();
+        let policy = json!({"policy":"always","source":"profile","applied":false,"reason":"service_tier_update_unconfirmed"});
+        store.with_state(true, |mut state| {
+            state.sparse_requests.insert(action.action_id.clone(), sparse);
+            state.tool_action_receipts.insert(crate::agent_management::profile_scope::ultrafast_receipt_key(&action.action_id), policy.clone());
+            for action in [action, runtime_action, unfinished] {
+                state.actions.insert(action.action_id.clone(), action);
+            }
+            Ok((state, (), true))
+        }).unwrap();
+        drop(store);
+        let store = AgentManagementStore::open(&root).unwrap();
+        let before = serde_json::to_value(store.snapshot().unwrap()).unwrap();
+
+        let result = member_lifecycle_query(&store, caller, &q, |child| {
+            assert_eq!(child.action_id, crate::asks::create_task::delegation_action_id(&q.action_id));
+            Ok(envelope(child, "completed", false, Some(json!({"ok":true,"delegation":"delegation-original"}))))
+        }).unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["result"]["ultrafastPolicy"], policy);
+        assert_eq!(result["result"]["outcome"]["receipt"]["request_sha256"], sparse_hash);
+        assert_eq!(result["result"]["outcome"]["receipt"]["archiveKind"], "soft");
+        assert_eq!(result["result"]["outcome"]["receipt"]["result"]["successor"]["cutex_session_id"], successor);
+        assert_eq!(result["result"]["outcome"]["receipt"]["result"]["delegation"]["delegation"], "delegation-original");
+
+        let result = member_lifecycle_query(&store, caller, &q, |_| anyhow::bail!("asks unavailable")).unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["result"]["completionScope"], "replacementOnly");
+        assert_eq!(result["result"]["taskReceiptAvailable"], false);
+        assert_eq!(member_lifecycle_query(&store, "another-caller", &q, |_| panic!("foreign child"))
+            .unwrap()["status"], "notFound");
+        let wrong_tool = Query { tool: "member_runtime".into(), action_id: q.action_id };
+        assert_eq!(member_lifecycle_query(&store, caller, &wrong_tool, |_| panic!("wrong action kind"))
+            .unwrap()["status"], "notFound");
+        let runtime = Query { tool: "member_runtime".into(), action_id: "runtime-a".into() };
+        assert_eq!(member_lifecycle_query(&store, caller, &runtime, |_| panic!("runtime has no task"))
+            .unwrap()["status"], "failed");
+        let partial = Query { tool: "member_replace".into(), action_id: "partial-replace".into() };
+        let partial = member_lifecycle_query(&store, caller, &partial, |_| panic!("incomplete replacement")).unwrap();
+        assert_eq!(partial["status"], "unknown");
+        assert_eq!(partial["result"]["durableContext"]["knownSuccessorCutexSession"], successor);
+        assert_eq!(serde_json::to_value(store.snapshot().unwrap()).unwrap(), before);
+    }
+
     #[test]
     fn pending_worker_is_fast_scoped_and_never_replayed() {
         let q = Query {tool:"agent_create".into(),action_id:format!("test-{}",uuid::Uuid::new_v4())};

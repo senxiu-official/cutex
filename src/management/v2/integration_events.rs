@@ -89,7 +89,7 @@ pub fn append_project_director_changed(
 ) -> anyhow::Result<()> {
     append_project_director_changed_at(management_v2_repository()?, owner, change_id, params)
 }
-fn append_project_director_changed_at(
+pub(crate) fn append_project_director_changed_at(
     repository: &EventRepository,
     owner: &str,
     change_id: &str,
@@ -352,8 +352,7 @@ fn append_owner_event_once_with_repository_policy(
             }
             Err(error) => return Err(error),
         };
-        let result = with_integration_lock(repository, || {
-            let state = open_lookup_ledger(repository)?;
+        let result = with_integration_lock(repository, |state| {
             // An old writer may have committed while the immutable snapshot was
             // built. Re-read authority under the fence before using its absence.
             if state
@@ -422,8 +421,11 @@ impl std::fmt::Display for LookupLedgerUnavailable {
 }
 impl std::error::Error for LookupLedgerUnavailable {}
 
-fn open_lookup_ledger(repository: &EventRepository) -> anyhow::Result<ledger::Ledger> {
-    ledger::Ledger::open(repository.root()).map_err(|error| {
+fn open_lookup_ledger(
+    repository: &EventRepository,
+    prepared: &anyhow::Result<ledger::Prepared>,
+) -> anyhow::Result<ledger::Ledger> {
+    ledger::Ledger::open_prepared(repository.root(), prepared).map_err(|error| {
         ledger::record_warning(repository.root());
         anyhow::Error::new(LookupLedgerUnavailable(format!("{error:#}")))
     })
@@ -431,9 +433,10 @@ fn open_lookup_ledger(repository: &EventRepository) -> anyhow::Result<ledger::Le
 
 fn with_integration_lock<T>(
     repository: &EventRepository,
-    action: impl FnOnce() -> anyhow::Result<T>,
+    action: impl FnOnce(ledger::Ledger) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     fs::create_dir_all(repository.root())?;
+    let prepared = ledger::prepare(repository.root());
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -446,7 +449,7 @@ fn with_integration_lock<T>(
     )?;
     #[cfg(test)]
     let held = LookupHeld::enter();
-    let result = action();
+    let result = open_lookup_ledger(repository, &prepared).and_then(action);
     #[cfg(test)]
     drop(held);
     drop(guard);
@@ -471,8 +474,7 @@ fn with_integration_lock<T>(
 struct PreparedLookup { identity:Option<ledger::Identity>,event:Option<EventEnvelope> }
 type LookupState=(Option<ledger::Identity>,Option<(String,String,u64)>,Option<super::repository::LookupCheckpoint>);
 fn lookup_state(repository: &EventRepository, key: &str) -> anyhow::Result<LookupState> {
-    with_integration_lock(repository, || {
-        let state = open_lookup_ledger(repository)?;
+    with_integration_lock(repository, |state| {
         Ok((
             state
                 .identity(key)
@@ -543,8 +545,7 @@ fn prepare_integration_lookup(
                 continue;
             }
             if let Some(end) = checkpoint.take() {
-                let published = with_integration_lock(repository, || {
-                    let state = open_lookup_ledger(repository)?;
+                let published = with_integration_lock(repository, |state| {
                     if state.lookup_checkpoint()? != expected {
                         return Ok(false);
                     }

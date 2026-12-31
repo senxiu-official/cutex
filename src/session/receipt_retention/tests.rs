@@ -461,7 +461,7 @@ fn stores_without_tombstones_omit_the_map_and_unknown_maps_are_tolerated() {
 #[test]
 #[ignore]
 fn simulate_on_store_copy() {
-    let Ok(input) = std::env::var("CUTEX_RETENTION_SIM_INPUT") else {
+    let Ok(input) = crate::config::env::var("CUTEX_RETENTION_SIM_INPUT") else {
         return;
     };
     let bytes = std::fs::read(&input).unwrap();

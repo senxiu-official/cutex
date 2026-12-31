@@ -34,6 +34,27 @@ fn names(listing: &Value) -> Vec<String> {
 }
 
 #[test]
+fn failed_restore_requires_retaining_the_previous_skill() {
+    let dirs = dirs("retain-on-failure");
+    let staging = dirs.target.join(".import-test");
+    let staged = staging.join("review");
+    let dest = dirs.target.join("review");
+    let old = staging.join("review.old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("SKILL.md"), "previous version").unwrap();
+    let mut keep_staging = false;
+    let mut attempted = Vec::new();
+    let error = finish_replacement(&staged, &dest, &old, &mut keep_staging, |from, to| {
+        attempted.push((from.to_owned(), to.to_owned()));
+        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fixture rename failure"))
+    }).unwrap_err();
+    assert_eq!(attempted, [(staged, dest.clone()), (old.clone(), dest)]);
+    assert!(keep_staging);
+    assert!(error.to_string().contains(&old.display().to_string()));
+    assert_eq!(std::fs::read_to_string(old.join("SKILL.md")).unwrap(), "previous version");
+}
+
+#[test]
 fn paths() {
     assert!(is_path("/v2/claude/skills/import"));
     assert!(is_path("/v2/claude/skills/import?source=%2Ftmp"));
@@ -98,6 +119,21 @@ fn imports_copies_skips_existing_and_overwrites_on_request() {
     assert_eq!(answer["imported"], json!(["review"]));
     assert!(std::fs::read_to_string(d.target.join("review/SKILL.md")).unwrap().contains("Review code"));
     assert!(!d.target.join("review/stale.txt").exists(), "an overwrite replaces the whole skill");
+    let roots = super::super::skills_archive::Roots {
+        codex_home: d.root.join("codex"),
+        user_home: None,
+        archive_dir: d.root.join("cutex/archive/skills"),
+    };
+    let archives = super::super::skills_archive::list(&roots).unwrap();
+    let archive = &archives["archives"][0];
+    assert_eq!(archive["root"], "claudeHome");
+    let old = PathBuf::from(archive["archivePath"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(old.join("SKILL.md")).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(old.join("stale.txt")).unwrap(), "old");
+    let aside = d.root.join("imported-review");
+    std::fs::rename(d.target.join("review"), aside).unwrap();
+    super::super::skills_archive::restore(&roots, "test-restore", archive["id"].as_str().unwrap()).unwrap();
+    assert_eq!(std::fs::read_to_string(d.target.join("review/SKILL.md")).unwrap(), "old");
     // Nothing staged is left behind, and the source is untouched.
     let leftovers: Vec<_> = std::fs::read_dir(&d.target).unwrap().flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_PREFIX)).collect();
@@ -113,6 +149,21 @@ fn invalid_names_are_refused() {
     assert_eq!(answer["failed"].as_array().unwrap().len(), 3);
     assert!(answer["failed"].as_array().unwrap().iter().all(|f| f["reason"] == "invalidName"));
     assert!(!d.target.exists());
+}
+
+#[test]
+fn archive_failure_keeps_the_previous_skill_and_reports_its_location() {
+    let dirs = dirs("archive-failed");
+    skill(&dirs.source, "review", "Replacement");
+    skill(&dirs.target, "review", "Previous");
+    std::fs::write(dirs.root.join("cutex/archive"), "not a directory").unwrap();
+    let answer = import(&dirs.source, &dirs.target, &["review".into()], true).unwrap();
+    assert_eq!(answer["failed"][0]["reason"], "copyFailed");
+    assert!(std::fs::read_to_string(dirs.target.join("review/SKILL.md")).unwrap().contains("Replacement"));
+    let staging = std::fs::read_dir(&dirs.target).unwrap().flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with(STAGING_PREFIX)).unwrap();
+    assert!(answer["failed"][0]["message"].as_str().unwrap().contains("review.old"));
+    assert!(std::fs::read_to_string(staging.path().join("review.old/SKILL.md")).unwrap().contains("Previous"));
 }
 
 #[cfg(unix)]

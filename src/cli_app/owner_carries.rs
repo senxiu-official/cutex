@@ -1,12 +1,13 @@
 //! 057: reserve ready source identities, then attach their canonical envelopes
 //! to exactly one owner native request. No second passive submit is performed.
+use cutex::management::v2::control_timing::http::input::Step as InputStep;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
 
 use cutex::agent_bus::model::AgentBusMessage;
 use cutex::app_server::external_input::size::ReceiverLimit;
-use cutex::app_server::external_input::Envelope;
+use cutex::app_server::external_input::{Envelope, ExternalInputClient, ImageCapability};
 use cutex::asks::store::AskStore;
 use cutex::launch::stock::ExternalInputBinding;
 use cutex::management::v2::agent_bus_state::{AgentBusMessageMeta, AgentBusMessageRepository};
@@ -77,73 +78,19 @@ fn owns_reservation(record: &il::InputRecord, owner: &str) -> bool {
         && record.details.get("carriedByOwner").and_then(Value::as_str) == Some(owner)
 }
 
-pub(crate) fn canonical_policy(
-    session: &str,
-    record: &cutex::session::model::CutexSessionRecord,
-    generation: u64,
-) -> Result<cutex::launch::stock::CanonicalBytePolicy> {
-    use cutex::agent_management::{ExplicitLaunchActionReceipt, StockRuntimeStage};
-
-    if record.claude_session.is_some() {
-        // Claude measures raw text only; Off still enforces the common
-        // 65,536-byte transport cap in the renderer and envelope validator.
-        return Ok(cutex::launch::stock::CanonicalBytePolicy::Off(
-            cutex::launch::stock::OffPolicy::Off,
-        ));
-    }
-    let Some(contract) = record.explicit_launch.as_ref() else {
-        // Legacy debug fixtures use the native default and have no stock
-        // launch receipt. Capable production stock runtimes carry one.
-        return Ok(Default::default());
-    };
-    let runtime = record
-        .app_server_runtime
-        .as_ref()
-        .context("owner ingress runtime missing")?;
-    cutex::session::store::with_cutex_session_store(|store| {
-        let mut ready =
-            store
-                .explicit_launch_receipts
-                .values()
-                .filter_map(|receipt| match receipt {
-                    ExplicitLaunchActionReceipt::Runtime(receipt)
-                        if receipt.stage == StockRuntimeStage::Ready
-                            && receipt.review.subject.cutex_session_id.as_str() == session
-                            && receipt.review.contract == *contract
-                            && receipt.expected_generation == generation
-                            && receipt.binding.as_ref() == Some(runtime)
-                            && record.current_runtime_agent_id.as_deref()
-                                == Some(receipt.runtime_agent_id.as_str()) =>
-                    {
-                        Some(receipt)
-                    }
-                    _ => None,
-                });
-        let receipt = ready
-            .next()
-            .context("owner ingress Ready receipt missing")?;
-        anyhow::ensure!(
-            ready.next().is_none(),
-            "owner ingress Ready receipt ambiguous"
-        );
-        Ok(receipt.review.receiver_canonical_byte_limit.clone())
-    })?
-}
+pub(crate) use cutex::app_server::external_input::size::canonical_policy;
 
 impl OwnerCarries {
     /// Source reservations survive runtime replacement and capability changes.
     /// Resolve an old owner send before considering the new runtime's features.
     pub(crate) fn has_reservation(session: &str, owner: &str) -> Result<bool> {
+        let _detail = InputStep::CarryLookup.enter();
         let bus = cutex::management::v2::agent_bus_state::agent_bus_message_repository()?;
         if !bus.owner_carry_ids(session, owner)?.is_empty() {
             return Ok(true);
         }
         let store = AskStore::open_default()?;
-        let state = store.shared()?;
-        Ok(state.deliveries.values().any(|delivery| {
-            delivery.owner_input_id.as_deref() == Some(owner)
-                && cutex::asks::delivery::is_for(&state, delivery, session)
-        }))
+        store.owner_delivery_reserved(session, owner)
     }
 
     /// A send of `owner` that leaves its old reservation alone: the steer
@@ -228,6 +175,7 @@ impl OwnerCarries {
             had_results: false,
         };
         let prepared = (|| -> Result<()> {
+            let mut detail = InputStep::CarryLookup.enter();
             let record = super::asks_runtime::record(session).context("owner session missing")?;
             anyhow::ensure!(
                 record.runtime_generation == generation
@@ -244,14 +192,20 @@ impl OwnerCarries {
             let supports_images=std::cell::OnceCell::new();
             let resolve_images=||*supports_images.get_or_init(||{
                 if record.claude_session.is_some(){
-                    super::asks_claude::adapter_capabilities(session,generation).is_some_and(|c|c["externalInputImagesV1"]==true)
+                    ImageCapability::from_adapter_initialize(super::asks_claude::adapter_capabilities(session, generation).as_ref())
                 } else {
                     let model=super::asks_runtime::image_model_for_occurrence(session,thread,generation);
-                    let Ok(path)=cutex::session::store::cutex_sessions_path() else{return false};
-                    cutex::app_server::external_input::ExternalInputClient::connect_rpc_only(&path,session,generation)
-                        .is_ok_and(|client|client.model_accepts_images(model.as_deref()))
+                    let Ok(path) = cutex::session::store::cutex_sessions_path() else { return ImageCapability::Unknown };
+                    let mut probe = InputStep::ImageConnect.enter();
+                    ExternalInputClient::connect_rpc_only(&path, session, generation)
+                        .map(|client| {
+                            probe.next(InputStep::ImageCapability);
+                            client.image_capability(model.as_deref())
+                        })
+                        .unwrap_or(ImageCapability::Unknown)
                 }
             });
+            detail.next(InputStep::CarryNotes);
             if let Some(ids) = cutex::management::v2::agent_bus_wake::selected_note_ids(il::default_ledger()?, session, owner)? {
                 let bus = cutex::management::v2::agent_bus_state::agent_bus_message_repository()?;
                 let mut authorized = Vec::with_capacity(ids.len());
@@ -271,7 +225,7 @@ impl OwnerCarries {
                 }
                 let mut bytes = 0usize;
                 bundle.envelopes = bus.reserve_note_carries(session, owner, thread, generation, &authorized, |message, meta| {
-                    let envelope = cutex::app_server::bus_bridge::owner_carry_envelope_for_runtime(message,&binding,meta,None,supports_images.get().copied().unwrap_or(false))?;
+                    let envelope = cutex::app_server::bus_bridge::owner_carry_envelope_for_runtime(message,&binding,meta,None,supports_images.get().copied().unwrap_or(ImageCapability::Unknown))?;
                     bytes = bytes.saturating_add(serde_json::to_vec(&envelope)?.len());
                     anyhow::ensure!(bytes <= 1024 * 1024, "selected notes exceed owner transport budget");
                     Ok(envelope)
@@ -280,6 +234,7 @@ impl OwnerCarries {
                 if !bundle.ids.is_empty() { bundle.record_reservation()?; }
                 return Ok(());
             }
+            detail.next(InputStep::CarryResults);
             let store = AskStore::open_default()?;
             if let Some(results) = cutex::asks::owner_carries::reserve_owner_results_filtered(
                 &store,
@@ -290,6 +245,7 @@ impl OwnerCarries {
                 cutex::config::documents::current(),
                 Utc::now(),
                 ordered_start,
+                super::asks_runtime::supports_delegation_source(session, generation),
             )? {
                 bundle.had_results = true;
                 anyhow::ensure!(
@@ -301,12 +257,12 @@ impl OwnerCarries {
                     .envelopes
                     .push(results.submission.envelope(&binding, true)?);
             }
+            detail.next(InputStep::CarryBus);
             let bus = cutex::management::v2::agent_bus_state::agent_bus_message_repository()?;
             // Capture metadata before entering the source transaction: the
             // envelope builder must not re-enter the bus repository. It also
             // fixes the selected set; a later arrival waits for the next step.
-            let source_state = store.shared()?;
-            let mut candidates = bus.pending_admission_messages(session, &source_state)?;
+            let mut candidates = bus.owner_admission_messages(session, &store)?;
             candidates.sort_by(|a, b| a.enqueued_at.cmp(&b.enqueued_at).then(a.id.cmp(&b.id)));
             let mut metadata = std::collections::HashMap::new();
             let available = il::MAX_BATCH_ITEMS - 1 - bundle.ids.len();
@@ -338,7 +294,7 @@ impl OwnerCarries {
                 let meta = metadata
                     .get(&message.id)
                     .context("message arrived after owner carry capture")?;
-                let envelope = cutex::app_server::bus_bridge::owner_carry_envelope_for_runtime(message,&binding,meta.as_ref(),None,supports_images.get().copied().unwrap_or(false))?;
+                let envelope = cutex::app_server::bus_bridge::owner_carry_envelope_for_runtime(message,&binding,meta.as_ref(),None,supports_images.get().copied().unwrap_or(ImageCapability::Unknown))?;
                 let size = serde_json::to_vec(&envelope)?.len();
                 anyhow::ensure!(
                     bytes.saturating_add(size) <= 1024 * 1024,
@@ -354,7 +310,9 @@ impl OwnerCarries {
             if bundle.ids.is_empty() {
                 return Ok(());
             }
+            detail.next(InputStep::CarryFlush);
             cutex::asks::ledger::flush(std::time::Duration::from_millis(100));
+            detail.next(InputStep::CarryRecord);
             bundle.record_reservation()?;
             Ok(())
         })();
@@ -396,6 +354,12 @@ impl OwnerCarries {
 
     pub(crate) fn check_dispositions(&self)->Result<()> {
         cutex::management::v2::input_disposal::check(&self.session,self.ids.iter().map(String::as_str))
+    }
+
+    pub(crate) fn review_holds_unsent(&self) -> Result<bool> {
+        cutex::management::v2::incoming_review::hold_unsent_batch(
+            &self.session, self.ids.iter().map(String::as_str),
+        )
     }
 
     pub(crate) fn attach(&self, params: &mut Value) {

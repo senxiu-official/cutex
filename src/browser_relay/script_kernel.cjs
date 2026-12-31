@@ -12,6 +12,7 @@ const MAX_LOG_LINES = 200;
 let activeRun = null;
 let seq = 0;
 const pending = new Map();
+const wireObservations = new WeakMap();
 const out = line => process.stdout.write(JSON.stringify(line) + "\n");
 
 class BrowserError extends Error {
@@ -19,17 +20,55 @@ class BrowserError extends Error {
     super(typeof error?.message === "string" ? error.message : "Browser step failed");
     this.name = "BrowserError";
     this.code = typeof error?.code === "string" ? error.code : "browser_unavailable";
+    if (this.code === "idempotency_capacity_exceeded" && error.retryable === true) this.retryable = true;
     if (typeof error?.requestId === "string") this.requestId = error.requestId;
     if (error?.hint) this.hint = error.hint;
-    if (error?.details) this.details = error.details;
+    if (error?.details) this.details = this.code === "idempotency_capacity_exceeded"
+      ? errorDetails(error.details, this.code) : error.details;
   }
 }
 
-function call(command, args) {
+function errorDetails(value, errorCode) {
+  if (!value || typeof value !== "object") return undefined;
+  if (errorCode === "idempotency_capacity_exceeded") {
+    const details = {};
+    const { quotaScope, recovery } = value;
+    if (["browser_session_in_flight", "browser_global", "browser_release", "browser_script",
+         "browser_script_in_flight", "browser_history", "browser_script_history"].includes(quotaScope)) {
+      details.quotaScope = quotaScope;
+    }
+    if (["wait_for_settlement", "wait_for_expiry"].includes(recovery)) details.recovery = recovery;
+    for (const [key, min, max] of [
+      ["maxRecords", 1, 20000], ["unresolvedRecords", 0, 20000],
+      ["inFlightRecords", 0, 20000], ["retryAfterMs", 1, 7 * 24 * 60 * 60 * 1000],
+    ]) {
+      if (key === "retryAfterMs" && recovery === "wait_for_settlement") continue;
+      const n = value[key];
+      if (Number.isSafeInteger(n) && n >= min && n <= max) details[key] = n;
+    }
+    return details;
+  }
+  const code = value => typeof value === "string" && /^[a-z0-9_.]{1,64}$/.test(value);
+  if (Array.isArray(value)) {
+    const fields = value.slice(0, 16).flatMap(issue => {
+      const { field, rule, stage, reason } = issue ?? {};
+      // Validator paths include camelCase and zero-based batch indexes.
+      const validField = typeof field === "string" &&
+        (/^[a-zA-Z][a-zA-Z0-9_.]{0,63}$/.test(field) || /^(args\.)?action \/ actions$/.test(field));
+      return validField && typeof rule === "string" && rule.length <= 200
+        ? [{ field, rule, ...(code(stage) && { stage }), ...(code(reason) && { reason }) }] : [];
+    });
+    return fields.length ? fields : undefined;
+  }
+  const details = Object.fromEntries(["stage", "field", "rule", "reason"].filter(key => code(value[key])).map(key => [key, value[key]]));
+  return Object.keys(details).length ? details : undefined;
+}
+
+function call(command, args, expectOf, capabilities) {
   const run = activeRun;
   if (!run) return Promise.reject(new BrowserError({ code: "script_not_running", message: "Browser steps run only while a browser_script call is running." }));
   const id = ++seq;
-  out({ t: "call", run: run.id, seq: id, command, args });
+  out({ t: "call", run: run.id, seq: id, command, args, expectOf, capabilities });
   return new Promise((resolve, reject) => pending.set(id, { run: run.id, resolve, reject }));
 }
 
@@ -57,14 +96,72 @@ function emitText(text) {
   run.output.push({ type: "text", text: chunk });
 }
 
+// Preserve malformed policies for validation. In particular JSON.stringify
+// must never turn an explicit but invalid dialog into a bare click.
+function wireAction(action) {
+  if (action == null || typeof action !== "object" || !("dialog" in action)) return action;
+  const policy = action.dialog;
+  const dialog = policy && typeof policy === "object" && !Array.isArray(policy)
+    ? Object.fromEntries(Object.entries(policy).map(([key, value]) =>
+        [key, ["string", "number"].includes(typeof value) ? value : null]))
+    : null;
+  return { ...action, dialog };
+}
+
 class Tab {
   constructor(guestId, title) { this.guestId = guestId; this.title = title; }
-  #args(extra, options) { return { title: options?.title ?? this.title ?? activeRun?.title, guestId: this.guestId, ...extra }; }
-  read(options) { return call("read", this.#args({}, options)); }
-  find(query, options) { return call("find", this.#args({ query }, options)); }
-  act(action, options) { return call("act", this.#args({ action }, options)); }
-  click(ref, options) { return this.act({ kind: "click", ref }, options); }
+  get playwright() { return new PlaywrightPage(this); }
+  goto(url, options) { return this.navigate(url, options); }
+  async url() { return (await tabInfo(this.guestId)).url; }
+  #args(extra, options) { return { title: options?.title ?? (this instanceof Page ? this.label : this.title) ?? activeRun?.title, guestId: this.guestId, ...extra }; }
+  read(options = {}) {
+    // Title is a step label. All other options form one strictly validated
+    // content query. Never silently turn a malformed scoped read into a full read.
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
+      return Promise.reject(new BrowserError({ code: "invalid_request", message: "read expects an options object." }));
+    }
+    const { title, ...content } = options;
+    return call("read", this.#args(Object.keys(content).length ? { content } : {}, { title }));
+  }
+  find(query, options) { return call("find", this.#args({ query }, options), options?.[expectStep]); }
+  actBatch(actions, options) {
+    if (!Array.isArray(actions)) return Promise.reject(new BrowserError({ code:"invalid_request", message:"actBatch expects actions." }));
+    return this.act(actions, options);
+  }
+  act(action, options) {
+    if (Array.isArray(action)) {
+      if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options)
+          || Object.keys(options).some(k => !["title", "snapshot"].includes(k))
+          || ("snapshot" in options && typeof options.snapshot !== "boolean"))) {
+        return Promise.reject(new BrowserError({code: "invalid_request", message: "Batch options allow title and a boolean snapshot."}));
+      }
+      return call("act", this.#args({ actions: action.map(wireAction),
+        ...(options?.snapshot === undefined ? {} : { snapshot: options.snapshot }) }, options));
+    }
+    return call("act", this.#args({ action: wireAction(action) }, options));
+  }
+  click(ref, options) {
+    if (options != null && (typeof options !== "object" || Array.isArray(options)
+        || Object.keys(options).some(k => !["title", "dialog"].includes(k)))) {
+      return Promise.reject(new BrowserError({code: "invalid_request", message: "click options allow title and dialog."}));
+    }
+    return this.act({ kind: "click", ref, ...(options && "dialog" in options ? { dialog: options.dialog } : {}) }, options);
+  }
+  dblclick(ref, options) {
+    if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options)
+      || Object.keys(options).some(key => key !== "title"))) {
+      return Promise.reject(new BrowserError({ code: "invalid_request", message: "dblclick accepts a ref and optional {title} only.",
+        details: [{ field: "args.action", rule: "dblclick accepts only a ref" }] }));
+    }
+    return this.act({ kind: "dblclick", ref }, options);
+  }
   fill(ref, text, options) { return this.act({ kind: "fill", ref, text }, options); }
+  setFiles(ref, fileRefs, options) {
+    const checkOnly = options?.checkOnly;
+    return call("files", this.#args({ mode: "set", ref, fileRefs, ...(checkOnly === undefined ? {} : { checkOnly }) }, options));
+  }
+  downloads(options) { return call("files", this.#args({ mode: "downloads" }, options)); }
+  cancelDownload(downloadId, options) { return call("files", this.#args({ mode: "cancelDownload", downloadId }, options)); }
   press(ref, key, options) { return this.act({ kind: "press", ref, key }, options); }
   select(ref, values, options) { return this.act({ kind: "select", ref, by: options?.by ?? "value", values: [values].flat() }, options); }
   check(ref, options) { return this.act({ kind: "check", ref }, options); }
@@ -78,17 +175,25 @@ class Tab {
   navigate(url, options) { return call("navigate", this.#args({ url, ...(options?.snapshot ? { snapshot: true } : {}) }, options)); }
   visit(urls, options) { return call("visit", this.#args({ urls }, options)); }
   screenshot(options) { return call("screenshot", this.#args(options?.ref ? { ref: options.ref } : {}, options)); }
-  release(options) { return call("release", this.#args({}, options)); }
+  release(options) { return call("release", this.#args(options?.leaseId === undefined ? {} : { leaseId: options.leaseId }, options)); }
 }
 
 const browser = Object.freeze({
-  docs: topic => call("docs", topic === undefined ? {} : { topic }),
+  tabs: tabMethods(),
+  capabilities: async target => {
+    if (target === undefined) return call("list", { title: activeRun?.title }, undefined, true);
+    const tab = await tabInfo(typeof target === "string" ? target : target?.guestId);
+    return { guestId: tab.guestId, capabilities: tab.capabilities ?? [] };
+  },
+  docs: (topic, options) => call("docs", { ...(topic === undefined ? {} : { topic }),
+    ...(options?.compact === undefined ? {} : { compact: options.compact }) }),
   status: requestId => call("status", { requestId }),
   list: options => call("list", { title: options?.title ?? activeRun?.title }),
   identities: () => call("identities", {}),
   open: async (url, options) => {
     const result = await call("open", { title: options?.title ?? activeRun?.title, url,
       ...(options?.identity === undefined ? {} : { identity: options.identity }),
+      ...(options?.visible === undefined ? {} : { visible: options.visible }),
       ...(options?.snapshot ? { snapshot: true } : {}) });
     const guestId = result?.tab?.guestId ?? result?.[0]?.tab?.guestId;
     return Object.assign(new Tab(guestId, options?.title), { opened: result });
@@ -116,7 +221,7 @@ const context = vm.createContext({
 }, { name: "cutex-browser-script", codeGeneration: { strings: true, wasm: false } });
 
 async function run(message) {
-  const runState = { id: message.run, title: message.title, output: [], bytes: 0, logs: 0, truncated: false };
+  const runState = { id: message.run, firstSeq: seq, deadline: performance.now() + message.syncBudgetMs, title: message.title, output: [], bytes: 0, logs: 0, truncated: false };
   activeRun = runState;
   let ok = true, value, error;
   try {
@@ -124,9 +229,18 @@ async function run(message) {
     value = await script.runInContext(context, { timeout: Math.max(1, message.syncBudgetMs | 0), breakOnSigint: false });
   } catch (caught) {
     ok = false;
-    error = caught instanceof BrowserError
-      ? { name: "BrowserError", code: caught.code, message: caught.message, ...(caught.requestId ? { requestId: caught.requestId } : {}), ...(caught.hint ? { hint: caught.hint } : {}) }
-      : { name: caught?.name ?? "Error", message: String(caught?.message ?? caught).slice(0, 2000), stack: String(caught?.stack ?? "").split("\n").filter(line => !/^\s+at /.test(line) || /cell-\d+\.js/.test(line)).slice(0, 6).join("\n").slice(0, 2000) };
+    if (caught instanceof BrowserError) {
+      const details = errorDetails(caught.details, caught.code);
+      const observations = wireObservations.get(caught);
+      error = { name: "BrowserError", code: caught.code, message: caught.message,
+        ...(caught.requestId ? { requestId: caught.requestId } : {}), ...(caught.hint ? { hint: caught.hint } : {}),
+        ...(caught.code === "idempotency_capacity_exceeded" && caught.retryable === true ? { retryable: true } : {}),
+        details: observations?.evidence ? { ...details, evidence: JSON.parse(observations.evidence) } : details,
+        ...(observations?.steps ? { steps: JSON.parse(observations.steps) } : {}),
+      };
+    } else {
+      error = { name: caught?.name ?? "Error", message: String(caught?.message ?? caught).slice(0, 2000), stack: String(caught?.stack ?? "").split("\n").filter(line => !/^\s+at /.test(line) || /cell-\d+\.js/.test(line)).slice(0, 6).join("\n").slice(0, 2000) };
+    }
   }
   if (ok && value !== undefined) emitText(describe(value));
   activeRun = null;
@@ -144,7 +258,23 @@ input.on("line", line => {
     const waiter = pending.get(message.seq);
     if (!waiter || waiter.run !== message.run) return;
     pending.delete(message.seq);
-    if (message.error) waiter.reject(new BrowserError(message.error)); else waiter.resolve(message.result);
+    if (activeRun?.id === message.run && typeof activeRun.deadline === "number"
+      && Number.isSafeInteger(message.fileTransferTimeMs) && message.fileTransferTimeMs > 0) {
+      activeRun.deadline += message.fileTransferTimeMs;
+    }
+    if (message.error) {
+      const error = new BrowserError(message.error);
+      const evidence = message.error.details?.evidence;
+      const steps = message.error.steps;
+      if (steps) error.steps = steps;
+      if (evidence || steps) {
+        // Keep the checked reply independent of edits by a script catch block.
+        wireObservations.set(error, { evidence: evidence && JSON.stringify(evidence), steps: steps && JSON.stringify(steps) });
+      }
+      waiter.reject(error);
+    } else {
+      waiter.resolve(message.result);
+    }
   }
 });
 input.on("close", () => process.exit(0));

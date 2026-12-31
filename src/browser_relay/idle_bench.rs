@@ -1,5 +1,6 @@
 //! Synthetic idle-loop benchmark only: no daemon, socket, credential or model.
 //! Run serially: cargo test --lib browser_idle_synthetic_before_after -- --ignored --nocapture --test-threads=1
+use crate::platform::lock_accounting::checked_operation;
 use super::{
     model::Registration,
     state::{Binding, DesktopIdentity, Relay},
@@ -56,7 +57,7 @@ fn cpu_time() -> Duration {
 #[ignore = "synthetic CPU/I/O benchmark; run serially under the marked private test home"]
 fn browser_idle_synthetic_before_after() {
     let home = std::path::PathBuf::from(
-        std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private home required"),
+        crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private home required"),
     );
     assert!(home.join(".cutex-test-private-home").is_file());
     for devices in [1usize, 32] {
@@ -124,9 +125,9 @@ fn browser_idle_synthetic_before_after() {
                 valid: Arc::new(move || {
                     assert!(weak.upgrade().unwrap().state.try_lock().is_ok());
                     reads.fetch_add(1, Ordering::SeqCst);
-                    serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap())
+                    Ok(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap())
                         .unwrap()["tokens"][n]["enabled"]
-                        == true
+                        == true)
                 }),
             };
             let registration = relay
@@ -150,7 +151,7 @@ fn browser_idle_synthetic_before_after() {
                 key: registration["connectionKey"].as_str().unwrap(),
             };
             let stream = relay.attach(&binding, None).unwrap();
-            stream.receiver.recv().unwrap();
+            checked_operation!(ThreadWait, stream.receiver.recv()).unwrap();
             streams.push(stream);
             registrations.push(registration);
             identities.push(identity);

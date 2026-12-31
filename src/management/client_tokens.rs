@@ -604,6 +604,14 @@ impl ClientTokenStore {
         })
     }
 
+    /// Deferred owner controls keep only the verified device id. Staged and
+    /// rollback-held records cannot authenticate a bearer.
+    pub(crate) fn active_full_device(&self, id: &str) -> anyhow::Result<bool> {
+        Ok(read_store_raw(&self.tokens_path())?.tokens.iter().any(|record|
+            record.token_id == id && DeviceScope::from_stored(record.scope.as_deref()).is_full()
+            && record.token_sha256.len() == 64 && record.token_sha256.bytes().all(|b| b.is_ascii_hexdigit())))
+    }
+
     pub fn list(&self) -> anyhow::Result<Vec<ClientTokenSummary>> {
         let store = read_store(&self.tokens_path())?;
         let usage = read_usage(&self.usage_path());
@@ -702,9 +710,13 @@ pub fn looks_like_client_token(presented: &str) -> bool {
     presented.starts_with(TOKEN_PREFIX)
 }
 
-/// Verify against the store, re-reading it only when its modification time
-/// or length changed. Errors (unreadable or corrupt store) verify nothing.
+#[cfg(test)]
 fn verify_cached_at(store: &ClientTokenStore, presented: &str) -> Option<Matched> {
+    try_verify_cached_at(store, presented).unwrap()
+}
+
+/// Only a successful lookup can establish that a token is absent.
+fn try_verify_cached_at(store: &ClientTokenStore, presented: &str) -> anyhow::Result<Option<Matched>> {
     struct Cached {
         path: PathBuf,
         stamp: Option<(SystemTime, u64)>,
@@ -732,9 +744,8 @@ fn verify_cached_at(store: &ClientTokenStore, presented: &str) -> Option<Matched
         let tokens = match read_store(&path) {
             Ok(store) => store.tokens,
             Err(error) => {
-                eprintln!("management client tokens unavailable: {error:#}");
                 *cache = None;
-                return None;
+                return Err(error);
             }
         };
         *cache = Some(Cached {
@@ -744,31 +755,15 @@ fn verify_cached_at(store: &ClientTokenStore, presented: &str) -> Option<Matched
             tokens,
         });
     }
-    match_token(&cache.as_ref()?.tokens, presented)
+    Ok(match_token(&cache.as_ref().context("empty token cache")?.tokens, presented))
 }
 
-/// Authenticate a Management request that presents a client token.
-///
-/// Management checks compare the bearer with the root credential; a verified
-/// client token is therefore replaced (in process only) with the root bearer,
-/// so every existing root check applies unchanged and nothing downstream has
-/// to know about client tokens. A client-token-shaped bearer that does not
-/// verify (or arrives while no root credential is configured, so client
-/// tokens cannot be root-equivalent) is removed.
+#[cfg(test)]
 pub fn authenticate_management_request(
     request: &mut crate::http::server::SimpleHttpRequest,
     root: Option<&str>,
 ) -> Option<VerifiedClientToken> {
-    if !presents_client_token(request) {
-        return None;
-    }
-    match ClientTokenStore::open_default() {
-        Ok(store) => authenticate_management_request_with(request, root, &store),
-        Err(_) => {
-            request.headers.remove("authorization");
-            None
-        }
-    }
+    authenticate_management_request_with(request, root, &ClientTokenStore::open_default().unwrap())
 }
 
 /// A client/device token that authenticated the current request. Streams
@@ -786,41 +781,58 @@ pub struct VerifiedClientToken {
 }
 
 impl VerifiedClientToken {
+    /// Resolve only the device context of an already authenticated owner
+    /// receipt. An unactivated or rollback-held device cannot send. No bearer
+    /// is reconstructed, so this cannot authenticate another request.
+    pub(in crate::management) fn owner_dispatch_context(id: &str, full: bool) -> anyhow::Result<Option<Self>> {
+        let tokens = ClientTokenStore::open_default()?;
+        let store = read_store(&tokens.tokens_path())?;
+        let mut rows = store.tokens.iter().filter(|row| row.token_id == id);
+        let Some(row) = rows.next() else { return Ok(None) };
+        if id.is_empty() || rows.next().is_some() || row.token_sha256.len() != 64
+            || !row.token_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Ok(None);
+        }
+        let scope = DeviceScope::from_stored(row.scope.as_deref());
+        if scope < DeviceScope::Chat || (full && !scope.is_full()) {
+            return Ok(None);
+        }
+        let principal = crate::management::users::UserStore::beside(&tokens).try_principal_for_token(id)?;
+        Ok(principal.is_owner().then(|| Self {
+            token_id: id.to_owned(), presented: String::new(), principal, scope,
+            issued_via: IssuedVia::of(row),
+        }))
+    }
+
     /// Uncached validation for a browser admission/dispatch/result boundary.
     /// A separate CLI may have removed the token without changing our atomic.
     pub fn still_valid_uncached(&self) -> bool {
-        ClientTokenStore::open_default().ok().is_some_and(|store| self.still_valid_at(&store))
+        self.try_valid_uncached().unwrap_or(false)
     }
 
-    /// Explicit store for a transport watcher whose thread must not resolve a
-    /// different test/instance home. Always uncached, including access bindings.
-    pub(crate) fn still_valid_at(&self, store: &ClientTokenStore) -> bool {
-        read_store(&store.tokens_path()).ok()
-            .and_then(|store| match_token(&store.tokens, &self.presented))
-            .is_some_and(|matched| matched.token_id == self.token_id && matched.scope == self.scope)
-            && self.same_access_in(Some(store))
-    }
-    /// Still present in the (cached, at most 2 s old) default store, and
-    /// still acting as the same user with the same grant and device scope. A
-    /// stream whose token was rebound, whose grant or whose scope changed
-    /// ends (`cutex/access/changed`).
-    pub fn still_valid(&self) -> bool {
-        ClientTokenStore::open_default()
-            .ok()
-            .and_then(|store| verify_cached_at(&store, &self.presented))
-            .is_some_and(|matched| matched.token_id == self.token_id && matched.scope == self.scope)
-            && self.same_access_in(None)
+    pub(crate) fn try_valid_uncached(&self) -> anyhow::Result<bool> {
+        self.still_valid_at(&ClientTokenStore::open_default()?)
     }
 
-    fn same_access_in(&self, store: Option<&ClientTokenStore>) -> bool {
-        let users = match store {
-            Some(store) => crate::management::users::UserStore::beside(store),
-            None => match crate::management::users::UserStore::open_default() {
-                Ok(users) => users,
-                Err(_) => return false,
-            },
-        };
-        users.principal_for_token(&self.token_id).access_stamp() == self.principal.access_stamp()
+    pub(crate) fn still_valid_at(&self, store: &ClientTokenStore) -> anyhow::Result<bool> {
+        let matched = match_token(&read_store(&store.tokens_path())?.tokens, &self.presented);
+        self.same_access(store, matched)
+    }
+
+    /// A changed scope or grant ends the stream. An unavailable store must
+    /// close it without attributing any change to the device.
+    pub fn still_valid(&self) -> anyhow::Result<bool> {
+        let store = ClientTokenStore::open_default()?;
+        self.same_access(&store, try_verify_cached_at(&store, &self.presented)?)
+    }
+
+    fn same_access(&self, store: &ClientTokenStore, matched: Option<Matched>) -> anyhow::Result<bool> {
+        if !matched.is_some_and(|m| m.token_id == self.token_id && m.scope == self.scope) {
+            return Ok(false);
+        }
+        let users = crate::management::users::UserStore::beside(store);
+        Ok(users.try_principal_for_token(&self.token_id)?.access_stamp() == self.principal.access_stamp())
     }
 
     /// An owner-bound token value for request-context tests.
@@ -837,9 +849,7 @@ impl VerifiedClientToken {
 
     #[cfg(test)]
     pub fn still_valid_in(&self, store: &ClientTokenStore) -> bool {
-        verify_cached_at(store, &self.presented)
-            .is_some_and(|matched| matched.token_id == self.token_id && matched.scope == self.scope)
-            && self.same_access_in(Some(store))
+        self.same_access(store, verify_cached_at(store, &self.presented)).unwrap()
     }
 }
 
@@ -852,43 +862,48 @@ pub fn presents_client_token(request: &crate::http::server::SimpleHttpRequest) -
         .is_some_and(looks_like_client_token)
 }
 
+#[cfg(test)]
 pub fn authenticate_management_request_with(
     request: &mut crate::http::server::SimpleHttpRequest,
     root: Option<&str>,
     store: &ClientTokenStore,
 ) -> Option<VerifiedClientToken> {
-    authenticate_management_request_from(request, root, store, None)
+    authenticate_management_request_from(request, root, store, None).unwrap()
 }
 
-/// As `authenticate_management_request_with`, recording the peer address.
+/// Replace only a verified client bearer with the root bearer. Strip it
+/// before any fallible lookup so no failed credential can reach a handler.
 pub fn authenticate_management_request_from(
     request: &mut crate::http::server::SimpleHttpRequest,
     root: Option<&str>,
     store: &ClientTokenStore,
     peer: Option<&str>,
-) -> Option<VerifiedClientToken> {
+) -> Result<Option<VerifiedClientToken>, &'static str> {
     if !presents_client_token(request) {
-        return None;
+        return Ok(None);
     }
     let presented = request
         .headers
         .remove("authorization")
         .and_then(|value| value.strip_prefix("Bearer ").map(str::to_string))
         .unwrap_or_default();
-    let root = root.filter(|root| !root.trim().is_empty())?;
-    let Matched { token_id, scope, issued_via } = verify_cached_at(store, &presented)?;
-    let principal = crate::management::users::UserStore::beside(store).principal_for_token(&token_id);
+    let Some(root) = root.filter(|root| !root.trim().is_empty()) else { return Ok(None) };
+    let Some(Matched { token_id, scope, issued_via }) = try_verify_cached_at(store, &presented)
+        .map_err(|_| "client_tokens_unavailable")?
+        else { return Ok(None) };
+    let principal = crate::management::users::UserStore::beside(store).try_principal_for_token(&token_id)
+        .map_err(|_| "users_unavailable")?;
     request
         .headers
         .insert("authorization".into(), format!("Bearer {root}"));
     store.record_use_from(&token_id, peer);
-    Some(VerifiedClientToken {
+    Ok(Some(VerifiedClientToken {
         token_id,
         presented,
         principal,
         scope,
         issued_via,
-    })
+    }))
 }
 
 /// A presented token that matched a record.

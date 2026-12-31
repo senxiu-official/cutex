@@ -321,6 +321,18 @@ impl NoteStore {
         })?;
         Ok(self.get(session)?.and_then(|r| r.value.pending))
     }
+    fn correction(&self,session:&str,id:&str,snapshot:Snapshot)->anyhow::Result<Pending>{
+        self.update(session,|value|{
+            let state=value.get_or_insert_with(||State::seeded(snapshot.clone(),chrono::Utc::now().timestamp_millis()));
+            if state.pending.as_ref().is_some_and(|p|p.id==id){return Ok(())}
+            state.serial=state.serial.checked_add(1).context("memory serial exhausted")?;
+            state.pending=Some(Pending{captured_serial:state.serial,id:id.to_owned(),snapshot:snapshot.clone(),
+                text:"Project memory was corrected by the owner. Disregard earlier versions. Read the current MEMORY.md and relevant topic files before relying on project memory.".into()});
+            Ok(())
+        })?;
+        self.get(session)?.and_then(|r|r.value.pending).filter(|p|p.id==id).context("correction superseded")
+    }
+
     /// Advance only after a native context-persisted receipt for this exact ID.
     pub fn delivered(&self, session: &str, id: &str, now: i64) -> anyhow::Result<()> {
         self.update(session, |value| {
@@ -407,12 +419,21 @@ pub fn note_text(before: &Snapshot, current: &Snapshot) -> anyhow::Result<String
 pub fn launched(session: &str, snapshot: Option<Snapshot>, deferred: bool) {
     if let Some(snapshot) = snapshot {
         best_effort(session, || {
+            let correction=std::path::Path::new(&snapshot.path).parent()
+                .and_then(|dir|crate::memory::store::history::correction(session,dir).ok().flatten());
+            let revision=snapshot.revision.clone();
             NoteStore::open(&crate::config::paths::config_dir()?)?.launch(
                 session,
                 snapshot,
                 chrono::Utc::now().timestamp_millis(),
                 deferred,
-            )
+            )?;
+            if let Some((id,true,_))=correction {
+                if Snapshot::current(session)?.is_some_and(|s|s.revision==revision){
+                    crate::memory::store::history::acknowledge(session,&id,true)?;
+                }
+            }
+            Ok(())
         });
     }
 }

@@ -110,6 +110,8 @@ pub struct NewProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRef {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity_ambiguous: bool,
     pub cutex_session_id: String,
     pub display_name: String,
     /// `active` | `retired`.
@@ -125,8 +127,11 @@ pub enum LifecycleError {
     Invalid(String),
     NotFound,
     NameConflict(String),
+    NameIsAgent { name: String, suggestion: String },
     InUse(Vec<SessionRef>),
     IsDefault(String),
+    DeleteIdentityChanged,
+    DeletePlanChanged { sessions: Vec<SessionRef>, review_token: String },
     Store(anyhow::Error),
 }
 
@@ -136,6 +141,8 @@ impl std::fmt::Display for LifecycleError {
             Self::Invalid(message) => f.write_str(message),
             Self::NotFound => f.write_str("no profile has this ID or name"),
             Self::NameConflict(name) => write!(f, "a profile named {name} already exists"),
+            Self::NameIsAgent { name, suggestion } => write!(f,
+                "'{name}' belongs to an active or archived agent on this host. Choose another profile name, such as '{suggestion}'."),
             Self::InUse(sessions) => write!(
                 f,
                 "{} session(s) still reference this profile",
@@ -145,6 +152,8 @@ impl std::fmt::Display for LifecycleError {
                 f,
                 "{name} is the default profile; choose another default first"
             ),
+            Self::DeleteIdentityChanged => f.write_str("the account identity or deletion plan changed; refresh before deleting"),
+            Self::DeletePlanChanged { .. } => f.write_str("archived account bindings changed; review them before deleting"),
             Self::Store(error) => write!(f, "{error:#}"),
         }
     }
@@ -155,6 +164,8 @@ impl From<anyhow::Error> for LifecycleError {
         Self::Store(error)
     }
 }
+
+impl std::error::Error for LifecycleError {}
 
 /// New profile names: 1-64 visible characters, no surrounding whitespace,
 /// no control characters, no `/` or `\` (names are addressable as one
@@ -207,6 +218,20 @@ pub(crate) fn ensure_available(
     } else {
         Ok(())
     }
+}
+
+/// Check an explicitly chosen profile name. Existing profiles are loaded as stored.
+pub fn refuse_agent_name(store: &AccountsStore, name: &str) -> Result<(), LifecycleError> {
+    use crate::agent_names::{free_name, profile_name_key};
+    let agent_names = crate::session::store::formal_names()?;
+    if agent_names.iter().any(|agent| profile_name_key(agent) == profile_name_key(name)) {
+        return Err(LifecycleError::NameIsAgent {
+            name: name.to_string(),
+            suggestion: free_name(name, MAX_PROFILE_NAME_CHARS,
+                agent_names.into_iter().chain(store.accounts.iter().flat_map(|profile| [profile.name.clone(), profile.id.clone()]))),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn base_account(name: &str, cli_kind: CliKind, source: &str) -> StoredAccount {
@@ -283,6 +308,7 @@ pub fn create_profile(request: &NewProfile) -> Result<StoredAccount, LifecycleEr
     let _guard = lock();
     let mut store = load_store()?;
     ensure_available(&store, &name, None)?;
+    refuse_agent_name(&store, &name)?;
 
     let mut account;
     match request.kind {
@@ -318,6 +344,8 @@ pub fn create_profile(request: &NewProfile) -> Result<StoredAccount, LifecycleEr
         }
         NewProfileKind::Chatgpt => {
             account = base_account(&name, CliKind::Codex, "official");
+            // An omitted model follows the selected Native catalog at creation
+            // time, including after a runtime update or a new sign-in.
             let config = request
                 .model
                 .as_ref()
@@ -409,6 +437,7 @@ pub fn duplicate_profile(source: &str, name: &str) -> Result<StoredAccount, Life
         .position(|account| account.id == source || account.name == source)
         .ok_or(LifecycleError::NotFound)?;
     ensure_available(&store, &name, None)?;
+    refuse_agent_name(&store, &name)?;
     let source_account = store.accounts[index].clone();
     let mut copy = source_account.clone();
     copy.id = uuid::Uuid::new_v4().to_string();
@@ -501,37 +530,75 @@ fn copy_codex_config_files(source: &StoredAccount, target: &StoredAccount) -> an
 /// sessions. Records of another host are left out: their profile names
 /// that host's profiles (they launch only there), and they cannot be
 /// deleted or switched here, so they must not block this host's profiles.
-pub fn session_references(sessions: &CutexSessionStore, name: &str) -> Vec<SessionRef> {
-    let host = crate::platform::host::current_host_name();
-    let mut refs: Vec<SessionRef> = sessions
-        .sessions
-        .values()
-        .filter(|record| {
-            crate::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, &host)
-        })
-        .filter_map(|record| {
-            let configured = record.profile.as_deref() == Some(name);
-            let launched = launched_profile(record).as_deref() == Some(name);
-            (configured || launched).then(|| SessionRef {
+pub(crate) struct DeleteReferenceScope<'a> {
+    account: &'a StoredAccount,
+    directory: crate::profiles::identity::ProfileNameDirectory,
+    host: String,
+}
+
+/// An owner account archive must still target the account it was issued for.
+pub fn account_archive_matches(id: &str, record: &CutexSessionRecord) -> anyhow::Result<bool> {
+    let Some(account) = crate::profiles::store::account_by_id(id)? else { return Ok(false); };
+    Ok(DeleteReferenceScope::new(&account).reference(record).is_some_and(|reference| !reference.identity_ambiguous))
+}
+
+impl<'a> DeleteReferenceScope<'a> {
+    pub(crate) fn new(account: &'a StoredAccount) -> Self {
+        Self { account, directory: crate::profiles::identity::ProfileNameDirectory::load(),
+            host: crate::platform::host::current_host_name() }
+    }
+
+    pub(crate) fn references(&self, sessions: &CutexSessionStore) -> Vec<SessionRef> {
+        let mut refs: Vec<_> = sessions.sessions.values().filter_map(|row| self.reference(row)).collect();
+        refs.sort_by(|a, b| a.cutex_session_id.cmp(&b.cutex_session_id));
+        refs
+    }
+
+    pub(crate) fn reference(&self, record: &CutexSessionRecord) -> Option<SessionRef> {
+        if !crate::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, &self.host) {
+            return None;
+        }
+        let configured_name = record.profile.as_deref();
+        let (configured, configured_ambiguous) = if let Some(id) = record.workflow_profile_id() {
+            self.matches(Some(id), None, None)
+        } else if let Some(binding) = &record.profile_binding {
+            let (name_matches, name_ambiguous) = self.matches(None, configured_name, None);
+            let id_matches = binding.profile_id == self.account.id;
+            let names_other_account = configured_name.is_some_and(|name| {
+                self.directory.resolve(None, Some(name), None).and_then(|value| value.id)
+                    .is_some_and(|id| id != binding.profile_id)
+            });
+            (id_matches || name_matches, names_other_account || (!id_matches && name_ambiguous))
+        } else {
+            self.matches(None, configured_name, None)
+        };
+        let (launched, launched_ambiguous) = record.app_server_runtime.as_ref().map_or((false, false), |binding| {
+            let at = chrono::DateTime::parse_from_rfc3339(&binding.started_at).ok().map(|at| at.with_timezone(&chrono::Utc));
+            self.matches(binding.launched_profile_id.as_deref(), binding.launched_profile.as_deref(), at)
+        });
+        (configured || launched).then(|| SessionRef {
+                identity_ambiguous: configured_ambiguous || launched_ambiguous,
                 cutex_session_id: record.cutex_session_id.clone(),
                 display_name: crate::session::metadata::cutex_session_presented_name(record),
                 lifecycle: record.archive_state.label().to_string(),
                 configured,
                 launched,
-            })
         })
-        .collect();
-    refs.sort_by(|a, b| a.cutex_session_id.cmp(&b.cutex_session_id));
-    refs
-}
+    }
 
-/// The current name of the profile the bound runtime was launched on (by
-/// id / rename history: bindings keep their launch-time name).
-fn launched_profile(record: &CutexSessionRecord) -> Option<String> {
-    record
-        .app_server_runtime
-        .as_ref()
-        .and_then(|binding| binding.current_launched_profile())
+    fn matches(&self, id: Option<&str>, name: Option<&str>, at: Option<chrono::DateTime<chrono::Utc>>) -> (bool, bool) {
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            return (id == self.account.id, false);
+        }
+        let Some(name) = name else { return (false, false); };
+        let resolved = self.directory.resolve(None, Some(name), at);
+        let matches = name == self.account.id
+            || resolved.and_then(|resolved| resolved.id).as_deref() == Some(self.account.id.as_str());
+        let ambiguous = (matches || name == self.account.name)
+            && (self.directory.has_competing_name_history(&self.account.id, name, at)
+                || delete_journal::name_fenced_by_other_removal(&self.account.id, name).unwrap_or(true));
+        (matches || ambiguous, ambiguous)
+    }
 }
 
 #[derive(Debug)]
@@ -549,7 +616,7 @@ pub struct DeleteOutcome {
 
 /// What a profile delete does with archived (retired) sessions that still
 /// reference the profile.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub enum ArchivedReferences {
     /// They refuse the delete like active ones (`profile_in_use`).
     #[default]
@@ -577,56 +644,33 @@ pub fn delete_profile_with(
     target: &str,
     archived: ArchivedReferences,
 ) -> Result<DeleteOutcome, LifecycleError> {
-    let _guard = lock();
-    // Establish the bounded config writer lease before detaching sessions,
-    // changing the profile store or touching its materialized directory.
-    let config_update = crate::config::store::begin_codez_config_update()?;
-    let mut store = load_store()?;
-    let account = find(&store, target)
-        .cloned()
-        .ok_or(LifecycleError::NotFound)?;
-    let mut config = config_update.current().clone();
-    if config.default_profile.as_deref() == Some(account.name.as_str()) {
-        return Err(LifecycleError::IsDefault(account.name));
-    }
-    let detached_sessions = detach_or_refuse(&account.name, archived)?;
-
-    store
-        .accounts
-        .retain(|candidate| candidate.id != account.id);
-    if store.active_account_id.as_deref() == Some(account.id.as_str()) {
-        store.active_account_id = store.accounts.first().map(|next| next.id.clone());
-    }
-    let mut state = load_quick_state();
-    let mut references = ProfileReferenceChanges {
-        quick_state_changed: remove_profile_references(&mut state, &account.name),
-        global_config_changed: remove_global_profile_references(&mut config, &account.name),
-        session_keys: detached_sessions.clone(),
-    };
-    save_store(&store)?;
-    let (_, changed) = config_update.commit(|config| Ok(remove_global_profile_references(config, &account.name)))?;
-    references.global_config_changed = changed;
-    if references.quick_state_changed {
-        save_quick_state(&state)?;
-    }
-    // profile-avatar: the picture / intro portrait go with the profile.
-    crate::profiles::avatar::remove_default(&account.id);
-    // r265: a stored DSH key goes with its profile (never into a backup).
-    if let Err(error) = crate::profiles::stored_keys::purge(&account.id) {
-        eprintln!("profile delete: stored key of {} not removed: {error:#}", account.id);
-    }
-    let (backup_path, backup_error) = match move_to_deleted(&account) {
-        Ok(path) => (Some(path), None),
-        Err(error) => (None, Some(format!("{error:#}"))),
-    };
-    Ok(DeleteOutcome {
-        removed: account,
-        backup_path,
-        backup_error,
-        references,
-        detached_sessions,
-    })
+    let _admission = super::cleanup_admission::admit_profile(target)?;
+    delete_journal::delete(target, None, archived)
 }
+
+/// Finish a reviewed archive batch against the account's stable ID. A name
+/// matching another account's ID cannot retarget this delete.
+pub fn delete_profile_by_id(id: &str) -> Result<DeleteOutcome, LifecycleError> {
+    delete_profile_reviewed(id, id, ArchivedReferences::Refuse)
+}
+
+pub fn delete_profile_reviewed(target: &str, expected_id: &str, archived: ArchivedReferences) -> Result<DeleteOutcome, LifecycleError> {
+    let _admission = super::cleanup_admission::admit([expected_id.to_owned()])?;
+    delete_journal::delete(target, Some(expected_id), archived)
+}
+
+pub(crate) fn delete_profile_with_updated_review(target: &str, expected_id: &str, archived: ArchivedReferences, review: &str) -> Result<DeleteOutcome, LifecycleError> {
+    let _admission = super::cleanup_admission::admit([expected_id.to_owned()])?;
+    delete_journal::delete_with_review(target, Some(expected_id), archived, Some(review), || Ok(()))
+}
+
+pub(crate) fn delete_after_cleanup(id: &str, lock: &super::cleanup_admission::CleanupLock) -> Result<DeleteOutcome, LifecycleError> {
+    if !lock.covers(id) { return Err(LifecycleError::DeleteIdentityChanged); }
+    delete_journal::delete(id, Some(id), ArchivedReferences::Detach)
+}
+
+#[path = "lifecycle/delete_journal.rs"]
+pub(crate) mod delete_journal;
 
 /// The session-store part of a delete: refuses while references remain
 /// (all of them, or with `Detach` the active ones), else clears the stored
@@ -635,37 +679,40 @@ pub fn delete_profile_with(
 /// binding was launched on the profile keeps the binding (history only: a
 /// restore relaunches from the stored profile).
 fn detach_or_refuse(
-    name: &str,
+    scope: &DeleteReferenceScope<'_>,
     archived: ArchivedReferences,
+    planned: &std::collections::BTreeMap<String, delete_journal::DetachTarget>,
 ) -> Result<Vec<String>, LifecycleError> {
     let mut attempt = 0;
     loop {
         let mut sessions = crate::session::store::load_cutex_session_store()?;
-        let refs = session_references(&sessions, name);
-        if refs.is_empty() {
-            return Ok(Vec::new());
+        let refs = checked_delete_references(&sessions, scope, archived)?;
+        if !delete_journal::covers_references(planned, &sessions, &refs) {
+            let review_token = delete_journal::review_token(&scope.account.id, archived, &sessions, &refs)?;
+            return Err(LifecycleError::DeletePlanChanged { sessions: refs, review_token });
         }
-        if archived == ArchivedReferences::Refuse || refs.iter().any(|r| r.lifecycle != "retired") {
-            return Err(LifecycleError::InUse(refs));
+        let mut detached: Vec<_> = sessions.sessions.values().filter(|row| {
+            row.profile.is_none() && row.profile_binding.is_none() && row.is_retired() && planned.get(&row.cutex_session_id)
+                .and_then(|target| target.configured_revision.and_then(|revision| revision.checked_add(1))) == Some(row.durable_revision())
+        }).map(|row| row.cutex_session_id.clone()).collect();
+        if refs.is_empty() {
+            return Ok(detached);
         }
         let timestamp = chrono::Utc::now().to_rfc3339();
         let mut keys = Vec::new();
-        for reference in refs.iter().filter(|r| r.configured) {
-            let Some((key, record)) = sessions
-                .sessions
-                .iter_mut()
-                .find(|(_, record)| record.cutex_session_id == reference.cutex_session_id)
-            else {
-                continue;
-            };
+        let configured: std::collections::HashSet<_> = refs.iter().filter(|reference| reference.configured)
+            .map(|reference| reference.cutex_session_id.as_str()).collect();
+        for (key, record) in sessions.sessions.iter_mut().filter(|(_, row)| configured.contains(row.cutex_session_id.as_str())) {
             record.profile = None;
+            record.profile_binding = None;
             record.bump_durable_revision()?;
             record.updated_at = timestamp.clone();
+            detached.push(record.cutex_session_id.clone());
             keys.push(key.clone());
         }
         keys.sort();
         if keys.is_empty() {
-            return Ok(keys);
+            return Ok(detached);
         }
         match crate::session::store::save_cutex_session_store(&sessions) {
             Ok(()) => {
@@ -676,7 +723,7 @@ fn detach_or_refuse(
                         eprintln!("profile delete: IM record of {key} not refreshed: {error:#}");
                     }
                 }
-                return Ok(keys);
+                return Ok(detached);
             }
             Err(error)
                 if attempt + 1 < SESSION_STORE_RETRIES
@@ -692,7 +739,15 @@ fn detach_or_refuse(
     }
 }
 
-fn create_private_dir_all(path: &Path) -> anyhow::Result<()> {
+fn checked_delete_references(sessions: &CutexSessionStore, scope: &DeleteReferenceScope<'_>, archived: ArchivedReferences) -> Result<Vec<SessionRef>, LifecycleError> {
+    let refs = scope.references(sessions);
+    if !refs.is_empty() && (archived == ArchivedReferences::Refuse || refs.iter().any(|reference| reference.lifecycle != "retired" || reference.identity_ambiguous)) {
+        return Err(LifecycleError::InUse(refs));
+    }
+    Ok(refs)
+}
+
+pub(super) fn create_private_dir_all(path: &Path) -> anyhow::Result<()> {
     crate::profiles::materialize::create_private_dir_all(path)?;
     #[cfg(windows)]
     crate::platform::private_fs::secure_directory(path)
@@ -700,17 +755,12 @@ fn create_private_dir_all(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn move_to_deleted(account: &StoredAccount) -> anyhow::Result<PathBuf> {
-    let root = crate::config::paths::config_dir()?.join(DELETED_PROFILES_DIR);
-    create_private_dir_all(&root)?;
-    let backup = root.join(format!(
-        "{}-{}",
-        chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
-        account.id
-    ));
+fn move_to_deleted(account: &StoredAccount, backup: &Path) -> anyhow::Result<()> {
+    create_private_dir_all(backup.parent().expect("backup directory"))?;
     let source = profile_dir(account)?;
-    if source.exists() {
-        std::fs::rename(&source, &backup).map_err(|error| {
+    if source.try_exists()? {
+        anyhow::ensure!(!backup.try_exists()?, "account backup destination already exists");
+        std::fs::rename(&source, backup).map_err(|error| {
             anyhow::anyhow!(
                 "moving {} to {}: {error}",
                 source.display(),
@@ -718,14 +768,13 @@ fn move_to_deleted(account: &StoredAccount) -> anyhow::Result<PathBuf> {
             )
         })?;
     } else {
-        create_private_dir_all(&backup)?;
+        create_private_dir_all(backup)?;
     }
     write_private_pretty_json_atomic(
         &backup.join("profile.json"),
         account,
         "deleted profile record",
-    )?;
-    Ok(backup)
+    )
 }
 
 #[derive(Debug)]
@@ -756,6 +805,15 @@ pub fn rename_profile(target: &str, new_name: &str) -> Result<RenameOutcome, Lif
 
 /// Caller must hold the profile lifecycle lock across the entire transaction.
 pub(crate) fn rename_profile_locked(target: &str, new_name: &str) -> Result<RenameOutcome, LifecycleError> {
+    rename_profile_locked_impl(target, new_name, true)
+}
+
+/// Restore this PATCH's previous name while its lifecycle lock is still held.
+pub(crate) fn revert_profile_rename_locked(target: &str, old_name: &str) -> Result<RenameOutcome, LifecycleError> {
+    rename_profile_locked_impl(target, old_name, false)
+}
+
+fn rename_profile_locked_impl(target: &str, new_name: &str, new_choice: bool) -> Result<RenameOutcome, LifecycleError> {
     let new_name = validate_profile_name(new_name).map_err(LifecycleError::Invalid)?;
     let mut store = load_store()?;
     let index = store
@@ -765,6 +823,7 @@ pub(crate) fn rename_profile_locked(target: &str, new_name: &str) -> Result<Rena
         .ok_or(LifecycleError::NotFound)?;
     let old_name = store.accounts[index].name.clone();
     let profile_id = store.accounts[index].id.clone();
+    let _admission = super::cleanup_admission::admit([profile_id.clone()])?;
     if old_name == new_name {
         return Ok(RenameOutcome {
             old_name,
@@ -774,6 +833,9 @@ pub(crate) fn rename_profile_locked(target: &str, new_name: &str) -> Result<Rena
         });
     }
     ensure_available(&store, &new_name, Some(&profile_id))?;
+    if new_choice && crate::agent_names::profile_name_key(&new_name) != crate::agent_names::profile_name_key(&old_name) {
+        refuse_agent_name(&store, &new_name)?;
+    }
 
     // 1. Session records (CAS on the whole session store, retried).
     let (sessions, mut references, mut state, _config) =
@@ -947,6 +1009,39 @@ pub(crate) mod tests {
             Some(NewProfileKind::ApiKey)
         );
         assert_eq!(NewProfileKind::parse("api-key"), None);
+    }
+
+    #[test]
+    fn profile_collision_refuses_profile_creation_and_rename_to_existing_agent_name() {
+        let _home = TestHome::new();
+        let path = crate::session::store::cutex_sessions_path().unwrap();
+        let mut record = session("cutex.profile-clash", "Old");
+        record.formal_agent_name = Some("Worker".into());
+        crate::session::store::with_locked_session_rows(&path, |rows| {
+            rows.insert_session("cutex.profile-clash", record);
+            rows.commit()?;
+            Ok(())
+        }).unwrap();
+        let mut request = NewProfile {
+            name: "wORKER".into(), kind: NewProfileKind::Dsh, preset: None,
+            base_url: None, model: None, api_key: None,
+        };
+        assert!(matches!(create_profile(&request),
+            Err(LifecycleError::NameIsAgent { suggestion, .. }) if suggestion == "wORKER-2"));
+        request.name = "Clean profile".into();
+        let existing = create_profile(&request).unwrap();
+        assert!(matches!(rename_profile(&existing.id, "worker"),
+            Err(LifecycleError::NameIsAgent { .. })));
+        assert_eq!(load_store().unwrap().accounts[0].name, request.name);
+
+        let mut store = load_store().unwrap();
+        store.accounts[0].name = "Worker".into();
+        save_store(&store).unwrap();
+        assert_eq!(rename_profile(&existing.id, "WORKER").unwrap().account.name, "WORKER");
+        let _lock = lock();
+        rename_profile_locked(&existing.id, "Fresh").unwrap();
+        let reverted = revert_profile_rename_locked(&existing.id, "WORKER").unwrap();
+        assert_eq!(reverted.account.name, "WORKER");
     }
 
     #[test]
@@ -1514,7 +1609,8 @@ pub(crate) mod tests {
             Some("renamed")
         );
         // Both still count as launched on the renamed profile (delete refuses).
-        let refs = session_references(&sessions, "renamed");
+        let account = crate::profiles::store::account_by_id(&other_id).unwrap().unwrap();
+        let refs = DeleteReferenceScope::new(&account).references(&sessions);
         assert!(refs.iter().filter(|r| r.launched).count() == 2, "{refs:?}");
         assert!(matches!(
             delete_profile("renamed"),

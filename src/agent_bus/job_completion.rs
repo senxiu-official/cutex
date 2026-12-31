@@ -1,16 +1,117 @@
 //! Frozen Job v2 facts and deterministic projections. No provider queries.
-use super::model::JobServiceTerminalStatus;
+use super::model::{AgentBusMessage, JobServiceTerminalStatus};
 use crate::app_server::external_input::view::StructuredView;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_V2: &str = "cutex.job_service.completion.v2";
 
+/// Job notices coalesce per agent (token audit 2026-10-22: on one host 831
+/// turns in a week were started by job notices, 704 of them for a single
+/// notice, ~1.2B input tokens). A job notice waits until the agent's batch
+/// settles: no newer job notice for [`JOB_NOTICE_SETTLE_SECS`], at most
+/// [`JOB_NOTICE_MAX_DELAY_SECS`] after the oldest. Then the batch shares one
+/// turn: every notice but the newest goes in `passive` (read when the turn
+/// starts), the newest starts the turn. Never held: a notice a delegation
+/// awaits (it is passive already), any notice while the agent waits on a
+/// delegation (`delegation_await`), or while other turn-starting input is
+/// pending for it (the notices then go as before).
+pub(crate) const JOB_NOTICE_SETTLE_SECS: u64 = 300;
+pub(crate) const JOB_NOTICE_MAX_DELAY_SECS: u64 = 900;
+
+/// What one delivery pass does with the agent's pending job notices.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct JobNoticePlan {
+    pub hold_until: Option<u64>,
+    /// Not delivered this pass (looked at again on the next poll).
+    pub hold: std::collections::BTreeSet<String>,
+    /// Delivered `passive` (ride along with the batch's turn).
+    pub passive: std::collections::BTreeSet<String>,
+}
+
+fn coalescible_job_notice(message: &AgentBusMessage) -> bool {
+    message.sender_kind == super::model::AgentMessageKind::JobServiceSystem
+        && message.control_type.as_deref() == Some(crate::agent_bus::job_completion::SCHEMA_V2)
+        && message.delivery_mode == crate::agent_bus::delivery::AgentDeliveryMode::AfterTurn
+}
+
+pub(crate) fn job_notice_plan<'a>(
+    messages: impl IntoIterator<Item = &'a AgentBusMessage>, now_epoch_secs: u64, waiting: bool) -> JobNoticePlan {
+    let mut jobs = Vec::new();
+    for message in messages {
+        if coalescible_job_notice(message) {
+            jobs.push(message);
+        } else if message.delivery_mode.trigger_turn() {
+            return JobNoticePlan::default();
+        }
+    }
+    if jobs.is_empty() || waiting {
+        return JobNoticePlan::default();
+    }
+    jobs.sort_by(|a, b| (a.created_at_epoch_secs, &a.id).cmp(&(b.created_at_epoch_secs, &b.id)));
+    let (oldest, newest) = (jobs[0], jobs[jobs.len() - 1]);
+    let due = newest.created_at_epoch_secs.saturating_add(JOB_NOTICE_SETTLE_SECS)
+        .min(oldest.created_at_epoch_secs.saturating_add(JOB_NOTICE_MAX_DELAY_SECS));
+    if now_epoch_secs < due {
+        return JobNoticePlan {
+            hold_until: Some(due),
+            hold: jobs.iter().map(|message| message.id.clone()).collect(),
+            ..Default::default()
+        };
+    }
+    JobNoticePlan {
+        passive: jobs[..jobs.len() - 1].iter().map(|message| message.id.clone()).collect(),
+        ..Default::default()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum IncomingCompletion {
     V1(super::model::JobServiceCompletionRequest),
     V2(CompletionV2),
+}
+
+pub fn completion_message_id(event_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("jsc_{:x}", Sha256::digest(event_id.as_bytes()))
+}
+
+pub(crate) fn maintenance_identity(incoming: &IncomingCompletion) -> anyhow::Result<(&str, &str)> {
+    use super::model::*;
+    match incoming {
+        IncomingCompletion::V2(value) => {
+            value.validate()?;
+            Ok((&value.event_id, &value.target_cutex_session_id))
+        }
+        IncomingCompletion::V1(value) => {
+            validate_completion_request(value)?;
+            Ok((&value.event_id, &value.target_cutex_session_id))
+        }
+    }
+}
+
+pub fn validate_completion_request(value: &super::model::JobServiceCompletionRequest) -> anyhow::Result<()> {
+    use super::model::*;
+    ensure!(value.schema == JOB_SERVICE_COMPLETION_SCHEMA, "unsupported Job Service completion schema");
+    for (label, id) in [("eventId", &value.event_id), ("jobId", &value.job_id)] {
+        ensure!(valid_completion_id(id), "Job Service {label} is invalid");
+    }
+    ensure!(value.job_revision > 0, "Job Service jobRevision must be positive");
+    crate::role_revision::Sha256::new(value.result_sha256.clone())
+        .map_err(|_| anyhow::anyhow!("Job Service resultSha256 is invalid"))?;
+    ensure!(super::routing::is_full_durable_cutex_session_id(&value.target_cutex_session_id),
+        "Job Service target must be a full durable cutex_session_id");
+    ensure!(value.summary.as_ref().is_none_or(|v| v.len() <= JOB_SERVICE_COMPLETION_MAX_SUMMARY_BYTES),
+        "Job Service summary exceeds its byte limit");
+    ensure!(value.output_reference.as_ref().is_none_or(|v| v.len() <= JOB_SERVICE_COMPLETION_MAX_OUTPUT_REF_BYTES),
+        "Job Service outputReference exceeds its byte limit");
+    Ok(())
+}
+
+pub fn valid_completion_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
 /// Frozen once at canonical acceptance, before any native occurrence is bound.

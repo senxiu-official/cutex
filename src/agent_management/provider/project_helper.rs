@@ -1108,7 +1108,7 @@ pub(super) fn offline_create_result(
     ) {
         return Err(managed_observation_mismatch(
             "helper offline observation",
-            field,
+            &field,
         ));
     }
     // A never-started helper legitimately has generation zero.
@@ -1327,6 +1327,9 @@ impl AgentManagementProvider {
         if let Some(result) = helper.recover_archive_receipt(self, &snapshot, &path, &archive)? {
             return Ok(result);
         }
+        let _notice_actor = crate::agent_bus::operation_notices::ActorScope::enter(
+            crate::agent_bus::operation_notices::Actor::PersonalAssistant { session: caller.session_id().as_str().into() },
+        );
         let receipt = self.execute_authorized_agent_archive_rechecked(
             &path,
             &archive,
@@ -1620,10 +1623,11 @@ mod tests {
     fn helper_pipeline_is_offline_idempotent_and_fenced_by_grant() {
         const CASE: &str = "agent_management::provider::project_helper::tests::helper_pipeline_is_offline_idempotent_and_fenced_by_grant";
         const CHILD: &str = "CUTEX_PA_HELPER_PIPELINE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::config::env::var_os(CHILD).is_none() {
             let _lock = crate::config::paths::test_home_env_lock();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", CASE, "--test-threads=1"])
+                .env_remove(crate::config::env::current_name(CHILD).as_ref())
                 .env(CHILD, "1")
                 .output()
                 .unwrap();

@@ -14,10 +14,30 @@ use std::time::{Duration, Instant};
 const MAX_PAGES: usize = 16;
 pub(super) const OBSERVATION_BUDGET: Duration = Duration::from_secs(15);
 
-// r35 confirms per-message native context attachments before terminal output; its external
-// input payload, attempt UUID and terminal-history receipt contracts remain unchanged.
-fn audited_adapter_version(version: &Value) -> bool {
-    matches!(version.as_str(), Some("0.8.5" | "0.8.6" | "0.8.7" | "0.8.8"))
+// 0.8.5 is the first supported collector contract. Component releases and
+// session pins advance independently. Require the read protocols we use and
+// verify the digest, attempt identity and history against the frozen input.
+fn settlement_adapter_version<'a>(caps: &'a Value, delivery: &Delivery) -> anyhow::Result<&'a str> {
+    let version = caps["version"]
+        .as_str()
+        .context("missing Claude adapter version")?;
+    let release = semver::Version::parse(version).context("invalid Claude adapter version")?;
+    let input = &caps["input"];
+    ensure!(
+        caps["implementation"] == "cute-claude-app-server"
+            && release.pre.is_empty()
+            && release >= semver::Version::new(0, 8, 5)
+            && super::super::claude_ingress::offers_native(caps)
+            && (*delivery != Delivery::Soon || super::super::claude_ingress::offers_soon(caps))
+            && input["version"] == 1
+            && input["status"] == "claude/input/status"
+            && input["receiptScope"] == "local-inbox"
+            && input["itemProjection"] == true
+            && input["views"] == true
+            && caps["history"] == "paginated",
+        "unsupported Claude settlement adapter"
+    );
+    Ok(version)
 }
 
 #[path = "claude_settlement_background.rs"]
@@ -576,6 +596,7 @@ fn external_item(item: &Value, e: &Envelope) -> anyhow::Result<bool> {
 fn history(
     request: &mut impl FnMut(&str, Value) -> anyhow::Result<Value>,
     e: &Envelope,
+    adapter_version: &str,
     actual: &str,
     mut stale: Option<&mut StaleAckEvidence>,
 ) -> anyhow::Result<Value> {
@@ -590,7 +611,7 @@ fn history(
         "history thread identity changed"
     );
     ensure!(
-        thread["modelProvider"] == "cute-claude" && audited_adapter_version(&thread["cliVersion"]),
+        thread["modelProvider"] == "cute-claude" && thread["cliVersion"] == adapter_version,
         "unsupported history provider/version"
     );
     let mut turn = None;
@@ -803,14 +824,7 @@ fn collect_validated(
     }
     fence()?;
     let caps = request("claude/capabilities", json!({}))?;
-    // Fence the implementation whose payload and UUID derivation we audited.
-    // Future versions need an explicit compatibility review, not a >= guess.
-    ensure!(
-        caps["implementation"] == "cute-claude-app-server"
-            && audited_adapter_version(&caps["version"])
-            && super::super::claude_ingress::offers_native(&caps),
-        "unsupported Claude settlement adapter"
-    );
+    let adapter_version = settlement_adapter_version(&caps, &e.message.delivery)?;
     let digest = local_digest(e)?;
     let before_native = native(&mut request, e, stale.is_some())?;
     let before_local = local(&mut request, e, &digest, stale.is_some())?;
@@ -836,7 +850,7 @@ fn collect_validated(
             .as_str()
             .map(str::to_owned);
     }
-    let turn = history(&mut request, e, actual, stale.as_mut())?;
+    let turn = history(&mut request, e, adapter_version, actual, stale.as_mut())?;
     eligible_ensure!(
         turn["status"] == before_local["state"]
             || stale
@@ -1170,14 +1184,16 @@ mod tests {
             if output {
                 items.push(json!({"type":"agentMessage","id":"output","text":"partial"}));
             }
-            let thread = json!({"id":e.thread_id,"modelProvider":"cute-claude","cliVersion":"0.8.5",
+            let thread = json!({"id":e.thread_id,"modelProvider":"cute-claude","cliVersion":"0.8.29",
                 "turns":[{"id":"actual","status":terminal,"completedAt":1234,"items":items,"itemsView":"full"}]});
             Self {
                 e,
                 native,
                 local,
                 thread,
-                caps: json!({"implementation":"cute-claude-app-server","version":"0.8.5",
+                caps: json!({"implementation":"cute-claude-app-server","version":"0.8.29",
+                "history":"paginated","input":{"version":1,"status":"claude/input/status",
+                    "receiptScope":"local-inbox","itemProjection":true,"views":true},
                 "externalInputVersion":1,"externalInputVersions":[1,2],"externalInputDeliveries":["after_turn","passive","soon"]}),
             }
         }
@@ -1564,25 +1580,72 @@ mod tests {
     }
 
     #[test]
-    fn only_audited_adapter_version_is_accepted() {
-        for version in ["0.8.5", "0.8.6", "0.8.7", "0.8.8"] {
-            let mut f = Fixture::new(false, "failed", false);
-            f.caps["version"] = json!(version);
-            f.thread["cliVersion"] = json!(version);
-            assert!(matches!(f.run().unwrap(), Observation::Terminal(_)));
+    fn settlement_follows_the_read_protocol_across_pinned_and_future_releases() {
+        for version in (5..=29)
+            .map(|patch| format!("0.8.{patch}"))
+            .chain(["0.8.30", "0.9.0", "1.0.0", "2.1.0+build.9"].map(str::to_owned))
+        {
+            for soon in [false, true] {
+                let mut f = Fixture::new(soon, "failed", false);
+                f.caps["version"] = json!(version);
+                f.thread["cliVersion"] = json!(version);
+                if !soon {
+                    f.caps["externalInputDeliveries"] = json!(["after_turn", "passive"]);
+                }
+                let Observation::Terminal(evidence) = f.run().unwrap() else {
+                    panic!("expected terminal evidence for {version}, soon={soon}");
+                };
+                assert_eq!(evidence.terminal_status, "failed");
+                assert_eq!(evidence.processing_state, "held");
+            }
         }
-        for (key, value) in [
-            ("version", json!("0.8.9")),
-            ("implementation", json!("another-adapter")),
-            ("externalInputVersion", json!(0)),
+    }
+
+    #[test]
+    fn settlement_rejects_unsupported_contracts_before_reading_status() {
+        for (path, value) in [
+            ("/version", Value::Null),
+            ("/version", json!(8)),
+            ("/version", json!("0.8.4")),
+            ("/version", json!("0.8.20-beta.1")),
+            ("/version", json!("0.8")),
+            ("/version", json!("not-semver")),
+            ("/implementation", json!("another-adapter")),
+            ("/externalInputVersion", json!(0)),
+            ("/externalInputVersions", json!([1])),
+            ("/externalInputDeliveries", json!(["after_turn", "passive"])),
+            ("/input/version", json!(2)),
+            ("/input/status", json!("other/status")),
+            ("/input/receiptScope", json!("context")),
+            ("/input/views", json!(false)),
+            ("/input/itemProjection", Value::Null),
+            ("/history", json!("unpaged")),
+        ] {
+            let mut f = Fixture::new(true, "failed", false);
+            *f.caps.pointer_mut(path).unwrap() = value;
+            let result = collect_with(
+                &f.e,
+                |method, _| {
+                    assert_eq!(method, "claude/capabilities", "{path}");
+                    Ok(f.response(method))
+                },
+                || Ok(()),
+            );
+            assert!(result.is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn settlement_requires_history_from_the_same_adapter_even_for_supported_versions() {
+        for (field, value) in [
+            ("cliVersion", json!("0.8.26")),
+            ("cliVersion", Value::Null),
+            ("modelProvider", json!("another-provider")),
         ] {
             let mut f = Fixture::new(false, "failed", false);
-            f.caps[key] = value;
-            assert!(f.run().is_err());
+            f.thread[field] = value;
+            assert!(f.run().is_err(), "{field}");
         }
-        let mut f = Fixture::new(false, "failed", false);
-        f.thread["cliVersion"] = json!("0.8.9");
-        assert!(f.run().is_err());
     }
 
     #[test]

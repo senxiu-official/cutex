@@ -19,7 +19,49 @@ fn disposed_owner_input_never_reaches_the_real_native_send_closure() {
 
 include!("stock_start_fence_tests.rs");
 
-fn callback_flush_probe(inline_baseline: bool) {
+#[test]
+fn automatic_flush_recovers_its_consumed_wake_after_migration_view_returns() {
+    use cutex::management::v2::admission::{admission_settled, take_change};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    if test_runs_in_private_home("automatic_flush_recovers_its_consumed_wake_after_migration_view_returns") {
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
+    let native = crate::cli_app::asks_runtime::disposal_dispatch_tests::NativeProbe::connect(&root, false);
+    let session = &native.record.cutex_session_id;
+    let repository = user_input_repository().unwrap();
+    let command = queue_command(session, "migration-retry");
+    repository.enqueue(session, &command.thread_id, &command.management_request_id, &command.params).unwrap();
+    assert!(take_change(session));
+
+    // Keep the private session database in place but make its verification
+    // sentinel temporarily unavailable to the zero-wait migration probe.
+    let path = cutex::session::store::cutex_sessions_path().unwrap();
+    let held = root.join("sessions.held");
+    std::fs::rename(&path, &held).unwrap();
+    let deferred = flush_queued_if_idle(session);
+    std::fs::rename(&held, &path).unwrap();
+    assert!(!deferred.unwrap());
+    admission_settled(session);
+    assert_eq!(native.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(clients(repository, session), ["migration-retry"]);
+
+    // Consume the scheduled retry like run_admission. Restoring the file
+    // sends no admission event, and no new input or turn notification arrives.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !take_change(session) {
+        assert!(Instant::now() < deadline, "the consumed idle wake was lost");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(flush_queued_if_idle(session).unwrap());
+    assert!(clients(repository, session).is_empty());
+    assert!(!flush_queued_if_idle(session).unwrap());
+    assert_eq!(native.submits.load(Ordering::SeqCst), 1);
+}
+
+fn callback_flush_probe(inline_baseline: bool, admission: bool) {
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
     use tungstenite::{Message, WebSocket};
@@ -116,7 +158,9 @@ fn callback_flush_probe(inline_baseline: bool) {
     let key = session.clone();
     let (returned_tx, returned_rx) = mpsc::sync_channel(1);
     let callback = std::thread::spawn(move || {
-        let result = if inline_baseline {
+        let result = if admission {
+            automatic_flush::defer_admission(&key).map(|handed_off| assert!(handed_off))
+        } else if inline_baseline {
             // r264's exact idle-event continuation after occurrence checks.
             flush_queued_if_idle_for_occurrence(&key, 1, "thread-q").map(|_| ())
         } else {
@@ -164,7 +208,7 @@ fn idle_event_flush_returns_before_native_history_reply() {
     if test_runs_in_private_home("idle_event_flush_returns_before_native_history_reply") {
         return;
     }
-    callback_flush_probe(false);
+    callback_flush_probe(false, false);
 }
 
 #[test]
@@ -172,5 +216,13 @@ fn inline_idle_flush_reproduces_owner_callback_wait() {
     if test_runs_in_private_home("inline_idle_flush_reproduces_owner_callback_wait") {
         return;
     }
-    callback_flush_probe(true);
+    callback_flush_probe(true, false);
+}
+
+#[test]
+fn admission_flush_returns_before_native_history_reply() {
+    if test_runs_in_private_home("admission_flush_returns_before_native_history_reply") {
+        return;
+    }
+    callback_flush_probe(false, true);
 }

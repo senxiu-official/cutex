@@ -59,8 +59,13 @@ fn queued_child(state: &mut AskState, now: DateTime<Utc>, closed_root: bool) -> 
 fn admission_failure_old_closed_root_ends_on_first_pass_and_frees_owner_head_once() {
     let (world, world_dir) = world("permanent-admission");
     let (store, dir) = temp_store("permanent-admission");
+    let _instance = crate::asks::store::tests::private_authority(&dir);
     let now = Utc::now();
-    let (root, child) = store.with_state(|state| queued_child(state, now, true)).unwrap();
+    let (root, child) = store.with_state(|state| {
+        let pair = queued_child(state, now, true);
+        crate::asks::routing_policy::settlement::tests::attach_review(state,&pair.1,"routing-approval-legacy");
+        pair
+    }).unwrap();
     let queue = store.queue_repository().unwrap();
     let params = crate::management::v2::user_input::parse_user_input_submit_params(&json!({
         "clientUserMessageId":"owner-after-child", "origin":{"kind":"other","clientId":"test"},
@@ -78,6 +83,21 @@ fn admission_failure_old_closed_root_ends_on_first_pass_and_frees_owner_head_onc
     tick(&world, &runtime, &store, now).unwrap();
     let after = store.snapshot().unwrap();
     let failed = &after.asks[&child];
+    let approval = &after.routing.approvals["routing-approval-legacy"];
+    assert_eq!(approval.state, crate::asks::routing_policy::ApprovalState::Cancelled);
+    assert_eq!(approval.revision, 2);
+    assert!(approval.decided_at.is_none() && approval.decided_by.is_none());
+    // The inbox reconciles by approval ID, and older clients still need
+    // the delegation ID on the existing close event.
+    let event_count = |s: &AskState| (
+        s.notices.iter().filter(|n| n.method == "cutex/ask/closed"
+            && n.params["askId"] == child).count(),
+        s.notices.iter().filter(|n| n.method == "cutex/delegation/routingApprovalChanged"
+            && n.params["resourceId"] == approval.id && n.params["projectId"] == approval.project_id
+            && n.params["revision"] == approval.revision
+            && n.sessions.iter().any(|id| id == crate::management::v2::services::HOST_EVENT_SESSION_ID)).count(),
+    );
+    assert_eq!(event_count(&after), (1, 1));
     assert_eq!(failed.execution, ExecutionState::Failed);
     assert_eq!(failed.admission_failure.as_deref(), Some("delegation_root_closed"));
     assert!(failed.attempts.is_empty());
@@ -96,6 +116,8 @@ fn admission_failure_old_closed_root_ends_on_first_pass_and_frees_owner_head_onc
     assert!(crate::asks::render::state_note("delegation_root_closed", TARGET, &child).unwrap().contains("closed as failed"));
     tick(&world, &runtime, &store, now + chrono::Duration::seconds(1)).unwrap();
     assert_eq!(store.snapshot().unwrap().asks[&child], *failed);
+    assert_eq!(store.snapshot().unwrap().routing.approvals["routing-approval-legacy"], *approval);
+    assert_eq!(event_count(&store.snapshot().unwrap()), (1, 1));
     assert_eq!(store.snapshot().unwrap().deliveries.values().filter(|d| d.ask_id == child).count(), 1);
     drop(queue);
     drop(store);
@@ -138,6 +160,7 @@ fn admission_failure_upgrade_clears_closed_root_while_offline_or_paused_without_
     for paused in [false, true] {
         let (world, world_dir) = world("upgrade-offline");
         let (store, dir) = temp_store("upgrade-offline");
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let now = Utc::now();
         let (root, child) = store.with_state(|state| {
             let ids = queued_child(state, now, true);

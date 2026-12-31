@@ -26,6 +26,80 @@ fn record(name: &str) -> CutexSessionRecord {
     .expect("record")
 }
 
+#[test]
+fn short_id_display_avoids_refresh_and_tracks_retired_collisions_across_pages() {
+    let (root, path) = temp_store("short-id-display");
+    let mut data = CutexSessionStore::default();
+    for n in 0..257 {
+        let item = record(&format!("018ab123-0000-7000-8000-{n:012x}"));
+        data.sessions.insert(item.cutex_session_id.clone(), item);
+    }
+    let target = record("018ab123-0000-7000-8000-000000abc123");
+    let id = &target.cutex_session_id;
+    data.sessions.insert("cutex.unrelated-key".into(), target.clone());
+    save_cutex_session_store_to_path(&path, &data).unwrap();
+    let display = || crate::short_ids::display_index_at(&path).map(|index| index.short(id, 6));
+    let result = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = REFRESH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        scope.spawn(move || { let _ = tx.send(display()); });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(held);
+        result
+    });
+    assert_eq!(result.expect("display waited on REFRESH").unwrap(), "cutex.…abc123");
+    let cursor = indexed::reference_cursor_at(&path).unwrap().unwrap();
+    assert!(indexed::display_ids_at(&path, Some(&cursor)).unwrap().is_none());
+    let mut retired = record("018ab123-0000-7000-8000-000001abc123");
+    retired.archive_state = crate::session::model::CutexSessionArchiveState::Retired;
+    data.sessions.insert("cutex.hidden".into(), retired);
+    save_cutex_session_store_to_path(&path, &data).unwrap();
+    assert_eq!(display().unwrap(), "cutex.…0abc123");
+    assert!(indexed::display_ids_at(&path, Some(&cursor)).unwrap().is_some());
+    data.sessions.remove("cutex.hidden");
+    save_cutex_session_store_to_path(&path, &data).unwrap();
+    assert_eq!(display().unwrap(), "cutex.…abc123");
+    forget_process_state(&database_path(&path));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn runtime_selection_does_not_queue_behind_a_full_snapshot_refresh() {
+    use crate::session::store::{session_row_by_key_at, session_uses_claude_at};
+    let (root, path) = temp_store("runtime-selection");
+    let mut data = CutexSessionStore::default();
+    let mut claude = record("embedded-id");
+    claude.claude_session = Some(serde_json::from_value(json!({
+        "deployment":{"python":"/test/python","adapter_source":"/test/adapter",
+            "claude_cli":"/test/claude","claude_home":"/test/home","tui_binary":"/test/tui"},
+        "thread_id":"018e0000-0000-7000-8000-000000000022","state_dir":"/test/state","model":"sonnet"
+    })).unwrap());
+    data.sessions.insert("cutex.legacy-key".into(), claude);
+    data.sessions.insert("cutex.native".into(), record("native"));
+    save_cutex_session_store_to_path(&path, &data).unwrap();
+    assert_eq!(session_row_by_key_at(&path, "cutex.legacy-key").unwrap().as_deref(), data.sessions.get("cutex.legacy-key"));
+    assert!(session_row_by_key_at(&path, "cutex.embedded-id").unwrap().is_none());
+    assert!(!session_uses_claude_at(&path, "cutex.embedded-id").unwrap());
+    assert!(!session_uses_claude_at(&path, "cutex.native").unwrap());
+    assert!(!session_uses_claude_at(&path, "cutex.absent").unwrap());
+    // Keep the global refresh mutex held until a different reader returns.
+    // The deadline only bounds the regression. Never panic while holding it.
+    let result = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = REFRESH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = &path;
+        scope.spawn(move || {
+            let _ = tx.send(session_uses_claude_at(path, "cutex.legacy-key"));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held);
+        result
+    });
+    assert!(result.expect("runtime selection waited behind REFRESH").unwrap());
+    forget_process_state(&database_path(&path));
+    let _ = fs::remove_dir_all(root);
+}
+
 pub(super) fn runtime_receipt(
     action: &str,
     session: &str,
@@ -342,6 +416,31 @@ fn a_crashed_import_resumes() {
 }
 
 #[test]
+fn import_recovery_reconciles_changes_after_unlocked_scan() {
+    let (root, path) = temp_store("recovery-after-scan");
+    let db = database_path(&path);
+    let moved = root.join(format!("{}{IMPORTING_INFIX}old-attempt", file_name(&db).unwrap()));
+    fs::write(&moved, b"old attempt").unwrap();
+    let stale = scan_stale_imports(&db).unwrap();
+    assert_eq!(stale, vec![moved.clone()]);
+    // Another importer can change its staging files before we obtain the
+    // writer lock. The fixed stage covers a crash after the scan.
+    fs::remove_file(&moved).unwrap();
+    let late = import_stage(&db).unwrap();
+    fs::write(&late, b"interrupted after the scan").unwrap();
+    let untouched = root.join("unrelated.sqlite3");
+    fs::write(&untouched, b"unrelated").unwrap();
+    let lock = super::super::open_store_lock(&root.join(super::super::CUTEX_SESSIONS_LOCK_FILE)).unwrap();
+    let lock = FileGuard::acquire(lock, Lock::SessionStore).unwrap();
+    assert_eq!(ensure_ready_locked(&path, &db, true, stale).unwrap(), OpenOutcome::Created);
+    lock.unlock().unwrap();
+    assert!(db.is_file());
+    assert!(!late.exists());
+    assert_eq!(fs::read(untouched).unwrap(), b"unrelated");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_json_store_changed_before_the_import_finished_is_imported_again() {
     let (root, path) = temp_store("reimport");
     let legacy = legacy_store();
@@ -653,7 +752,9 @@ fn spawn_child(
             "--nocapture",
             "--test-threads=1",
         ])
+        .env_remove(crate::config::env::current_name(CHILD_ENV).as_ref())
         .env(CHILD_ENV, path)
+        .env_remove("TETHYS_UNE_SESSION_STORE_TEST_ID")
         .env("CUTEX_SESSION_STORE_TEST_ID", id.to_string())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -664,8 +765,8 @@ fn spawn_child(
 }
 
 fn child_path() -> Option<(PathBuf, usize)> {
-    let path = PathBuf::from(std::env::var_os(CHILD_ENV)?);
-    let id = std::env::var("CUTEX_SESSION_STORE_TEST_ID")
+    let path = PathBuf::from(crate::config::env::var_os(CHILD_ENV)?);
+    let id = crate::config::env::var("CUTEX_SESSION_STORE_TEST_ID")
         .ok()?
         .parse()
         .ok()?;
@@ -917,4 +1018,30 @@ fn r281_database_survives_sqlite_library_upgrade_and_extension_migration() {
         drop(connection);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn observer_reads_fresh_rows_and_revisions_after_a_concurrent_write() {
+    let (root, path) = temp_store("observer");
+    let mut initial = CutexSessionStore::default();
+    initial.sessions.insert("cutex.a".into(), record("a"));
+    save_cutex_session_store_to_path(&path, &initial).unwrap();
+    let pass = crate::store::observer::begin();
+    assert!(indexed::get_at(&path, "cutex.a").unwrap().is_some());
+    let before = shared(&path).unwrap();
+    let writer = path.clone();
+    std::thread::spawn(move || {
+        let mut next = load_cutex_session_store_from_path(&writer).unwrap();
+        next.sessions.remove("cutex.a");
+        next.sessions.insert("cutex.b".into(), record("b"));
+        save_cutex_session_store_to_path(&writer, &next).unwrap();
+    }).join().unwrap();
+    assert!(indexed::get_at(&path, "cutex.a").unwrap().is_none());
+    assert!(indexed::get_at(&path, "cutex.b").unwrap().is_some());
+    let after = shared(&path).unwrap();
+    assert!(after.store_revision.get() > before.store_revision.get());
+    assert!(!after.sessions.contains_key("cutex.a"));
+    assert!(after.sessions.contains_key("cutex.b"));
+    drop(pass);
+    fs::remove_dir_all(root).unwrap();
 }

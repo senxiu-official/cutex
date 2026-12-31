@@ -257,9 +257,9 @@ fn view(
         json!({"id":target.id,"name":target.name,"cliKind":target.cli_kind.to_string(),"providerFamily":target_facts.family.as_deref().unwrap_or("unknown"),"eligible":refusal.is_none(),"reason":refusal})
     }).collect();
     if let Some(requested) = query.profile.as_deref().filter(|_| selected_profile.is_none()) {
-        use super::feature_profiles::{require_agent_id, AGENT_REFUSAL_CODE, AGENT_REFUSAL_MESSAGE};
+        use super::feature_profiles::{require_agent_id, AGENT_REFUSAL_CODE, MANAGEMENT_REFUSAL_MESSAGE};
         selected_reason = Some(if require_agent_id(requested).is_err() {
-            reason(AGENT_REFUSAL_CODE, AGENT_REFUSAL_MESSAGE)
+            reason(AGENT_REFUSAL_CODE, MANAGEMENT_REFUSAL_MESSAGE)
         } else {
             reason("profile_not_found", "the requested fork profile does not exist")
         });
@@ -283,7 +283,10 @@ fn view(
         cold_cache: cold_cache.unwrap_or(false),
     }
     .boundary_note();
-    json!({"contractVersion":2,"cutexSessionId":record.cutex_session_id,"afterTurnId":query.after_turn_id,"profile":selected_profile,"sourceProfile":record.profile,"sourceCliKind":cli.to_string(),"sourceProviderFamily":family,"targets":targets,"eligible":selected_reason.is_none(),"reason":selected_reason,"historyBytes":size.bytes,"historyBytesEstimate":if size.bytes.is_some(){"upperBound"}else{"unavailable"},"historyBytesMeaning":size.meaning,"coldCache":cold_cache,"boundaryNote":boundary})
+    json!({"contractVersion":2,"cutexSessionId":record.cutex_session_id,"afterTurnId":query.after_turn_id,"profile":selected_profile,"sourceProfile":record.profile,"sourceCliKind":cli.to_string(),"sourceProviderFamily":family,"targets":targets,"eligible":selected_reason.is_none(),"reason":selected_reason,"historyBytes":size.bytes,"historyBytesEstimate":if size.bytes.is_some(){"upperBound"}else{"unavailable"},"historyBytesMeaning":size.meaning,"coldCache":cold_cache,"boundaryNote":boundary,
+        "modelOverridesSupported": selected_reason.is_none() && crate::session::fork::model_overrides_supported(record),
+        "limitedReminderSupported": selected_reason.is_none() && crate::session::fork::fork_supports_limited_reminder(record),
+    })
 }
 
 pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Result<()> {
@@ -549,6 +552,12 @@ mod tests {
 
     #[test]
     fn public_profile_list_facts_enable_codex_preview_and_profile_changes_invalidate_them() {
+        // The facts stamp includes config_dir() both at capture and at lookup.
+        let root = std::env::temp_dir().join(format!("fork-preview-facts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let _instance = crate::config::instance::scoped_test_selection(
+            crate::config::instance::Selection::Custom(root.clone()),
+        );
         let mut record = source();
         record.claude_session = None;
         let mut profiles = store();
@@ -587,6 +596,7 @@ mod tests {
             size(),
         );
         assert_eq!(result["reason"]["code"], "profile_preview_unavailable");
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn sqlite_record_read_has_no_migrations_or_history_writes() {

@@ -272,6 +272,108 @@ fn live_notification_envelopes_are_recognized() {
     assert!(rate_limits_notification(&envelope).is_none());
 }
 
+struct InlineReader<F>(F);
+
+impl<F> RateLimitReader for InlineReader<F>
+where
+    F: Fn(&StoredAccount) -> Result<Value, String> + Send + Sync,
+{
+    fn read(&self, account: &StoredAccount) -> Result<Value, String> {
+        (self.0)(account)
+    }
+}
+
+#[test]
+fn a_read_returning_after_a_notification_preserves_its_quota_and_plan() {
+    let dir = temp_dir();
+    let profile = account("chatgpt");
+    let reader = InlineReader(|account: &StoredAccount| {
+        let live = json!({"rateLimits": {
+            "primary": {"usedPercent": 95, "windowDurationMins": 300, "resetsAt": 400},
+            "secondary": {"usedPercent": 70, "windowDurationMins": 10080, "resetsAt": 700},
+            "credits": {"balance": 10},
+            "planType": "plus"
+        }});
+        apply_notification_at(&dir, account, &live, 105).unwrap().unwrap();
+        Ok(sample_read())
+    });
+    let (snapshot, change) = refresh_at(&dir, &profile, &reader, 100).unwrap();
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.fetched_at, Some(105));
+    assert_eq!(snapshot.last_notification_at, Some(105));
+    assert_eq!(snapshot.last_successful_read_at, Some(100));
+    assert_eq!(snapshot.source.as_deref(), Some("notification"));
+    assert_eq!(snapshot.plan_observation(), Some(("plus".into(), 105)));
+    assert!(!change.plan);
+    let gauges = snapshot.gauges(108, 300);
+    assert_eq!(gauges[0].used_percent, Some(95.0));
+    assert_eq!(gauges[1].used_percent, Some(70.0));
+    assert_eq!(gauges[2].balance.as_deref(), Some("10.00"));
+    assert_eq!(snapshot.reset_credits_available, Some(2));
+    assert_eq!(snapshot.ordinary_usage_allowed, Some(true));
+    assert_eq!(load_at(&dir, &profile.id), Some(snapshot));
+}
+
+#[test]
+fn sparse_notifications_protect_only_supplied_fields_even_in_the_same_second() {
+    let dir = temp_dir();
+    let profile = account("chatgpt");
+    let same_primary = json!({"usedPercent": 95, "resetsAt": 400});
+    let same_notification = json!({"rateLimits": {"primary": same_primary}});
+    apply_notification_at(&dir, &profile, &same_notification, 100).unwrap().unwrap();
+    let reader = InlineReader(|account: &StoredAccount| {
+        apply_notification_at(&dir, account, &same_notification, 100).unwrap().unwrap();
+        let credits_only = json!({"rateLimits": {
+            "primary": null, "secondary": null, "credits": {"balance": 12}, "planType": null
+        }});
+        apply_notification_at(&dir, account, &credits_only, 100).unwrap().unwrap();
+        let mut read = sample_read();
+        read["rateLimits"]["secondary"] = json!({"usedPercent": 80, "resetsAt": 500});
+        Ok(read)
+    });
+    let (snapshot, change) = refresh_at(&dir, &profile, &reader, 100).unwrap();
+    let snapshot = snapshot.unwrap();
+    let gauges = snapshot.gauges(100, 300);
+    assert!(change.plan);
+    assert_eq!(snapshot.plan_observation(), Some(("pro".into(), 100)));
+    assert_eq!(gauges[0].used_percent, Some(95.0));
+    assert_eq!(gauges[1].used_percent, Some(80.0));
+    assert_eq!(gauges[2].balance.as_deref(), Some("12.00"));
+}
+
+#[test]
+fn a_read_only_revalidates_a_preserved_window_when_it_confirms_its_reset() {
+    let dir = temp_dir();
+    let profile = account("chatgpt");
+    let primary = json!({"usedPercent": 75, "resetsAt": 100});
+    let old_windows = json!({"rateLimits": {
+        "primary": primary, "secondary": {"usedPercent": 50, "resetsAt": 100}
+    }});
+    apply_read_at(&dir, &profile, Ok(old_windows.clone()), 70).unwrap();
+    let reader = InlineReader(|account: &StoredAccount| {
+        apply_notification_at(&dir, account, &json!({"rateLimits": {"primary": primary}}), 105)
+            .unwrap().unwrap();
+        let mut read = old_windows.clone();
+        read["rateLimits"]["primary"] = json!({"usedPercent": 10, "resetsAt": 400});
+        Ok(read)
+    });
+    let (snapshot, _) = refresh_at(&dir, &profile, &reader, 101).unwrap();
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.last_successful_read_at, Some(101));
+    assert_eq!(load_at(&dir, &profile.id), Some(snapshot));
+    let gauges = load_at(&dir, &profile.id).unwrap().gauges(108, 300);
+    assert_eq!(gauges[0].reset_at, Some(100));
+    assert!(gauges[0].remaining_percent.is_none());
+    assert_eq!(gauges[1].remaining_percent, Some(50.0));
+
+    let later = InlineReader(|_: &StoredAccount| Ok(old_windows.clone()));
+    let (snapshot, change) = refresh_at(&dir, &profile, &later, 131).unwrap();
+    assert!(change.content);
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.gauges(131, 300)[0].remaining_percent, Some(25.0));
+    assert!(snapshot.window_read_overrides.is_empty());
+}
+
 #[test]
 fn explicit_quota_config_takes_precedence() {
     let mut account = account("official");
@@ -393,6 +495,51 @@ fn reset_boundary_hides_old_percentages_in_get_and_event_gauges() {
     snapshot.fetched_at = Some(100);
     snapshot.last_error = None;
     assert_eq!(snapshot.gauges(101, 300)[0].remaining_percent, Some(25.0));
+}
+
+#[test]
+fn opportunistic_refresh_backs_off_after_failures_across_a_reset() {
+    struct Reader(Result<Value, String>);
+    impl RateLimitReader for Reader {
+        fn read(&self, _: &StoredAccount) -> Result<Value, String> {
+            self.0.clone()
+        }
+    }
+
+    let dir = temp_dir();
+    let account = account("chatgpt");
+    let interval = 300;
+    let mut response = sample_read();
+    response["rateLimits"]["primary"]["resetsAt"] = json!(1100);
+    let (snapshot, _) = apply_read_at(&dir, &account, Ok(response.clone()), 1000).unwrap();
+    assert!(!opportunistic_refresh_due(Some(&snapshot), 1099, interval));
+    assert!(opportunistic_refresh_due(Some(&snapshot), 1100, interval));
+
+    let failure = Reader(Err("unavailable".into()));
+    let (snapshot, _) = refresh_with_interval_at(&dir, &account, &failure, 1100, Some(interval)).unwrap();
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.consecutive_failures, 1);
+    assert_eq!(snapshot.gauges(1131, interval)[0].remaining_percent, None);
+    for now in [1131, 1699] {
+        assert!(!opportunistic_refresh_due(Some(&snapshot), now, interval));
+        let (current, _) = refresh_with_interval_at(&dir, &account, &failure, now, Some(interval)).unwrap();
+        assert_eq!(current.as_ref(), Some(&snapshot));
+    }
+    let (snapshot, _) = refresh_with_interval_at(&dir, &account, &failure, 1700, Some(interval)).unwrap();
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.consecutive_failures, 2);
+    assert!(!opportunistic_refresh_due(Some(&snapshot), 2899, interval));
+    assert!(opportunistic_refresh_due(Some(&snapshot), 2900, interval));
+
+    response["rateLimits"]["primary"]["resetsAt"] = json!(5000);
+    let success = Reader(Ok(response));
+    let (current, _) = refresh_at(&dir, &account, &success, 1729).unwrap();
+    assert_eq!(current.as_ref(), Some(&snapshot));
+    let (current, _) = refresh_at(&dir, &account, &success, 1730).unwrap();
+    let current = current.unwrap();
+    assert_eq!(current.consecutive_failures, 0);
+    assert_eq!(current.gauges(1730, interval)[0].remaining_percent, Some(82.0));
+    assert!(!opportunistic_refresh_due(Some(&current), 1760, interval));
 }
 
 #[test]

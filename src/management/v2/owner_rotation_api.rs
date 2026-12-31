@@ -422,7 +422,7 @@ impl RotationEffects for DaemonEffects {
     }
 
     fn delegations(&self, cutex_session_id: &str) -> DelegationCounts {
-        let Ok(state) = crate::asks::store::AskStore::open_default().and_then(|store| store.snapshot()) else {
+        let Ok(state) = crate::asks::store::AskStore::open_default().and_then(|store| store.overview(crate::asks::overview::Scope::Active)) else {
             return DelegationCounts::default();
         };
         let open = state.asks.values().filter(|ask| ask.is_open());
@@ -445,7 +445,6 @@ impl RotationEffects for DaemonEffects {
         text: &str,
     ) -> Result<(), EffectError> {
         let repository = super::repository::management_v2_repository().map_err(unavailable)?;
-        let session = self.session(cutex_session_id, false)?;
         let request = super::server::ValidatedCutexRequest {
             request_id: client_user_message_id.to_string(),
             method: "cutex/userInput/submit".into(),
@@ -457,6 +456,12 @@ impl RotationEffects for DaemonEffects {
                 "startIfOffline": true,
             }),
         };
+        // Unlike the HTTP route, the rotation driver has no request reservation.
+        // It holds no rotation store lock while sending. Keep the same lane
+        // from the offline snapshot through the background start's stop token.
+        let lane = super::user_input::session_input_lock(cutex_session_id).map_err(unavailable)?;
+        let reservation = lane.reserve().map_err(unavailable)?;
+        let session = self.session(cutex_session_id, false)?;
         let result = super::offline_submit::dispatch(
             repository,
             self.context,
@@ -466,6 +471,7 @@ impl RotationEffects for DaemonEffects {
             &request,
         )
         .map_err(input_error)?;
+        drop(reservation);
         // An owner message ends a delegation pause of the session (as for
         // every other owner message).
         if let Some(disposition) = result.get("disposition").and_then(Value::as_str).filter(|_| super::server::owner_message_landed(&result)) {
@@ -544,6 +550,7 @@ impl RotationEffects for DaemonEffects {
             name: spec.name.clone(),
             project_id: Some(rotation.project_id.clone()),
             cwd: Some(spec.cwd.clone()),
+            worktree: None,
             profile: spec.profile.clone(),
             variant_id: None,
             start: false,

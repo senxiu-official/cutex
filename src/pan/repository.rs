@@ -1,6 +1,5 @@
 //! Pan task repository. Task state and its audit entry commit together in
 //! pan/pan.sqlite; callers receive domain values, never database handles.
-use super::store::create_private;
 use super::*;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -8,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 #[test]
 #[ignore = "requires an explicitly marked release business copy"]
 fn release_data_copy_pan_validate_and_reopen() {
-    let home = PathBuf::from(std::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy"));
+    let home = PathBuf::from(crate::config::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy"));
     assert!(home.is_absolute() && home.join(".cutex-release-data-copy").is_file());
     assert_eq!(crate::config::paths::config_dir().unwrap().canonicalize().unwrap(), home.canonicalize().unwrap());
     let root = home.join("pan");
@@ -31,15 +30,25 @@ fn release_data_copy_pan_validate_and_reopen() {
     }
 }
 
+// Another initializer may publish the database after our existence check.
+// On Unix close the private inode before publication, never on the live path.
+fn create_database(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let created = crate::platform::sqlite_file::create_new(path);
+    #[cfg(not(unix))]
+    let created = super::store::create_private(path);
+    match created {
+        Ok(_) => Ok(()),
+        Err(_) if path.exists() => Ok(()),
+        Err(e) => Err(Error::storage(e)),
+    }
+}
+
 impl Service {
     pub(super) fn initialize(&self) -> Result<()> {
         let path = self.root.join("pan.sqlite");
         if !path.exists() {
-            match create_private(&path) {
-                Ok(_) => {}
-                Err(_) if path.exists() => {}
-                Err(e) => return Err(Error::storage(e)),
-            }
+            create_database(&path)?;
         }
         let db = Connection::open(path).map_err(Error::storage)?;
         db.busy_timeout(std::time::Duration::from_secs(10))
@@ -240,4 +249,43 @@ impl Service {
         let rows = query.query_map([], |r| r.get(0)).map_err(Error::storage)?;
         rows.collect::<std::result::Result<_, _>>().map_err(Error::storage)
     }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn sqlite_pan_first_open_preserves_racing_winner() {
+    use std::os::unix::fs::MetadataExt;
+
+    let home = PathBuf::from(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
+    assert!(home.join(".cutex-test-private-home").is_file());
+    let root = home.join(uuid::Uuid::new_v4().to_string());
+    let provider = || provider::Provider::fixture("http://127.0.0.1:9");
+    let service = Service::open(root.clone(), provider()).unwrap();
+    let path = root.join("pan.sqlite");
+    let before = path.metadata().unwrap();
+    assert_eq!(before.mode() & 0o777, 0o600);
+    service
+        .db()
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 42")
+        .unwrap();
+
+    // Deterministically exercise the loser after the winner has opened SQLite.
+    crate::platform::sqlite_lock_tests::assert_write_lock(&path, || {
+        create_database(&path).unwrap();
+    });
+    assert_eq!(path.metadata().unwrap().ino(), before.ino());
+    let reopened = Service::open(root.clone(), provider()).unwrap();
+    let version: i64 = reopened
+        .db()
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 42);
+    assert!(!std::fs::read_dir(&root).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".sqlite-init-")));
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -29,7 +29,8 @@
 //! Precedence: a profile with an enabled quota-config (primary or extra)
 //! keeps the HTTP reader exclusively; native gauges are used only without one.
 
-use std::collections::HashSet;
+use crate::platform::lock_accounting::checked_operation;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -102,6 +103,10 @@ pub struct NativeQuotaSnapshot {
     /// Last successful full read. Sparse live notifications cannot revalidate
     /// a sticky window after its reset.
     pub last_successful_read_at: Option<i64>,
+    /// Prior read evidence for windows preserved over an overlapping read
+    /// that did not confirm their reset. A null entry means no prior evidence.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_read_overrides: BTreeMap<String, Option<i64>>,
     /// `read` (account/rateLimits/read) or `notification` (account/rateLimits/updated).
     pub source: Option<String>,
     /// Normalized native `RateLimitSnapshot` (codex bucket, camelCase).
@@ -173,11 +178,22 @@ impl NativeQuotaSnapshot {
         let mut gauges = normalize(rate_limits, fetched_at);
         for gauge in &mut gauges {
             gauge.stale = stale;
-            let read_at = self.last_successful_read_at.or_else(||
-                (self.source.as_deref() != Some("notification")).then_some(fetched_at));
-            gauge.invalidate_past_reset_since(now, read_at);
+            let window = match gauge.id.as_str() {
+                GAUGE_PRIMARY => "primary",
+                GAUGE_SECONDARY => "secondary",
+                _ => continue,
+            };
+            gauge.invalidate_past_reset_since(now, self.successful_read_for_window(window));
         }
         gauges
+    }
+
+    fn successful_read_for_window(&self, window: &str) -> Option<i64> {
+        self.window_read_overrides.get(window).copied().unwrap_or_else(|| {
+            self.last_successful_read_at.or_else(|| {
+                (self.source.as_deref() != Some("notification")).then_some(self.fetched_at).flatten()
+            })
+        })
     }
 
     pub fn is_stale(&self, now: i64, interval_secs: i64) -> bool {
@@ -224,8 +240,7 @@ impl NativeQuotaSnapshot {
             "resetObserved": (["primary", "secondary"].map(|key| {
                 let reset = self.rate_limits.as_ref().and_then(|r| r.get(key))
                     .and_then(|w| w.get("resetsAt")).and_then(Value::as_i64);
-                let read = self.last_successful_read_at.or_else(||
-                    (self.source.as_deref() != Some("notification")).then_some(self.fetched_at).flatten());
+                let read = self.successful_read_for_window(key);
                 reset.map(|reset| read.is_some_and(|read| read >= reset))
             })),
             "planType": self.rate_limits.as_ref().and_then(|r| r.get("planType")).cloned(),
@@ -382,23 +397,23 @@ pub fn save_at(dir: &Path, snapshot: &NativeQuotaSnapshot) -> anyhow::Result<()>
 fn update_at(
     dir: &Path,
     account: &StoredAccount,
-    mutate: impl FnOnce(&mut NativeQuotaSnapshot) -> bool,
-) -> anyhow::Result<Option<(NativeQuotaSnapshot, SnapshotChange)>> {
+    mutate: impl FnOnce(&mut NativeQuotaSnapshot),
+    committed: impl FnOnce(),
+) -> anyhow::Result<(NativeQuotaSnapshot, SnapshotChange)> {
     let _guard = STORE_LOCK.lock().map_err(|_| anyhow::anyhow!("quota store lock poisoned"))?;
     let mut snapshot = load_at(dir, &account.id).unwrap_or_else(|| NativeQuotaSnapshot::new(account));
     let before = snapshot.fingerprint();
     let plan_before = snapshot.plan_type().map(str::to_string);
-    if !mutate(&mut snapshot) {
-        return Ok(None);
-    }
+    mutate(&mut snapshot);
     snapshot.version = SNAPSHOT_VERSION;
     snapshot.profile_name = account.name.clone();
     save_at(dir, &snapshot)?;
+    committed();
     let change = SnapshotChange {
         content: snapshot.fingerprint() != before,
         plan: snapshot.plan_type() != plan_before.as_deref(),
     };
-    Ok(Some((snapshot, change)))
+    Ok((snapshot, change))
 }
 
 const MAX_ERROR_CHARS: usize = 600;
@@ -419,7 +434,17 @@ pub fn apply_read_at(
     outcome: Result<Value, String>,
     now: i64,
 ) -> anyhow::Result<(NativeQuotaSnapshot, SnapshotChange)> {
-    let applied = update_at(dir, account, |snapshot| {
+    apply_read_with_notifications(dir, account, outcome, now, NotificationFields::new)
+}
+
+fn apply_read_with_notifications(
+    dir: &Path,
+    account: &StoredAccount,
+    outcome: Result<Value, String>,
+    now: i64,
+    notified_since_start: impl FnOnce() -> NotificationFields,
+) -> anyhow::Result<(NativeQuotaSnapshot, SnapshotChange)> {
+    update_at(dir, account, |snapshot| {
         snapshot.last_attempt_at = Some(now);
         let parsed = outcome.and_then(|response| {
             let rate_limits = response
@@ -429,18 +454,42 @@ pub fn apply_read_at(
             Ok((kept_rate_limits(rate_limits), response))
         });
         match parsed {
-            Ok((rate_limits, response)) => {
-                snapshot.plan_type_observed_at =
-                    known_plan(rate_limits.get("planType")).is_some().then_some(now);
+            Ok((mut rate_limits, response)) => {
+                let notified = notified_since_start();
+                let current = snapshot.rate_limits.as_ref().and_then(Value::as_object);
+                let mut window_read_overrides = BTreeMap::new();
+                for key in &notified {
+                    let Some(value) = current.and_then(|limits| limits.get(*key)) else {
+                        continue;
+                    };
+                    if matches!(*key, "primary" | "secondary") {
+                        let reset = value.get("resetsAt").and_then(Value::as_i64);
+                        let confirms_reset = rate_limits.get(*key).is_some_and(|window| {
+                            reset == window.get("resetsAt").and_then(Value::as_i64)
+                                && finite_number(window.get("usedPercent")).is_some()
+                        });
+                        if reset.is_some() && !confirms_reset {
+                            window_read_overrides.insert((*key).to_owned(), snapshot.successful_read_for_window(key));
+                        }
+                    }
+                    rate_limits.insert((*key).to_owned(), value.clone());
+                }
+                if !notified.contains("planType") {
+                    snapshot.plan_type_observed_at =
+                        known_plan(rate_limits.get("planType")).is_some().then_some(now);
+                }
                 snapshot.rate_limits = Some(Value::Object(rate_limits));
+                snapshot.window_read_overrides = window_read_overrides;
                 snapshot.ordinary_usage_allowed =
                     response.get("ordinaryUsageAllowed").and_then(Value::as_bool);
                 snapshot.reset_credits_available = response
                     .pointer("/rateLimitResetCredits/availableCount")
                     .and_then(Value::as_i64);
-                snapshot.fetched_at = Some(now);
+                snapshot.fetched_at = snapshot.fetched_at.max(Some(now));
                 snapshot.last_successful_read_at = Some(now);
-                snapshot.source = Some("read".to_string());
+                if notified.is_empty() {
+                    snapshot.source = Some("read".to_string());
+                }
                 snapshot.last_error = None;
                 snapshot.consecutive_failures = 0;
             }
@@ -449,9 +498,7 @@ pub fn apply_read_at(
                 snapshot.consecutive_failures = snapshot.consecutive_failures.saturating_add(1);
             }
         }
-        true
-    })?;
-    Ok(applied.expect("read outcome always applies"))
+    }, || {})
 }
 
 /// Merge an `account/rateLimits/updated` notification's `rateLimits`.
@@ -468,15 +515,17 @@ pub fn apply_notification_at(
     if !is_codex_bucket(update) {
         return Ok(None);
     }
-    let update = kept_rate_limits(update);
+    let mut update = kept_rate_limits(update);
+    update.retain(|key, value| !value.is_null() || !STICKY_KEYS.contains(&key.as_str()));
     let has_data = ["primary", "secondary", "credits"]
         .iter()
-        .any(|key| update.get(*key).is_some_and(|v| !v.is_null()));
+        .any(|key| update.contains_key(*key));
     if !has_data {
         return Ok(None);
     }
     let reports_plan = known_plan(update.get("planType")).is_some();
-    update_at(dir, account, |snapshot| {
+    let fields: Vec<_> = KEPT_RATE_LIMIT_KEYS.iter().copied().filter(|key| update.contains_key(*key)).collect();
+    let applied = update_at(dir, account, |snapshot| {
         if snapshot.last_successful_read_at.is_none() && snapshot.source.as_deref() == Some("read") {
             snapshot.last_successful_read_at = snapshot.fetched_at;
         }
@@ -492,18 +541,13 @@ pub fn apply_notification_at(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        for (key, value) in update {
-            if value.is_null() && STICKY_KEYS.contains(&key.as_str()) {
-                continue;
-            }
-            merged.insert(key, value);
-        }
+        merged.extend(update);
         snapshot.rate_limits = Some(Value::Object(merged));
         snapshot.fetched_at = Some(now);
         snapshot.source = Some("notification".to_string());
         snapshot.last_notification_at = Some(now);
-        true
-    })
+    }, || InFlight::note_notification(&account.id, fields))?;
+    Ok(Some(applied))
 }
 
 // ---------------------------------------------------------------------------
@@ -585,17 +629,34 @@ fn auth_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
 // Refresh orchestration
 // ---------------------------------------------------------------------------
 
-static IN_FLIGHT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+type NotificationFields = HashSet<&'static str>;
+static IN_FLIGHT: Mutex<Option<HashMap<String, NotificationFields>>> = Mutex::new(None);
 
 struct InFlight(String);
 
 impl InFlight {
     fn claim(profile_id: &str) -> Option<Self> {
         let mut guard = IN_FLIGHT.lock().ok()?;
-        guard
-            .get_or_insert_with(HashSet::new)
-            .insert(profile_id.to_string())
-            .then(|| Self(profile_id.to_string()))
+        let pending = guard.get_or_insert_with(HashMap::new);
+        let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(profile_id.to_owned()) else {
+            return None;
+        };
+        entry.insert(NotificationFields::new());
+        Some(Self(profile_id.to_owned()))
+    }
+
+    // Both calls are under STORE_LOCK, so a reader sees each notification
+    // together with the committed snapshot, even when they share a timestamp.
+    fn note_notification(profile_id: &str, fields: Vec<&'static str>) {
+        let mut guard = IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(notified) = guard.as_mut().and_then(|pending| pending.get_mut(profile_id)) {
+            notified.extend(fields);
+        }
+    }
+
+    fn notified_fields(profile_id: &str) -> NotificationFields {
+        let guard = IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().and_then(|pending| pending.get(profile_id)).cloned().unwrap_or_default()
     }
 }
 
@@ -613,7 +674,7 @@ pub fn in_flight(profile_id: &str) -> bool {
     IN_FLIGHT
         .lock()
         .ok()
-        .and_then(|guard| guard.as_ref().map(|set| set.contains(profile_id)))
+        .and_then(|guard| guard.as_ref().map(|pending| pending.contains_key(profile_id)))
         .unwrap_or(false)
 }
 
@@ -650,6 +711,25 @@ pub fn refresh_due(snapshot: Option<&NativeQuotaSnapshot>, now: i64, interval_se
     attempt_due && !fresh_live
 }
 
+fn recently_attempted(snapshot: Option<&NativeQuotaSnapshot>, now: i64) -> bool {
+    snapshot.and_then(|s| s.last_attempt_at)
+        .is_some_and(|attempt| now.saturating_sub(attempt) < MIN_FORCED_INTERVAL_SECS)
+}
+
+fn opportunistic_refresh_due(snapshot: Option<&NativeQuotaSnapshot>, now: i64, interval: i64) -> bool {
+    if recently_attempted(snapshot, now) {
+        return false;
+    }
+    // A reset can bring forward a healthy read. Failed reads use their backoff.
+    refresh_due(snapshot, now, interval) || snapshot.is_some_and(|snapshot| {
+        snapshot.consecutive_failures == 0
+            && snapshot.gauges(now, interval).iter().any(|gauge| {
+                gauge.kind == "window" && gauge.stale && gauge.remaining_percent.is_none()
+                    && gauge.reset_at.is_some_and(|reset| reset <= now)
+            })
+    })
+}
+
 /// Read the native rate limits now unless one ran within
 /// [`MIN_FORCED_INTERVAL_SECS`] or is already running. Returns the current
 /// snapshot and what changed.
@@ -659,19 +739,33 @@ pub fn refresh_at(
     reader: &dyn RateLimitReader,
     now: i64,
 ) -> anyhow::Result<(Option<NativeQuotaSnapshot>, SnapshotChange)> {
+    refresh_with_interval_at(dir, account, reader, now, None)
+}
+
+fn refresh_with_interval_at(
+    dir: &Path,
+    account: &StoredAccount,
+    reader: &dyn RateLimitReader,
+    now: i64,
+    interval: Option<i64>,
+) -> anyhow::Result<(Option<NativeQuotaSnapshot>, SnapshotChange)> {
+    let Some(_claim) = InFlight::claim(&account.id) else {
+        return Ok((load_at(dir, &account.id), SnapshotChange::default()));
+    };
+    // Recheck after taking the claim. Another request can fail between the
+    // GET's initial due check and this worker starting.
     let current = load_at(dir, &account.id);
-    if current
-        .as_ref()
-        .and_then(|s| s.last_attempt_at)
-        .is_some_and(|attempt| now.saturating_sub(attempt) < MIN_FORCED_INTERVAL_SECS)
-    {
+    let due = match interval {
+        Some(interval) => opportunistic_refresh_due(current.as_ref(), now, interval),
+        None => !recently_attempted(current.as_ref(), now),
+    };
+    if !due {
         return Ok((current, SnapshotChange::default()));
     }
-    let Some(_claim) = InFlight::claim(&account.id) else {
-        return Ok((current, SnapshotChange::default()));
-    };
     let outcome = reader.read(account);
-    let (snapshot, change) = apply_read_at(dir, account, outcome, now)?;
+    let (snapshot, change) = apply_read_with_notifications(dir, account, outcome, now, || {
+        InFlight::notified_fields(&account.id)
+    })?;
     Ok((Some(snapshot), change))
 }
 
@@ -726,11 +820,12 @@ fn publish(snapshot: &NativeQuotaSnapshot, gauges: &[Gauge], now: i64, interval:
 
 /// Synchronous native read for one profile (the `?refresh=true` path).
 pub fn refresh(account: &StoredAccount) -> anyhow::Result<Option<NativeQuotaSnapshot>> {
-    let (snapshot, change) = refresh_at(
-        &store_dir()?,
-        account,
-        &NativeRateLimitReader,
-        chrono::Utc::now().timestamp(),
+    refresh_with_interval(account, None)
+}
+
+fn refresh_with_interval(account: &StoredAccount, interval: Option<i64>) -> anyhow::Result<Option<NativeQuotaSnapshot>> {
+    let (snapshot, change) = refresh_with_interval_at(
+        &store_dir()?, account, &NativeRateLimitReader, chrono::Utc::now().timestamp(), interval,
     )?;
     if change.content {
         if let Some(snapshot) = &snapshot {
@@ -742,13 +837,17 @@ pub fn refresh(account: &StoredAccount) -> anyhow::Result<Option<NativeQuotaSnap
 
 /// Start a native read on a worker thread (no-op when one is running).
 pub fn spawn_refresh(account: StoredAccount) {
+    spawn_refresh_with_interval(account, None);
+}
+
+fn spawn_refresh_with_interval(account: StoredAccount, interval: Option<i64>) {
     if in_flight(&account.id) {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("cutex-profile-quota".to_string())
         .spawn(move || {
-            if let Err(error) = refresh(&account) {
+            if let Err(error) = refresh_with_interval(&account, interval) {
                 eprintln!("profile quota: refresh failed: {error:#}");
             }
         });
@@ -767,16 +866,8 @@ pub fn quota_view(account: &StoredAccount, force: bool) -> anyhow::Result<(Vec<G
         refresh(account)?
     } else {
         let snapshot = load_at(&dir, &account.id);
-        // Same throttle as a forced read: never more than one per
-        // MIN_FORCED_INTERVAL_SECS, whatever the poll rate of clients.
-        let recently_attempted = snapshot
-            .as_ref()
-            .and_then(|s| s.last_attempt_at)
-            .is_some_and(|attempt| now.saturating_sub(attempt) < MIN_FORCED_INTERVAL_SECS);
-        let past_reset = snapshot.as_ref().is_some_and(|s| s.gauges(now, interval).iter().any(|g|
-            g.kind == "window" && g.stale && g.remaining_percent.is_none() && g.reset_at.is_some_and(|reset| reset <= now)));
-        if !recently_attempted && (past_reset || refresh_due(snapshot.as_ref(), now, interval)) && !in_flight(&account.id) {
-            spawn_refresh(account.clone());
+        if opportunistic_refresh_due(snapshot.as_ref(), now, interval) && !in_flight(&account.id) {
+            spawn_refresh_with_interval(account.clone(), Some(interval));
             spawned = true;
         }
         snapshot
@@ -885,7 +976,7 @@ pub fn start_refresher() {
     let spawned = std::thread::Builder::new()
         .name("cutex-profile-quota-refresher".to_string())
         .spawn(|| {
-            std::thread::sleep(REFRESHER_FIRST_DELAY);
+            checked_operation!(RetrySleep, std::thread::sleep(REFRESHER_FIRST_DELAY));
             loop {
                 if let Err(error) = refresher_pass() {
                     eprintln!("profile quota: refresher pass failed: {error:#}");
@@ -893,7 +984,7 @@ pub fn start_refresher() {
                 if let Err(error) = super::profile_quota_claude::refresher_pass() {
                     eprintln!("Claude quota: refresher pass failed: {error:#}");
                 }
-                std::thread::sleep(REFRESHER_TICK);
+                checked_operation!(RetrySleep, std::thread::sleep(REFRESHER_TICK));
             }
         });
     if let Err(error) = spawned {

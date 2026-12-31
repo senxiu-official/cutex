@@ -73,6 +73,7 @@ impl Fixture {
         a.closed = Some(CloseOutcome::Completed);
         a.closed_at = Some(super::now());
         a.peer_inbound = Some(model::Inbound {
+            hourly_exempt: false,
             request,
             dead_letters: vec![],
             queued_at: None,
@@ -93,6 +94,23 @@ impl Fixture {
                 self.routing.seed_policy(s);
                 s.asks
                     .extend(records.into_iter().map(|a| (a.ask_id.clone(), a.into())));
+            })
+            .unwrap();
+    }
+    /// Skip the transport and row backoff left by the previous attempt.
+    fn ready(&self, id: &str) {
+        self.peers
+            .with(|s| {
+                let peer = s.peers.get_mut(&self.peer.peer_id).unwrap();
+                peer.status = "online".into();
+                peer.next_probe_at = None;
+                Ok(())
+            })
+            .unwrap();
+        self.asks
+            .with_state(|s| {
+                let ask = s.asks.get_mut(id).unwrap();
+                ask.remote.as_mut().unwrap().sync.next_attempt_at = None;
             })
             .unwrap();
     }
@@ -253,6 +271,66 @@ fn data_outbox_uses_second_url_when_first_address_is_rejected() {
 }
 
 #[test]
+fn a_new_result_replaces_the_stored_rate_limit_without_changing_retries() {
+    let f = Fixture::new();
+    let (url, server) = server(
+        |index, line, _| {
+            assert!(line.starts_with("PUT /peer/v1/asks/"));
+            if index == 0 {
+                (429, json!({"code":"peer_rate_limited","details":{"retryAfterSecs":60}}))
+            } else {
+                (200, snapshot(line, false))
+            }
+        },
+        2,
+    );
+    f.urls(vec![url], true, false);
+    let mut ask = f.outgoing(1);
+    let remote = ask.remote.as_mut().unwrap();
+    let mut error = Error::new("peer_rate_limited", 429);
+    error.details = json!({"rateLimit":{"kind":"maxOpenAsks","scope":"peer",
+        "peerId":super::instance_id(),"limit":20,"count":20,"retryAfterSecs":60}});
+    let first = worker::refused_limit(remote, &remote.sync.pending_ops[0], &error).unwrap();
+    assert!(first.not_created, "the first attempt was refused");
+    remote.sync.state = "createOutcomeUnknown".into();
+    remote.sync.failures = 1;
+    remote.sync.last_error = Some("peer_unreachable".into());
+    assert!(
+        !worker::refused_limit(remote, &remote.sync.pending_ops[0], &error).unwrap().not_created,
+        "a lost response can hide a created copy"
+    );
+    remote.sync.last_error = Some("peer_rate_limited".into());
+    remote.sync.rate_limit = Some(first);
+    assert!(worker::refused_limit(remote, &remote.sync.pending_ops[0], &error).unwrap().not_created);
+    let mut close = remote.sync.pending_ops[0].clone();
+    close.op = "close".into();
+    assert!(worker::refused_limit(remote, &close, &error).is_none());
+    let (id, op) = (ask.ask_id.clone(), ask.remote.as_ref().unwrap().sync.pending_ops.clone());
+    f.seed(vec![ask]);
+
+    // An older receiver reports no usage. The earlier numbers are stale.
+    worker::send_peer(&f.peers, &f.asks, &f.peer.peer_id).unwrap();
+    let sync = f.asks.snapshot().unwrap().asks[&id].remote.clone().unwrap().sync;
+    assert!(sync.rate_limit.is_none() && sync.next_attempt_at.is_some());
+    assert_eq!(sync.last_error.as_deref(), Some("peer_rate_limited"));
+    assert_eq!((sync.failures, &sync.pending_ops), (2, &op));
+
+    f.asks
+        .with_state(|s| {
+            let sync = &mut s.asks.get_mut(&id).unwrap().remote.as_mut().unwrap().sync;
+            sync.next_attempt_at = None;
+            sync.rate_limit = model::RateLimit::from_refusal(&error, "", true);
+            assert!(sync.rate_limit.is_some());
+        })
+        .unwrap();
+    worker::send_peer(&f.peers, &f.asks, &f.peer.peer_id).unwrap();
+    assert_eq!(server.join().unwrap().len(), 2);
+    let sync = f.asks.snapshot().unwrap().asks[&id].remote.clone().unwrap().sync;
+    assert!(sync.accepted && sync.pending_ops.is_empty());
+    assert!(sync.rate_limit.is_none() && sync.last_error.is_none());
+}
+
+#[test]
 fn all_rejected_urls_preserve_outboxes_until_valid_address_and_hello_recovery() {
     for outgoing in [true, false] {
         for callback_refused in [true, false] {
@@ -377,6 +455,155 @@ fn all_rejected_urls_preserve_outboxes_until_valid_address_and_hello_recovery() 
             }
         }
     }
+}
+
+fn close_op(op_id: &str, outcome: &str) -> model::Op {
+    model::Op {
+        op_id: op_id.into(),
+        op: "close".into(),
+        outcome: Some(outcome.into()),
+        reason: None,
+    }
+}
+
+#[test]
+fn cancelling_an_unconfirmed_delegation_sends_one_close_and_no_create() {
+    // A rate limit proves there is no remote copy. After a lost response the
+    // remote copy exists and must stop.
+    for created in [false, true] {
+        let f = Fixture::new();
+        let id = format!("ask-{:032x}", 1);
+        let remote = AskStore::at(f.root.join("remote/asks"));
+        if created {
+            let mut copy = f.incoming(1);
+            copy.execution = ExecutionState::Queued;
+            copy.closed = None;
+            copy.closed_at = None;
+            remote
+                .with_state(|s| {
+                    s.asks.insert(id.clone(), copy.into());
+                })
+                .unwrap();
+        }
+        let (receiver, peer, ask_id) = (remote.clone(), f.peer.clone(), id.clone());
+        let (url, server) = server(
+            move |index, line, data| {
+                if index == 0 {
+                    assert!(line.starts_with("PUT /peer/v1/asks/"), "{line}");
+                    return if created {
+                        (503, json!({}))
+                    } else {
+                        (429, json!({"code":"peer_rate_limited","details":{"retryAfterSecs":60}}))
+                    };
+                }
+                assert!(line.starts_with("POST /peer/v1/asks/") && line.contains("/ops "), "{line}");
+                assert_eq!((&data["op"], &data["outcome"]), (&json!("close"), &json!("abandoned")));
+                let op: model::Op = serde_json::from_value(data.clone()).unwrap();
+                super::asks::receive_op(&receiver, &peer, &ask_id, op).unwrap();
+                // Lose the first acknowledgement, then replay the same close.
+                if index == 1 { (503, json!({})) } else { (200, snapshot(line, true)) }
+            },
+            3,
+        );
+        f.urls(vec![url], true, false);
+        f.seed(vec![f.outgoing(1)]);
+        worker::send_peer(&f.peers, &f.asks, &f.peer.peer_id).unwrap();
+        crate::asks::tools::close_ask(&f.asks, None, &id, "abandoned", Utc::now()).unwrap();
+        let queued = f.asks.snapshot().unwrap().asks[&id].clone();
+        let close = queued.remote.as_ref().unwrap().sync.pending_ops.last().unwrap().clone();
+        for _ in 0..2 {
+            f.ready(&id);
+            worker::send_peer(&f.peers, &f.asks, &f.peer.peer_id).unwrap();
+        }
+        let calls = server.join().unwrap();
+        assert_eq!(calls.iter().filter(|line| line.starts_with("PUT ")).count(), 1);
+        let local = f.asks.snapshot().unwrap().asks[&id].clone();
+        assert_eq!(local.closed, Some(CloseOutcome::Abandoned));
+        assert!(local.remote.as_ref().unwrap().sync.pending_ops.is_empty());
+        let remote = remote.snapshot().unwrap();
+        if created {
+            let copy = &remote.asks[&id];
+            assert_eq!(copy.execution, ExecutionState::Cancelled);
+            assert_eq!(copy.closed, Some(CloseOutcome::Abandoned));
+            assert_eq!(copy.peer_inbound.as_ref().unwrap().received_ops, vec![close]);
+        } else {
+            assert!(remote.asks.is_empty());
+            assert_eq!(remote.peer_cancellations[&id], (f.peer.peer_id.clone(), close));
+        }
+    }
+}
+
+#[test]
+fn stored_cancellations_behind_a_create_resume_after_restart() {
+    let f = Fixture::new();
+    let id = |n: usize| format!("ask-{n:032x}");
+    let closed = |n: usize, outcome, ops: Vec<model::Op>| {
+        let mut ask = f.outgoing(n);
+        ask.closed = Some(outcome);
+        ask.closed_at = Some(super::now());
+        let sync = &mut ask.remote.as_mut().unwrap().sync;
+        sync.local_terminal = true;
+        sync.state = "createOutcomeUnknown".into();
+        sync.failures = 3;
+        sync.last_error = Some("peer_unreachable".into());
+        sync.pending_ops.extend(ops);
+        ask
+    };
+    let mut stop = close_op("pop-stop", "stop");
+    stop.op = "stop".into();
+    let abandoned = closed(
+        1,
+        CloseOutcome::Abandoned,
+        vec![stop, close_op("pop-abandoned", "abandoned")],
+    );
+    // An event confirmed delivery although the create response was lost.
+    let mut accepted = closed(2, CloseOutcome::Accepted, vec![close_op("pop-accepted", "accepted")]);
+    accepted.remote.as_mut().unwrap().sync.accepted = true;
+    let mut finished = closed(3, CloseOutcome::Completed, vec![]);
+    finished.remote.as_mut().unwrap().sync.accepted = true;
+    let mut ended = closed(4, CloseOutcome::Stopped, vec![close_op("pop-ended", "abandoned")]);
+    ended.follow_up_ended = true;
+    let evidence = ended.remote.as_ref().unwrap().sync.pending_ops.clone();
+    let mut waiting = closed(5, CloseOutcome::Abandoned, vec![close_op("pop-later", "abandoned")]);
+    waiting.remote.as_mut().unwrap().sync.next_attempt_at =
+        Some((Utc::now() + chrono::Duration::hours(1)).to_rfc3339());
+    let row = serde_json::to_value(&abandoned).unwrap();
+    assert!(row["remote"]["sync"].get("rateLimit").is_none(), "an r354 row has no such field");
+    f.seed(vec![abandoned, accepted, finished, ended, waiting, f.outgoing(6)]);
+    let (url, server) = server(
+        |_, line, data| {
+            if line.starts_with("PUT ") {
+                return (200, snapshot(line, false));
+            }
+            assert!(line.contains("/ops "), "{line}");
+            let expected = if line.contains(&format!("{:032x}/", 1)) {
+                ("pop-abandoned", "abandoned")
+            } else {
+                assert!(line.contains(&format!("{:032x}/", 2)), "{line}");
+                ("pop-accepted", "accepted")
+            };
+            assert_eq!(data["op"], "close");
+            assert_eq!((&data["opId"], &data["outcome"]), (&json!(expected.0), &json!(expected.1)));
+            (200, snapshot(line, true))
+        },
+        3,
+    );
+    f.urls(vec![url], true, false);
+    let restarted = AskStore::at(f.root.join("runtime/asks"));
+    worker::send_peer(&f.peers, &restarted, &f.peer.peer_id).unwrap();
+    let calls = server.join().unwrap();
+    let creates: Vec<_> = calls.iter().filter(|line| line.starts_with("PUT ")).collect();
+    assert!(creates.len() == 1 && creates[0].contains(&id(6)), "{calls:?}");
+    let state = restarted.snapshot().unwrap();
+    let ops = |n: usize| state.asks[&id(n)].remote.as_ref().unwrap().sync.pending_ops.clone();
+    for n in [1, 2, 3, 6] {
+        assert!(ops(n).is_empty(), "{n}");
+    }
+    assert_eq!(state.asks[&id(1)].closed, Some(CloseOutcome::Abandoned));
+    assert_eq!(state.asks[&id(2)].closed, Some(CloseOutcome::Accepted));
+    assert_eq!(state.asks[&id(3)].closed, Some(CloseOutcome::Completed));
+    assert_eq!(ops(4), evidence, "ended follow-up keeps its operations as evidence");
+    assert_eq!(ops(5).len(), 2, "a future retry is untouched");
 }
 
 #[test]

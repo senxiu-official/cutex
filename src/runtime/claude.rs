@@ -1,5 +1,6 @@
 //! Claude's adapter and native session are separate identities from Codex rollouts.
 //! This controller never reads login credentials or submits a model prompt.
+use crate::platform::lock_accounting::checked_operation;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +22,9 @@ use crate::session::store::{
     cutex_sessions_path, with_locked_session_rows,
 };
 
+mod account_switch_history;
+mod job;
+pub mod account_switch;
 pub mod fork_history;
 pub mod permission_rules;
 pub mod code_sources;
@@ -425,6 +429,19 @@ pub fn profile_tools(profile: Option<&str>) -> anyhow::Result<(bool, bool)> {
     })
 }
 
+fn workflow_account(id: &str) -> anyhow::Result<crate::profiles::model::StoredAccount> {
+    crate::profiles::store::account_by_id(id)?
+        .filter(|account| account.cli_kind == crate::profiles::model::CliKind::Claude)
+        .context("the approved Claude workflow account is no longer available")
+}
+
+fn launch_account(record: &CutexSessionRecord) -> anyhow::Result<Option<crate::profiles::model::StoredAccount>> {
+    if let Some(id) = record.workflow_profile_id() {
+        return workflow_account(id).map(Some);
+    }
+    record.profile.as_deref().map(crate::profiles::store::account_by_key).transpose().map(Option::flatten)
+}
+
 /// Tools a start of this session launches with: a rule set for the session
 /// wins, otherwise the profile's current rule (a session without profile
 /// keeps its stored values: nothing to follow).
@@ -434,8 +451,12 @@ pub fn effective_tools(record: &CutexSessionRecord, session: &ClaudeSession) -> 
             Ok((if session.write_explicit {session.allow_write}else{true}, if session.exec_explicit {session.allow_exec}else{true}))
         } else { Ok((false, false)) };
     }
-    let profile = match record.profile.as_deref() {
-        Some(name) if !(session.write_explicit && session.exec_explicit) => profile_tools(Some(name))?,
+    let profile = match (record.workflow_profile_id(), record.profile.as_deref()) {
+        (Some(id), _) if !(session.write_explicit && session.exec_explicit) => {
+            let account = workflow_account(id)?;
+            (account.options.claude.write(), account.options.claude.exec())
+        }
+        (_, Some(name)) if !(session.write_explicit && session.exec_explicit) => profile_tools(Some(name))?,
         _ => (session.allow_write, session.allow_exec),
     };
     Ok((
@@ -473,6 +494,45 @@ pub fn create_profile(name:&str,cwd:&Path,model:&str,allow_write:Option<bool>,al
 /// legacy callers keep None. Stamped before the first session row is persisted.
 #[allow(clippy::too_many_arguments)]
 pub fn create_profile_with_creator(name:&str,cwd:&Path,model:&str,allow_write:Option<bool>,allow_exec:Option<bool>,profile:Option<String>,managed:bool,effort:Option<crate::profiles::appearance::ClaudeEffort>,created_by:Option<crate::session::model::SessionCreatedBy>)->anyhow::Result<CutexSessionRecord> {
+    create_profile_with_permissions(name, cwd, model, allow_write, allow_exec, profile, managed, effort, created_by, None)
+}
+
+pub struct CreatePermissions {
+    pub sandbox: String,
+    pub approval: String,
+    pub mode: String,
+    pub disable_write_and_exec: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_profile_with_permissions(name:&str,cwd:&Path,model:&str,allow_write:Option<bool>,allow_exec:Option<bool>,profile:Option<String>,managed:bool,effort:Option<crate::profiles::appearance::ClaudeEffort>,created_by:Option<crate::session::model::SessionCreatedBy>,permissions:Option<CreatePermissions>)->anyhow::Result<CutexSessionRecord> {
+    create_profile_before_commit(name, cwd, model, allow_write, allow_exec, profile, managed, effort, created_by, permissions, || Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_profile_before_commit(name:&str,cwd:&Path,model:&str,allow_write:Option<bool>,allow_exec:Option<bool>,profile:Option<String>,managed:bool,effort:Option<crate::profiles::appearance::ClaudeEffort>,created_by:Option<crate::session::model::SessionCreatedBy>,permissions:Option<CreatePermissions>,before_commit:impl FnOnce() -> anyhow::Result<()>)->anyhow::Result<CutexSessionRecord> {
+    create_selected_profile(name, cwd, model, allow_write, allow_exec, profile, managed, effort, created_by, permissions, None, before_commit)
+}
+
+pub fn create_workflow_session(
+    name: &str, cwd: &Path, model: &str, selected: &crate::profiles::model::StoredAccount,
+    effort: Option<crate::profiles::appearance::ClaudeEffort>, permissions: Option<CreatePermissions>,
+) -> anyhow::Result<CutexSessionRecord> {
+    let account = workflow_account(&selected.id)?;
+    ensure!(account.claude_account == selected.claude_account, "workflow Claude login changed before launch");
+    create_selected_profile(
+        name, cwd, model, None, None, Some(account.id.clone()), false, effort,
+        Some(crate::session::model::SessionCreatedBy::System), permissions, Some(&account), || Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_selected_profile(
+    name: &str, cwd: &Path, model: &str, allow_write: Option<bool>, allow_exec: Option<bool>,
+    profile: Option<String>, managed: bool, effort: Option<crate::profiles::appearance::ClaudeEffort>,
+    created_by: Option<crate::session::model::SessionCreatedBy>, permissions: Option<CreatePermissions>,
+    workflow: Option<&crate::profiles::model::StoredAccount>, before_commit: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<CutexSessionRecord> {
     let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
     ensure!(
         !name.trim().is_empty()
@@ -486,9 +546,19 @@ pub fn create_profile_with_creator(name:&str,cwd:&Path,model:&str,allow_write:Op
         "model required"
     );
     let mut deployment = ClaudeDeployment::selected()?;
+    if let Some(permissions) = &permissions {
+        ensure!(
+            permission_modes_of(&adapter_features(&deployment.adapter_source)).contains(&permissions.mode),
+            "the installed Claude runtime does not offer permission mode `{}`",
+            permissions.mode
+        );
+    }
     // The profile's Claude account decides the login home the session
     // freezes (default = the deployment's shared home, as before accounts).
-    let (account, home) = super::claude_accounts::home_for_profile(profile.as_deref(), &deployment.claude_home)?;
+    let (account, home) = match workflow {
+        Some(account) => super::claude_accounts::workflow_home(account, &deployment.claude_home)?,
+        None => super::claude_accounts::home_for_profile(profile.as_deref(), &deployment.claude_home)?,
+    };
     if account != super::claude_accounts::DEFAULT_ACCOUNT_ID {
         deployment.claude_home = home;
         if super::claude_accounts::api_launch_config(&deployment.claude_home)?.is_some() {
@@ -525,13 +595,27 @@ pub fn create_profile_with_creator(name:&str,cwd:&Path,model:&str,allow_write:Op
     record.exposed_to_backend = true;
     record.registration_class = if managed {crate::agent_bus::model::AgentRegistrationClass::Persistent} else {crate::agent_bus::model::AgentRegistrationClass::LocalOnly};
     record.model_defaults = Some(model.into());
+    let disable_write_and_exec = permissions.as_ref().is_some_and(|permissions| permissions.disable_write_and_exec);
+    let allow_write = if disable_write_and_exec { Some(false) } else { allow_write };
+    let allow_exec = if disable_write_and_exec { Some(false) } else { allow_exec };
+    let initial_permission_mode = permissions.map(|permissions| {
+        record.permission_defaults = Some(permissions.sandbox.clone());
+        record.sandbox_mode = Some(permissions.sandbox);
+        record.approval_policy = Some(permissions.approval);
+        permissions.mode
+    });
     record.reasoning_defaults = effort.map(|v|v.as_str().into());
-    let effort_profile = record.profile.as_deref()
-        .map(crate::profiles::store::account_by_key).transpose()?.flatten();
+    let effort_profile = match workflow {
+        Some(account) => Some(account.clone()),
+        None => record.profile.as_deref().map(crate::profiles::store::account_by_key).transpose()?.flatten(),
+    };
     record.reasoning_resolution = Some(crate::profiles::reasoning::resolve_claude(
         effort_profile.as_ref(), model, effort.map(|value| value.as_str()), None,
     )?);
-    let profile_tools = profile_tools(record.profile.as_deref())?;
+    let profile_tools = match workflow {
+        Some(account) => (account.options.claude.write(), account.options.claude.exec()),
+        None => profile_tools(record.profile.as_deref())?,
+    };
     record.claude_session = Some(ClaudeSession {
         deployment,
         thread_id,
@@ -547,9 +631,10 @@ pub fn create_profile_with_creator(name:&str,cwd:&Path,model:&str,allow_write:Op
         exec_explicit: allow_exec.is_some(),
         native_session_id: None,
         connection_id: None,
-        initial_permission_mode: None,
+        initial_permission_mode,
     });
     let path = cutex_sessions_path()?;
+    before_commit()?;
     with_locked_session_rows(&path, |rows| {
         ensure!(
             !rows
@@ -618,6 +703,16 @@ fn connect_with_timeouts(
     request_timeout: Duration,
     connect_timeout: Duration,
 ) -> anyhow::Result<(AppServerClient, Ready)> {
+    connect_for_operation(session,interactive,request_timeout,connect_timeout,false)
+}
+
+fn connect_for_operation(
+    session: &ClaudeSession,
+    interactive: bool,
+    request_timeout: Duration,
+    connect_timeout: Duration,
+    rewind: bool,
+) -> anyhow::Result<(AppServerClient, Ready)> {
     let ready: Ready =
         serde_json::from_slice(&std::fs::read(session.state_dir.join("server.json"))?)?;
     #[cfg(target_os = "linux")]
@@ -629,6 +724,9 @@ fn connect_with_timeouts(
     });
     if interactive {
         options.extra_capabilities.insert("claudeInteractiveApprovals".to_string(), Value::Bool(true));
+    }
+    if rewind {
+        options.extra_capabilities.insert("cutexMemoryRewindV1".into(),Value::Bool(true));
     }
     options.connect_timeout = connect_timeout;
     options.request_timeout = request_timeout;
@@ -642,6 +740,7 @@ fn connect_with_timeouts(
             && capabilities["ensureThread"] == "claude/thread/ensure",
         "Claude adapter identity/capabilities mismatch"
     );
+    account_switch::verify_adapter_account(session, &capabilities)?;
     Ok((client, ready))
 }
 
@@ -719,13 +818,9 @@ fn validate_model_context_adapter(root: Option<crate::profiles::claude_compactio
     Ok(())
 }
 
-fn apply_profile_runtime(record: &CutexSessionRecord, command: &mut Command, adapter_source: &Path) -> anyhow::Result<(AgentTurnQuestions, bool)> {
+fn apply_profile_runtime(account: Option<&crate::profiles::model::StoredAccount>, command: &mut Command, adapter_source: &Path) -> anyhow::Result<(AgentTurnQuestions, bool)> {
     let default_checkpointing = crate::profiles::settings_api::DEFAULT_CLAUDE_FILE_CHECKPOINTING;
-    let Some(name) = record.profile.as_deref() else { return Ok((AgentTurnQuestions::default(), default_checkpointing)); };
-    let accounts: crate::profiles::model::AccountsStore = serde_json::from_slice(
-        &std::fs::read(crate::config::paths::accounts_path()?)?)?;
-    let account = crate::profiles::lookup::find_account(&accounts, name)?
-        .context("Claude launch profile missing")?;
+    let Some(account) = account else { return Ok((AgentTurnQuestions::default(), default_checkpointing)); };
     let questions = account.options.agent_turn_questions.unwrap_or_default();
     let checkpointing = account.options.claude_file_checkpointing.unwrap_or(default_checkpointing);
     // r290 P13: validate the actual pinned adapter, not the selected deployment.
@@ -743,6 +838,15 @@ fn apply_profile_runtime(record: &CutexSessionRecord, command: &mut Command, ada
             crate::profiles::claude_compaction::models_json(&table).to_string());
     }
     Ok((questions, checkpointing))
+}
+
+/// The profile's environment for the Claude process, then the agent child defaults where the profile set none
+/// (child_defaults): Claude Code's shells inherit both, so no .NET first run writes to the owner's user PATH. The
+/// daemon's own value is inherited as is; later launch layers (code sources) still win.
+fn apply_profile_and_child_env(account: Option<&crate::profiles::model::StoredAccount>, command: &mut Command, adapter_source: &Path) -> anyhow::Result<(AgentTurnQuestions, bool)> {
+    let applied = apply_profile_runtime(account, command, adapter_source)?;
+    crate::launch::child_defaults::apply_missing(command);
+    Ok(applied)
 }
 
 /// The launch text cutex appends to the Claude Code preset system prompt
@@ -793,6 +897,17 @@ fn mcp_tools_descriptor(executable: &std::path::Path, tools: Value, features: &V
     let mut descriptor = json!({"executable": executable, "tools": tools});
     if features["approvalWait"] == true {
         descriptor["approvalWaitSecs"] = json!(crate::approvals::APPROVAL_WAIT_SECS);
+    }
+    descriptor
+}
+
+fn agent_mcp_tools_descriptor(executable: &std::path::Path, tools: Value, features: &Value) -> Value {
+    let mut descriptor = mcp_tools_descriptor(executable, tools, features);
+    // Older adapters ignore this field. Never add these tools to the
+    // launch-time list because grants can change while Claude is running.
+    descriptor["liveTools"] = json!(crate::maintenance::mcp::definitions());
+    if features["liveRoleCatalog"] == true {
+        descriptor["liveRoleCatalog"] = json!(true);
     }
     descriptor
 }
@@ -878,30 +993,69 @@ pub(crate) fn adapter_is_reachable(record: &CutexSessionRecord) -> bool {
 }
 
 fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient, Ready)> {
+    ensure_server_inner(record, None, false)
+}
+
+fn ensure_server_with_claim(
+    record: &CutexSessionRecord,
+    probe_source: Option<&CutexSessionRecord>,
+) -> anyhow::Result<(AppServerClient, Ready)> {
+    ensure_server_inner(record, probe_source, false)
+}
+
+fn ensure_server_for_operation(
+    record: &CutexSessionRecord,
+    rewind: bool,
+) -> anyhow::Result<(AppServerClient, Ready)> {
+    ensure_server_inner(record, None, rewind)
+}
+
+fn ensure_server_inner(
+    record: &CutexSessionRecord,
+    probe_source: Option<&CutexSessionRecord>,
+    rewind: bool,
+) -> anyhow::Result<(AppServerClient, Ready)> {
+    let verification_only = probe_source.is_some();
+    debug_assert!(!(verification_only && rewind));
+    let connect = |session: &ClaudeSession| {
+        connect_for_operation(session, false, Duration::from_secs(60), Duration::from_millis(300), rewind)
+    };
     crate::agent_management::creator_paths::before_start(record)?;
     let session = record
         .claude_session
         .as_ref()
         .context("Claude session missing")?;
-    if let Ok(connected) = connect(session) {
-        return Ok(connected);
+    match connect(session) {
+        Ok(connected) => return Ok(connected),
+        Err(error) if error.is::<account_switch::WrongAdapterAccount>() => return Err(error),
+        Err(_) => {}
     }
     ensure!(!claim_blocks_start(record, crate::platform::process::process_liveness,
         || claim_predates_boot(record).unwrap_or(false)),
         "existing Claude adapter is alive but unreachable; no duplicate server was started");
-    ensure!(same_adapter_claim(&self::record(&record.cutex_session_id)?, record),
+    ensure!(same_adapter_claim(&self::record(&record.cutex_session_id)?, probe_source.unwrap_or(record)),
         "Claude occurrence changed before adapter replacement; reload this session");
     #[cfg(target_os = "linux")]
     linux_scope::verify_empty(record, session)?;
     session.deployment.validate()?;
-    let mcp = if crate::personal_assistants::runtime_policy::normal_agent(record)? {
-        crate::personal_assistants::runtime_policy::verified_current_facade()?
-    } else { std::env::current_exe()?.with_file_name(if cfg!(windows) { "cutex-mcp.exe" } else { "cutex-mcp" }) };
-    ensure!(mcp.is_file(), "Cutex MCP executable missing: {}", mcp.display());
-    write_private_pretty_json_atomic(&session.state_dir.join("cutex-mcp-tools.json"),
-        // Role-filtered at launch, like a stock runtime's tools/list.
-        &mcp_tools_descriptor(&mcp, if record.agent_enabled || record.is_owned_session() {crate::agent_bus::tool_policy::tools_list_for_session(&record.cutex_session_id)["tools"].clone()}else{json!([])},
-            &adapter_features(&session.deployment.adapter_source)), "Claude MCP tools")?;
+    let mcp = if verification_only {
+        None
+    } else if crate::personal_assistants::runtime_policy::normal_agent(record)? {
+        Some(crate::personal_assistants::runtime_policy::verified_current_facade()?)
+    } else { Some(std::env::current_exe()?.with_file_name(if cfg!(windows) { "cutex-mcp.exe" } else { "cutex-mcp" })) };
+    let mcp_config = session.state_dir.join("cutex-mcp-tools.json");
+    if let Some(mcp) = &mcp {
+        ensure!(mcp.is_file(), "Cutex MCP executable missing: {}", mcp.display());
+        let describe = if record.agent_enabled { agent_mcp_tools_descriptor } else { mcp_tools_descriptor };
+        let features = adapter_features(&session.deployment.adapter_source);
+        let mut catalog = describe(mcp, if record.agent_enabled || record.is_owned_session() {
+            crate::agent_bus::tool_policy::tools_list_for_session(&record.cutex_session_id)["tools"].clone()
+        } else { json!([]) }, &features);
+        // Business MCP. Never include these tools in the control/role catalog.
+        job::attach(&mut catalog, record, &features);
+        write_private_pretty_json_atomic(&mcp_config,
+            &crate::agent_bus::mcp::ToolCatalog(&catalog), "Claude MCP tools")?;
+    }
     let log_path = session.state_dir.join("adapter.stderr.log");
     if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
         let previous = session.state_dir.join("adapter.stderr.log.1");
@@ -911,17 +1065,16 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
     let log = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(session.state_dir.join("adapter.stderr.log"))?;
+        .open(&log_path).context("open Claude adapter log")?;
     let stderr_start = log.metadata()?.len();
-    let mut command = Command::new(&session.deployment.python);
+    let mut command = crate::launch::command::claude_backend_command(&session.deployment.python);
     // A different profile also resets an interactive model override when the
     // two profiles happen to have the same default model. A normal restart
     // preserves that override. This launch hint never changes a live owner.
     let profile_launch_path = session.state_dir.join("profile-launch.json");
-    let profile_id = record.profile.as_deref().map(|name| -> anyhow::Result<String> {
-        let store = crate::profiles::settings_api::load_store()?;
-        Ok(crate::profiles::settings_api::find(&store, name).context("Claude launch profile missing")?.id.clone())
-    }).transpose()?;
+    let account = launch_account(record)?;
+    ensure!(record.profile.is_none() || account.is_some(), "Claude launch profile missing");
+    let profile_id = account.as_ref().map(|account| &account.id);
     let profile_launch = json!({"profileId": profile_id});
     let previous_profile = std::fs::read(&profile_launch_path).ok()
         .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
@@ -929,9 +1082,20 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
     // session) is not a profile change: never reset a hand-picked model then.
     command.env("CUTEX_CLAUDE_RESET_LAUNCH_MODEL", if record.profile.is_some()
         && previous_profile.as_ref().is_some_and(|previous| previous != &profile_launch) { "1" } else { "0" });
-    let (agent_turn_questions, checkpointing) = apply_profile_runtime(record, &mut command, &session.deployment.adapter_source)?;
+    let (agent_turn_questions, checkpointing) = apply_profile_and_child_env(account.as_ref(), &mut command, &session.deployment.adapter_source)?;
     // proxy-modes: the Profile's effective proxy (loopback always in NO_PROXY).
-    command.envs(crate::config::proxy_outbound::claude_runtime_proxy_envs(record.profile.as_deref())?);
+    let proxy = account.as_ref().and_then(|account| account.proxy.as_ref());
+    let config = crate::config::store::load_codez_config();
+    command.envs(crate::config::proxy_outbound::runtime_proxy_envs(proxy.or(config.proxy.as_ref())));
+    // Old records can carry either spelling. Preserve the frozen record and
+    // use ordinary paths for the adapter and its launch configuration.
+    #[cfg(windows)]
+    let (launch_state, launch_home) = (
+        &crate::config::paths::windows::external_directory(session.state_dir.clone())?,
+        &crate::config::paths::windows::external_directory(session.deployment.claude_home.clone())?,
+    );
+    #[cfg(not(windows))]
+    let (launch_state, launch_home) = (&session.state_dir, &session.deployment.claude_home);
     command
         .args([
             "-u",
@@ -947,22 +1111,24 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
         .arg("--workspace")
         .arg(&record.cwd)
         .arg("--state-dir")
-        .arg(&session.state_dir)
-        .arg("--cutex-mcp-config")
-        .arg(session.state_dir.join("cutex-mcp-tools.json"))
+        .arg(launch_state)
         .arg("--ready-file")
-        .arg(session.state_dir.join("server.json"))
+        .arg(launch_state.join("server.json"))
         .arg("--claude-cli")
         .arg(&session.deployment.claude_cli)
         .arg("--claude-config-dir")
-        .arg(&session.deployment.claude_home)
+        .arg(launch_home)
         .env("PYTHONPATH", session.deployment.adapter_source.join("src"))
         .current_dir(&record.cwd);
+    if mcp.is_some() {
+        command.arg("--cutex-mcp-config").arg(&mcp_config);
+    }
     #[cfg(all(not(windows), not(target_os = "linux")))]
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
     if let Some(effort) = session.effort {
         command.arg("--effort").arg(effort.as_str());
     }
+    command.envs(super::privacy::CLAUDE.iter().copied());
     command.args(tool_args(record, session)?);
     let features = native_schema(session)["capabilities"]["features"].clone();
     let assistant = crate::personal_assistants::host::is_assistant(record);
@@ -972,53 +1138,44 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
         ensure!(features["personalAssistantAgent"]==true,"this assistant needs a personalAssistantAgent adapter");
         command.arg("--personal-assistant-agent");
     } else if restricted_assistant { command.arg("--personal-assistant"); }
-    if features["externalInput"] == true {
+    if !verification_only && features["externalInput"] == true {
         command.arg("--external-owner-id").arg(&record.cutex_session_id)
             .arg("--external-runtime-generation")
             .arg(record.runtime_generation.checked_add(1).context("generation overflow")?.to_string());
     }
-    if features["externalInput"] == true && features["externalInputImagesSidecar"] == true {
+    if !verification_only && features["externalInput"] == true && features["externalInputImagesSidecar"] == true {
         command.arg("--external-input-images-sidecar").arg(image_sidecar(&record.cutex_session_id,session,record.runtime_generation.checked_add(1).context("generation overflow")?)?);
     }
-    if !restricted_assistant && features["managedSkills"] == true {
+    if !verification_only && !restricted_assistant && features["managedSkills"] == true {
         for path in structure::managed_skill_roots(record)? {
             command.arg("--managed-skills-root").arg(path);
         }
     }
     // API account: the adapter reads the key file named here and gives the
     // key only to this session's Claude Code process.
-    let api_config = session.state_dir.join(super::claude_accounts::API_ACCOUNT_CONFIG_FILE);
-    match super::claude_accounts::api_launch_config(&session.deployment.claude_home)? {
-        Some(mut config) => {
-            ensure!(
-                features["apiAccounts"] == true,
-                "this session's Claude account is an API account; its adapter does not declare features.apiAccounts (needs claude-r7 or newer: cutex human claude repin)"
-            );
-            // r265 key rotation: this runtime keeps the key it started with.
-            // The adapter's key helper re-reads `keyFile`, so point it at a
-            // per-launch private copy instead of the account's mutable file.
-            super::claude_accounts::bind_launch_key(&mut config, &session.state_dir)?;
-            write_private_pretty_json_atomic(&api_config, &config, "Claude API account")?;
-            command.arg("--api-account-config").arg(&api_config);
+    match super::claude_accounts::bind_session_api_account(
+        launch_home,
+        launch_state,
+        features["apiAccounts"] == true,
+    )? {
+        Some(api_config) => {
+            command.arg("--api-account-config").arg(api_config);
         }
         None => {
-            if api_config.exists() {
-                std::fs::remove_file(&api_config)?;
-            }
-            let bound = session.state_dir.join(super::claude_accounts::BOUND_API_KEY_FILE);
-            if bound.exists() {
-                std::fs::remove_file(&bound)?;
-            }
+            #[cfg(windows)]
+            super::privacy::subscription_shell(&mut command, std::env::var_os("CLAUDE_CODE_USE_POWERSHELL_TOOL"));
         }
     }
     // Persistent "always allow" rules of this workspace (claude-permission-rules).
-    permission_rules::prepare_launch(record, session)?;
+    if !verification_only {
+        permission_rules::prepare_launch(record, session).context("prepare Claude workspace permission rules")?;
+    }
     command.args(agent_turn_questions_args(&features, agent_turn_questions));
     command.args(file_checkpointing_args(&features, checkpointing));
     // claude-code-sources: Claude Code settings sources, claude.ai connectors
     // and the host's MCP layers (secret values only in this env). A broken MCP
     // store must not block the agent: warn and launch without these flags.
-    let code_plan = if restricted_assistant {
+    let code_plan = if verification_only || restricted_assistant {
         None
     } else {
         match code_sources::prepare_launch(record, &session.state_dir, &features) {
@@ -1035,19 +1192,31 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
             }
         }
     };
-    if let Some(path) = write_system_append(record, session, &features)? {
-        command.arg("--system-append-file").arg(path);
+    if !verification_only {
+        if let Some(path) = write_system_append(record, session, &features)? {
+            command.arg("--system-append-file").arg(path);
+        }
     }
     // The CLI resolves the current Claude occurrence from the shell's OS ancestry.
     // An ambient identity from the daemon or a previous launch is never a Claude hint.
-    command.env_remove(crate::config::env::CUTEX_AGENT_ID_ENV_VAR);
+    crate::config::env::remove_child_env(&mut command, crate::config::env::CUTEX_AGENT_ID_ENV_VAR);
     #[cfg(target_os = "linux")]
     let (mut command, scope_start_lease) = linux_scope::prepare_command(record, session, command, log)?;
     #[cfg(unix)]
+    let probe_lease = verification_only.then(|| account_switch::probe_launch_lease(session)).transpose()?;
+    #[cfg(unix)]
     {
+        use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
+        let probe_fd = probe_lease.as_ref().map(File::as_raw_fd);
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                // The verification adapter owns this lease even if cutex dies before readiness.
+                if let Some(fd) = probe_fd {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -1061,13 +1230,19 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
     // and a management restart does not touch it.
     #[cfg(windows)]
     let mut child = {
-        let job = crate::platform::windows_job::create_or_join_agent_job(
-            &crate::runtime::process_scope::managed_agent_job_name(&record.cutex_session_id),
-        )?;
-        crate::platform::windows_spawn::spawn_detached_in_job(&command, &log, &job)?
+        let name = if probe_source.is_some() {
+            account_switch::probe_job_name(session)?
+        } else {
+            crate::runtime::process_scope::managed_agent_job_name(&record.cutex_session_id)
+        };
+        let job = crate::platform::windows_job::create_or_join_agent_job(&name)?;
+        crate::platform::windows_spawn::spawn_detached_in_job(&command, &log, &job)
+            .context("launch Claude adapter process")?
     };
     #[cfg(not(windows))]
-    let mut child = command.spawn()?;
+    let mut child = checked_operation!(ProcessStart, command.spawn())?;
+    #[cfg(unix)]
+    drop(probe_lease);
     #[cfg(target_os = "linux")]
     drop(scope_start_lease);
     let launched_process = process_receipt::ProcessIdentity::read(child.id());
@@ -1089,6 +1264,16 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
             break Ok(connected);
         }
         if Instant::now() >= deadline {
+            if probe_source.is_some() {
+                // A probe has no session row or observer to reap it after a
+                // readiness timeout. Stop only its owned child/scope here.
+                #[cfg(windows)]
+                account_switch::stop_probe_job(session)?;
+                #[cfg(target_os = "linux")]
+                linux_scope::stop(record, session)?;
+                #[cfg(all(unix, not(target_os = "linux")))]
+                checked_operation!(ProcessStop, child.kill())?;
+            }
             break Err(anyhow::anyhow!(
                 "Claude adapter startup still unconfirmed; retry Start for {id}; see {log}",
                 id = record.cutex_session_id,
@@ -1118,7 +1303,7 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
     // A CLI may exit while the adapter stays alive. In the long-lived management
     // process this waiter also reaps the child; it never kills it on TUI detach.
     std::thread::spawn(move || {
-        let _ = child.wait();
+        let _ = checked_operation!(ProcessWait, child.wait());
     });
     if result.is_ok() {
         // A hint only: the adapter is already serving, so a failed write must
@@ -1170,24 +1355,6 @@ fn permission_modes_of(features: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Records the permission mode a just-created Claude agent starts in
-/// (`launch.claudePermissionMode`). Refused unless the selected Claude
-/// runtime offers it.
-pub fn set_initial_permission_mode(id: &str, mode: &str) -> anyhow::Result<()> {
-    ensure!(
-        launch_permission_modes().iter().any(|offered| offered == mode),
-        "the installed Claude runtime does not offer the permission mode `{mode}`; update the claude-runtime component"
-    );
-    let path = cutex_sessions_path()?;
-    crate::session::store::update_session_row(&path, id, |current| {
-        let binding = current.claude_session.as_mut().context("Claude session missing")?;
-        binding.initial_permission_mode = Some(mode.to_string());
-        Ok(())
-    })?
-    .context("session removed after creation")?;
-    Ok(())
-}
-
 /// `thread/settings/update` for a starting mode, in the Codex v2 shape the
 /// adapter maps (components/claude-runtime protocol.py `requested_mode`):
 /// plan turns plan mode on over the adapter's default mode.
@@ -1219,6 +1386,44 @@ fn validate_status(session: &ClaudeSession, status: &Value) -> anyhow::Result<()
         }
     }
     Ok(())
+}
+
+fn uncommitted_start_connection(
+    recorded_pid: Option<u32>,
+    recorded_connection: Option<&str>,
+    adapter_pid: u32,
+    connection: &str,
+) -> Option<String> {
+    (recorded_pid != Some(adapter_pid) || recorded_connection != Some(connection))
+        .then(|| connection.to_owned())
+}
+
+fn close_uncommitted_start(
+    connection: &str,
+    mut request: impl FnMut(&str) -> anyhow::Result<Value>,
+) -> anyhow::Result<()> {
+    let current = request("claude/runtime/status")?;
+    if current["connectionId"].as_str() == Some(connection) {
+        request("claude/runtime/close")?;
+    }
+    Ok(())
+}
+
+fn finish_start<T>(
+    committed: anyhow::Result<T>,
+    uncommitted_connection: Option<&str>,
+    cleanup: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<T> {
+    committed.map_err(|error| {
+        if let Some(connection) = uncommitted_connection {
+            if let Err(cleanup_error) = cleanup(connection) {
+                return error.context(format!(
+                    "could not discard uncommitted Claude connection: {cleanup_error:#}"
+                ));
+            }
+        }
+        error
+    })
 }
 
 fn resolve_running_effort(
@@ -1308,6 +1513,7 @@ pub fn start_expected(id: &str, expected_generation: Option<u64>) -> anyhow::Res
     let initial = record(id)?;
     let _lock = lock(initial.claude_session.as_ref().unwrap())?;
     let record = record(id)?;
+    let _account_admission = crate::profiles::cleanup_admission::admit_record(&record)?;
     check_generation(&record, expected_generation)?;
     crate::agent_management::creator_paths::before_start(&record)?;
     ensure!(
@@ -1325,18 +1531,14 @@ pub fn start_expected(id: &str, expected_generation: Option<u64>) -> anyhow::Res
     if record.claude_launch_selection_pending && features["offlineLaunchSelection"] != true {
         return Err(crate::profiles::pinned_selection::UpgradeRequired.into());
     }
-    let pinned_profile = record.profile.as_deref().map(crate::profiles::store::account_by_key).transpose()?.flatten();
+    let pinned_profile = launch_account(&record)?;
     if pinned_profile.as_ref().is_none_or(crate::profiles::reasoning::uses_claude_reference) {
         crate::profiles::claude_models::validate_pinned_selection(
             session, &session.model, session.effort.map(|value| value.as_str()), false,
         )?;
     }
     let supports_effort_resolution = features["resolvedReasoningEffort"] == true;
-    let effort_profile = if record.reasoning_resolution.is_some() {
-        record.profile.as_deref().map(crate::profiles::store::account_by_key).transpose()?.flatten()
-    } else {
-        None
-    };
+    let effort_profile = pinned_profile.filter(|_| record.reasoning_resolution.is_some());
     let mut launch_record = record.clone();
     if record.reasoning_resolution.is_some() && session.effort.is_none() && !supports_effort_resolution {
         // Older adapters only accept a launch flag. Fix Profile inheritance for new
@@ -1346,98 +1548,134 @@ pub fn start_expected(id: &str, expected_generation: Option<u64>) -> anyhow::Res
             launch_record.claude_session.as_mut().unwrap().effort = crate::profiles::appearance::ClaudeEffort::parse(value)?;
         }
     }
-    let (client, ready) = ensure_server(&launch_record)?;
-    let mut ensure_thread = json!({"threadId":session.thread_id,"cwd":record.cwd,"model":session.model,"instructions":session.instructions});
-    if record.claude_launch_selection_pending {
-        if let Some(expected) = &session.native_session_id {
-            let saved = client.handle().request("claude/thread/inspect", json!({"threadId":session.thread_id}))?;
-            ensure!(saved["nativeSession"]["session_id"].as_str() == Some(expected),
-                "Claude native history mapping is missing or changed; restore its saved adapter state before changing its selection");
-        }
-        ensure_thread["launchSelection"] = json!({"effort": session.effort.map(|value| value.as_str())});
-    }
-    client.handle().request("claude/thread/ensure", ensure_thread)?;
-    if let Some(mode) = &session.initial_permission_mode {
-        // Before claude/runtime/start: the adapter stores the mode and the
-        // native session connects in it.
-        let patch = initial_mode_patch(&session.thread_id, mode)?;
-        client.handle().request("thread/settings/update", patch).with_context(|| {
-            format!("the Claude agent could not be put into its permission mode `{mode}`")
-        })?;
-    }
-    if let Some(expected) = &session.native_session_id {
-        let saved = client.handle().request(
-            "claude/thread/inspect",
+    let (client, ready) = crate::agent_management::verify_claim_outside_host_fence(
+        "Claude adapter and thread preparation",
+        || self::record(id),
+        || {
+            let (client, ready) = ensure_server(&launch_record)?;
+            let mut ensure_thread = json!({"threadId":session.thread_id,"cwd":record.cwd,"model":session.model,"instructions":session.instructions});
+            if record.claude_launch_selection_pending {
+                if let Some(expected) = &session.native_session_id {
+                    let saved = client.handle().request("claude/thread/inspect", json!({"threadId":session.thread_id}))?;
+                    ensure!(saved["nativeSession"]["session_id"].as_str() == Some(expected),
+                        "Claude native history mapping is missing or changed; restore its saved adapter state before changing its selection");
+                }
+                ensure_thread["launchSelection"] = json!({"effort": session.effort.map(|value| value.as_str())});
+            }
+            client.handle().request("claude/thread/ensure", ensure_thread)?;
+            if let Some(mode) = &session.initial_permission_mode {
+                // Before claude/runtime/start: the adapter stores the mode and the
+                // native session connects in it.
+                let patch = initial_mode_patch(&session.thread_id, mode)?;
+                client.handle().request("thread/settings/update", patch).with_context(|| {
+                    format!("the Claude agent could not be put into its permission mode `{mode}`")
+                })?;
+            }
+            if let Some(expected) = &session.native_session_id {
+                let saved = client.handle().request(
+                    "claude/thread/inspect",
+                    json!({"threadId":session.thread_id}),
+                )?;
+                ensure!(saved["nativeSession"]["session_id"].as_str() == Some(expected), "Claude native history mapping is missing or changed; restore its saved adapter state before starting");
+            }
+            Ok((client, ready))
+        },
+    )?;
+    crate::agent_management::recheck_automatic_runtime_start(id)?;
+    // The session lane and adapter controller lock serialize this admitted
+    // start. Publish its exact connection only after the binding CAS below.
+    let mut uncommitted_connection = None;
+    let started = crate::agent_management::outside_host_fence(
+        "Claude runtime start and readiness", || -> anyhow::Result<_> {
+        let status = client.handle().request(
+            "claude/runtime/start",
             json!({"threadId":session.thread_id}),
         )?;
-        ensure!(saved["nativeSession"]["session_id"].as_str() == Some(expected), "Claude native history mapping is missing or changed; restore its saved adapter state before starting");
-    }
-    let status = client.handle().request(
-        "claude/runtime/start",
-        json!({"threadId":session.thread_id}),
-    )?;
-    validate_status(session, &status)?;
-    ensure!(
-        matches!(status["state"].as_str(), Some("waiting" | "working")),
-        "Claude runtime is not ready: {}",
-        status["state"]
-    );
-    let native = status["sessionId"]
-        .as_str()
-        .context("Claude native identity missing")?;
-    let connection = status["connectionId"]
-        .as_str()
-        .context("Claude connection identity missing")?;
-    let handshake = crate::profiles::claude_models::ModelHandshake::from_runtime_status(&status);
-    let mut effort_resolution = None;
-    if record.reasoning_resolution.is_some() {
-        let handle = client.handle();
-        match resolve_running_effort(&handle, session, effort_profile.as_ref(), &status, handshake.as_ref(), supports_effort_resolution) {
-            Ok(resolution) => effort_resolution = Some(resolution),
-            Err(error) => {
-                // Do not leave a new, unregistered SDK writer running after
-                // a failed setting application.
-                if record.runtime_pid.is_none() {
-                    let _ = handle.request_with_timeout("claude/runtime/close",
-                        json!({"threadId": session.thread_id}), Duration::from_secs(5));
-                }
-                return Err(error);
+        // A stale PID survives adapter death. Only the same adapter and
+        // connection together identify an already committed runtime.
+        if status["threadId"] == session.thread_id {
+            if let Some(connection) = status["connectionId"].as_str() {
+                uncommitted_connection = uncommitted_start_connection(
+                    record.runtime_pid, session.connection_id.as_deref(), ready.pid, connection,
+                );
             }
         }
-    }
-    let path = cutex_sessions_path()?;
-    crate::session::store::update_session_row(&path, id, |current| {
+        validate_status(session, &status)?;
         ensure!(
-            current.claude_session.as_ref() == Some(session),
-            "Claude configuration changed during start; reload this session"
+            matches!(status["state"].as_str(), Some("waiting" | "working")),
+            "Claude runtime is not ready: {}",
+            status["state"]
         );
-        let binding = current.claude_session.as_mut().unwrap();
-        if binding.connection_id.as_deref() != Some(connection) {
-            current.runtime_generation = current
-                .runtime_generation
-                .checked_add(1)
-                .context("generation overflow")?;
+        account_switch::rebind_lineage(&record, &client, &ready)?;
+        let native = status["sessionId"]
+            .as_str()
+            .context("Claude native identity missing")?;
+        let connection = status["connectionId"]
+            .as_str()
+            .context("Claude connection identity missing")?;
+        let handshake = crate::profiles::claude_models::ModelHandshake::from_runtime_status(&status);
+        let effort_resolution = if record.reasoning_resolution.is_some() {
+            Some(resolve_running_effort(&client.handle(), session, effort_profile.as_ref(), &status, handshake.as_ref(), supports_effort_resolution)?)
+        } else {
+            None
+        };
+        let native = native.to_owned();
+        let connection = connection.to_owned();
+        Ok((status, native, connection, handshake, effort_resolution))
+    });
+    let committed = (|| -> anyhow::Result<_> {
+        let (status, native, connection, handshake, effort_resolution) = started??;
+        crate::agent_management::recheck_automatic_runtime_start(id)?;
+        crate::agent_management::ensure_agent_not_permanently_retired(&record)?;
+        let path = cutex_sessions_path()?;
+        crate::session::store::update_session_row(&path, id, |current| {
+            ensure!(
+                same_adapter_claim(current, &record)
+                    && current.workspace_migration_id == record.workspace_migration_id
+                    && current.cwd == record.cwd
+                    && !current.is_retired(),
+                "Claude configuration changed during start; reload this session"
+            );
+            let binding = current.claude_session.as_mut().unwrap();
+            if binding.connection_id.as_deref() != Some(connection.as_str()) {
+                current.runtime_generation = current
+                    .runtime_generation
+                    .checked_add(1)
+                    .context("generation overflow")?;
+            }
+            binding.connection_id = Some(connection.clone());
+            binding.native_session_id = Some(native.clone());
+            // Applied above; from now on the adapter keeps the thread's mode.
+            binding.initial_permission_mode = None;
+            current.claude_launch_selection_pending = false;
+            current.claude_model_handshake = handshake;
+            if let Some(resolution) = effort_resolution {
+                current.reasoning_resolution = Some(resolution);
+            }
+            current.current_runtime_agent_id = Some(format!("claude.{connection}"));
+            current.runtime_pid = Some(ready.pid);
+            current.updated_at = chrono::Utc::now().to_rfc3339();
+            Ok(())
+        })?
+        .context("session removed during start")?;
+        Ok(status)
+    })();
+    let status = finish_start(committed, uncommitted_connection.as_deref(), |connection| {
+        crate::agent_management::outside_host_fence("discard uncommitted Claude connection", || {
+            let handle = client.handle();
+            let params = json!({"threadId": session.thread_id});
+            close_uncommitted_start(connection, |method| {
+                Ok(handle.request_with_timeout(method, params.clone(), Duration::from_secs(5))?)
+            })
+        })?
+    })?;
+    crate::agent_management::outside_host_fence("Claude runtime bind", || -> anyhow::Result<_> {
+        if adapter_features(&session.deployment.adapter_source)["externalInput"] == true {
+            let current = self::record(id)?;
+            client.handle().request("claude/externalInput/bind", external_bind_params(id,&current)?)?;
         }
-        binding.connection_id = Some(connection.into());
-        binding.native_session_id = Some(native.into());
-        // Applied above; from now on the adapter keeps the thread's mode.
-        binding.initial_permission_mode = None;
-        current.claude_launch_selection_pending = false;
-        current.claude_model_handshake = handshake;
-        if let Some(resolution) = effort_resolution {
-            current.reasoning_resolution = Some(resolution);
-        }
-        current.current_runtime_agent_id = Some(format!("claude.{connection}"));
-        current.runtime_pid = Some(ready.pid);
-        current.updated_at = chrono::Utc::now().to_rfc3339();
-        Ok(())
-    })?
-    .context("session removed during start")?;
-    if adapter_features(&session.deployment.adapter_source)["externalInput"] == true {
-        let current = self::record(id)?;
-        client.handle().request("claude/externalInput/bind", external_bind_params(id,&current)?)?;
-    }
-    refresh_mcp_binding(id)?;
+        refresh_mcp_binding(id)
+    })??;
     Ok(status)
 }
 
@@ -1481,6 +1719,10 @@ pub fn close(id: &str) -> anyhow::Result<Value> {
 }
 
 pub fn close_expected(id: &str, expected_generation: Option<u64>) -> anyhow::Result<Value> {
+    close_expected_with_idle_check(id, expected_generation, false)
+}
+
+fn close_expected_with_idle_check(id: &str, expected_generation: Option<u64>, for_account_switch: bool) -> anyhow::Result<Value> {
     let lane = crate::management::v2::user_input::session_input_lock(id)?;
     let _operation = lane.reserve()?;
     let initial = record(id)?;
@@ -1533,10 +1775,11 @@ pub fn close_expected(id: &str, expected_generation: Option<u64>) -> anyhow::Res
     if let Some(scope) = &scoped_adapter {
         let _ = scope.is_empty()?;
     }
-    let status = client.handle().request(
-        "claude/runtime/close",
-        json!({"threadId":session.thread_id}),
-    )?;
+    let status = if for_account_switch {
+        client.handle().request("claude/accountSwitch/closeIdle", account_switch::params(session, &ready)?)?
+    } else {
+        client.handle().request("claude/runtime/close", json!({"threadId":session.thread_id}))?
+    };
     validate_status(session, &status)?;
     ensure!(
         status["processExitConfirmed"] == true || status["state"] == "offline",
@@ -1556,8 +1799,13 @@ pub fn close_expected(id: &str, expected_generation: Option<u64>) -> anyhow::Res
         }
         return Ok(status);
     }
-    ensure!(clear_ended_claim(&cutex_sessions_path()?, &record)?, "Claude occurrence changed during close; reload this session");
-    client.handle().request("claude/server/shutdown", json!({"runtimeId":ready.runtime_id}))?;
+    if for_account_switch {
+        account_switch::shutdown_adapter(&client, &ready)?;
+        ensure!(clear_ended_claim(&cutex_sessions_path()?, &record)?, "Claude occurrence changed during close; reload this session");
+    } else {
+        ensure!(clear_ended_claim(&cutex_sessions_path()?, &record)?, "Claude occurrence changed during close; reload this session");
+        client.handle().request("claude/server/shutdown", json!({"runtimeId":ready.runtime_id}))?;
+    }
     Ok(status)
     }, |_| true)
 }
@@ -2005,17 +2253,47 @@ fn persist_observed_model_resolution(
     Ok(wrote.unwrap_or(false))
 }
 
+/// A fixed diagnostic tag for counting cold visits. Keep the underlying
+/// transport error available for typed checks, never include it in this log.
+#[derive(Debug)]
+pub struct ColdObservationTimeout;
+
+impl std::fmt::Display for ColdObservationTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Claude cold observation RPC timed out")
+    }
+}
+
+fn classify_cold_error(error: anyhow::Error) -> anyhow::Error {
+    use crate::app_server::client::AppServerClientError;
+    if matches!(error.downcast_ref::<AppServerClientError>(), Some(AppServerClientError::Timeout { .. })) {
+        error.context(ColdObservationTimeout)
+    } else {
+        error
+    }
+}
+
+// The observer visits sessions serially. Charge initialize, capabilities
+// and status to one deadline, without changing interactive launch timeouts
+// or treating an unresponsive adapter as proof of a dead occurrence.
+fn observation_rpcs<T>(started: Instant, probe: impl FnOnce() -> T) -> T {
+    crate::app_server::client::with_rpc_deadline(started + Duration::from_secs(3), probe)
+}
+
 pub fn observation(id: &str) -> anyhow::Result<ClaudeObservation> {
     let record = record(id)?;
     if crate::agent_management::agent_execution_blocked(&record) || record.runtime_pid.is_none() {
         return Err(ClaudeObservationOffline::RuntimeOffline.into());
     }
     let session = record.claude_session.as_ref().unwrap();
-    let (client, ready) = connect(session)?;
-    let status = client.handle().request(
-        "claude/runtime/status",
-        json!({"threadId":session.thread_id}),
-    )?;
+    let (_client, ready, status) = observation_rpcs(Instant::now(), || -> anyhow::Result<_> {
+        let (client, ready) = connect(session)?;
+        let status = client.handle().request(
+            "claude/runtime/status",
+            json!({"threadId":session.thread_id}),
+        )?;
+        Ok((client, ready, status))
+    }).map_err(classify_cold_error)?;
     validate_status(session, &status)?;
     validate_observation_occurrence(session.connection_id.as_deref(), record.runtime_pid, ready.pid, &status)?;
     let endpoint = AppServerEndpoint::LoopbackWebSocket {
@@ -2101,7 +2379,8 @@ pub fn attach_status(id: &str) -> anyhow::Result<std::process::ExitStatus> {
     write_private_pretty_json_atomic(&ui, &json!({"statusLine":order,"statusFile":status_file,
         "useColors":preferences.get("tui").and_then(|t|t.get("status_line_use_colors")).and_then(|v|v.as_bool()).unwrap_or(true),
         "preferencesPath":preferences_path,"cutexBinary":std::env::current_exe()?}), "Claude frontend settings")?;
-    let mut child = Command::new(&session.deployment.python)
+    let mut child = checked_operation!(ProcessStart, crate::launch::command::adapter_command(&session.deployment.python)
+        .envs(super::privacy::CLAUDE.iter().copied())
         .env("CUTEX_AGENT_STATUS", crate::launch::agent_status::for_record(&record))
         .arg("-u")
         .arg(
@@ -2124,9 +2403,9 @@ pub fn attach_status(id: &str) -> anyhow::Result<std::process::ExitStatus> {
         .arg(ui)
         .arg("--resume")
         .arg(&session.thread_id)
-        .spawn()?;
+        .spawn())?;
     drop(runtime_reference);
-    let status = child.wait()?;
+    let status = checked_operation!(ProcessWait, child.wait())?;
     ensure!(
         status.success(),
         "Claude foreground TUI exited {status}; backend was not restarted"
@@ -2136,6 +2415,30 @@ pub fn attach_status(id: &str) -> anyhow::Result<std::process::ExitStatus> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_restart_discards_its_replacement_connection() {
+        use super::*;
+
+        for (adapter_pid, started, current, expected) in [
+            (2, "new", "new", vec!["claude/runtime/status", "claude/runtime/close"]),
+            (1, "original", "original", vec![]),
+            (2, "new", "another", vec!["claude/runtime/status"]),
+            (1, "new", "new", vec!["claude/runtime/status", "claude/runtime/close"]),
+        ] {
+            let mut requests = Vec::new();
+            let candidate = uncommitted_start_connection(Some(1), Some("original"), adapter_pid, started);
+            let committed: anyhow::Result<()> = Err(anyhow::anyhow!("injected binding commit failure"));
+            let error = finish_start(committed, candidate.as_deref(), |connection| {
+                close_uncommitted_start(connection, |method| {
+                    requests.push(method.to_owned());
+                    Ok(json!({"connectionId": current}))
+                })
+            }).unwrap_err();
+            assert_eq!(error.to_string(), "injected binding commit failure");
+            assert_eq!(requests, expected);
+        }
+    }
+
     #[test]
     fn fallback_projects_unreported_effort_with_the_new_alias_target() {
         use super::*;
@@ -2155,6 +2458,42 @@ mod tests {
         assert!(effort["value"].is_null());
         assert!(effort["configured"].is_null());
         assert_eq!(effort["resolvedModel"], "claude-opus-5-5");
+    }
+
+    #[test]
+    fn cold_observer_timeout_diagnostic_is_fixed_and_does_not_prove_offline() {
+        use super::*;
+        use crate::app_server::client::AppServerClientError;
+        let error = classify_cold_error(anyhow::Error::new(
+            AppServerClientError::Timeout { method: "private-method".into() }
+        ).context("private-context"));
+        let tag = error.downcast_ref::<ColdObservationTimeout>().unwrap();
+        assert_eq!(tag.to_string(), "Claude cold observation RPC timed out");
+        assert!(error.downcast_ref::<ClaudeObservationOffline>().is_none());
+        assert!(error.downcast_ref::<AppServerClientError>().is_some());
+        let unrelated = classify_cold_error(anyhow::anyhow!("timed out"));
+        assert!(unrelated.downcast_ref::<ColdObservationTimeout>().is_none());
+    }
+
+    #[test]
+    fn cold_observer_stalled_rpc_exhausts_one_shared_budget_without_proving_offline() {
+        use super::*;
+        use crate::app_server::client::{saturated_event_client_for_test, AppServerClientError};
+        let (client, ready) = saturated_event_client_for_test();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let handle = client.handle();
+        // Simulate most of the visit already spent on initialization. This
+        // actor accepts commands but will never answer a request.
+        let now = Instant::now();
+        let started = now - Duration::from_millis(2900);
+        observation_rpcs(started, || {
+            for method in ["claude/capabilities", "claude/runtime/status"] {
+                let error = handle.request(method, json!({})).unwrap_err();
+                assert!(matches!(error, AppServerClientError::Timeout { .. }));
+            }
+        });
+        assert!(now.elapsed() < Duration::from_millis(800));
+        assert_eq!(handle.request_timeout(), Duration::from_secs(1));
     }
 
     #[test]
@@ -2514,6 +2853,19 @@ mod tests {
     }
 
     #[test]
+    fn claude_process_carries_the_agent_child_defaults_after_the_profile() {
+        let mut command = Command::new("unused-test-command");
+        command.env("DOTNET_NOLOGO", "0");
+        apply_profile_and_child_env(None, &mut command, Path::new("unused-adapter")).unwrap();
+        let env: std::collections::BTreeMap<String, String> = command.get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned()))).collect();
+        for (key, value) in crate::launch::child_defaults::agent_child_env_defaults() {
+            let expected = if key == "DOTNET_NOLOGO" { "0".to_owned() } else { value };
+            assert_eq!(env.get(&key), Some(&expected), "{key}");
+        }
+    }
+
+    #[test]
     fn checkpointing_flag_defaults_on_and_is_compatible_with_old_adapters() {
         assert!(crate::profiles::settings_api::DEFAULT_CLAUDE_FILE_CHECKPOINTING);
         assert_eq!(file_checkpointing_args(&json!({"fileCheckpointing": true}), true),
@@ -2552,12 +2904,34 @@ mod tests {
 
     #[test]
     fn system_append_file_only_for_adapters_that_declare_it() {
+        use crate::config::instance::{scoped_test_selection, Selection};
+
         let root = std::env::temp_dir().join(format!("cutex-claude-append-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
+        let _selection = scoped_test_selection(Selection::Custom(root.join("instance")));
+        // Exercise the Claude append with a browser-enabled host launch default.
+        // Both renders use the same private Profile store.
+        let profiles = serde_json::from_value(json!({
+            "version": crate::profiles::model::STORE_VERSION,
+            "accounts": [
+                {"id": "browser-default", "name": "Browser Default", "browser_tools": true, "browser_tool_surface": "command"},
+                {"id": "append-profile", "name": "New Profile Label", "cli_kind": "claude", "browser_tools": false}
+            ]
+        })).unwrap();
+        crate::profiles::store::save_store(&profiles).unwrap();
+        let config = crate::profiles::model::CodezConfig {
+            default_profile: Some("Browser Default".into()),
+            ..Default::default()
+        };
+        crate::config::atomic::write_pretty_json_atomic(
+            &crate::config::paths::config_path().unwrap(),
+            &config,
+            "Claude append test config",
+        ).unwrap();
         let session = ClaudeSession {
             deployment: ClaudeDeployment {
                 python: "/python".into(),
-                adapter_source: "/adapter".into(),
+                adapter_source: root.join("adapter"),
                 claude_cli: "/claude".into(),
                 claude_home: "/claude-home".into(),
                 tui_binary: "/claude-tui".into(),
@@ -2581,6 +2955,8 @@ mod tests {
             None,
         )
         .unwrap();
+        record.runtime_backend = CutexSessionRuntimeBackend::ClaudeSubscription;
+        record.claude_session = Some(session.clone());
         record.formal_agent_name = Some("Appender".into());
         record.agent_enabled = true;
         for older in [json!(null), json!({}), json!({"systemAppend": false})] {
@@ -2591,8 +2967,15 @@ mod tests {
             .unwrap()
             .expect("declared");
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("# Cutex\n") && text.contains("- Name: Appender (id cutex.append-test)"));
+        assert!(text.starts_with("# Cutex\n") && text.contains("`cutex-agent-identity`"));
+        assert!(!text.contains("Appender"));
+        assert!(!text.contains("When you need to view a web page yourself"));
         assert!(text.contains("# File references"));
+        record.formal_agent_name = Some("Renamed Appender".into());
+        record.profile = Some("New Profile Label".into());
+        let second = write_system_append(&record, &session, &json!({"systemAppend": true}))
+            .unwrap().expect("declared");
+        assert_eq!(text, std::fs::read_to_string(second).unwrap());
         let shipped: Value = serde_json::from_str(include_str!(
             "../../components/claude-runtime/src/cute_claude/features.json"
         ))
@@ -2600,7 +2983,6 @@ mod tests {
         assert_eq!(shipped["features"]["systemAppend"], true);
         assert_eq!(shipped["features"]["systemAppendFile"], true);
         std::fs::write(root.join("AGENTS.md"), format!("{}\nAGENTS_END\n", "rule\n".repeat(4000))).unwrap();
-        record.runtime_backend = CutexSessionRuntimeBackend::ClaudeSubscription;
         for file_append in [false, true] {
             let mut pin = session.clone();
             pin.deployment.adapter_source = root.join(format!("adapter-{file_append}"));

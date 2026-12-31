@@ -2,15 +2,20 @@
 //! preflight). Neither changes what runs: staging only adds an immutable
 //! `releases/<release>/` (and `natives/<version>/`) and records `staged`.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context};
 
-use super::layout::{Layout, CUTEX_EXE, FACADE_EXE};
+use super::layout::Layout;
 use super::manifest::{self, ChannelPointer, ReleaseManifest};
 use super::minisign::PublicKey;
+use super::program_pair::ProgramPair;
 use super::source::Source;
 use super::state::{Available, Check, Installed, Staged, State};
+
+mod source_trust;
+pub(crate) mod space;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const SIGNATURE_SUFFIX: &str = ".minisig";
@@ -117,7 +122,9 @@ pub fn fetch_manifest(
     }
     let parsed = ReleaseManifest::parse(&bytes)?;
     parsed.validate(channel)?;
-    ensure!(parsed.tag() == tag, "manifest release {} does not belong to tag {tag}", parsed.cutex.release);
+    if expected_sha256.is_none() {
+        ensure!(parsed.tag() == tag, "manifest release {} does not belong to tag {tag}", parsed.cutex.release);
+    }
     Ok((parsed, bytes, signature))
 }
 
@@ -144,6 +151,29 @@ pub fn installed(layout: &Layout) -> Installed {
             published_at: None,
         },
     }
+}
+
+/// The public updater cannot order a private kit against the signed channel.
+/// An absent manifest still allows the initial upgrade from a service install.
+pub fn require_public_upgrade(layout: &Layout) -> anyhow::Result<()> {
+    let unverified = || blocked("installed_manifest_unverified", "cannot verify the installed release manifest; repair the installation before updating");
+    let release = layout.active_release().map_err(|_| unverified())?;
+    super::layout::ensure_label(&release, "installed release").map_err(|_| unverified())?;
+    if crate::components::private_kit_release(layout, &release).map_err(|_| unverified())?.is_some() {
+        return Err(blocked("private_kit_install", "this installation is managed by a private release kit; use the private kit to upgrade it"));
+    }
+    match std::fs::read(layout.release_dir(&release).join(MANIFEST_FILE)) {
+        Ok(bytes) => {
+            ReleaseManifest::parse(&bytes).map_err(|_| unverified())?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if super::integrity::read(layout, &release).is_some_and(|record| record.manifest_sha256.is_some()) {
+                return Err(unverified());
+            }
+        }
+        Err(_) => return Err(unverified()),
+    }
+    Ok(())
 }
 
 /// `installed` with `notes` / `publishedAt` read from the release's
@@ -199,40 +229,54 @@ fn cache_dir(layout: &Layout, release: &str) -> PathBuf {
 /// `check`: read the channel head; record `available` (None when up to
 /// date) and `lastCheckAt` / `lastCheckError`.
 pub fn check(layout: &Layout, source: &Source, keys: &[PublicKey], channel: &str, local: &LocalRuntimes) -> anyhow::Result<Option<Available>> {
-    let installed = installed(layout);
-    let result = (|| -> anyhow::Result<Option<Available>> {
+    let mut checked_install = None;
+    let result = (|| -> anyhow::Result<(Option<Available>, source_trust::Head)> {
+        require_public_upgrade(layout)?;
+        let installed = checked_install.insert(installed(layout));
         let pointer = fetch_pointer(source, keys, channel)?;
-        if pointer.sequence <= installed.sequence || pointer.release == installed.release {
-            return Ok(None);
+        let head = source_trust::Head::from_pointer(&pointer, None);
+        head.verify_pointer(&source_trust::load_state(layout)?, channel, installed)?;
+        if pointer.sequence == installed.sequence {
+            return Ok((None, head));
         }
         let (parsed, bytes, signature) = fetch_manifest(source, keys, channel, &pointer.tag(), Some(&pointer.manifest_sha256))?;
         ensure!(parsed.sequence == pointer.sequence && parsed.cutex.release == pointer.release, "manifest and channel pointer disagree");
-        let available = available_from(&parsed, &pointer.manifest_sha256, &installed, local)?;
-        let cache = cache_dir(layout, &parsed.cutex.release);
-        std::fs::create_dir_all(&cache)?;
-        std::fs::write(cache.join(MANIFEST_FILE), &bytes)?;
-        std::fs::write(cache.join(format!("{MANIFEST_FILE}{SIGNATURE_SUFFIX}")), &signature)?;
-        Ok(Some(available))
+        let mut available = available_from(&parsed, &pointer.manifest_sha256, installed, local)?;
+        available.tag = pointer.tag();
+        source_trust::store_cache(layout, source, channel, &parsed.cutex.release, bytes, signature)?;
+        Ok((Some(available), source_trust::Head::from_pointer(&pointer, parsed.cutex.upgrade_floor)))
     })();
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    State::update(layout, |state| {
-        state.installed = Some(installed.clone());
+    source_trust::update_state(layout, |state| {
+        let result = result.and_then(|(available, head)| {
+            head.record(state, channel, checked_install.as_ref().expect("verified installation"))?;
+            Ok(available)
+        });
+        if let Some(installed) = checked_install {
+            if result.is_ok() && state.staged.as_ref().is_some_and(|s| s.sequence <= installed.sequence) {
+                state.staged = None;
+                state.extra.remove("stagedSourceSha256");
+            }
+            state.installed = Some(installed);
+        }
         state.last_check_at = Some(now);
         match &result {
             Ok(available) => {
                 state.available = available.clone();
                 state.last_check_error = None;
-                if state.staged.as_ref().is_some_and(|s| s.sequence <= installed.sequence) {
-                    state.staged = None;
-                }
             }
             Err(error) => {
-                let code = error.downcast_ref::<UpgradeError>().map_or("check_failed", |e| e.code);
+                let code = error.downcast_ref::<UpgradeError>().map_or("check_failed", |error| {
+                    if error.code == "upgrade_blocked" {
+                        return error.details["reason"].as_str().unwrap_or(error.code);
+                    }
+                    error.code
+                });
                 state.last_check_error = Some(super::state::RunError { code: code.into(), message: format!("{error:#}") });
             }
         }
-    })?;
-    result
+        result
+    })
 }
 
 /// The verified manifest of `release`: the check cache (verified again),
@@ -240,16 +284,9 @@ pub fn check(layout: &Layout, source: &Source, keys: &[PublicKey], channel: &str
 pub fn load_manifest(layout: &Layout, source: &Source, keys: &[PublicKey], channel: &str, release: &str) -> anyhow::Result<(ReleaseManifest, Vec<u8>, String)> {
     manifest::check_release_label(release)?;
     require_keys(keys)?;
-    let cache = cache_dir(layout, release);
-    if let (Ok(bytes), Ok(signature)) =
-        (std::fs::read(cache.join(MANIFEST_FILE)), std::fs::read_to_string(cache.join(format!("{MANIFEST_FILE}{SIGNATURE_SUFFIX}"))))
-    {
-        if super::minisign::verify_text(keys, &bytes, &signature).is_ok() {
-            let parsed = ReleaseManifest::parse(&bytes)?;
-            parsed.validate(channel)?;
-            ensure!(parsed.cutex.release == release, "cached manifest is for another release");
-            return Ok((parsed, bytes, signature));
-        }
+    ensure!(crate::build_info::normalize_channel(channel) == Some(channel), "invalid update channel");
+    if let Some(cached) = source_trust::load_cache(layout, source, keys, channel, release)? {
+        return Ok(cached);
     }
     fetch_manifest(source, keys, channel, &manifest::release_tag(release), None)
 }
@@ -271,12 +308,12 @@ fn rename_into_place(from: &Path, to: &Path) -> anyhow::Result<()> {
 /// Run `exe args…` with a timeout; stdout on success.
 pub fn run_probe(exe: &Path, args: &[&str], timeout: std::time::Duration) -> anyhow::Result<String> {
     let spawn = || {
-        std::process::Command::new(exe)
+        checked_operation!(ProcessStart, std::process::Command::new(exe)
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .spawn())
     };
     // A just-unpacked executable can be briefly "busy" (ETXTBSY) while a
     // child forked by another thread still holds the writer's descriptor.
@@ -293,7 +330,7 @@ pub fn run_probe(exe: &Path, args: &[&str], timeout: std::time::Duration) -> any
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
-            let output = child.wait_with_output()?;
+            let output = checked_operation!(ProcessWait, child.wait_with_output())?;
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             ensure!(
                 status.success(),
@@ -305,8 +342,8 @@ pub fn run_probe(exe: &Path, args: &[&str], timeout: std::time::Duration) -> any
             return Ok(stdout);
         }
         if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
             bail!("{} {} timed out", exe.display(), args.join(" "));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -320,20 +357,29 @@ pub fn preflight(layout: &Layout, keys: &[PublicKey], manifest: &ReleaseManifest
     let mut checks = Vec::new();
     let release = &manifest.cutex.release;
     // Never start a binary that is not the one unpacked from the signed archive.
-    if let Err(error) = super::integrity::verify_executable(layout, keys, release) {
-        checks.push(Check { name: "integrity".into(), ok: false, detail: Some(format!("{error:#}")) });
-        return checks;
-    }
+    let exe = match super::integrity::verify_executable_path(layout, keys, release) {
+        Ok(exe) => exe,
+        Err(error) => return vec![Check { name: "integrity".into(), ok: false, detail: Some(format!("{error:#}")) }],
+    };
     checks.push(Check { name: "integrity".into(), ok: true, detail: None });
-    let exe = layout.release_executable(release);
+    let disk = match preflight_space(layout, manifest, native_dir) {
+        Ok(free) => Check { name: "disk".into(), ok: true, detail: Some(format!("{} MiB minimum free space", free >> 20)) },
+        Err(error) => {
+            checks.push(Check { name: "disk".into(), ok: false, detail: Some(format!("{error:#}")) });
+            return checks;
+        }
+    };
     let probe = |args: &[&str]| run_probe(&exe, args, std::time::Duration::from_secs(60));
     checks.push(match probe(&["--version"]) {
-        Ok(out) if out.contains(release.as_str()) && out.contains(&manifest.cutex.commit[..7]) => {
+        Ok(out) if version_matches(&out, release, &manifest.cutex.commit) => {
             Check { name: "version".into(), ok: true, detail: Some(out.trim().to_string()) }
         }
-        Ok(out) => Check { name: "version".into(), ok: false, detail: Some(format!("expected {release} {}, got `{}`", &manifest.cutex.commit[..7], out.trim())) },
+        Ok(out) => Check { name: "version".into(), ok: false, detail: Some(format!("expected {release} {}, got `{}`", manifest.cutex.commit.get(..7).unwrap_or(&manifest.cutex.commit), out.trim())) },
         Err(error) => Check { name: "version".into(), ok: false, detail: Some(format!("{error:#}")) },
     });
+    if !checks.last().is_some_and(|check| check.ok) {
+        return checks;
+    }
     checks.push(match probe(&["upgrade", "selftest", "--json"]) {
         Ok(out) => match serde_json::from_str::<serde_json::Value>(&out) {
             Ok(value) if value["ok"] == true => Check { name: "selftest".into(), ok: true, detail: None },
@@ -351,15 +397,46 @@ pub fn preflight(layout: &Layout, keys: &[PublicKey], manifest: &ReleaseManifest
             detail: (!missing.is_empty()).then(|| format!("missing {}", missing.join(", "))),
         });
     }
-    let free = fs2::available_space(&layout.base).unwrap_or(u64::MAX);
-    checks.push(Check { name: "disk".into(), ok: free >= SPARE_BYTES, detail: Some(format!("{} MiB free", free >> 20)) });
+    checks.push(disk);
     let active = layout.active_release().ok();
     checks.push(Check {
         name: "rollbackTarget".into(),
-        ok: active.as_ref().is_some_and(|a| layout.release_executable(a).is_file()),
+        ok: active.as_ref().is_some_and(|release| ProgramPair::for_release(release)
+            .is_ok_and(|pair| pair.verify(&layout.release_dir(release)).is_ok())),
         detail: active,
     });
     checks
+}
+
+fn preflight_space(layout: &Layout, manifest: &ReleaseManifest, native: Option<&Path>) -> anyhow::Result<u64> {
+    let release = &manifest.cutex.release;
+    let release_dir = layout.release_dir(release);
+    let mut minimum = space::require_space(&layout.base, SPARE_BYTES)?;
+    for path in [&release_dir, &layout.upgrade_dir(), &layout.staging_dir()] {
+        minimum = minimum.min(space::require_space(path, SPARE_BYTES)?);
+    }
+    if let Some(path) = native {
+        minimum = minimum.min(space::require_space(path, SPARE_BYTES)?);
+    }
+    for (path, _) in crate::components::stage_requirements(layout, manifest) {
+        minimum = minimum.min(space::require_space(&path, SPARE_BYTES)?);
+    }
+    #[cfg(windows)]
+    {
+        minimum = minimum.min(space::require_bin_copy_space(&layout.bin_dir(), &release_dir, ProgramPair::for_release(release)?)?);
+    }
+    Ok(minimum)
+}
+
+fn version_matches(output: &str, release: &str, commit: &str) -> bool {
+    let (Some(commit), Some((product, build))) = (commit.get(..7), output.trim().rsplit_once(" (")) else {
+        return false;
+    };
+    let Some(build) = build.strip_suffix(')') else { return false };
+    match build.split_once(", ") {
+        Some((label, revision)) => label == release && revision.eq_ignore_ascii_case(commit),
+        None => product.split_ascii_whitespace().last() == Some(release) && build.eq_ignore_ascii_case(commit),
+    }
 }
 
 /// `stage`: download, verify, unpack into `releases/<release>/` (and
@@ -372,9 +449,43 @@ pub fn stage(
     release: &str,
     local: &LocalRuntimes,
 ) -> anyhow::Result<Staged> {
+    stage_from_manifest(layout, source, keys, channel, release, local, || {
+        load_manifest(layout, source, keys, channel, release)
+    })
+}
+
+/// Apply additional release constraints before executing any staged probes.
+pub(super) fn stage_checked(
+    layout: &Layout,
+    source: &Source,
+    keys: &[PublicKey],
+    channel: &str,
+    release: &str,
+    local: &LocalRuntimes,
+    check: impl FnOnce(&ReleaseManifest) -> anyhow::Result<()>,
+) -> anyhow::Result<Staged> {
+    stage_from_manifest(layout, source, keys, channel, release, local, || {
+        manifest::check_release_label(release)?;
+        let verified = fetch_manifest(source, keys, channel, &manifest::release_tag(release), None)?;
+        check(&verified.0)?;
+        Ok(verified)
+    })
+}
+
+fn stage_from_manifest(
+    layout: &Layout,
+    source: &Source,
+    keys: &[PublicKey],
+    channel: &str,
+    release: &str,
+    local: &LocalRuntimes,
+    load: impl FnOnce() -> anyhow::Result<(ReleaseManifest, Vec<u8>, String)>,
+) -> anyhow::Result<Staged> {
     ensure!(layout.is_managed(), "not a managed install");
+    require_public_upgrade(layout)?;
     let installed = installed(layout);
-    let (parsed, bytes, signature) = load_manifest(layout, source, keys, channel, release)?;
+    let (parsed, bytes, signature) = load()?;
+    let program_pair = parsed.cutex_program_pair()?;
     if parsed.sequence <= installed.sequence {
         return Err(upgrade_error(409, "downgrade_refused", format!(
             "release {release} (sequence {}) is not newer than the installed {} (sequence {})",
@@ -382,28 +493,27 @@ pub fn stage(
         )));
     }
     let manifest_sha = manifest::sha256_hex(&bytes);
+    source_trust::verify_stage(&source_trust::load_state(layout)?, channel, &parsed, &manifest_sha)?;
     let available = available_from(&parsed, &manifest_sha, &installed, local)?;
     let artifact = parsed.cutex_artifact()?.clone();
+    space::require_space(&layout.staging_dir(), SPARE_BYTES)?;
     let staging = layout.staging_dir().join(format!("{release}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
     std::fs::create_dir_all(&staging)?;
     let result = (|| -> anyhow::Result<Option<String>> {
-        let free = fs2::available_space(&layout.base).unwrap_or(u64::MAX);
-        let native_size = parsed.native_artifact().map_or(0, |a| a.size);
-        let component_size = crate::components::stage_bytes(layout, &parsed);
-        ensure!(
-            free >= artifact.size.saturating_mul(4) + native_size.saturating_mul(4) + component_size.saturating_mul(4) + SPARE_BYTES,
-            "not enough disk space under {} ({} MiB free)",
-            layout.base.display(),
-            free >> 20
-        );
         // cutex release
         let target = layout.release_dir(release);
-        let existing = target.join(MANIFEST_FILE).is_file();
+        let existing = match std::fs::symlink_metadata(&target) {
+            Ok(_) => {
+                super::program_pair::require_directory(&target)?;
+                ensure!(target.join(MANIFEST_FILE).is_file(), "releases/{release} exists but is incomplete; remove it first");
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context("inspect staged release directory"),
+        };
         if existing {
             let existing = std::fs::read(target.join(MANIFEST_FILE))?;
             ensure!(manifest::sha256_hex(&existing) == manifest_sha, "releases/{release} exists with another manifest");
-        } else {
-            ensure!(!target.exists(), "releases/{release} exists but is incomplete; remove it first");
         }
         // The release file record (integrity.rs) binds the unpacked
         // executables to this signed manifest; a release dir without one
@@ -415,13 +525,34 @@ pub fn stage(
                     && r.manifest_sha256.as_deref() == Some(manifest_sha.as_str())
                     && r.artifact_sha256.as_deref() == Some(artifact.sha256.as_str())
             });
+        let native_download = parsed.native.as_ref().zip(parsed.native_artifact()).filter(|(native, _)| {
+            !layout.native_dir(&native.version).join(NATIVE_APP_SERVER).is_file()
+        });
+        let components = crate::components::stage_requirements(layout, &parsed);
+        let mut sizes = vec![
+            if recorded { 0 } else { artifact.size },
+            native_download.map_or(0, |(_, archive)| archive.size),
+        ];
+        sizes.extend(components.iter().map(|(_, size)| *size));
+        let required = space::staging_budget(&sizes)?;
+        space::require_space(&staging, required)?;
+        space::require_space(&layout.upgrade_dir(), SPARE_BYTES)?;
+        if !existing {
+            space::require_atomic_placement(&staging, &layout.releases_dir(), required)?;
+        }
+        if native_download.is_some() {
+            space::require_atomic_placement(&staging, &layout.natives_dir(), required)?;
+        }
+        for (parent, _) in &components {
+            space::require_atomic_placement(&staging, parent, required)?;
+        }
         if !recorded {
             let archive = staging.join(&artifact.name);
             source.download(&artifact.tag.clone().unwrap_or_else(|| parsed.tag()), &artifact.name, &archive, artifact.size, &artifact.sha256)?;
             let unpacked = staging.join("release");
-            super::archive::unpack_tar_gz_file(&archive, &unpacked)?;
-            require_files(&unpacked, &[CUTEX_EXE, FACADE_EXE], "cutex")?;
-            let hashes = super::integrity::file_hashes_in(&unpacked)?;
+            let entries = super::archive::unpack_tar_gz_file_with_budget(&archive, &unpacked, space::unpack_budget(&staging)?)?;
+            program_pair.verify_archive(&entries)?;
+            let hashes = super::integrity::file_hashes_in_for_release(&unpacked, release)?;
             if existing {
                 ensure!(
                     super::integrity::file_hashes(layout, release)? == hashes,
@@ -442,16 +573,16 @@ pub fn stage(
                 let archive = staging.join(&artifact.name);
                 source.download(&artifact.tag.clone().unwrap_or_else(|| parsed.tag()), &artifact.name, &archive, artifact.size, &artifact.sha256)?;
                 let unpacked = staging.join("native");
-                super::archive::unpack_tar_gz_file(&archive, &unpacked)?;
+                super::archive::unpack_tar_gz_file_with_budget(&archive, &unpacked, space::unpack_budget(&staging)?)?;
                 require_files(&unpacked, &[NATIVE_APP_SERVER, NATIVE_CODE_MODE_HOST, NATIVE_SCHEMA], "native")?;
                 ensure!(!dir.exists(), "natives/{} exists but is incomplete; remove it first", native.version);
                 rename_into_place(&unpacked, &dir)?;
             }
             native_version = Some(native.version.clone());
         }
-        // New versions of installed components (selected at the swap; a
-        // failure here is retried there and never fails the stage).
-        for note in crate::components::stage_installed(layout, &parsed, Some(source)) {
+        // Optional package failures can be retried at the swap. Capacity and
+        // volume failures must defer the upgrade before the runner is admitted.
+        for note in crate::components::stage_installed_checked(layout, &parsed, Some(source))? {
             eprintln!("cutex upgrade stage: component {note}");
         }
         Ok(native_version)
@@ -468,12 +599,15 @@ pub fn stage(
         preflight: checks,
         native_version,
     };
-    State::update(layout, |state| {
+    source_trust::update_state(layout, |state| -> anyhow::Result<()> {
+        source_trust::verify_stage(state, channel, &parsed, &manifest_sha)?;
         state.installed = Some(installed.clone());
         state.staged = Some(staged.clone());
+        state.extra.insert("stagedSourceSha256".into(), serde_json::json!(source_trust::source_sha256(source)));
         if state.available.as_ref().is_none_or(|a| a.sequence <= available.sequence) {
             state.available = Some(available);
         }
+        Ok(())
     })?;
     Ok(staged)
 }
@@ -485,7 +619,9 @@ pub fn staged_manifest(layout: &Layout, keys: &[PublicKey], release: &str) -> an
     let bytes = std::fs::read(dir.join(MANIFEST_FILE)).with_context(|| format!("release {release} is not staged"))?;
     let signature = std::fs::read_to_string(dir.join(format!("{MANIFEST_FILE}{SIGNATURE_SUFFIX}")))?;
     super::minisign::verify_text(keys, &bytes, &signature)?;
-    ReleaseManifest::parse(&bytes)
+    let parsed = ReleaseManifest::parse(&bytes)?;
+    ensure!(parsed.cutex.release == release, "staged manifest is for another release");
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -493,7 +629,7 @@ pub(crate) mod fixtures {
     //! A signed release published into a local source directory.
     use super::*;
     use crate::upgrade::archive::writer::{tar_gz, Item};
-    use crate::upgrade::layout::InstallRecord;
+    use crate::upgrade::layout::{InstallRecord, CUTEX_EXE};
     use crate::upgrade::minisign::test_key::TestKey;
 
     pub fn temp(tag: &str) -> PathBuf {
@@ -524,11 +660,16 @@ pub(crate) mod fixtures {
         std::fs::create_dir_all(&dir).unwrap();
         let mut m = manifest::fixtures::manifest(release, sequence);
         let exe = fake_cutex(release, &m.cutex.commit, true);
+        let pair = ProgramPair::for_release(release).unwrap();
+        if pair.main_name() != CUTEX_EXE {
+            m.cutex.artifacts.get_mut(&manifest::platform_key()).unwrap().name =
+                format!("tethys-une-core-{release}-{}.tar.gz", manifest::platform_key());
+        }
         // The license files the release builds put next to the executables (build-cutex.sh,
         // build-natives.sh): extra regular files at the archive root, unpacked and otherwise ignored.
         let archive = tar_gz(&[
-            Item::File { path: CUTEX_EXE, data: &exe, mode: 0o755 },
-            Item::File { path: FACADE_EXE, data: b"facade", mode: 0o755 },
+            Item::File { path: pair.main_name(), data: &exe, mode: 0o755 },
+            Item::File { path: pair.facade_name(), data: b"facade", mode: 0o755 },
             Item::File { path: "LICENSE", data: b"license", mode: 0o644 },
             Item::File { path: "NOTICE", data: b"notice", mode: 0o644 },
             Item::File { path: "THIRD_PARTY_NOTICES.md", data: b"# Third-party notices\n", mode: 0o644 },
@@ -566,14 +707,20 @@ pub(crate) mod fixtures {
             });
         }
         tweak(&mut m);
+        sign_manifest(root, key, &m);
+        Published { manifest: m }
+    }
+
+    pub(super) fn sign_manifest(root: &Path, key: &TestKey, m: &ReleaseManifest) {
+        let dir = root.join(m.tag());
         let bytes = serde_json::to_vec_pretty(&m).unwrap();
         std::fs::write(dir.join(MANIFEST_FILE), &bytes).unwrap();
         std::fs::write(dir.join("manifest.json.minisig"), key.sign(&bytes, true, "file:manifest.json")).unwrap();
         let pointer = ChannelPointer {
             schema: manifest::CHANNEL_SCHEMA.into(),
             channel: "release".into(),
-            sequence,
-            release: release.into(),
+            sequence: m.sequence,
+            release: m.cutex.release.clone(),
             tag: None,
             manifest_sha256: manifest::sha256_hex(&bytes),
             published_at: None,
@@ -583,7 +730,6 @@ pub(crate) mod fixtures {
         let bytes = serde_json::to_vec(&pointer).unwrap();
         std::fs::write(channel.join(CHANNEL_FILE), &bytes).unwrap();
         std::fs::write(channel.join("channel.json.minisig"), key.sign(&bytes, false, "file:channel.json")).unwrap();
-        Published { manifest: m }
     }
 
     /// A managed install with `release` active (fake executables).
@@ -592,18 +738,27 @@ pub(crate) mod fixtures {
         let dir = layout.release_dir(release);
         std::fs::create_dir_all(&dir).unwrap();
         let m = manifest::fixtures::manifest(release, sequence);
-        std::fs::write(dir.join(CUTEX_EXE), fake_cutex(release, &m.cutex.commit, true)).unwrap();
+        let pair = ProgramPair::for_release(release).unwrap();
+        std::fs::write(dir.join(pair.main_name()), fake_cutex(release, &m.cutex.commit, true)).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.join(CUTEX_EXE), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(dir.join(pair.main_name()), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        std::fs::write(dir.join(FACADE_EXE), b"facade").unwrap();
+        std::fs::write(dir.join(pair.facade_name()), b"facade").unwrap();
         if sequence > 0 {
             std::fs::write(dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
         }
         #[cfg(unix)]
         crate::upgrade::layout::point_current(&layout, release).unwrap();
+        #[cfg(windows)]
+        {
+            let bin = layout.bin_dir();
+            std::fs::create_dir(&bin).unwrap();
+            for name in pair.names() {
+                std::fs::copy(dir.join(name), bin.join(name)).unwrap();
+            }
+        }
         let manifest_bytes = std::fs::read(dir.join(MANIFEST_FILE)).ok();
         crate::upgrade::integrity::record(
             &layout,
@@ -638,6 +793,216 @@ mod tests {
     use super::*;
     use crate::upgrade::manifest::{MigrationClass, Mode};
     use crate::upgrade::minisign::test_key::TestKey;
+
+    #[test]
+    fn bridge_stages_next_program_by_signed_version_and_rejects_mcp_replacement() {
+        let layout = installed_layout("0.3.0", 40);
+        let root = temp("renamed-source");
+        let key = TestKey::new(4);
+        let keys = [key.public()];
+        let published = publish(&root, &key, "0.3.1", 41, None, |_| {});
+        assert!(published.manifest.cutex_artifact().unwrap().name.starts_with("tethys-une-core-"));
+        let source = Source::Dir { root: root.clone() };
+        let local = LocalRuntimes::default();
+        assert_eq!(check(&layout, &source, &keys, "release", &local).unwrap().unwrap().release, "0.3.1");
+        let staged = stage(&layout, &source, &keys, "release", "0.3.1", &local).unwrap();
+        assert!(staged.preflight_ok, "{:?}", staged.preflight);
+        let pair = ProgramPair::for_release("0.3.1").unwrap();
+        let path = crate::upgrade::integrity::verify_executable_path(&layout, &keys, "0.3.1").unwrap();
+        assert_eq!(path, layout.release_dir("0.3.1").join(pair.main_name()));
+        assert!(crate::upgrade::integrity::verify_executable(&layout, &keys, "0.3.0").is_ok());
+        std::fs::write(layout.release_dir("0.3.1").join(pair.facade_name()), b"substituted facade").unwrap();
+        assert!(crate::upgrade::integrity::verify_executable(&layout, &keys, "0.3.1").is_err());
+        std::fs::remove_dir_all(layout.base).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn signed_archive_with_missing_old_or_duplicate_program_entries_is_refused() {
+        use crate::upgrade::archive::writer::{tar_gz, Item};
+        let layout = installed_layout("0.3.0", 40);
+        let key = TestKey::new(4);
+        let keys = [key.public()];
+        let new = ProgramPair::for_release("0.3.1").unwrap();
+        let old = ProgramPair::for_release("0.3.0").unwrap();
+        let local = LocalRuntimes::default();
+        for names in [
+            vec![new.main_name()],
+            old.names().to_vec(),
+            vec![new.main_name(), new.facade_name(), old.main_name()],
+            vec![new.main_name(), new.facade_name(), new.main_name()],
+        ] {
+            let root = temp("invalid-program-pair");
+            let mut published = publish(&root, &key, "0.3.1", 41, None, |_| {}).manifest;
+            let entries: Vec<_> = names.iter().map(|name| Item::File { path: name, data: b"synthetic", mode: 0o755 }).collect();
+            let bytes = tar_gz(&entries);
+            let release_dir = root.join(published.tag());
+            let artifact = published.cutex.artifacts.get_mut(&manifest::platform_key()).unwrap();
+            std::fs::write(release_dir.join(&artifact.name), &bytes).unwrap();
+            artifact.sha256 = manifest::sha256_hex(&bytes);
+            artifact.size = bytes.len() as u64;
+            sign_manifest(&root, &key, &published);
+            let source = Source::Dir { root: root.clone() };
+            let error = stage(&layout, &source, &keys, "release", "0.3.1", &local).unwrap_err();
+            assert!(format!("{error:#}").contains("backend program"), "{error:#}");
+            assert!(!layout.release_dir("0.3.1").exists());
+            assert_eq!(layout.active_release().unwrap(), "0.3.0");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        std::fs::remove_dir_all(layout.base).unwrap();
+    }
+
+    #[test]
+    fn version_probe_requires_exact_release_and_revision() {
+        let commit = "123456789abcdef";
+        assert!(version_matches("TethysUNE Core 0.3.1 (0.3.1, 1234567)\n", "0.3.1", commit));
+        assert!(version_matches("cutex 0.3.1 (1234567)", "0.3.1", commit));
+        assert!(!version_matches("cutex 0.3.10 (0.3.10, 1234567)", "0.3.1", commit));
+        assert!(!version_matches("cutex 0.3.1 (0.3.1, 12345670)", "0.3.1", commit));
+    }
+
+    #[test]
+    fn unverified_disk_blocks_staging_and_preflight_probes() {
+        let layout = installed_layout("0.3.0", 40);
+        let root = temp("disk-source");
+        let key = TestKey::new(1);
+        let keys = [key.public()];
+        let local = LocalRuntimes::default();
+        let source = Source::Dir { root: root.clone() };
+        publish(&root, &key, "0.3.1", 41, None, |_| {});
+        std::fs::write(layout.staging_dir(), b"file in place of the staging directory").unwrap();
+        let error = stage(&layout, &source, &keys, "release", "0.3.1", &local).unwrap_err();
+        assert_eq!(error.downcast_ref::<UpgradeError>().unwrap().code, "disk_space_unverified");
+        assert!(!layout.release_dir("0.3.1").exists());
+        let installed = manifest::fixtures::manifest("0.3.0", 40);
+        let checks = preflight(&layout, &keys, &installed, None);
+        assert_eq!(checks.iter().map(|check| (check.name.as_str(), check.ok)).collect::<Vec<_>>(),
+            vec![("integrity", true), ("disk", false)]);
+        for path in [layout.base, root] {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn unverified_component_destination_blocks_before_the_release_is_published() {
+        use crate::components;
+        let layout = installed_layout("0.3.0", 40);
+        let root = temp("component-volume-source");
+        let source = Source::Dir { root: root.clone() };
+        let key = TestKey::new(1);
+        let keys = [key.public()];
+        let component = "job-service";
+        components::save_state(&layout, &[(component.into(), components::Entry {
+            selected: "1.0.0".into(),
+            origin: components::ORIGIN_SIGNED.into(),
+            installed_at: "synthetic".into(),
+            last_error: None,
+        })].into_iter().collect()).unwrap();
+        let destination = components::components_dir(&layout).join(component);
+        std::fs::write(&destination, b"file in place of the component directory").unwrap();
+        publish(&root, &key, "0.3.1", 41, None, |manifest| {
+            manifest.components.insert(component.into(), manifest::ComponentPart {
+                version: "2.0.0".into(),
+                artifacts: [(manifest::platform_key(), manifest::Artifact {
+                    name: "job-service-2.0.0.tar.gz".into(),
+                    sha256: "1".repeat(64),
+                    size: 10,
+                    tag: None,
+                })].into_iter().collect(),
+            });
+        });
+        let error = stage(&layout, &source, &keys, "release", "0.3.1", &LocalRuntimes::default()).unwrap_err();
+        assert_eq!(error.downcast_ref::<UpgradeError>().unwrap().code, "disk_space_unverified");
+        assert!(!layout.release_dir("0.3.1").exists());
+        assert_eq!(std::fs::read(destination).unwrap(), b"file in place of the component directory");
+        for path in [layout.base, root] {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn channel_watermark_survives_source_changes_and_allows_the_signed_floor() {
+        let layout = installed_layout("0.2.8", 40);
+        let first = temp("head-source");
+        let other = temp("other-source");
+        let key = TestKey::new(1);
+        let keys = [key.public()];
+        let first_source = Source::Dir { root: first.clone() };
+        let other_source = Source::Dir { root: other.clone() };
+        let local = LocalRuntimes::default();
+        publish(&first, &key, "0.2.9", 41, None, |_| {});
+        publish(&first, &key, "0.3.0", 42, None, |_| {});
+        publish(&first, &key, "0.3.1", 43, None, |manifest| {
+            manifest.cutex.upgrade_floor = Some("0.3.0".into());
+        });
+        check(&layout, &first_source, &keys, "release", &local).unwrap();
+        publish(&other, &key, "0.3.0", 42, None, |_| {});
+        let code = |error: anyhow::Error| error.downcast_ref::<UpgradeError>().unwrap().code;
+        assert_eq!(code(check(&layout, &other_source, &keys, "release", &local).unwrap_err()), "channel_rollback");
+        publish(&other, &key, "0.3.1", 43, None, |_| {});
+        assert_eq!(code(check(&layout, &other_source, &keys, "release", &local).unwrap_err()), "channel_sequence_conflict");
+        assert_eq!(code(stage(&layout, &other_source, &keys, "release", "0.3.1", &local).unwrap_err()), "channel_sequence_conflict");
+        publish(&other, &key, "0.3.1", 44, None, |_| {});
+        assert_eq!(code(check(&layout, &other_source, &keys, "release", &local).unwrap_err()), "channel_sequence_conflict");
+        assert_eq!(code(stage(&layout, &first_source, &keys, "release", "0.2.9", &local).unwrap_err()), "channel_rollback");
+        assert!(stage(&layout, &first_source, &keys, "release", "0.3.0", &local).unwrap().preflight_ok);
+        assert_eq!(State::load(&layout).available.unwrap().sequence, 43);
+        let retried = check(&layout, &first_source, &keys, "release", &local).unwrap().unwrap();
+        assert_eq!(retried.sequence, 43);
+        for root in [layout.base, first, other] {
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_wrong_cache_signature_fails_closed_until_a_verified_check_replaces_it() {
+        let layout = installed_layout("0.3.0", 40);
+        let root = temp("cache-source");
+        let key = TestKey::new(1);
+        let keys = [key.public()];
+        let local = LocalRuntimes::default();
+        let source = Source::Dir { root: root.clone() };
+        publish(&root, &key, "0.3.1", 41, None, |_| {});
+        check(&layout, &source, &keys, "release", &local).unwrap();
+        let path = cache_dir(&layout, "0.3.1").join("release")
+            .join(source_trust::source_sha256(&source)).join("signed-manifest.json");
+        let mut entry: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let other_key = TestKey::new(2);
+        entry["signature"] = serde_json::json!(other_key.sign(entry["manifest"].as_str().unwrap().as_bytes(), false, "file:manifest.json"));
+        std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
+        for _ in 0..2 {
+            let error = stage(&layout, &source, &keys, "release", "0.3.1", &local).unwrap_err();
+            assert_eq!(error.downcast_ref::<UpgradeError>().unwrap().code, "signature_invalid");
+            assert!(!layout.release_dir("0.3.1").exists());
+        }
+        check(&layout, &source, &keys, "release", &local).unwrap();
+        assert!(stage(&layout, &source, &keys, "release", "0.3.1", &local).unwrap().preflight_ok);
+        for root in [layout.base, root] {
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unreadable_channel_state_cannot_reset_the_watermark() {
+        let layout = installed_layout("0.3.0", 40);
+        let root = temp("channel-state-source");
+        let key = TestKey::new(1);
+        let keys = [key.public()];
+        let local = LocalRuntimes::default();
+        let source = Source::Dir { root: root.clone() };
+        publish(&root, &key, "0.3.1", 41, None, |_| {});
+        check(&layout, &source, &keys, "release", &local).unwrap();
+        let bad = b"{\"verifiedChannelHead:release\": ";
+        std::fs::write(layout.state_path(), bad).unwrap();
+        assert!(check(&layout, &source, &keys, "release", &local).is_err());
+        assert!(stage(&layout, &source, &keys, "release", "0.3.1", &local).is_err());
+        assert_eq!(std::fs::read(layout.state_path()).unwrap(), bad);
+        assert!(!layout.release_dir("0.3.1").exists());
+        for path in [layout.base, root] {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
 
     #[test]
     fn installed_carries_the_manifest_notes() {

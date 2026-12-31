@@ -552,7 +552,7 @@ impl OwnerNotifyStore {
         mutate: impl FnOnce(&mut OwnerNotifyState) -> T,
     ) -> anyhow::Result<T> {
         let predicate = format!(
-            "agent=? AND safety_id IN ({})",
+            "agent=? AND (safety_open=1 OR safety_id IN ({}))",
             vec!["?"; blocks.len()].join(",")
         );
         let mut args = vec![SqlValue::Text(agent.into())];
@@ -998,7 +998,7 @@ mod tests {
 
     #[test]
     fn notification_writer_child() {
-        let Some(root) = std::env::var_os("CUTEX_S10_NOTIFY_CHILD_ROOT") else {
+        let Some(root) = crate::config::env::var_os("CUTEX_S10_NOTIFY_CHILD_ROOT") else {
             return;
         };
         let root = std::path::PathBuf::from(root);
@@ -1054,6 +1054,7 @@ mod tests {
                     "owner_notify::sql::tests::notification_writer_child",
                     "--nocapture",
                 ])
+                .env_remove("TETHYS_UNE_S10_NOTIFY_CHILD_ROOT")
                 .env("CUTEX_S10_NOTIFY_CHILD_ROOT", &root)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())

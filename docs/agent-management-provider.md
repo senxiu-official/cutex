@@ -1,13 +1,11 @@
 # Agent Management v1 native provider boundary
 
-See the [backend upgrade guide](backend-upgrade.md) for the 0.2.7 one-way migration and backup requirements.
-
 Agent Management project authority comes only from the authenticated runtime's
 current durable Cutex session and the Agent Management provider store. Agent Bus
 groups are collaboration and discovery labels. Neither `CUTEX_AGENT_GROUPS` nor
 any `project:*` group grants, selects, or implies Agent Management authority.
 
-## CLI contract for the cute-codex 0.150 consumer
+## CLI contract for the cute-codex consumer
 
 Invoke exactly one operation with:
 
@@ -65,19 +63,22 @@ authority is the only Director source: there is no Director seat. The Primary
 Director retains grant/revoke, Project presentation, failure-routing,
 ownership-import, and reservation-reconciliation authority.
 
-An **Agent Operator** is an additive durable grant keyed only by the exact
+A **Deputy** holds an additive durable grant keyed only by the exact
 `ProjectId` and exact Cutex session ID. The grantee must be an active,
-unretired explicit managed Agent in that project. Operators may query the
+unretired explicit managed Agent in that project. Deputies may query the
 project and managed roster and may create, online, offline, restart, close, or
 replace ordinary same-project Agents. They cannot change the Director,
-grant/revoke Operators, change presentation, import ownership, reconcile
+grant/revoke Deputies, change presentation, import ownership, reconcile
 reservations, act on the Primary Director, or disable another privileged
-Operator. Names, cwd, groups, model, profile, runtime IDs, and prose never
+Deputy. Names, cwd, groups, model, profile, runtime IDs, and prose never
 confer this role.
 
+In protocol identifiers, `operator` = Deputy. Keep the original field names,
+operation values and command spellings when calling tools or reading receipts.
+
 An **Observer** is a read-oriented product role, not a persisted Agent
-Management grant in v1. This change does not infer Observer access from an
-Operator grant.
+Management grant in v1. This change does not infer Observer access from a
+Deputy grant.
 
 Removed legacy interfaces (see [r219-removals.md](r219-removals.md)): the Task Service
 Director seat copy, the legacy global `cutex-director` / `cutex-release` seats,
@@ -196,10 +197,9 @@ Agent first. The runtime environment carries
 `CUTEX_MANAGED_AGENT_ISOLATION=windows_job_object:<job>`. Runtimes started
 before this change have no job until their next launch.
 
-Non-Linux, non-Windows platforms, Linux not booted with systemd/cgroup v2, and
-Linux without a reachable user manager or the required
-`systemd-run`/`systemctl` capabilities retain direct process launch. That
-supported fallback is explicit in
+Linux not booted with systemd/cgroup v2, and Linux without a reachable user
+manager or the required `systemd-run`/`systemctl` capabilities, retain direct
+process launch. That fallback is explicit in
 `CUTEX_MANAGED_AGENT_ISOLATION=direct:<reason>` and the Cutex service log.
 Detected systemd scope startup failures do not silently retry outside the
 scope; normal launch readiness fails with the wrapper error in the runtime log.
@@ -227,7 +227,7 @@ successor. It does not bootstrap again or resend the idempotent handoff.
 ## Director rotation (removed with the legacy Task Service)
 
 `director_rotate` (the coupled project-authority + Task Service seat transfer,
-the `authority_transfer_pending` recovery state, and the Operator grant retained
+the `authority_transfer_pending` recovery state, and the Deputy grant retained
 for a predecessor) was removed with the legacy Task Service; see [r219-removals.md](r219-removals.md).
 New requests with it are refused with `tool_removed`, and an in-flight
 `director_rotate` action found on recovery is finished as failed
@@ -250,9 +250,9 @@ drive a persisted state machine (`runtime/owner-rotation/rotations.json`,
 (`handoff_requested` -> `handoff_written`, or `timeout` where the owner chooses
 continue or cancel) -> create the successor unstarted (`successor_created`) ->
 the human mutation `rotate_director` (`authority_epoch` fence, successor must be
-an Active non-Operator candidate as for `assign_director`, epoch + 1, audit
-`director_rotated`, Operator grants and memberships kept, the predecessor stays
-a member) (`authority_rebound`) -> dispose the predecessor (member / operator /
+an Active non-Deputy candidate as for `assign_director`, epoch + 1, audit
+`director_rotated`, Deputy grants and memberships kept, the predecessor stays
+a member) (`authority_rebound`) -> dispose the predecessor (member / Deputy /
 archive; a failure is a warning) (`predecessor_disposed`) -> start the successor
 with a message naming the handoff note (`done`). Cancel works until the
 successor creation begins. After a restart every state resumes; only a
@@ -262,11 +262,11 @@ successor creation without proof of its outcome fails
 
 ## Minimal downstream change
 
-The cute-codex 0.150 handler should remove ambient-project discovery and all
+The cute-codex native handler should remove ambient-project discovery and all
 `CUTEX_AGENT_GROUPS` parsing. Keep `CUTEX_AGENT_ID`, the existing argv operation
 mapping, private request file, timeout, and typed response handling. Add an
 optional `project_id` selector to the native tool/provider request; omit it for
-the common one-project Primary Director or Operator. Continue to reject model-supplied caller,
+the common one-project Primary Director or Deputy. Continue to reject model-supplied caller,
 runtime, Director, or authority claims.
 
 The handler can still compute `request_sha256` from its stable serialized
@@ -275,6 +275,43 @@ match it. For implicit selection, accept one syntactically valid concrete
 project from the typed provider payload and require that same project
 consistently within the payload; the authenticated Cutex provider is the source
 of that resolved value.
+
+## Read back a member action
+
+Use MCP `action_status` with the original `action_id` and
+`tool:"member_replace"` or `tool:"member_runtime"`. The lookup is scoped to
+the initiating Cutex session and reads the durable action by ID. It also works
+after the original HTTP response is lost or the daemon restarts. A call the
+daemon is still handling returns `running`, one waiting for owner review
+returns `awaitingApproval`, and an otherwise incomplete action returns
+`unknown` with its recorded phase and any captured identity.
+`notFound` does not authorize running the action again under a new ID.
+
+A completed replacement includes the persisted replacement receipt. Its
+optional delegation has a separate receipt. If that receipt is unavailable,
+`completionScope:"replacementOnly"` and `taskReceiptAvailable:false` mean
+only the replacement was confirmed. The lookup never forwards a task.
+
+## Native startup diagnostics
+
+A new stock Native occurrence has a 40-second startup deadline shared by its
+listener, WebSocket and initialization, thread startup or resume, and initial
+Agent Bus registration. This deadline also applies to the private creator of
+an empty thread. The runtime must still be the recorded occurrence before the
+listener is accepted. Each daemon admits at most two concurrent Native starts.
+Create, replace, runtime operations and boot auto-online back off on admission
+contention for up to 42 seconds before returning `runtime_start_busy`. This
+allows one full in-flight startup and the last poll to finish. A capacity
+refusal before spawn is safe to retry with the original action ID.
+
+Empty thread creation reserves at least eight seconds of its 40-second
+startup deadline for `thread/start`, leaving up to 32 seconds for process
+launch, listener, connection and initialization. If too little time remains
+to acknowledge the first mutating RPC, creation stops before sending it.
+
+`CUTEX_DEBUG_CREATE_TIMING=1` prints phase durations without request payloads.
+An established runtime keeps the ordinary RPC timeouts. Registration refreshes
+after startup use the usual Agent Bus timeout.
 
 ## Root-only legacy Director ownership import
 
@@ -334,7 +371,7 @@ closed instead of launching again. Success continues the original action and
 uses the original idempotent message identity. A changed payload conflicts and
 a fresh action remains blocked by the unresolved reservation.
 
-Future native bootstrap uses `codex exec --json`. The provider accepts a SID
+For the `codex exec --json` native bootstrap, the provider accepts a SID
 only from the exact JSONL event `{"type":"thread.started","thread_id":"<uuid>"}`
 on stdout. UUIDs in profile diagnostics, stderr, or any other structured event
 are ignored. Missing, conflicting, malformed, or non-UTF-8 structured output
@@ -342,11 +379,11 @@ fails closed. A nonzero command that emitted one valid creation event retains
 that exact SID for the existing captured-session continuation and never
 launches a second native session.
 
-R23 also recognizes the exact historical `native_session_unknown` receipt
+The provider also recognizes the exact historical `native_session_unknown` receipt
 shape emitted when the old wrapper completed nonzero without printing a SID.
 That receipt text is only a reconciliation trigger, not proof of absence. Before
 upgrading it, the lifecycle provider must read the Agent Bus registry, durable
-Cutex session store, the direct cute-alden session registry, native session
+Cutex session store, the session registry of the legacy cute-alden runtime backend, native session
 index, and native rollout tree. Runtime evidence is correlated with the launch
 profile, runtime name, exact requested groups, deterministic cute-alden name,
 and reserved managed cwd as available; those markers are evidence only and
@@ -404,8 +441,8 @@ idempotent reconciliation receipt.
 the bounded workspace projection for an authenticated Agent Management
 principal. The provider store's exact `ProjectId` key is the sole ownership
 identity. Reads require the caller's durable Cutex session to be the current
-Primary Director or an exact active Agent Operator and return only that exact
-project's authority epoch, Primary Director, Agent Operators, ordinary active
+Primary Director or an exact active Deputy and return only that exact
+project's authority epoch, Primary Director, Deputies, ordinary active
 durable Agents, retired durable Agents, and runtime
 observations where available. Groups, cwd, names, runtime IDs, and native Codex
 workspace records never select a project or grant access.
@@ -424,22 +461,22 @@ The terminal UI presents this projection as **Cutex Projects**. The unrelated
 native Codex catalog remains available as the secondary **Workspaces** entry
 and retains its existing create and import operations.
 
-R36 adds a second, explicit read/write adapter for the normal Human TUI. It is
+A second, explicit read/write adapter serves the normal Human TUI. It is
 reachable only through dedicated Management-root HTTP routes. The server mints
 a private, non-serializable Human principal after authenticating that bearer;
 the client request never supplies or fabricates `CUTEX_AGENT_ID`, a Director,
-or an Operator identity. Collection and detail reads preserve the same
+or a Deputy identity. Collection and detail reads preserve the same
 canonical provider authority projection.
 
 Human presentation changes compare both the current project authority epoch
 and presentation revision and record Human/Management provenance without
-mislabeling the Primary Director as the actor. Human Operator grant/revoke
-requests compare both authority epoch and grant-set revision, use a separate
-idempotency domain, and append the same durable Operator audit facts with an
+mislabeling the Primary Director as the actor. Human requests to grant or revoke Deputy access
+compare both authority epoch and grant-set revision, use a separate
+idempotency domain, and append the same durable Deputy audit facts with an
 explicit Human/Management actor marker.
 
 Completed legacy retained-predecessor rotations can be shown as review-only
-Operator repair candidates when their exact successor and authority epoch are
+Deputy repair candidates when their exact successor and authority epoch are
 still current. Projection is read-only: the only repair path is an explicit
 confirmed Human grant through the normal CAS and audit boundary.
 
@@ -478,9 +515,8 @@ envelope, `action_id` idempotency, optional `expected_authority_epoch` /
   change is a single Agent Management commit.
 - `clear_director`: clears the Director of an active Project. The former
   Director stays an ordinary member. Refusals name the blocking precondition:
-  `director_rotation_in_progress` (a Director rotation action recorded before
-  the legacy Task Service was removed is still unresolved; recovery finishes it as failed) and
-  `project_has_agent_operators` (revoke the Operator grants first).
+  `project_has_agent_operators` (revoke the Deputy grants first) and
+  `project_has_no_director`.
 
 These three kinds change Agent Management only. The Director is
 `ProjectAuthority.authorized_director_session` and nothing else; the Task
@@ -494,3 +530,38 @@ Membership, workspace root, project memory, scoped MCP, archive / restore /
 remove all work without a Director; Director-only tools are simply unavailable.
 Workspace root does not yet record a native Codex project trust entry for the
 path (follow-up).
+
+## Management project archive with members
+
+On hosts advertising `features.projectArchiveMembers`, send
+`{"kind":"archive","archive_members":true}` as the operation on
+`POST /v2/agent-management/project-mutations`. The desktop defaults the
+checkbox to on. Omission or false requests project-only archive. This
+option belongs to owner Management, and Personal Assistant project actions
+continue to manage project structure.
+
+The response includes a `member_changes` array when it ran a member batch.
+Each entry contains `cutex_session_id`, `action_id`, and `status`. A
+`skipped` entry includes the backend reason code. Owner pauses, unsettled
+delegations, queued input, work in progress, unverified online runtimes and
+members of another host are protected. Archive and restore report
+`archived` and `restored` respectively on success.
+
+Retain the original `action_id` and operation body on retry. The daemon
+records the project change and the member plan together, then processes
+members independently outside the project mutation lock. Transient errors
+leave unfinished entries recoverable. A member whose safety probes continue
+to fail is skipped on its fifth counted failure or on the next failure once
+ten minutes have elapsed from its first failure. A failure counts only when
+at least 15 seconds have passed since the previous count. Its entry records
+`reason: "probe_failed_repeatedly"`, the underlying `error_code`, and the
+original display message as `error_message` (up to 200 characters).
+Management startup resumes pending batches and a new project restore or
+removal settles a pending batch first.
+
+The existing `{"kind":"restore"}` operation restores eligible soft
+archives from the corresponding owner project archive. Restore entries
+reference the original child through `archive_action_id`. Independently
+archived members are outside this batch. Project restore does not bring
+back member-owned session services that were reclaimed on archive. The
+desktop presents that consequence when offering project restore.

@@ -213,6 +213,9 @@ pub enum WorkClass {
 }
 
 pub fn classify(request: &SimpleHttpRequest) -> WorkClass {
+    if super::file_data::is_data_work(request) {
+        return WorkClass::FileTransfer;
+    }
     let path = request.path.split('?').next().unwrap_or(&request.path);
     // Child ancestry RPCs may wait for native I/O; preserve control capacity.
     if request.method=="POST" && matches!(path,crate::agent_bus::native_subagent::PATH|crate::agent_bus::native_subagent::PROOF_PATH) {
@@ -270,7 +273,7 @@ pub fn classify(request: &SimpleHttpRequest) -> WorkClass {
         return WorkClass::HeavyRead;
     }
     if request.method == "POST"
-        && matches!(path, "/v2/storage/refresh" | "/v2/storage/cleanups/preview")
+        && matches!(path, "/v2/storage/refresh" | "/v2/storage/cleanups/preview" | "/v2/storage/workspace-migrations/preview")
     {
         return WorkClass::HeavyRead;
     }
@@ -1146,9 +1149,10 @@ mod tests {
         // Exhaust real process-global pools only in a child running this one
         // test, so unrelated parallel HTTP tests retain their capacity.
         const CHILD: &str = "CUTEX_TEST_ADMISSION_REFUSAL_CHILD";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::config::env::var_os(CHILD).is_none() {
             let result = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "management::v2::control_capacity::tests::real_connection_and_stream_pools_report_and_recover_in_isolated_process", "--nocapture"])
+                .env_remove(crate::config::env::current_name(CHILD).as_ref())
                 .env(CHILD, "1").output().unwrap();
             assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
             return;

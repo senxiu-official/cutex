@@ -45,6 +45,7 @@ pub fn policy(
     lifetime: ServiceLifetime,
     requested: Option<&str>,
     previous: Option<&ServiceRecord>,
+    purpose: Option<&str>,
 ) -> ServicesResult<IdleStopPreset> {
     if !runtime.supervised() || lifetime != ServiceLifetime::Persistent {
         if requested.is_some() {
@@ -57,7 +58,7 @@ pub fn policy(
     requested.map(IdleStopPreset::parse).unwrap_or_else(|| {
         Ok(previous
             .filter(|r| eligible(r))
-            .map_or(if runtime == ServiceRuntime::Worker { IdleStopPreset::Forever } else { IdleStopPreset::Day }, |r| r.idle_stop_preset))
+            .map_or(if runtime == ServiceRuntime::Worker || purpose == Some("background") { IdleStopPreset::Forever } else { IdleStopPreset::Day }, |r| r.idle_stop_preset))
     })
 }
 
@@ -76,22 +77,25 @@ mod tests {
         let old = old_record();
         assert_eq!(old.idle_stop_preset, IdleStopPreset::Forever);
         assert_eq!(
-            policy(old.runtime, old.lifetime, None, Some(&old)).unwrap(),
+            policy(old.runtime, old.lifetime, None, Some(&old), None).unwrap(),
             IdleStopPreset::Forever
         );
         assert_eq!(
-            policy(old.runtime, old.lifetime, None, None).unwrap(),
+            policy(old.runtime, old.lifetime, None, None, None).unwrap(),
             IdleStopPreset::Day
         );
+        assert_eq!(policy(old.runtime, old.lifetime, None, None, Some("background")).unwrap(), IdleStopPreset::Forever);
+        assert_eq!(policy(ServiceRuntime::Worker, old.lifetime, None, None, None).unwrap(), IdleStopPreset::Forever);
+        assert_eq!(policy(old.runtime, old.lifetime, Some("1h"), None, Some("background")).unwrap(), IdleStopPreset::Hour);
         for preset in ["1h", "24h", "7d", "forever"] {
-            assert!(policy(old.runtime, old.lifetime, Some(preset), Some(&old)).is_ok());
+            assert!(policy(old.runtime, old.lifetime, Some(preset), Some(&old), None).is_ok());
         }
         for preset in ["", "0", "never", "30m"] {
             assert!(IdleStopPreset::parse(preset).is_err());
         }
-        assert!(policy(ServiceRuntime::External, old.lifetime, Some("1h"), None).is_err());
-        assert!(policy(ServiceRuntime::Static, old.lifetime, Some("1h"), None).is_err());
-        assert!(policy(old.runtime, ServiceLifetime::Ephemeral, Some("1h"), None).is_err());
+        assert!(policy(ServiceRuntime::External, old.lifetime, Some("1h"), None, None).is_err());
+        assert!(policy(ServiceRuntime::Static, old.lifetime, Some("1h"), None, None).is_err());
+        assert!(policy(old.runtime, ServiceLifetime::Ephemeral, Some("1h"), None, None).is_err());
     }
     #[test]
     fn idle_sleep_and_failed_attempt_survive_record_roundtrip_separately_from_manual_stop() {
@@ -111,35 +115,31 @@ mod tests {
     fn traffic_active_connections_and_leases_postpone_sleep_but_manual_stop_never_becomes_idle() {
         let start = Utc.with_ymd_and_hms(2026, 11, 4, 0, 0, 0).unwrap();
         let now = start + Duration::hours(2);
-        let life = super::super::lifecycle::Lifecycle::new(start);
+        let life = super::super::lifecycle::Lifecycle::new(now);
         let mut record = old_record();
         record.idle_stop_preset = IdleStopPreset::Hour;
         assert_eq!(
-            life.idle_stop_at(&record, None, None, 0, now),
+            life.idle_stop_at(&record, None, 0, now),
             Some(start + Duration::hours(1))
         );
         let recent = (now - Duration::minutes(10)).to_rfc3339();
         // Explicit Wake starts a fresh period even when old proxy use is stale.
         assert_eq!(
-            life.idle_stop_at(&record, None, Some(&recent), 0, now),
+            life.idle_stop_at(&record, Some(&recent), 0, now),
             Some(now + Duration::minutes(50))
         );
-        assert_eq!(
-            life.idle_stop_at(&record, Some(&recent), None, 0, now),
-            Some(now + Duration::minutes(50))
-        );
-        assert_eq!(life.idle_stop_at(&record, None, None, 1, now), None);
+        assert_eq!(life.idle_stop_at(&record, None, 1, now), None);
         let lease = life.lease(&record.slug, None, None, now).unwrap();
-        assert_eq!(life.idle_stop_at(&record, None, None, 0, now), None);
+        assert_eq!(life.idle_stop_at(&record, None, 0, now), None);
         life.release(&record.slug, &lease.lease_id, now);
         assert_eq!(
-            life.idle_stop_at(&record, None, None, 0, now),
+            life.idle_stop_at(&record, None, 0, now),
             Some(now + Duration::hours(1))
         );
         record.stopped = true;
-        assert_eq!(life.idle_stop_at(&record, None, None, 0, now), None);
+        assert_eq!(life.idle_stop_at(&record, None, 0, now), None);
         record.stopped = false;
         record.stopped_idle_at = Some(now.to_rfc3339());
-        assert_eq!(life.idle_stop_at(&record, None, None, 0, now), None);
+        assert_eq!(life.idle_stop_at(&record, None, 0, now), None);
     }
 }

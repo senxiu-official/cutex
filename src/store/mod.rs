@@ -11,6 +11,7 @@
 //! without a manifest entry, or when a whole-state access site is added.
 //! The contract is `.claude/reports/058-s0-contract.md` in cutex-desktop.
 
+pub mod admission_read;
 pub mod cursor;
 pub mod db;
 pub mod domain;
@@ -18,8 +19,12 @@ pub mod keyed;
 pub mod kv;
 pub mod manifest;
 pub mod metrics;
+pub(crate) mod timed_transaction;
 pub mod notify;
+pub mod observer;
 pub mod outbox;
+pub mod sqlite_contention;
+pub(crate) mod upgrade;
 
 #[cfg(test)]
 mod ratchet;

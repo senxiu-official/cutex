@@ -382,7 +382,7 @@ mod tests {
         let relay = Arc::new(Relay::new());
         let identity = DesktopIdentity {
             id: "root:test".into(),
-            valid: Arc::new(|| true),
+            valid: Arc::new(|| Ok(true)),
         };
         let registration = |id: &str, host: &str| Registration {
             device_id: id.into(),

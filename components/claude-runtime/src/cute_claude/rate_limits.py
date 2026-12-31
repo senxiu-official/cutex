@@ -81,7 +81,8 @@ class RateLimits:
             recent = time.time() - row['observedAt'] <= 900 and (row['resetsAt'] is None or row['resetsAt'] > time.time())
             key = 'claude-' + row['id']
             snapshots[key] = {'limitId':key, 'limitName':row['label'],
-                'primary':{'usedPercent':round(row['usedPercent']), 'windowDurationMins':row['windowMinutes'], 'resetsAt':row['resetsAt']} if row['usedPercent'] is not None and recent else None,
+                'primary':{'usedPercent':round(row['usedPercent']), 'usedPercentExact':row['usedPercent'],
+                           'windowDurationMins':row['windowMinutes'], 'resetsAt':row['resetsAt']} if row['usedPercent'] is not None and recent else None,
                 'secondary':None, 'credits':None, 'planType':None}
         # Codex-shaped summary: the 5-hour window is `primary`, the weekly window
         # `secondary` (clients draw these two); every bucket stays by limit id.

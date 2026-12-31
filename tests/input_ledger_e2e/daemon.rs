@@ -87,7 +87,7 @@ impl PrivateHome {
     /// itself be a marked private home under the user profile (owner-private
     /// ACLs on Windows; env.sh sets it up).
     pub fn create(name: &str) -> Self {
-        let base = PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("CUTEX_TEST_PRIVATE_HOME (source env.sh)"));
+        let base = PathBuf::from(cutex::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("CUTEX_TEST_PRIVATE_HOME (source env.sh)"));
         assert!(base.join(".cutex-test-private-home").is_file(), "{} is not a marked private home", base.display());
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             let profile = PathBuf::from(profile);
@@ -105,6 +105,18 @@ impl PrivateHome {
             std::fs::create_dir_all(dir).unwrap();
         }
         Self { root, config_dir, workspace }
+    }
+
+    /// Opt in only when preloading an existing legacy installation. Never
+    /// repair or replace an explicit identity, including a rejection fixture.
+    pub fn seed_existing_instance(&self) {
+        assert!(self.root.join(".cutex-test-private-home").is_file());
+        assert_eq!(self.config_dir, self.root.join(".cutex"));
+        match std::fs::File::create_new(self.config_dir.join("instance-id")) {
+            Ok(mut file) => writeln!(file, "ci-{}", uuid::Uuid::new_v4().simple()).unwrap(),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("seed private instance identity: {err}"),
+        }
     }
 
     pub fn ledger_file(&self) -> PathBuf {
@@ -293,6 +305,9 @@ fn now_rfc3339() -> String {
 /// Session records the daemon imports on first start
 /// (`cutex-sessions.json`), shaped like tests/queue_order_smoke.py.
 pub fn seed_sessions(home: &PrivateHome, agents: &[(&SeededAgentSpec, &FakeRuntime, &Sleeper)], host: Option<String>) -> Vec<String> {
+    // The session host identifies a machine. Several homes may share it,
+    // but each existing database has its own persistent instance-id.
+    home.seed_existing_instance();
     let host = host.unwrap_or_else(cutex::platform::host::current_host_name);
     let mut sessions = serde_json::Map::new();
     let mut ids = Vec::new();
@@ -359,6 +374,46 @@ pub fn seed_sessions(home: &PrivateHome, agents: &[(&SeededAgentSpec, &FakeRunti
     }
     std::fs::write(home.config_dir.join("cutex-sessions.json"), serde_json::to_vec_pretty(&json!({"sessions": sessions})).unwrap()).unwrap();
     ids
+}
+
+#[test]
+fn seeded_sessions_keep_machine_and_instance_identities_separate() {
+    let base = PathBuf::from(cutex::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
+    assert!(base.is_absolute() && base.join(".cutex-test-private-home").is_file());
+    let root = base.join(format!("i{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join(".cutex-test-private-home"), b"ledger identity test").unwrap();
+    let config_dir = root.join(".cutex");
+    let workspace = config_dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let home = PrivateHome { root, config_dir, workspace };
+    let path = home.config_dir.join("instance-id");
+    assert!(!path.exists());
+    {
+        let fake = FakeRuntime::start(Kind::Claude, home.workspace.to_str().unwrap());
+        let sleeper = Sleeper::spawn();
+        let spec = SeededAgentSpec {
+            kind: Kind::Claude, runtime_agent_id: "fixture-agent".into(),
+            thread_name: None, persistent: false, profile: None,
+        };
+        let mut id = None;
+        for host in [Some("shared-machine".to_owned()), None] {
+            let expected = host.clone().unwrap_or_else(cutex::platform::host::current_host_name);
+            let sid = seed_sessions(&home, &[(&spec, &fake, &sleeper)], host).remove(0);
+            let data = std::fs::read(home.config_dir.join("cutex-sessions.json")).unwrap();
+            let record = serde_json::from_slice::<Value>(&data).unwrap();
+            assert_eq!(record["sessions"][&sid]["host_id"], expected);
+            let current = std::fs::read_to_string(&path).unwrap();
+            assert!(cutex::peers::valid_id(current.trim()));
+            assert_ne!(current.trim(), expected);
+            assert_eq!(id.get_or_insert_with(|| current.clone()), &current);
+        }
+    }
+    // An explicit invalid identity must remain invalid.
+    std::fs::write(&path, "ci-tmp-rejected\n").unwrap();
+    home.seed_existing_instance();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "ci-tmp-rejected\n");
+    std::fs::remove_dir_all(&home.root).unwrap();
 }
 
 #[derive(Debug, Clone)]
@@ -480,12 +535,16 @@ impl Daemon {
         let mut command = Command::new(program);
         let root = self.home.root.as_os_str();
         let tmp = self.home.root.join("tmp");
+        // Keep the fixture's old wire names for mixed-version daemons.
+        for key in [
+            "CUTEX_HOME", "CUTEX_TEST_FAKE_EXTERNAL_INPUT", "CUTEX_TEST_TURN_STALL_SECS",
+            "CUTEX_TEST_PRIVATE_HOME", "CUTEX_TEST_FORBID_REAL_HOME", "CUTEX_MANAGEMENT_URL",
+        ] {
+            cutex::config::env::remove_child_env(&mut command, key);
+        }
         command
             .args(args)
             .current_dir(&self.home.workspace)
-            .env_remove("CUTEX_HOME")
-            .env_remove("CUTEX_TEST_FAKE_EXTERNAL_INPUT")
-            .env_remove("CUTEX_TEST_TURN_STALL_SECS")
             .env("HOME", root)
             .env("CUTEX_TEST_PRIVATE_HOME", root)
             .env("CUTEX_TEST_FORBID_REAL_HOME", "1")
@@ -496,8 +555,9 @@ impl Daemon {
             .env("CUTEX_MANAGEMENT_URL", format!("http://127.0.0.1:{}", self.port))
             .stdin(Stdio::null());
         for (key, _) in std::env::vars_os() {
-            let key = key.to_string_lossy().to_string();
-            if key.starts_with("CUTEX_AGENT") || key == "CUTEX_RUNTIME_GENERATION" || key == "CUTEX_OBSERVER_URL" {
+            let upper = key.to_string_lossy().to_ascii_uppercase();
+            let wire = cutex::config::env::legacy_name(&upper);
+            if wire.starts_with("CUTEX_AGENT") || wire == "CUTEX_RUNTIME_GENERATION" || wire == "CUTEX_OBSERVER_URL" {
                 command.env_remove(key);
             }
         }
@@ -624,6 +684,16 @@ impl Daemon {
     }
     fn mcp_call_with_token(&self, runtime_agent_id:&str, generation:u64, thread:&str, tool:&str,
         arguments:Value, token:&str) -> Result<Value,String> {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments, "_meta": {"threadId": thread}}});
+        self.mcp_request(runtime_agent_id, generation, token, tool, call)
+    }
+    pub fn mcp_catalog_as_agent(&self, runtime_agent_id:&str, session_id:&str, thread:&str) -> Value {
+        let token = cutex::agent_bus::agent_auth::agent_credential(&self.bus_token_from_config(),runtime_agent_id,session_id);
+        self.mcp_request(runtime_agent_id, 1, &token, "tools/list", json!({"jsonrpc":"2.0","id":1,
+            "method":"tools/list","params":{"_meta":{"threadId":thread}}})).unwrap()["result"]["tools"].take()
+    }
+    fn mcp_request(&self, runtime_agent_id:&str, generation:u64, token:&str, tool:&str, call:Value) -> Result<Value,String> {
         let program = option_env!("CARGO_BIN_EXE_cutex-mcp").map(PathBuf::from).unwrap_or_else(|| {
             Path::new(env!("CARGO_BIN_EXE_cutex")).with_file_name(if cfg!(windows) { "cutex-mcp.exe" } else { "cutex-mcp" })
         });
@@ -637,8 +707,6 @@ impl Daemon {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": tool, "arguments": arguments, "_meta": {"threadId": thread}}});
         let mut child = command.spawn().map_err(|e| format!("spawn cutex-mcp: {e}"))?;
         child.stdin.take().unwrap().write_all(format!("{call}\n").as_bytes()).map_err(|e| e.to_string())?;
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
@@ -795,6 +863,13 @@ pub fn http_request(port: u16, token: &str, method: &str, path: &str, body: Opti
 pub fn http_request_with_headers(
     port: u16, token: &str, method: &str, path: &str, extra: &[(&str, String)], body: Option<&Value>,
 ) -> std::io::Result<(u16, Value)> {
+    http_response(send_http_request(port, token, method, path, extra, body)?)
+}
+
+// Allow a test to submit another request while the first one waits for a lane.
+pub fn send_http_request(
+    port: u16, token: &str, method: &str, path: &str, extra: &[(&str, String)], body: Option<&Value>,
+) -> std::io::Result<TcpStream> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     let body = body.map(|b| b.to_string());
@@ -804,6 +879,10 @@ pub fn http_request_with_headers(
     if let Some(body) = &body {
         stream.write_all(body.as_bytes())?;
     }
+    Ok(stream)
+}
+
+pub fn http_response(mut stream: TcpStream) -> std::io::Result<(u16, Value)> {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| std::io::Error::other("no HTTP head"))?;

@@ -80,7 +80,7 @@ pub fn receive(peer: &Peer, data: Value) -> Result<Value> {
     Err(Error::new("peer_unavailable", 409))
 }
 
-fn refusal(failure: ResolutionFailure, label: &str) -> Error {
+pub(super) fn refusal(failure: ResolutionFailure, label: &str) -> Error {
     let code = match failure {
         ResolutionFailure::NotFound => "id_not_found",
         ResolutionFailure::Ambiguous { .. } => "id_ambiguous",

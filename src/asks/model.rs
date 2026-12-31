@@ -105,6 +105,7 @@ pub struct AskOptions {
 pub struct AskBody {
     /// Up to the inline brief cap; the full text is in `textArtifact` when
     /// longer.
+    #[cfg_attr(test, serde(deserialize_with = "super::overview_cost::count_text"))]
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_artifact: Option<String>,
@@ -286,6 +287,8 @@ pub struct GateRecord {
 pub struct Activity {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continuation_tool_effect: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continuation_artifact_published: bool,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub continuation_tool_digests: std::collections::BTreeSet<String>,
     // r290 P6: keyed by native item id, scoped to this attempt's bound turn.
@@ -335,6 +338,9 @@ pub struct AttemptStopIntent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     pub requested_at: String,
+    /// Only a verified owner stop may hold the receiver's other queued work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_at: Option<String>,
     pub outcome: StopDispatchOutcome,
@@ -348,6 +354,8 @@ pub enum StopDispatchOutcome { Pending, Claimed, Submitted, Unknown, Unsupported
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttemptRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegation_source_v1: bool,
     // r290 P7: bounded runtime diagnostic; only terminal failures create a delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler_failure: Option<super::handler_failure::HandlerFailure>,
@@ -665,6 +673,7 @@ pub enum RevisionLevel {
 pub struct RevisionRecord {
     /// `v2`, `v3`, …
     pub id: String,
+    #[cfg_attr(test, serde(deserialize_with = "super::overview_cost::count_text"))]
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
@@ -733,6 +742,7 @@ impl AttemptRecord {
     /// A new attempt, written before native submission.
     pub fn submitting(n: u32, native_message_id: String, runtime_generation: u64, submitted_at: String) -> Self {
         Self {
+            delegation_source_v1: false,
             handler_failure: None,
             n,
             admission_occurrence: 0,
@@ -782,6 +792,17 @@ impl AttemptRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_origin: Option<crate::workflows::model::StepOrigin>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assistant_project_route: bool,
+    /// New local asks created while the member-request rule was enabled
+    /// recheck it before their first attempt. Existing work is grandfathered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_request_policy: bool,
+    /// Requester's authenticated project at creation. Routing project may instead be the target's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_project_id: Option<String>,
     /// Owner/Director decision 2026-11-14: an explicit new admission is a new input.
     #[serde(default, skip_serializing_if = "occurrence_zero")]
     pub admission_occurrence: u64,
@@ -802,6 +823,7 @@ pub struct AskRecord {
     pub remote: Option<crate::peers::model::Remote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_inbound: Option<crate::peers::model::Inbound>,
+    #[cfg_attr(test, serde(deserialize_with = "super::overview_cost::count_ask"))]
     pub ask_id: String,
     /// Client-known idempotency key (§6.1), unique per requester.
     pub action_id: String,
@@ -1334,6 +1356,8 @@ pub struct AdmissionLease {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventOutboxRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegation_source_v1: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic_batch_id: Option<String>,
     /// A held Stop-answer may be observed after manual resume, only on this
@@ -1377,6 +1401,9 @@ pub struct EventOutboxRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdmissionPause {
+    /// Absent on pre-r355 rows. Legacy identity is scoped to the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_id: Option<String>,
     pub cutex_session_id: String,
     pub by: PausedBy,
     pub since: String,

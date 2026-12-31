@@ -13,6 +13,7 @@ async def test_personal_assistant_receives_only_its_coordination_surface(ph):
     _, _, bridge = await begin(ph)
     options = ph.sdk.clients[0].options
     assert options.tools == []
+    assert 'SendMessage' in options.disallowed_tools
     assert options.agents == {}
     assert options.strict_mcp_config
     assert options.setting_sources == []
@@ -39,8 +40,16 @@ async def test_agent_role_keeps_normal_sdk_tools_and_exact_prompt(ph):
     _, _, bridge = await begin(ph)
     options = ph.sdk.clients[0].options
     assert options.tools == {'type': 'preset', 'preset': 'claude_code'}
+    assert 'SendMessage' in options.disallowed_tools
+    assert 'SendMessage' not in ph.engine.settings.preset_append('')
     assert PA_ROLE_PROMPT in ph.engine.settings.preset_append('', 'auto')
     assert ph.engine.settings.preset_append(PA_ROLE_PROMPT, 'auto').count(PA_ROLE_PROMPT) == 1
+    previous = PA_ROLE_PROMPT.replace('shared groups, provider accounts,', 'shared groups, profiles,')
+    compatible = ph.engine.settings.preset_append(previous, 'auto')
+    assert compatible.count('[personal_assistant_role]') == 1
+    assert previous in compatible
+    legacy = '# Personal Assistant\n\n你的职责是协调项目、跟进进展和提醒主人。'
+    assert PA_ROLE_PROMPT not in ph.engine.settings.preset_append(legacy, 'auto')
     assert options.agents != {}
     # The legacy flag is independent and keeps its existing default.
     assert not ph.engine.settings.personal_assistant

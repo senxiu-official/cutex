@@ -13,6 +13,15 @@ pub struct RelayError {
     pub code: &'static str,
     pub status: u16,
 }
+pub const CLICK_DIALOG_V1: &str = "browser-click-dialog-v1";
+pub const ACTION_BATCH_V1: &str = "browser-action-batch-v1";
+pub const LOCATOR_V1: &str = "browser-locator-v1";
+pub const ACTION_BATCH_READBACK_V1: &str = "browser-action-batch-readback-v1";
+pub const ACTION_EVIDENCE_V1: &str = "browser-action-evidence-v1";
+pub const ERROR_DETAIL_V1: &str = "browser-error-detail-v1";
+pub(crate) const DIALOG_ACCEPT_NEEDS_BOUND_CLICK: &str = "dialog_accept_needs_bound_click";
+pub(crate) const DIALOG_PROMPT_NEEDS_EXPLICIT_TEXT: &str = "dialog_prompt_needs_explicit_text";
+pub(crate) const CLICK_WITH_DIALOG_RULE: &str = "click_with_dialog";
 pub type Result<T> = std::result::Result<T, RelayError>;
 impl RelayError {
     pub fn new(code: &'static str) -> Self {
@@ -27,14 +36,15 @@ impl RelayError {
                 | "lease_conflict"
                 | "request_result_not_retained"
                 | "script_running" => 409,
-                "busy" | "browser_unavailable" | "idempotency_capacity_exceeded" | "script_runtime_unavailable" => 503,
-                "message_too_large" => 413,
+                "persistence_unavailable" | "busy" | "browser_unavailable" | "idempotency_capacity_exceeded" | "script_runtime_unavailable"
+                | "browser_file_unavailable" | "file_storage_unavailable" => 503,
+                "message_too_large" | "browser_file_too_large" | "file_too_large" => 413,
                 _ => 400,
             },
         }
     }
     pub fn value(self) -> Value {
-        json!({"error":{"code":self.code,"message":self.code,"retryable":matches!(self.code,"busy"|"idempotency_capacity_exceeded"),"details":{}}})
+        json!({"error":{"code":self.code,"message":self.code,"retryable":matches!(self.code,"persistence_unavailable"|"busy"|"idempotency_capacity_exceeded"),"details":{}}})
     }
     /// Provider exceptions are untrusted. Only stable protocol codes may cross
     /// this boundary; in particular the shell's typed scope refusal is retained.
@@ -45,7 +55,18 @@ impl RelayError {
             "unsupported_provider" => "unsupported_provider",
             "permission_denied" => "permission_denied",
             "browser_disabled" => "browser_disabled",
+            "persistence_unavailable" => "persistence_unavailable",
             "browser_unavailable" => "browser_unavailable",
+            "browser_file_unavailable" => "browser_file_unavailable",
+            "browser_file_too_large" => "browser_file_too_large",
+            "browser_download_not_found" => "browser_download_not_found",
+            "file_unavailable" => "file_unavailable",
+            "file_storage_unavailable" => "file_storage_unavailable",
+            "file_too_large" => "file_too_large",
+            "file_name_too_long" => "file_name_too_long",
+            "file_digest_mismatch" => "file_digest_mismatch",
+            "file_digest_unavailable" => "file_digest_unavailable",
+            "file_source_changed" => "file_source_changed",
             "target_closed" => "target_closed",
             "lease_revoked" => "lease_revoked",
             "lease_ended_desktop_restarted" => "lease_ended_desktop_restarted",
@@ -116,6 +137,8 @@ pub fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
 }
 
 pub const IDENTITIES_V1: &str = "browser-identities-v1";
+pub const TAB_OBSERVATION_V1: &str = "browser-tab-observation-v1";
+pub const OPEN_VISIBILITY_V1: &str = "browser-open-visibility-v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -218,7 +241,39 @@ pub struct Empty {}
 pub struct Heartbeat {
     #[serde(default)]
     pub owner_activity: bool,
+    #[serde(default)]
+    pub tabs: Option<Box<serde_json::value::RawValue>>,
 }
+impl Heartbeat {
+    pub fn observations(&self) -> Option<Vec<TabObservation>> {
+        // Optional telemetry can contain an invalid Unicode escape in one title.
+        // Decode the envelope and each observation separately to retain liveness.
+        let raw: Vec<&serde_json::value::RawValue> = serde_json::from_str(self.tabs.as_ref()?.get()).ok()?;
+        if raw.len() > 256 { return None; }
+        Some(raw.into_iter().filter_map(|row| serde_json::from_str(row.get()).ok()).collect())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TabObservation {
+    pub lease_id: String,
+    pub committed_url: Option<String>,
+    pub pending_url: Option<String>,
+    pub title: String,
+    pub page_generation: u64,
+    pub loading: bool,
+    pub controller: TabController,
+    pub availability: TabAvailability,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabController { Agent, Owner }
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabAvailability { Background, ForegroundCheckRequired, Busy, Paused, Unavailable }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

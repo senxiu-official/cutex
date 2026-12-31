@@ -164,10 +164,13 @@ struct StoredCreate {
     request: super::wire::WireCreateV1,
     #[serde(default, skip_serializing_if="Option::is_none")]
     mention_grant_id: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    assistant_member: Option<super::pa_members::Proof>,
 }
 impl From<Create> for StoredCreate {
     fn from(value:Create)->Self {
-        Self{request:super::wire::WireCreateV1::from(&value),mention_grant_id:value.mention_grant_id}
+        Self{request:super::wire::WireCreateV1::from(&value),mention_grant_id:value.mention_grant_id,
+            assistant_member:value.assistant_member}
     }
 }
 impl TryFrom<StoredCreate> for Create {
@@ -175,6 +178,7 @@ impl TryFrom<StoredCreate> for Create {
     fn try_from(value:StoredCreate)->Result<Self,Self::Error>{
         let mut request=Create::try_from(value.request)?;
         request.mention_grant_id=value.mention_grant_id;
+        request.assistant_member=value.assistant_member;
         Ok(request)
     }
 }
@@ -182,6 +186,7 @@ impl TryFrom<StoredCreate> for Create {
 #[serde(into="StoredCreate",try_from="StoredCreate")]
 pub struct Create {
     pub(crate) mention_grant_id:Option<String>,
+    pub(crate) assistant_member: Option<super::pa_members::Proof>,
     pub requester: Requester,
     pub target: String,
     pub title: String,
@@ -198,7 +203,11 @@ impl Create {
         })
     }
     pub fn digest(&self) -> String {
-        super::wire::WireCreateV1::from(self).digest()
+        let wire = super::wire::WireCreateV1::from(self).digest();
+        match &self.assistant_member {
+            None => wire,
+            Some(proof) => crate::approvals::request_digest(&serde_json::json!([super::pa_members::FEATURE, wire, proof])),
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +246,126 @@ pub struct Sync {
     /// Positive scheduler admission observed in an authenticated snapshot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub admitted: bool,
+    /// Last refusal of a create by the receiver's inbound limits. It explains
+    /// `last_error` and never schedules a retry.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_rate_limit"
+    )]
+    pub rate_limit: Option<RateLimit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RateLimitKind {
+    AsksPerHour,
+    MaxOpenAsks,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimit {
+    pub kind: RateLimitKind,
+    /// This host's ID in the receiver's records, not the destination.
+    pub peer_id: String,
+    #[serde(default)]
+    pub sender_session_id: Option<String>,
+    pub limit: u64,
+    pub count: u64,
+    #[serde(default)]
+    pub retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+    pub received_at: String,
+    /// No earlier attempt had an unknown outcome, so this refusal proves that
+    /// the destination has no copy of the delegation.
+    #[serde(default)]
+    pub not_created: bool,
+}
+
+/// Optional display data must not make a stored delegation unreadable.
+fn deserialize_rate_limit<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RateLimit>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+impl RateLimit {
+    /// Accept usage only for this host and, for the hourly limit, this sender.
+    pub(super) fn from_refusal(
+        error: &super::Error,
+        sender: &str,
+        not_created: bool,
+    ) -> Option<Self> {
+        if error.code != "peer_rate_limited" || error.status != 429 {
+            return None;
+        }
+        let value = error.details.get("rateLimit")?;
+        let kind: RateLimitKind = serde_json::from_value(value.get("kind")?.clone()).ok()?;
+        let peer_id = value["peerId"].as_str()?;
+        let limit = value["limit"].as_u64()?;
+        let count = value["count"].as_u64()?;
+        let retry_after_secs = value["retryAfterSecs"].as_u64();
+        if peer_id != super::instance_id()
+            || !(1..=100_000).contains(&limit)
+            || count < limit
+            || retry_after_secs.is_some_and(|secs| !(1..=3600).contains(&secs))
+        {
+            return None;
+        }
+        let (scope, sender_session_id, reset_at) = match kind {
+            RateLimitKind::AsksPerHour => {
+                retry_after_secs?;
+                if value["senderSessionId"] != sender {
+                    return None;
+                }
+                let reset = chrono::DateTime::parse_from_rfc3339(value["resetAt"].as_str()?)
+                    .ok()?
+                    .with_timezone(&chrono::Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                ("peerSender", Some(sender.to_owned()), Some(reset))
+            }
+            // An open delegation has no fixed end, so there is no reset time.
+            RateLimitKind::MaxOpenAsks => ("peer", None, None),
+        };
+        (value["scope"] == scope).then(|| Self {
+            kind,
+            peer_id: peer_id.to_owned(),
+            sender_session_id,
+            limit,
+            count,
+            retry_after_secs,
+            reset_at,
+            received_at: super::now(),
+            not_created,
+        })
+    }
+
+    pub(super) fn view(&self) -> serde_json::Value {
+        let (scope, field) = match self.kind {
+            RateLimitKind::AsksPerHour => ("peerSender", "policy.inbound.asksPerHour"),
+            RateLimitKind::MaxOpenAsks => ("peer", "policy.inbound.maxOpenAsks"),
+        };
+        let mut value = serde_json::json!({
+            "kind": self.kind,
+            "scope": scope,
+            "peerId": self.peer_id,
+            "limit": self.limit,
+            "count": self.count,
+            "retryAfterSecs": self.retry_after_secs,
+            "resetAt": self.reset_at,
+            "receivedAt": self.received_at,
+            "settingsPath": format!("/v2/peers/{}", self.peer_id),
+            "settingsField": field,
+        });
+        if self.kind == RateLimitKind::AsksPerHour {
+            value["senderSessionId"] = serde_json::json!(self.sender_session_id);
+            value["windowSecs"] = serde_json::json!(3600);
+        }
+        value
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -274,11 +403,21 @@ pub struct Snapshot {
     pub remote_state: Option<super::wire::WireSnapshotV1>,
 }
 impl Snapshot {
+    // A wording change alone must not notify the requester a second time.
+    pub(super) fn matches_legacy_unknown_state(&self, raw: &str) -> bool {
+        self.remote_state.as_ref().is_some_and(|state| {
+            let states = state.unknown_states();
+            !states.is_empty() && raw == sanitize_diagnostic(&format!(
+                "对端状态：{}（本机版本不认识）", states.join(", ")
+            ))
+        })
+    }
+
     pub fn unknown_state_message(&self) -> Option<String> {
         let states = self.remote_state.as_ref()?.unknown_states();
         (!states.is_empty()).then(|| {
             sanitize_diagnostic(&format!(
-                "对端状态：{}（本机版本不认识）",
+                "[remoteStateUnknown] This version does not recognize the peer states: {}",
                 states.join(", ")
             ))
         })
@@ -295,6 +434,9 @@ pub struct Event {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Inbound {
+    /// Local admission decision. Missing on old records, never read from the create DTO.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hourly_exempt: bool,
     #[serde(default)]
     pub dead_letters: Vec<DeadLetter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -63,6 +63,17 @@ while True:
             emit({'fixture_tool': True, 'session_id': sid, 'call_id': pending, 'name': name, 'args': args})
         elif prompt == 'HISTORY':
             reply('|'.join(data['prompts']))
+        elif prompt.startswith('USAGE:'):
+            # One model request with usage, as Claude Code streams it: `message_start`, then the
+            # assistant message (`parent` frames it as a subagent's request).
+            spec = json.loads(prompt[6:])
+            for frame in spec.get('frames', [spec]):
+                parent = {'parent_tool_use_id': frame['parent']} if frame.get('parent') else {}
+                emit({'type': 'stream_event', 'session_id': sid, 'uuid': str(uuid.uuid4()), **parent,
+                      'event': {'type': 'message_start', 'message': {'id': frame['id'], 'usage': frame['usage']}}})
+                emit({'type': 'assistant', 'session_id': sid, 'message_id': frame['id'], 'usage': frame['usage'], **parent,
+                      'content': [{'type': 'text', 'text': '[FIXTURE] usage'}]})
+            reply('done')
         else:
             reply(prompt)
     elif command['type'] == 'tool_result':

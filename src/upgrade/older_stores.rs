@@ -143,6 +143,16 @@ pub(super) fn preflight_worker_services(home: &Path) -> anyhow::Result<()> {
 }
 
 pub(super) fn preflight_rollback(home: &Path, target: &str) -> anyhow::Result<()> {
+    let open = crate::management::v2::delegations::control_queue::rollback_blockers_at(home)?;
+    anyhow::ensure!(open == 0,
+        "target {target} cannot see {open} unresolved owner delegation control(s)");
+    // owner-ingress-v1 (every rollback path, including host.rs): no older
+    // build reads the ingress store.
+    let undelivered = crate::management::v2::owner_ingress::rollback_blockers_at(home)?;
+    anyhow::ensure!(
+        undelivered == 0,
+        "target {target} cannot see {undelivered} received owner message(s) that are not delivered yet; start this build until they are delivered or fail, then roll back"
+    );
     if target.strip_prefix('r').and_then(|number| number.parse::<u64>().ok()).is_none_or(|number| number < 306) {
         crate::personal_assistants::project_rules::preflight_legacy_reader(home)?;
     }
@@ -1464,6 +1474,15 @@ mod tests {
         }).unwrap();
         assert_eq!(asks.archive_before(Some(cutoff), cutoff).unwrap().asks, 1);
         let path = home.join("runtime/management-v2/management-state.sqlite3");
+        // Today's AskStore installs a rebuildable change feed that the r262
+        // fixture did not have. Keep its authoritative hot and cold rows.
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "DROP TRIGGER ask_store_change_insert;
+             DROP TRIGGER ask_store_change_delete;
+             DROP TRIGGER ask_store_change_update;
+             DROP TABLE ask_store_change_log;
+             DROP TABLE ask_store_change_epoch;",
+        ).unwrap();
         let dump = || {
             let db = rusqlite::Connection::open(&path).unwrap();
             ["SELECT * FROM hot_store_meta ORDER BY store", "SELECT * FROM hot_store_rows ORDER BY store,collection,row_key",
@@ -1483,14 +1502,20 @@ mod tests {
             assert!(!home.join("unused-displaced").exists());
         }
         assert_eq!(dump(), before, "no metadata/generation/hot/cold bytes may change");
-        assert!(!asks.snapshot().unwrap().asks.contains_key(&cold_id), "no cold promotion");
-        assert!(asks.history_snapshot().unwrap().asks.contains_key(&cold_id));
+        let hot = crate::management::v2::hot_store::verified_rows(&path, "asks").unwrap().unwrap();
+        let hot = crate::asks::store::ask_state_from_rows(&hot.rows).unwrap();
+        assert!(!hot.asks.contains_key(&cold_id), "no cold promotion");
+        let history = crate::asks::archive::history_rows(&path).unwrap();
+        let history = crate::asks::store::ask_state_from_rows(&history).unwrap();
+        assert!(history.asks.contains_key(&cold_id));
         assert_eq!(std::fs::read(home.join("runtime/asks/asks-v1.json")).ok(), legacy_before, "no legacy JSON export");
         assert!(export_hot_stores(&home, "r262", false).is_err(), "writer fence stays required");
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute("UPDATE asks_archive_rows SET sha256='invalid'", []).unwrap();
-        assert!(preflight(&home, "r262").is_err(), "corrupt cold history must refuse");
-        assert!(preflight(&home, "r263").is_err(), "r263 also refuses corrupt cold history");
+        for target in ["r262", "r263"] {
+            let error = preflight(&home, target).unwrap_err();
+            assert!(format!("{error:#}").contains("ask archive digest mismatch"), "{target}: {error:#}");
+        }
         drop(db);
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -2119,8 +2144,8 @@ mod tests {
     #[test]
     fn r295_preflight_releases_session_snapshot_with_pooling_enabled() {
         const POOL_ROOT: &str = "CUTEX_TEST_SESSION_POOL_ROOT";
-        if let Some(path) = std::env::var_os(POOL_ROOT) {
-            assert!(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none());
+        if let Some(path) = crate::config::env::var_os(POOL_ROOT) {
+            assert!(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").is_none());
             let root = PathBuf::from(path);
             assert_eq!(std::env::temp_dir().canonicalize().unwrap(), root.canonicalize().unwrap());
             let home = root.join("fixture");
@@ -2160,8 +2185,11 @@ mod tests {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .current_dir(&home)
+            .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME")
             .env_remove("CUTEX_TEST_PRIVATE_HOME")
+            .env_remove("TETHYS_UNE_TEST_FORBID_REAL_HOME")
             .env("CUTEX_TEST_FORBID_REAL_HOME", "1")
+            .env_remove(crate::config::env::current_name(POOL_ROOT).as_ref())
             .env(POOL_ROOT, &temp.0)
             .env("TEMP", &temp.0)
             .env("TMP", &temp.0)

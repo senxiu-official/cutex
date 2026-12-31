@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:member-scopes",
+  "title": "Project member scopes",
+  "type": "object",
+  "required": ["members"],
+  "additionalProperties": false,
+  "properties": {
+    "members": { "type": "array", "items": { "$ref": "#/$defs/memberScope" } }
+  },
+  "$defs": {
+    "memberScope": {
+      "type": "object",
+      "required": ["projectId", "sessionId", "scope"],
+      "additionalProperties": false,
+      "properties": {
+        "projectId": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "scope": { "type": ["string", "null"], "maxLength": 80 }
+      }
+    }
+  }
+}

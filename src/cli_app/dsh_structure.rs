@@ -18,6 +18,7 @@
 //!   copied under a new native ID into the NEW agent's own DSH home, with its
 //!   attachments; the source runtime, online or not, is not touched. The fork
 //!   keeps the source Profile, model, effort and pinned DSH deployment.
+use cutex::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -103,7 +104,7 @@ fn run_ops_within(session: &DshSession, config: Value, timeout: Duration) -> any
                 command.env(key, value);
             }
         }
-        let child = command.spawn().context("starting the DSH session operation")?;
+        let child = checked_operation!(ProcessStart, command.spawn()).context("starting the DSH session operation")?;
         let output = wait_for_ops(child, timeout, OPS_MAX_RESULT)?;
         let text = String::from_utf8_lossy(&output.stdout);
         let line = text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
@@ -157,8 +158,8 @@ fn wait_for_ops(mut child: std::process::Child, timeout: Duration, max_result: u
         receiver
     }
     let reap = |child: &mut std::process::Child| {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = checked_operation!(ProcessStop, child.kill());
+        let _ = checked_operation!(ProcessWait, child.wait());
     };
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         reap(&mut child);
@@ -180,13 +181,13 @@ fn wait_for_ops(mut child: std::process::Child, timeout: Duration, max_result: u
             reap(&mut child);
             anyhow::bail!("the DSH session operation timed out");
         }
-        std::thread::sleep(Duration::from_millis(20));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(20)));
     };
     // The pipes close with the child; a leftover holder of them does not
     // keep this past the deadline.
     let collect = |receiver: mpsc::Receiver<std::io::Result<Vec<u8>>>| -> anyhow::Result<Vec<u8>> {
         let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(1));
-        Ok(receiver.recv_timeout(wait).context("the DSH session operation's output did not end")??)
+        Ok(checked_operation!(ThreadWait, receiver.recv_timeout(wait)).context("the DSH session operation's output did not end")??)
     };
     let stdout = collect(stdout)?;
     ensure!(!too_large.load(Ordering::SeqCst), "the DSH session operation's result exceeds {max_result} bytes");
@@ -271,17 +272,48 @@ fn refusal_code(error: &anyhow::Error) -> Option<&str> {
 /// state directory (timeline, native DSH home with sessions and attachments,
 /// launch files). Moved whole into the recovery directory; the runtime was
 /// stopped by the caller. Returns whether anything was moved.
-pub(crate) fn move_state(record: &CutexSessionRecord, directory: &Path) -> anyhow::Result<bool> {
+pub(crate) fn move_state(
+    record: &CutexSessionRecord,
+    directory: &Path,
+    guard: cutex::management::v2::session_delete::SessionStateGuard,
+) -> anyhow::Result<bool> {
     let Some(session) = &record.dsh_session else { return Ok(false) };
-    if !session.state_dir.exists() {
-        return Ok(false);
+    #[cfg(windows)]
+    {
+        if !guard.verify(record)? {
+            return Ok(false);
+        }
+        {
+            let (path, _intent_parent) = guard.pin_state_file(&intent_path(session))?;
+            if let Some(mut intent) = read_intent(&path)? {
+                let mut held = Vec::new();
+                for (from, to) in intent.moves.iter_mut().skip(intent.done) {
+                    for file in [from, to] {
+                        let (physical, parents) = guard.pin_state_file(file)?;
+                        *file = physical;
+                        held.extend(parents);
+                    }
+                }
+                run_intent(&path, intent)?;
+            }
+        }
+        // Both directories are under the same runtime root. A failed
+        // handle-relative rename must never fall back to copy/remove by path.
+        guard.move_to(directory, "dsh-state")
     }
-    let expected = cutex::config::paths::runtime_dir()?.join(session.flavor.state_root()).join(&record.cutex_session_id);
-    ensure!(session.state_dir == expected, "the DSH state directory is not the agent's own ({})", session.state_dir.display());
-    finish_pending_revert(session)?;
-    move_dir(&session.state_dir, &directory.join("dsh-state"))
-        .with_context(|| format!("moving the DSH state {}", session.state_dir.display()))?;
-    Ok(true)
+    #[cfg(not(windows))]
+    {
+        let _ = guard;
+        if !session.state_dir.exists() {
+            return Ok(false);
+        }
+        let expected = cutex::config::paths::runtime_dir()?.join(session.flavor.state_root()).join(&record.cutex_session_id);
+        ensure!(cutex::config::paths::same_managed_directory(&session.state_dir, &expected)?, "the DSH state directory is not the agent's own ({})", session.state_dir.display());
+        finish_pending_revert(session)?;
+        move_dir(&expected, &directory.join("dsh-state"))
+            .with_context(|| format!("moving the DSH state {}", session.state_dir.display()))?;
+        Ok(true)
+    }
 }
 
 /// Rename, or copy and remove across file systems. Never follows symlinks.
@@ -372,12 +404,18 @@ fn run_intent(path: &Path, mut intent: RevertIntent) -> anyhow::Result<()> {
 /// Finish a revert swap a crash interrupted. Only renames; idempotent.
 pub(crate) fn finish_pending_revert(session: &DshSession) -> anyhow::Result<()> {
     let path = intent_path(session);
-    let intent: RevertIntent = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("unreadable DSH revert intent")?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    run_intent(&path, intent)
+    if let Some(intent) = read_intent(&path)? {
+        run_intent(&path, intent)?;
+    }
+    Ok(())
+}
+
+fn read_intent(path: &Path) -> anyhow::Result<Option<RevertIntent>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).context("unreadable DSH revert intent")?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn revert_failure(code: &str, error: anyhow::Error) -> UserInputExecutionError {
@@ -421,9 +459,14 @@ pub(crate) fn revert(cutex_session_id: &str, before: &str, rewind_files: bool) -
             false,
         ));
     }
+    let preflight_code = if cutex::management::v2::history_revert::current_review_id().is_some() {
+        "history_revert_refused"
+    } else {
+        "history_revert_failed"
+    };
     let lane = super::app_server_user_input::session_input_lock(cutex_session_id)
-        .map_err(|e| revert_failure("history_revert_failed", e))?;
-    let reservation = lane.reserve().map_err(|e| error_with("history_revert_failed", format!("{e:?}"), true))?;
+        .map_err(|e| revert_failure(preflight_code, e))?;
+    let reservation = lane.reserve().map_err(|e| error_with(preflight_code, format!("{e:?}"), true))?;
     let record = load_record(cutex_session_id).map_err(|e| revert_failure("session_not_found", e))?;
     let session = record.dsh_session.clone().ok_or_else(|| error_with("history_revert_unsupported", "not a DSH agent".into(), false))?;
     if !ops_supported(&session) {
@@ -436,7 +479,7 @@ pub(crate) fn revert(cutex_session_id: &str, before: &str, rewind_files: bool) -
     if let Some(turn) = super::app_server_runtime::runtime_manager().status(cutex_session_id).ok().flatten().and_then(|s| s.active_turn_id) {
         // Same wording as the Claude adapter, which the desktop recognises.
         return Err(error(
-            "history_revert_failed",
+            preflight_code,
             "interrupt the active turn before changing session history",
             true,
             json!({ "activeTurnId": turn }),
@@ -571,6 +614,14 @@ fn commit_revert(record: &CutexSessionRecord, session: &DshSession, native: &str
         // place, and the fresh timeline would just re-project it.
         moves.push((staged_log, log.clone()));
         let receipt_path = directory.join("receipt.json");
+        let mut input_ledger_targets = std::collections::BTreeMap::new();
+        if cutex::management::v2::input_ledger::enabled() {
+            let removed: Vec<String> = serde_json::from_value(prepared["removedTurnIds"].clone())?;
+            let ledger = cutex::management::v2::input_ledger::default_ledger()?;
+            for record in ledger.turn_records(&record.cutex_session_id, &removed)? {
+                input_ledger_targets.insert(record.input_id, record.rev);
+            }
+        }
         let mut receipt = json!({
             "actionId": action_id, "cutexSessionId": record.cutex_session_id, "threadId": session.thread_id,
             "nativeSessionId": native, "revertedBeforeTurnId": before,
@@ -578,7 +629,11 @@ fn commit_revert(record: &CutexSessionRecord, session: &DshSession, native: &str
             "throughSeq": prepared["throughSeq"], "filesRestored": false,
             "backupPath": backup, "receiptPath": receipt_path, "recoveryDirectory": directory,
             "status": "swapping", "startedAt": chrono::Utc::now().to_rfc3339(),
+            "inputLedgerTargets": input_ledger_targets,
         });
+        if let Some(id) = cutex::management::v2::history_revert::current_review_id() {
+            receipt["revertReviewId"] = json!(id);
+        }
         cutex::config::atomic::write_private_pretty_json_atomic(&receipt_path, &receipt, "DSH revert receipt")?;
         let intent = RevertIntent { action_id: action_id.clone(), moves, done: 0 };
         let intent_file = intent_path(session);
@@ -782,7 +837,7 @@ pub(crate) fn fork(
             history_bytes,
             cold_cache: false,
         };
-        cutex::session::fork::save(&id, &origin)?;
+        cutex::session::fork::save_with_reminder(&id, &origin, request.reminder_policy)?;
         cutex::session::store::with_locked_session_rows(&path, |rows| {
             ensure!(!rows.sessions().any(|(_, r)| r.formal_agent_name.as_deref() == Some(&name)), "agent name changed during fork");
             rows.insert_session(id.clone(), record.clone());
@@ -830,6 +885,50 @@ mod tests {
             "native_session_id": "native", "spike": false,
         }))
         .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dsh_delete_pins_state_through_revert_and_moves_without_overwrite() -> anyhow::Result<()> {
+        use cutex::management::v2::session_delete::{check_project_member_storage, SessionStateGuard};
+        use std::fs;
+        let home = crate::cli_app::test_home::IsolatedTestHome::new("dsh-pin")?;
+        let id = "cutex.dsh-pin";
+        let runtime = cutex::config::paths::runtime_dir()?;
+        let parent = runtime.join("dsh");
+        let state = parent.join(id);
+        let recovery = runtime.join("session-deletes/test");
+        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&recovery)?;
+        let mut record = CutexSessionRecord::new(
+            id.into(), None, "host".into(), home.root().display().to_string(), None,
+        )?;
+        record.runtime_backend = CutexSessionRuntimeBackend::Dsh;
+        let dsh = session(&state.canonicalize()?, &home.root().join("server.mjs"));
+        let staged = state.join("staged");
+        fs::write(&staged, b"timeline")?;
+        let intent = RevertIntent {
+            action_id: "test".into(),
+            moves: vec![(staged, state.join("timeline.sqlite"))],
+            done: 0,
+        };
+        fs::write(intent_path(&dsh), serde_json::to_vec(&intent)?)?;
+        record.dsh_session = Some(dsh);
+        let guard = check_project_member_storage(&record, &[])?;
+        assert!(fs::rename(&parent, runtime.join("renamed")).is_err());
+        assert!(fs::rename(&state, parent.join("renamed")).is_err());
+        assert!(move_state(&record, &recovery, guard)?);
+        assert!(!state.exists());
+        assert_eq!(fs::read(recovery.join("dsh-state/timeline.sqlite"))?, b"timeline");
+        fs::rename(&parent, runtime.join("renamed"))?;
+        let absent = SessionStateGuard::hold(&record)?;
+        fs::create_dir_all(&state)?;
+        fs::write(state.join("keep"), b"keep")?;
+        assert!(move_state(&record, &recovery, absent).is_err());
+        assert!(move_state(&record, &recovery, SessionStateGuard::hold(&record)?).is_err());
+        assert_eq!(fs::read(state.join("keep"))?, b"keep");
+        assert_eq!(fs::read(recovery.join("dsh-state/timeline.sqlite"))?, b"timeline");
+        Ok(())
     }
 
     #[test]

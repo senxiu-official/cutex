@@ -121,7 +121,7 @@ impl<'de> Visitor<'de> for ScheduledAlarms {
         // history or alarm message bodies in the activity sample.
         let mut counts = ScheduledAlarmCounts::default();
         while let Some((_, alarm)) = rows.next_entry::<IgnoredAny, Alarm>()? {
-            if alarm.state != "scheduled" {
+            if alarm.state != "scheduled" || crate::personal_assistants::crosshost_notice::is_carrier(&alarm) {
                 continue;
             }
             if super::is_director_alarm(&alarm) {

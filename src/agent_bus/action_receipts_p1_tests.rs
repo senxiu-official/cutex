@@ -28,7 +28,7 @@ fn independent_caches_reconcile_commit_after_unknown_without_replay(){
 #[test]
 #[ignore = "subprocess fixture only"]
 fn receipt_process_child(){
- let root=PathBuf::from(std::env::var("CUTEX_RECEIPT_P1_CHILD_ROOT").expect("private fixture root"));
+ let root=PathBuf::from(crate::config::env::var("CUTEX_RECEIPT_P1_CHILD_ROOT").expect("private fixture root"));
  let store=AskStore::at(root.join("asks"));reserve(&store,"cross-process");
  std::fs::write(root.join("reserved"),b"reserved").unwrap();until(||root.join("commit").exists());
  commit_without_reply(&store,"cross-process"); // Intentionally omit finish_action: reply write lost.
@@ -39,6 +39,7 @@ fn second_process_commit_overrides_cached_unknown(){
  let root=temp();let exe=std::env::current_exe().unwrap();
  let stdout=std::fs::File::create(root.join("child.stdout")).unwrap();let stderr=std::fs::File::create(root.join("child.stderr")).unwrap();
  let mut child=std::process::Command::new(exe).args(["p1_tests::receipt_process_child","--ignored","--nocapture","--test-threads=1"])
+  .env_remove("TETHYS_UNE_RECEIPT_P1_CHILD_ROOT")
   .env("CUTEX_RECEIPT_P1_CHILD_ROOT",&root).stdout(stdout).stderr(stderr).spawn().unwrap();
  until(||root.join("reserved").exists());let cache=isolated();let query=q("cross-process");unknown(&cache,REQUESTER,&query);
  let store=AskStore::at(root.join("asks"));assert_eq!(query_in(&cache,REQUESTER,&query,||delegation_query(&store,REQUESTER,&query))["status"],"unknown");
@@ -123,7 +124,7 @@ fn concurrent_child_inflight_is_unknown_then_parent_read_converges(){
  ready.recv_timeout(Duration::from_secs(10)).unwrap();
  let (world,_)=crate::asks::scheduler::tests::world("receipt-child-race");
  let mut response=json!({"outcome":{"status":"complete","receipt":{"result":{"kind":"created","agent":{"cutex_session_id":TARGET}}}}});
- crate::asks::create_task::attach_with(&mut response,&asks,&world,REQUESTER,"private child task",create_id,false,crate::asks::tools::FACADE_DIRECTOR_ADDRESS);
+ crate::asks::create_task::attach_with(&mut response,&asks,&world,REQUESTER,"private child task",None,create_id,false,crate::asks::tools::FACADE_DIRECTOR_ADDRESS);
  let child=&response["outcome"]["receipt"]["result"]["delegation"];
  assert_eq!(child["status"],"response_uncertain","{response}");assert_eq!(child["outcomeUnknown"],true);assert_eq!(child["action_id"],child_id);
  assert!(!child["note"].as_str().unwrap().contains("never got"));assert!(!child["note"].as_str().unwrap().contains("agent_delegate(target"));
@@ -150,7 +151,7 @@ fn colliding_display_id_does_not_redirect_child_action_recovery_or_resend() {
  let child_id=crate::asks::create_task::delegation_action_id(create_id);
  let mut response=json!({"outcome":{"status":"complete","receipt":{"result":{"kind":"created","agent":{"cutex_session_id":TARGET}}}}});
  // Real tool creation first: capture exactly the selector the model received.
- crate::asks::create_task::attach_with(&mut response,&asks,&world,REQUESTER,"original child",create_id,false,crate::asks::tools::FACADE_DIRECTOR_ADDRESS);
+ crate::asks::create_task::attach_with(&mut response,&asks,&world,REQUESTER,"original child",None,create_id,false,crate::asks::tools::FACADE_DIRECTOR_ADDRESS);
  let displayed=response["outcome"]["receipt"]["result"]["delegation"]["delegation"].as_str().unwrap().to_owned();
  let original=asks.snapshot().unwrap().asks.values().next().unwrap().clone();
  assert_eq!(original.action_id,child_id);

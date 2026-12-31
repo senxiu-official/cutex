@@ -124,6 +124,9 @@ pub struct Entry {
     pub disabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<Pending>,
+    // A lookup can outlive its hold, or run without one at the probe limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lookup: Option<LookupId>,
     /// Unix seconds of the reset window that already got its continuation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fired_reset_at: Option<i64>,
@@ -132,6 +135,19 @@ pub struct Entry {
     /// Estimated probes (no known reset) fired since the last completed turn.
     #[serde(skip_serializing_if = "is_zero")]
     pub unknown_probes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LookupId {
+    generation: u64,
+    id: String,
+}
+
+/// Only the worker that reserved this occurrence can refine its reset.
+pub struct ResetLookup {
+    id: LookupId,
+    turn_id: Option<String>,
+    expected: Option<Pending>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -313,6 +329,61 @@ impl StateFile {
         true
     }
 
+    /// Reserve the lookup in the same transaction as the immediate hold.
+    /// Neither an optional turn id nor a second-resolution timestamp identifies
+    /// a new hold after cancellation. Keep this identity out of Pending (wire).
+    pub fn begin_lookup(
+        &mut self, session: &str, turn_id: Option<String>, generation: u64, now: DateTime<Utc>,
+    ) -> Option<ResetLookup> {
+        if !self.enabled(session) {
+            return None;
+        }
+        let entry = self.entry(session);
+        if entry.lookup.as_ref().is_some_and(|id| id.generation > generation) {
+            return None;
+        }
+        if let Some(pending) = &entry.pending {
+            if pending.runtime_generation > generation {
+                return None;
+            }
+            if pending.runtime_generation == generation && pending.turn_id == turn_id {
+                if !pending.estimated {
+                    return None;
+                }
+            } else {
+                entry.pending = None;
+            }
+        }
+        self.hold(session, turn_id.clone(), generation, now);
+        let entry = self.entry(session);
+        let id = LookupId { generation, id: uuid::Uuid::new_v4().to_string() };
+        entry.lookup = Some(id.clone());
+        Some(ResetLookup { id, turn_id, expected: entry.pending.clone() })
+    }
+
+    /// Check ownership before any mutation, including propagation to peers.
+    pub fn finish_lookup(
+        &mut self, session: &str, lookup: ResetLookup, reset: Option<i64>,
+        account: Option<String>, now: DateTime<Utc>,
+    ) -> Option<Vec<String>> {
+        let entry = self.sessions.get_mut(session)?;
+        if entry.disabled || entry.lookup.as_ref() != Some(&lookup.id) || entry.pending != lookup.expected {
+            return None;
+        }
+        entry.lookup = None;
+        let generation = lookup.id.generation;
+        let mut adopted = Vec::new();
+        if let Some(reset) = reset {
+            if let Some(account) = account.as_deref() {
+                adopted = self.adopt_account_reset(session, account, reset, now);
+            }
+            self.schedule(session, reset, account, lookup.turn_id, generation, now);
+        } else {
+            self.schedule_estimated(session, account, lookup.turn_id, generation, now);
+        }
+        Some(adopted)
+    }
+
     /// A quota failure with no known reset: schedule the next estimated
     /// probe, or give up after [`MAX_ESTIMATED_PROBES`] fired in a row.
     pub fn schedule_estimated(
@@ -424,8 +495,9 @@ impl StateFile {
         let Some(entry) = self.sessions.get_mut(session) else {
             return false;
         };
+        let revoked = entry.lookup.take().is_some();
         let Some(pending) = entry.pending.take() else {
-            return false;
+            return revoked;
         };
         entry.last = Some(Outcome {
             at: rfc3339(now),
@@ -478,6 +550,7 @@ impl StateFile {
             return None;
         }
         let pending = entry.pending.take()?;
+        entry.lookup = None;
         entry.fired_reset_at = Some(pending.reset_at);
         if pending.estimated {
             entry.unknown_probes += 1;
@@ -574,7 +647,9 @@ pub fn exhausted_reset_from_windows(windows: &[super::profile_quota_claude::Stor
 // ---------------------------------------------------------------------------
 // Store
 
-static STORE_LOCK: Mutex<()> = Mutex::new(());
+// Management is the sole writer. Invalidate every prepared snapshot before
+// replacement, even when the final parent sync subsequently reports failure.
+static STORE_LOCK: Mutex<u64> = Mutex::new(0);
 
 pub struct Store {
     path: PathBuf,
@@ -602,9 +677,50 @@ impl Store {
         self.read()
     }
 
+    /// Prepare the exact due occurrence outside the authority and asks locks.
+    /// Admission reserves the quota revision without waiting. Keep that
+    /// reservation through publication: no other quota reader or writer can
+    /// observe a gap between the pause decision and a successful claim.
+    pub fn claim_due_unless_paused(
+        &self, asks: &crate::asks::store::AskStore, session: &str,
+        expected: &Pending, now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<Pending>> {
+        let (mut state, observed) = {
+            let revision = STORE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            (self.read()?, *revision)
+        };
+        if state.sessions.get(session).and_then(|s| s.pending.as_ref()) != Some(expected) {
+            return Ok(None);
+        }
+        let Some(pending) = state.take_due(session, now) else { return Ok(None) };
+        state.version = STATE_VERSION;
+        let reserved = crate::asks::pause_admission::unless_paused(asks, session, |_| {
+            Self::try_reserve(observed)
+        })?.flatten();
+        let Some(_reservation) = reserved else { return Ok(None) };
+        // Pause admission has returned and released both locks. Do not even
+        // create a temporary file on the repeated paused/deferred path.
+        let data = serde_json::to_vec_pretty(&state)?;
+        let committed = crate::config::atomic::write_serialized_private_bytes_if_current(&self.path, &data, || Ok(true))?;
+        Ok(committed.then_some(pending))
+    }
+
+    fn try_reserve(observed: u64) -> Option<std::sync::MutexGuard<'static, u64>> {
+        let mut revision = match STORE_LOCK.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        if *revision != observed {
+            return None;
+        }
+        *revision = revision.wrapping_add(1);
+        Some(revision)
+    }
+
     /// Mutate under the process lock; written only when changed.
     pub fn with_state<T>(&self, mutate: impl FnOnce(&mut StateFile) -> T) -> anyhow::Result<T> {
-        let _guard = STORE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut revision = STORE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let mut state = self.read()?;
         let before = state.clone();
         let result = mutate(&mut state);
@@ -613,6 +729,7 @@ impl Store {
             if let Some(parent) = self.path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            *revision = revision.wrapping_add(1);
             crate::config::atomic::write_private_pretty_json_atomic(&self.path, &state, "quota auto-continue state")?;
         }
         Ok(result)
@@ -621,6 +738,10 @@ impl Store {
 
 /// Publish `cutex/quotaAutoContinue/changed` for `session`.
 pub fn publish(state: &StateFile, session: &str, reason: &str) {
+    publish_view(state.view(session), session, reason);
+}
+
+fn publish_view(view: Value, session: &str, reason: &str) {
     let Ok(repository) = super::repository::management_v2_repository() else {
         return;
     };
@@ -632,11 +753,24 @@ pub fn publish(state: &StateFile, session: &str, reason: &str) {
         json!({
             "cutexSessionId": session,
             "reason": reason,
-            "quotaAutoContinue": state.view(session),
+            "quotaAutoContinue": view,
             "hostId": crate::platform::host::current_host_name(),
         }),
     ) {
         eprintln!("quota auto-continue: could not publish event: {error:#}");
+    }
+}
+
+impl Store {
+    pub fn update_and_publish(&self, session: &str, reason: &str,
+        mutate: impl FnOnce(&mut StateFile) -> bool) -> anyhow::Result<bool> {
+        let view = self.with_state(|state| mutate(state).then(|| state.view(session)))?;
+        if let Some(view) = view {
+            publish_view(view, session, reason);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -650,12 +784,8 @@ pub fn update_default(session: &str, reason: &str, mutate: impl FnOnce(&mut Stat
             return false;
         }
     };
-    match store.with_state(|state| mutate(state).then(|| state.clone())) {
-        Ok(Some(state)) => {
-            publish(&state, session, reason);
-            true
-        }
-        Ok(None) => false,
+    match store.update_and_publish(session, reason, mutate) {
+        Ok(changed) => changed,
         Err(error) => {
             eprintln!("quota auto-continue: {session}: {error:#}");
             false
@@ -669,7 +799,7 @@ pub fn update_default(session: &str, reason: &str, mutate: impl FnOnce(&mut Stat
 pub fn cancel_default(session: &str, reason: &str) -> bool {
     let pending = Store::open_default()
         .and_then(|store| store.snapshot())
-        .is_ok_and(|state| state.sessions.get(session).is_some_and(|entry| entry.pending.is_some()));
+        .is_ok_and(|state| state.sessions.get(session).is_some_and(|entry| entry.pending.is_some() || entry.lookup.is_some()));
     pending && update_default(session, "cancelled", |state| state.cancel(session, reason, Utc::now()))
 }
 
@@ -678,7 +808,7 @@ pub fn cancel_default(session: &str, reason: &str) -> bool {
 pub fn completed_default(session: &str) -> bool {
     let relevant = Store::open_default()
         .and_then(|store| store.snapshot())
-        .is_ok_and(|state| state.sessions.get(session).is_some_and(|entry| entry.pending.is_some() || entry.unknown_probes > 0));
+        .is_ok_and(|state| state.sessions.get(session).is_some_and(|entry| entry.pending.is_some() || entry.lookup.is_some() || entry.unknown_probes > 0));
     relevant && update_default(session, "cancelled", |state| state.turn_completed(session, Utc::now()))
 }
 
@@ -707,6 +837,10 @@ pub fn cancels_pending(method: &str) -> Option<&'static str> {
 /// `automation`, never starting an offline runtime).
 fn submit_request(reset_at: i64) -> super::server::ValidatedCutexRequest {
     let client_id = format!("quota-continue-{reset_at}-{}", uuid::Uuid::new_v4().simple());
+    submit_with_identity(client_id)
+}
+
+fn submit_with_identity(client_id: String) -> super::server::ValidatedCutexRequest {
     super::server::ValidatedCutexRequest {
         request_id: client_id.clone(),
         method: "cutex/userInput/submit".into(),
@@ -717,6 +851,151 @@ fn submit_request(reset_at: i64) -> super::server::ValidatedCutexRequest {
             "input": [{"type": "text", "text": CONTINUE_TEXT, "text_elements": []}],
         }),
     }
+}
+
+pub enum MaintenanceAction {
+    Submit,
+    Skip(&'static str),
+    Defer,
+}
+
+/// Resume due continuations through the same session admission after the
+/// maintenance barrier. The callback consumes the exact quota occurrence
+/// under its existing pause and workflow policy before a native submit.
+pub fn maintenance_tick(
+    context: crate::management::server::ManagementRequestContext,
+    quota: &Store,
+    state: &StateFile,
+    now: DateTime<Utc>,
+    cursor: &mut i64,
+    prepare: impl Fn(&Store, &str, &Pending, DateTime<Utc>) -> anyhow::Result<MaintenanceAction>,
+) -> anyhow::Result<()> {
+    use crate::maintenance::{inbox::{Input, Source}, Phase, Store as Maintenance};
+    let Some(maintenance) = Maintenance::configured()? else { return Ok(()) };
+    let Some((scan, op)) = maintenance.begin_source_scan()? else { return Ok(()) };
+    for session in state.due(now) {
+        let Some(pending) = state.sessions.get(&session).and_then(|entry| entry.pending.as_ref())
+            else { continue };
+        let payload = serde_json::to_value(pending)?;
+        let digest = crate::asks::sha256_hex(&serde_json::to_vec(&(&session, &payload))?);
+        maintenance.hold_input(&Input {
+            source: Source::QuotaContinuation,
+            event_id: format!("quota-continue-{digest}"),
+            recipient: session,
+            created_at: crate::asks::parse_time(&pending.scheduled_at).unwrap_or(now),
+            due_at: crate::asks::parse_time(&pending.at),
+            quota_window: None,
+            payload,
+        }, now)?;
+    }
+    if op.phase != Phase::Releasing { return Ok(()) }
+    maintenance.mark_release_scan(op.operation_id, crate::maintenance::ReleaseScan::QuotaContinuations)?;
+    drop(scan);
+    maintenance.return_offline_source(Source::QuotaContinuation)?;
+    let claims = maintenance.unsettled_claims(op.operation_id, *cursor, 16)?;
+    *cursor = claims.last().map_or(0, |claim| claim.item.ordinal);
+    for claim in claims.iter().filter(|claim| claim.item.input.source == Source::QuotaContinuation) {
+        release_claim(context, &maintenance, quota, claim, &prepare)?;
+    }
+    let now = Utc::now();
+    let Some((item, status)) = maintenance.ready_release_head(
+        &op, now, &[Source::QuotaContinuation],
+        |item| Ok((context.load_runtime_status)(&item.input.recipient)?
+            .filter(|status| status.connected && !status.thread_id.is_empty())),
+    )? else { return Ok(()) };
+    if let Some(claim) = maintenance.claim_head(item, status.runtime_generation, now)? {
+        release_claim(context, &maintenance, quota, &claim, &prepare)?;
+    }
+    Ok(())
+}
+
+fn release_claim(
+    context: crate::management::server::ManagementRequestContext,
+    maintenance: &crate::maintenance::Store,
+    quota: &Store,
+    claim: &crate::maintenance::inbox::Claim,
+    prepare: &impl Fn(&Store, &str, &Pending, DateTime<Utc>) -> anyhow::Result<MaintenanceAction>,
+) -> anyhow::Result<()> {
+    use super::user_input::{user_input_repository, InputDelivery};
+    use crate::maintenance::inbox::{Settlement, Source};
+    let input = &claim.item.input;
+    let id = input.recipient.as_str();
+    let request = submit_with_identity(input.event_id.clone());
+    let user_inputs = user_input_repository()?;
+    let now = Utc::now();
+    match user_inputs.delivery(id, &input.event_id)? {
+        Some(InputDelivery::Accepted { .. }) =>
+            return maintenance.settle_head(claim, Settlement::Delivered, now),
+        Some(InputDelivery::Sending { .. } | InputDelivery::Unknown { .. }) => return Ok(()),
+        None => {}
+    }
+    if user_inputs.list(id)?.1.iter().any(|row| {
+        row.client_user_message_id == input.event_id
+            && request.params["input"].as_array() == Some(&row.input)
+    }) {
+        return maintenance.settle_head(claim, Settlement::Transferred, now);
+    }
+    let pending: Pending = serde_json::from_value(input.payload.clone())?;
+    let state = quota.snapshot()?;
+    let entry = state.sessions.get(id);
+    if entry.and_then(|entry| entry.pending.as_ref()) != Some(&pending) {
+        let taken = entry.is_some_and(|entry| entry.fired_reset_at == Some(pending.reset_at));
+        let skipped = entry.and_then(|entry| entry.last.as_ref()).is_some_and(|last| {
+            last.reset_at == Some(pending.reset_at) && last.result == "skipped"
+        });
+        let settlement = if taken && !skipped {
+            Settlement::OutcomeUnknown
+        } else {
+            Settlement::Transferred
+        };
+        return maintenance.settle_head(claim, settlement, now);
+    }
+    let Some(status) = (context.load_runtime_status)(id)?
+        .filter(|status| status.connected && !status.thread_id.is_empty()) else { return Ok(()) };
+    let Some(_permit) = maintenance.reserve_claimed_bus_message(
+        Source::QuotaContinuation, id, status.runtime_generation, &input.event_id, None,
+    )? else {
+        return maintenance.settle_head(claim, Settlement::ConfirmedNoWrite, now);
+    };
+    let Some(record) = crate::session::store::shared_session_row(id)?.filter(|record| {
+        record.runtime_generation == status.runtime_generation
+            && record.app_server_thread_id() == Some(status.thread_id.as_str())
+            && !crate::agent_management::agent_execution_blocked(record)
+    }) else { return Ok(()) };
+    let action = match prepare(quota, id, &pending, now)? {
+        MaintenanceAction::Submit if !(context.load_runtime_status)(id).ok().flatten().is_some_and(|current| {
+            current.connected && current.runtime_generation == status.runtime_generation
+                && current.thread_id == status.thread_id
+        }) => MaintenanceAction::Skip("runtimeRestarted"),
+        action => action,
+    };
+    let (outcome, reason, settlement) = match action {
+        MaintenanceAction::Defer => return maintenance.settle_head(claim, Settlement::ConfirmedNoWrite, now),
+        MaintenanceAction::Skip(reason) => ("skipped", reason.into(), Settlement::Transferred),
+        MaintenanceAction::Submit => {
+            let resource = json!({"native":{"threadId": status.thread_id},
+                "runtime":{"backend": record.runtime_backend}});
+            let repository = super::repository::management_v2_repository()?;
+            let result = super::server::dispatch_user_input_submit_inner(
+                repository, context.handle_user_input, id, &resource, &request, true,
+            );
+            match result {
+                Ok(result) if result["appServerAccepted"] == true =>
+                    ("fired", result["disposition"].as_str().unwrap_or("accepted").into(), Settlement::Delivered),
+                Ok(result) if result["disposition"] == "queued" =>
+                    ("fired", "queued".into(), Settlement::Transferred),
+                Err(error) if !error.outcome_unknown && !error.retryable =>
+                    ("failed", error.code, Settlement::Transferred),
+                Err(error) => ("failed", error.code, Settlement::OutcomeUnknown),
+                _ => ("failed", "receiptUnavailable".into(), Settlement::OutcomeUnknown),
+            }
+        }
+    };
+    quota.update_and_publish(id, outcome, |state| {
+        state.record(id, outcome, Some(&reason), Some(pending.reset_at), Utc::now());
+        true
+    })?;
+    maintenance.settle_head(claim, settlement, Utc::now())
 }
 
 /// Send the continuation through the ordinary submit path (management
@@ -1034,6 +1313,88 @@ mod tests {
     }
 
     #[test]
+    fn late_reset_after_cancel_or_completion_cannot_rearm_or_move_a_peer() {
+        let now = at(10_000);
+        for reset in [None, Some(30_000)] {
+            for reason in ["owner", "turnCompleted", "switch"] {
+                let mut state = StateFile::default();
+                state.schedule_estimated("peer", Some("acct".into()), None, 1, now);
+                let lookup = state.begin_lookup(S, Some("t1".into()), 2, now).unwrap();
+                assert!(state.quota_held(S));
+                // The async lookup is still blocked when the owner cancels.
+                match reason {
+                    "turnCompleted" => assert!(state.turn_completed(S, now)),
+                    "switch" => {
+                        assert!(state.set_enabled(S, false, now));
+                        assert!(state.set_enabled(S, true, now));
+                    }
+                    _ => assert!(state.cancel(S, reason, now)),
+                }
+                let cancelled = state.clone();
+                assert!(state.finish_lookup(S, lookup, reset, Some("acct".into()), now).is_none());
+                assert_eq!(state, cancelled);
+                assert!(state.take_due(S, at(60_000)).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn late_reset_cannot_replace_a_new_generation_or_identical_same_second_hold() {
+        let now = at(10_000);
+        for generation in [2, 3] {
+            let mut state = StateFile::default();
+            let lookup = state.begin_lookup(S, None, 2, now).unwrap();
+            if generation == 2 {
+                assert!(state.cancel(S, "owner", now));
+            }
+            let current = state.begin_lookup(S, None, generation, now).unwrap();
+            let mut state: StateFile = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            let before = state.clone();
+            assert!(state.finish_lookup(S, lookup, Some(20_000), None, now).is_none());
+            assert_eq!(state, before);
+            assert!(state.finish_lookup(S, current, Some(30_000), None, now).is_some());
+            let pending = state.sessions[S].pending.as_ref().unwrap();
+            assert_eq!((pending.runtime_generation, pending.reset_at), (generation, 30_000));
+            assert!(!pending.estimated);
+        }
+    }
+
+    #[test]
+    fn late_reset_cannot_revive_taken_probe_but_a_fresh_known_reset_survives_probe_limit() {
+        let now = at(10_000);
+        let mut state = StateFile::default();
+        let lookup = state.begin_lookup(S, Some("t1".into()), 2, now).unwrap();
+        assert!(state.take_due(S, at(20_000)).is_some());
+        assert!(state.finish_lookup(S, lookup, Some(30_000), None, now).is_none());
+        assert!(!state.quota_held(S));
+        state.entry(S).unknown_probes = MAX_ESTIMATED_PROBES;
+        let lookup = state.begin_lookup(S, Some("t2".into()), 2, now).unwrap();
+        assert!(!state.quota_held(S));
+        assert!(state.finish_lookup(S, lookup, None, None, now).is_some());
+        assert_eq!(state.sessions[S].last.as_ref().unwrap().reason.as_deref(), Some("resetUnknown"));
+        let lookup = state.begin_lookup(S, Some("t3".into()), 2, now).unwrap();
+        assert!(state.finish_lookup(S, lookup, Some(30_000), None, now).is_some());
+        assert!(state.quota_held(S));
+    }
+
+    #[test]
+    fn current_lookup_alone_can_adopt_peers_and_cancel_revokes_even_without_a_hold() {
+        let now = at(10_000);
+        let mut state = StateFile::default();
+        state.schedule_estimated("peer", Some("acct".into()), None, 1, now);
+        state.entry(S).unknown_probes = MAX_ESTIMATED_PROBES;
+        let old = state.begin_lookup(S, None, 2, now).unwrap();
+        assert!(state.cancel(S, "owner", now));
+        assert!(state.finish_lookup(S, old, Some(30_000), Some("acct".into()), now).is_none());
+        let current = state.begin_lookup(S, None, 3, now).unwrap();
+        assert!(state.begin_lookup(S, None, 2, now).is_none());
+        let moved = state.finish_lookup(S, current, Some(30_000), Some("acct".into()), now);
+        assert_eq!(moved, Some(vec!["peer".to_owned()]));
+        assert!(state.begin_lookup(S, None, 3, now).is_none());
+        assert_eq!(state.sessions["peer"].pending.as_ref().unwrap().reset_at, 30_000);
+    }
+
+    #[test]
     fn cancel_and_switch() {
         let mut state = StateFile::default();
         let now = at(1_000);
@@ -1113,6 +1474,70 @@ mod tests {
         super::super::schema_export::assert_valid("quota-auto-continue", "quotaAutoContinue", &view);
         state.record(S, "cancelled", Some("owner"), Some(2_000), at(1_101));
         assert_eq!(state.view(S)["last"]["asksRedelivered"], false);
+    }
+
+    #[test]
+    fn due_claim_sync_allows_other_admissions_and_fences_a_late_reset() {
+        // Both admission threads open the default roster. The quota revision
+        // is also process-wide, even for stores with distinct file names.
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::quota_continue::tests::due_claim_sync_allows_other_admissions_and_fences_a_late_reset",
+        ) {
+            return;
+        }
+        use crate::asks::{pause_admission, store::AskStore};
+        use crate::config::atomic::test_hook::{observe, Stage};
+        let dir = std::env::temp_dir().join(format!("quota-prepare-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.join("quota.json"));
+        let asks = AskStore::at(dir.join("asks"));
+        let lookup = store.with_state(|state| state.begin_lookup(S, None, 1, at(1_000))).unwrap().unwrap();
+        let pending = store.snapshot().unwrap().sessions[S].pending.clone().unwrap();
+        let root = dir.clone();
+        let (done, wait) = std::sync::mpsc::channel();
+        let hook = observe(move |stage, path| {
+            if stage != Stage::Written || path.parent() != Some(root.as_path())
+                || !path.file_name().unwrap().to_string_lossy().starts_with(".quota.json.tmp-")
+            {
+                return;
+            }
+            // While the prepared quota file is still unpublished, another
+            // session must be able to take both authority and asks locks.
+            let root = root.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let asks = AskStore::at(root.join("asks"));
+                let admitted = pause_admission::unless_paused(&asks, "peer", |_| true).unwrap();
+                done.send(admitted).unwrap();
+            }).join().unwrap();
+        });
+        // Another store test can invalidate the process-wide revision.
+        let claimed = (0..8).find_map(|_| store.claim_due_unless_paused(&asks, S, &pending, at(10_000)).unwrap());
+        assert_eq!(claimed, Some(pending));
+        drop(hook);
+        assert_eq!(wait.try_recv().unwrap(), Some(true));
+        let state = store.snapshot().unwrap();
+        let late = store.with_state(|current| {
+            current.finish_lookup(S, lookup, Some(30_000), Some("acct".into()), at(10_001))
+        }).unwrap();
+        assert!(late.is_none());
+        assert_eq!(store.snapshot().unwrap(), state);
+        assert_eq!(state.sessions[S].unknown_probes, 1);
+        assert!(!state.quota_held(S));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn due_reservation_defers_on_contention_and_rejects_any_intervening_write() {
+        let dir = std::env::temp_dir().join(format!("quota-revision-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.join("quota.json"));
+        let revision = STORE_LOCK.lock().unwrap();
+        let observed = *revision;
+        assert!(Store::try_reserve(observed).is_none());
+        drop(revision);
+        store.with_state(|s| s.set_enabled("peer", false, at(9_000))).unwrap();
+        assert!(Store::try_reserve(observed).is_none());
+        assert!(!store.snapshot().unwrap().enabled("peer"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

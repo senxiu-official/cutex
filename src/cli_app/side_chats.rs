@@ -1948,6 +1948,8 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "cli_app::side_chats::tests::full_side_flow_is_transient_scoped_and_does_not_stop_parent", "--nocapture", "--test-threads=1"])
                 .env("CUTEX_SIDE_FLOW_TEST_CHILD", "1")
+                .env_remove("TETHYS_UNE_HOME").env_remove("CUTEX_HOME")
+                .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME")
                 .env("CUTEX_TEST_PRIVATE_HOME", home.root())
                 .env("HOME", home.root())
                 .output().unwrap();
@@ -2376,6 +2378,7 @@ mod tests {
             thread_id: parent.clone(),
             runtime_generation: 7,
             runtime_backend: "host".to_owned(),
+            claude_account_id: None,
             full_text_item_terminal: false,
             launched_profile: None,
             launched_profile_id: None,

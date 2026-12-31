@@ -331,6 +331,11 @@ pub fn listing(store: &UserStore) -> Result<Value, UserError> {
         .filter(|(token, _)| token_ids.contains(*token))
         .map(|(token, key)| (token.clone(), json!(key)))
         .collect();
+    let appearances = crate::chat_bubbles::profile_appearances(state.users.iter().map(|user| user.id.as_str()));
+    if let Err(error) = &appearances {
+        eprintln!("chat bubble user projection unavailable: {error:#}");
+    }
+    let appearances = appearances.unwrap_or_default();
     Ok(json!({
         "hostId": crate::platform::host::current_host_name(),
         "revision": state.revision,
@@ -340,6 +345,7 @@ pub fn listing(store: &UserStore) -> Result<Value, UserError> {
             .map(|user| {
                 let mut view = user.view();
                 user_profiles::decorate(&mut view, profiles.profile(&user.id));
+                super::chat_bubbles::decorate(&mut view, appearances.get(&user.id));
                 view["profileSource"] = crate::peers::profiles::source_view(profiles.profile(&user.id));
                 view["personKeys"] = persons.keys_of(&user.id).iter().map(persons::PersonKey::view).collect();
                 view
@@ -531,6 +537,9 @@ pub(crate) fn route(store: &UserStore, request: &SimpleHttpRequest) -> Result<(u
                 .collect();
             store.delete_user(id, &peers, &actor)?;
             store.forget_person_user(id);
+            if let Err(error) = crate::chat_bubbles::remove_profile_appearance(id) {
+                eprintln!("chat bubble user cleanup unavailable: {error:#}");
+            }
             if let Ok(profiles) = ProfileStore::open_default() {
                 profiles.remove(id);
             }
@@ -783,6 +792,10 @@ fn me_view(users_store: &UserStore, profiles: &ProfileStore, me: &str) -> Result
     let user = state.user(me).ok_or_else(|| UserError::new(404, "user_not_found", "no user with this id"))?;
     let mut view = json!({ "id": user.id, "name": user.name, "isOwner": user.is_owner() });
     user_profiles::decorate(&mut view, Some(&profiles.profile(me)));
+    match crate::chat_bubbles::profile_appearances([me]) {
+        Ok(appearances) => super::chat_bubbles::decorate(&mut view, appearances.get(me)),
+        Err(error) => eprintln!("chat bubble user projection unavailable: {error:#}"),
+    }
     Ok(json!({ "user": view }))
 }
 

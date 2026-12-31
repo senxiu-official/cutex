@@ -1,4 +1,5 @@
 //! Human history editing. Native APIs own the mutation; Cutex retains identity.
+use cutex::platform::lock_accounting::checked_operation;
 use super::session_tui_layout as theme;
 use anyhow::{ensure, Context};
 use cutex::app_server::client::{AppServerClient, AppServerClientError, AppServerClientOptions, AppServerHandle};
@@ -30,6 +31,13 @@ impl std::fmt::Display for RevertFailure {
 impl std::error::Error for RevertFailure {}
 fn failure(code: &'static str, message: impl Into<String>, retryable: bool) -> anyhow::Error {
     RevertFailure { code, message: message.into(), retryable, outcome_unknown: false }.into()
+}
+
+fn require_history_replay(session: &str) -> anyhow::Result<()> {
+    if let Some((code, message, retryable)) = cutex::session::same_service_history_replay_error(session)? {
+        return Err(failure(code, message, retryable));
+    }
+    Ok(())
 }
 
 /// Facts about one completed revert (shared by the TUI and Management API).
@@ -129,6 +137,10 @@ pub(crate) fn native_home_for(
 /// itemsView=full` page of an image-generating agent was 393 MB (30 turns, up
 /// to 88 MB each), far past the stdio default of 8 MiB, which failed the read.
 const HISTORY_MAX_MESSAGE_BYTES: usize = 1024 * 1024 * 1024;
+// A cold offline reader occupies a session history lease. Release it with a
+// visible, retryable failure before the normal 30 s RPC budget is spent on
+// initialize. Actual timeline pages keep their normal response budget.
+const OFFLINE_HISTORY_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// A private, initialized stdio app-server on `home` for an offline session.
 /// No thread is resumed: callers that only read stay read-only.
@@ -136,6 +148,15 @@ const HISTORY_MAX_MESSAGE_BYTES: usize = 1024 * 1024 * 1024;
 pub(crate) fn isolated_endpoint(
     record: Option<&cutex::session::model::CutexSessionRecord>,
     home: &Path,
+) -> anyhow::Result<OwnedStdioEndpoint> {
+    isolated_endpoint_with_initialize_timeout(record, home, None)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn isolated_endpoint_with_initialize_timeout(
+    record: Option<&cutex::session::model::CutexSessionRecord>,
+    home: &Path,
+    initialize_timeout: Option<Duration>,
 ) -> anyhow::Result<OwnedStdioEndpoint> {
     let cwd = record
         .map(|r| PathBuf::from(&r.cwd))
@@ -162,7 +183,7 @@ pub(crate) fn isolated_endpoint(
             home,
         )?
         .args(["--listen", "stdio://"]);
-        start_native_reader(launch.to_command(), &bundle.executable.path, home, &cwd)
+        start_native_reader(launch.to_command(), &bundle.executable.path, home, &cwd, initialize_timeout)
     } else {
         let launch = super::session_native_workflow::NativeLaunch {
             cwd,
@@ -170,7 +191,7 @@ pub(crate) fn isolated_endpoint(
             profile: record.and_then(|r| r.profile.clone()),
             model: None,
         };
-        launch.endpoint_bounded(Some(HISTORY_MAX_MESSAGE_BYTES))
+        launch.endpoint_bounded(Some(HISTORY_MAX_MESSAGE_BYTES), initialize_timeout)
     }
 }
 
@@ -197,12 +218,17 @@ fn start_native_reader(
     program: &Path,
     home: &Path,
     cwd: &Path,
+    initialize_timeout: Option<Duration>,
 ) -> anyhow::Result<OwnedStdioEndpoint> {
     command.current_dir(cwd);
     let mut options = cutex::catalog::StdioAppServerOptions::new(program, home.to_path_buf());
     options.max_message_bytes = HISTORY_MAX_MESSAGE_BYTES;
     let mut endpoint = OwnedStdioEndpoint::spawn_command(options, command)?;
-    let initialized = endpoint.request("initialize", json!({"clientInfo":{"name":"cutex_history","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}))?;
+    let params = json!({"clientInfo":{"name":"cutex_history","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}});
+    let initialized = match initialize_timeout {
+        Some(timeout) => endpoint.request_with_timeout("initialize", params, timeout),
+        None => endpoint.request("initialize", params),
+    }?;
     ensure!(
         initialized["codexHome"]
             .as_str()
@@ -220,7 +246,7 @@ struct NativeHistoryOnly(OwnedStdioEndpoint);
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl CatalogEndpoint for NativeHistoryOnly {
     fn request(&mut self, method: &str, params: Value) -> Result<Value, cutex::catalog::CatalogError> {
-        if !matches!(method, "thread/read" | "thread/turns/list" | "thread/items/list") {
+        if !matches!(method, "thread/read" | "thread/turns/list" | "thread/items/list" | "thread/sameServiceBoundary/read") {
             return Err(cutex::catalog::CatalogError::InvalidInput("history reader accepts only history reads".into()));
         }
         self.0.request(method, params)
@@ -236,7 +262,7 @@ impl CatalogEndpoint for NativeHistoryOnly {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn pinned_history_launch(program: &Path, home: &Path) -> anyhow::Result<cutex::launch::command::LaunchCommand> {
     let launch = super::stock_lifecycle::clean_launch(program, home)?;
-    let launch = super::stock_lifecycle::option(launch, "analytics.enabled", false)?;
+    let launch = launch.args(cutex::launch::native_features::privacy_args());
     // A saved home can contain an effort from a newer catalog. This value
     // only initializes the reader. No thread is resumed or run.
     let launch = super::stock_lifecycle::option(launch, "model_reasoning_effort", "medium")?;
@@ -251,10 +277,17 @@ fn offline_native_history_reader(
     let endpoint = if let Some(contract) = record.explicit_launch.as_ref() {
         let bundle = cutex::launch::stock::StockBundle::load_running(contract)?;
         let launch = pinned_history_launch(&bundle.executable.path, home)?;
-        start_native_reader(launch.to_command(), &bundle.executable.path, home, home)?
+        start_native_reader(launch.to_command(), &bundle.executable.path, home, home, Some(OFFLINE_HISTORY_INITIALIZE_TIMEOUT))
     } else {
-        isolated_endpoint(Some(record), home)?
-    };
+        isolated_endpoint_with_initialize_timeout(Some(record), home, Some(OFFLINE_HISTORY_INITIALIZE_TIMEOUT))
+    }
+    .map_err(|error| {
+        if matches!(error.downcast_ref::<cutex::catalog::CatalogError>(), Some(cutex::catalog::CatalogError::Timeout { method }) if method == "initialize") {
+            error.context(format!("offline history reader did not initialize within {} seconds; retry shortly", OFFLINE_HISTORY_INITIALIZE_TIMEOUT.as_secs()))
+        } else {
+            error
+        }
+    })?;
     Ok(NativeHistoryOnly(endpoint))
 }
 
@@ -618,6 +651,9 @@ impl Editor {
         remove: usize,
         keep: Option<&str>,
     ) -> anyhow::Result<RevertOutcome> {
+        if let Some(session) = &self.cutex_session_id {
+            require_history_replay(session)?;
+        }
         ensure!(remove > 0 && remove <= current.turns.len(), "invalid revert boundary");
         let before = current.turns[remove - 1].id.clone();
         if !current.paginated && !current.turns[..remove].iter().all(|t| t.legacy_input_turn) {
@@ -651,7 +687,7 @@ impl Editor {
                     std::time::Instant::now() < deadline,
                     "current turn has not stopped; history was not reverted"
                 );
-                std::thread::sleep(Duration::from_millis(100));
+                checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(100)));
             }
         }
         // Re-read after stopping and validate the exact source before backing up.
@@ -677,6 +713,11 @@ impl Editor {
         let receipt = backup.directory.join("receipt.json");
         let removed_turn_ids: Vec<String> = ids(&current)[..remove].to_vec();
         let mut facts = json!({"actionId":backup.action,"threadId":self.thread,"keepTurnId":keep,"beforeTurnId":before,"removedTurns":remove,"removedTurnIds":removed_turn_ids,"live":!self.connection.is_isolated(),"source":source,"backup":backup.path,"sources":backup.copies,"status":"prepared"});
+        if let Some(id) = cutex::management::v2::history_revert::current_review_id() {
+            facts["revertReviewId"] = json!(id);
+            facts["cutexSessionId"] = json!(self.cutex_session_id);
+            facts["nativeMethod"] = json!(if current.paginated { "thread/revert" } else { "thread/rollback" });
+        }
         cutex::config::atomic::write_private_pretty_json_atomic(
             &receipt,
             &facts,
@@ -847,6 +888,7 @@ pub(crate) fn revert_for_management(
     let _input_guard = input_lock
         .lock()
         .map_err(|_| revert_error(anyhow::anyhow!("session input lock was poisoned")))?;
+    require_history_replay(cutex_session_id).map_err(revert_error)?;
     let mut editor = match handle {
         Some(handle) => Editor::managed(cutex_session_id, handle),
         None => Editor::open(cutex_session_id),
@@ -868,7 +910,7 @@ pub(crate) fn revert_for_management(
                 .flatten()
                 .is_some_and(|status| status.active_turn_id.is_some())
         {
-            std::thread::sleep(Duration::from_millis(50));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(50)));
         }
     }
     let removed: Vec<&str> = outcome.removed_turn_ids.iter().map(String::as_str).collect();
@@ -1067,7 +1109,7 @@ pub(super) fn run(
         if reply.send(load(&mut editor)).is_err() {
             return;
         }
-        while let Ok(command) = receive.recv() {
+        while let Ok(command) = checked_operation!(ThreadWait, receive.recv()) {
             let value = match command {
                 Command::Reload => load(&mut editor),
                 Command::Revert(h, keep) => match editor.revert(&h, &keep) {
@@ -1131,7 +1173,7 @@ pub(super) fn run(
             frame.render_stateful_widget(List::new(items).block(Block::default().borders(Borders::ALL).title(" History · newest → oldest ")).highlight_style(Style::default().bg(theme::selection())).highlight_symbol("› "),columns[0],&mut list_state);
             let details=if let Some(i)=confirmation {
                 let h=history.as_ref().unwrap();let t=&h.turns[i];
-                format!("Keep through {}\n{}\n\nRemove {i} newer turns.\n{}\n\nThe session ID and Cutex Agent authority stay the same.\nFiles, sent messages, Tasks and Jobs will not be undone.\nA recovery copy is saved before editing.\n\nEnter: Confirm revert\nEsc: Back",t.time,t.text.lines().take(3).collect::<Vec<_>>().join("\n").chars().take(180).collect::<String>(),if h.turns.iter().any(|t|t.active){"The current turn will be stopped."}else{""})
+                format!("Keep through {}\n{}\n\nRemove {i} newer turns.\n{}\n\nThe session ID and TethysUNE Core Agent authority stay the same.\nFiles, sent messages, Tasks and Jobs will not be undone.\nA recovery copy is saved before editing.\n\nEnter: Confirm revert\nEsc: Back",t.time,t.text.lines().take(3).collect::<Vec<_>>().join("\n").chars().take(180).collect::<String>(),if h.turns.iter().any(|t|t.active){"The current turn will be stopped."}else{""})
             }else if let Some(i)=visible.get(selected){history.as_ref().unwrap().turns[*i].text.chars().take(4000).collect()}else{"No matching turns".into()};
             frame.render_widget(Paragraph::new(details).wrap(Wrap{trim:false}).block(Block::default().borders(Borders::ALL).title(if confirmation.is_some(){" Confirm revert "}else{" Details "})),columns[1]);
             frame.render_widget(Paragraph::new(&*message).wrap(Wrap{trim:true}).style(Style::default().fg(if busy{theme::accent()}else{theme::text()})),regions[2]);
@@ -1217,6 +1259,17 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
+    fn pinned_history_preserves_transport_after_all_privacy_options() {
+        let test = super::super::test_home::IsolatedTestHome::new_private("privacy-reader").unwrap();
+        let launch = pinned_history_launch(Path::new("unused"), test.root()).unwrap();
+        let args: Vec<_> = launch.args.iter().map(String::as_str).collect();
+        let privacy: Vec<_> = cutex::launch::native_features::privacy_args().collect();
+        assert!(args.starts_with(&privacy));
+        assert!(args.ends_with(&["--listen", "stdio://"]));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
     fn retired_native_selection_opens_history_on_pinned_app_server() {
         let Some(program) = std::env::var_os("CUTEX_Z5_NATIVE_APP_SERVER").map(PathBuf::from) else {
             eprintln!("skipped: CUTEX_Z5_NATIVE_APP_SERVER is not set");
@@ -1242,7 +1295,7 @@ mod tests {
         std::fs::write(&rollout, &data).unwrap();
         let mut endpoint = NativeHistoryOnly(start_native_reader(
             pinned_history_launch(&program, &home).unwrap().to_command(),
-            &program, &home, &home,
+            &program, &home, &home, Some(OFFLINE_HISTORY_INITIALIZE_TIMEOUT),
         ).unwrap());
         let read = endpoint.request("thread/read", json!({"threadId":thread,"includeTurns":false})).unwrap();
         assert_eq!(read["thread"]["id"], thread);

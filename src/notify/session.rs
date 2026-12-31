@@ -130,8 +130,8 @@ fn creation_level(thread_id: &str, since: Option<&str>, level: Option<&str>) -> 
 
 fn session_at(root: &Path, thread_id: &str, change: Change) -> anyhow::Result<Preference> {
     let initial = creation_level(thread_id,
-        std::env::var("CUTEX_NEW_NOTIFICATION_SINCE").ok().as_deref(),
-        std::env::var("CUTEX_NEW_NOTIFICATION").ok().as_deref());
+        crate::config::env::var("CUTEX_NEW_NOTIFICATION_SINCE").ok().as_deref(),
+        crate::config::env::var("CUTEX_NEW_NOTIFICATION").ok().as_deref());
     session_at_with_initial(root, thread_id, change, initial)
 }
 

@@ -132,12 +132,12 @@ fn deepseek_relay_profiles_keep_dsh_and_require_its_address() {
     let added = add_variant_with_address(&relay.id, "dsh", None, Default::default(), Some("https://relay.example/anthropic".into())).unwrap();
     assert_eq!(added.interface_base_urls.get("deepseekNative").map(String::as_str), Some("https://relay.example/anthropic"));
     assert_eq!(require(&added, InterfaceKind::DeepseekNative), Ok(Some("https://relay.example/anthropic".into())));
-    require_address(&added, &CliKind::Dsh, "dsh").unwrap();
+    require_address(&added, &CliKind::Dsh, "dsh", "profile").unwrap();
     // Cleared again (PATCH interfaceBaseUrls null): launches refuse, never the official host.
     let patch = profiles_api::parse_patch(br#"{"interfaceBaseUrls":{"deepseekNative":null}}"#).unwrap();
     settings_api::update_profile(&relay.id, &patch).unwrap();
     let cleared = account(&relay.id);
-    assert_eq!(require_address(&cleared, &CliKind::Dsh, "dsh").unwrap_err().code, BASE_URL_MISSING);
+    assert_eq!(require_address(&cleared, &CliKind::Dsh, "dsh", "profile").unwrap_err().code, BASE_URL_MISSING);
     if crate::components::dsh_runtime::advertised() {
         assert_eq!(plan(&cleared, Some("dsh")).unwrap_err().code, BASE_URL_MISSING);
     }

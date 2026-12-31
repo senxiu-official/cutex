@@ -3,7 +3,7 @@
 //! Additive object fields are ignored. Unknown enum values are retained for display,
 //! and must never drive the local scheduler or change the meaning of a command.
 use super::{model, policy};
-use crate::asks::model as ask;
+use crate::asks::{continuation::stall::ProgressEvidence, model as ask};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 
@@ -364,6 +364,7 @@ impl TryFrom<WireCreateV1> for model::Create {
         }
         Ok(Self {
             mention_grant_id: None,
+            assistant_member: None,
             requester: value.requester.into(),
             target: value.target,
             title: value.title,
@@ -644,7 +645,33 @@ impl TryFrom<WireAnswerV1> for ask::AnswerRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WireStallV1 {
+    pub request_sha256: String,
+    pub budget_epoch: u64,
+    pub revision: u64,
+    pub paused_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stall_progress")]
+    pub progress: Option<ProgressEvidence>,
+    pub empty_wakes: u32,
+}
+
+// A legacy or newer sender may omit the summary or supply an unknown
+// kind. Never let that suppress a valid pause or persist arbitrary text.
+fn stall_progress<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ProgressEvidence>, D::Error> {
+    let value = Value::deserialize(d)?;
+    Ok(serde_json::from_value::<ProgressEvidence>(value.clone())
+        .ok()
+        .filter(|fact| fact.valid() && json!(fact) == value))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WireSnapshotV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<WireStallV1>,
     #[serde(default = "v1")]
     pub schema_version: u32,
     pub ask_id: String,
@@ -707,6 +734,7 @@ impl From<&model::Snapshot> for WireSnapshotV1 {
         }
         Self {
             schema_version: 1,
+            stall: None,
             ask_id: value.ask_id.clone(),
             revision: value.revision,
             execution: value.execution.into(),

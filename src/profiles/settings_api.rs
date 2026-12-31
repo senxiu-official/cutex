@@ -59,7 +59,8 @@ pub fn appearance_revisions(account: &StoredAccount) -> Value {
 /// legacy stores on first use; Management refuses rather than half-migrating).
 pub fn load_store() -> anyhow::Result<AccountsStore> {
     let path = crate::config::paths::accounts_path()?;
-    let Some(raw) = read_optional_text(&path)? else {
+    let Some(raw) = read_optional_text(&path)
+        .with_context(|| crate::launch::LaunchPath::new(&path, "profile_registry"))? else {
         return Ok(AccountsStore::default());
     };
     let store: AccountsStore = serde_json::from_str(&raw)
@@ -105,18 +106,15 @@ pub fn native_subagents(account: &StoredAccount) -> Option<bool> {
     })
 }
 
-/// Default of the `delegation_wait` tool: Codex models learned to wait for
-/// subagents, Claude's pattern is "end the turn, get a notification".
-pub fn default_delegation_wait(account: &StoredAccount) -> bool {
-    account.cli_kind == CliKind::Codex
-}
+/// Same-turn delegation waits are opt-in for every runtime.
+pub const DEFAULT_DELEGATION_WAIT: bool = false;
 
 /// Whether agents on this profile are offered `delegation_wait`.
 pub fn delegation_wait(account: &StoredAccount) -> bool {
     account
         .options
         .delegation_wait
-        .unwrap_or_else(|| default_delegation_wait(account))
+        .unwrap_or(DEFAULT_DELEGATION_WAIT)
 }
 
 pub fn browser_tools(account: &StoredAccount) -> bool {
@@ -189,15 +187,17 @@ pub fn default_allow_session_switch(account: &StoredAccount) -> bool {
 }
 
 pub fn codex_snapshot(account: &StoredAccount) -> CodexProfileConfigSnapshot {
+    codex_snapshot_checked(account).unwrap_or_default()
+}
+
+pub(crate) fn codex_snapshot_checked(account: &StoredAccount) -> anyhow::Result<CodexProfileConfigSnapshot> {
     if account.cli_kind != CliKind::Codex {
-        return CodexProfileConfigSnapshot::default();
+        return Ok(CodexProfileConfigSnapshot::default());
     }
-    materialized_account_files(account)
-        .ok()
-        .and_then(|files| read_optional_text(&files.config_path).ok().flatten())
-        .and_then(|raw| extract_profile_config_toml(&raw).ok().flatten())
-        .and_then(|profile| inspect_codex_profile_config(Some(&profile)).ok())
-        .unwrap_or_default()
+    let files = materialized_account_files(account)?;
+    let raw = read_optional_text(&files.config_path)?.context("profile config is missing")?;
+    let profile = extract_profile_config_toml(&raw)?;
+    inspect_codex_profile_config(profile.as_deref())
 }
 
 fn auth_present(account: &StoredAccount) -> bool {
@@ -301,7 +301,7 @@ pub fn snapshot_json(snapshot: &CodexProfileConfigSnapshot) -> Value {
         "modelContextSettingsV1": snapshot.model_context_settings_v1,
         "modelAutoCompactTokenLimit": snapshot.model_auto_compact_token_limit,
         "providerName": snapshot.provider_name,
-        "providerBaseUrl": snapshot.provider_base_url,
+        "providerBaseUrl": snapshot.provider_base_url.as_deref().and_then(super::interface_urls::public_base_url),
         "providerEnvKey": snapshot.provider_env_key,
         "providerWireApi": snapshot.provider_wire_api,
         "requestMaxRetries": snapshot.request_max_retries,
@@ -381,7 +381,7 @@ pub fn profile_item(account: &StoredAccount, config: &CodezConfig, detail: bool)
         "providerFamilyLabel": provider_family_label,
         "model": model,
         "modelProvider": model_provider,
-        "baseUrl": base_url,
+        "baseUrl": base_url.as_deref().and_then(super::interface_urls::public_base_url),
         "modelReasoningEffort": reasoning,
         // Codex only; null = not set in the profile (model default).
         "modelReasoningSummary": snapshot.as_ref().and_then(|s| s.model_reasoning_summary.clone()),
@@ -525,7 +525,7 @@ pub fn profile_item(account: &StoredAccount, config: &CodezConfig, detail: bool)
             "nativeSubagentsExplicit": account.options.native_subagents,
             "nativeSubagentsDefault": codex.then_some(DEFAULT_NATIVE_SUBAGENTS),
             "delegationWaitExplicit": account.options.delegation_wait,
-            "delegationWaitDefault": default_delegation_wait(account),
+            "delegationWaitDefault": DEFAULT_DELEGATION_WAIT,
             "agentTurnQuestionsExplicit": account.options.agent_turn_questions.map(AgentTurnQuestions::as_str),
             "agentTurnQuestionsDefault": (claude).then_some(AgentTurnQuestions::default().as_str()),
             "agentTurnQuestionsOptions": AgentTurnQuestions::ALL.map(AgentTurnQuestions::as_str),
@@ -1809,6 +1809,52 @@ mod tests {
         let legacy = view(&profile);
         assert!(legacy.get("planLabelManual").is_none());
         assert!(legacy["appearanceRevisions"].get("planLabel").is_none());
+    }
+
+    #[test]
+    fn gateway_path_is_private_and_echo_does_not_rewrite_provider_config() {
+        use crate::profiles::lifecycle::{create_profile, NewProfile, NewProfileKind};
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let raw = "https://relay.example/v1/private-fixture";
+        let profile = create_profile(&NewProfile {
+            name: "path relay".into(), kind: NewProfileKind::ApiKey,
+            preset: None, base_url: Some(raw.into()), model: None, api_key: None,
+        }).unwrap();
+        let view = profile_item(&profile, &CodezConfig::default(), true);
+        assert!(!view.to_string().contains("private-fixture"));
+        let shown = view["detail"]["config"]["providerBaseUrl"].as_str().unwrap();
+        assert_eq!(shown, "https://relay.example/...");
+        let (updated, _) = update_profile(&profile.id, &ProfileApiPatch {
+            codex_config: CodexProfileConfigPatch {
+                provider_base_url: ConfigValueUpdate::Set(shown.into()), ..Default::default()
+            }, ..Default::default()
+        }).unwrap();
+        assert_eq!(account_model_api_base(&updated).as_deref(), Some(raw));
+    }
+
+    #[test]
+    fn legacy_gateway_address_is_private_in_profile_views() {
+        use crate::profiles::lifecycle::{create_profile, NewProfile, NewProfileKind};
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let address = "https://sample-user:sample-password@relay.example/v1?key=sample-query#sample-fragment";
+        let profile = create_profile(&NewProfile {
+            name: "legacy relay".into(),
+            kind: NewProfileKind::ApiKey,
+            preset: None,
+            base_url: Some(address.into()),
+            model: None,
+            api_key: None,
+        }).expect("stored legacy profile");
+        for detail in [false, true] {
+            let item = profile_item(&profile, &CodezConfig::default(), detail);
+            assert_eq!(item["baseUrl"], "https://relay.example/v1");
+            assert_eq!(item["providerInterfaces"][0]["baseUrl"], "https://relay.example/v1");
+            assert!(!item.to_string().contains("sample-"));
+            if detail {
+                assert_eq!(item["detail"]["config"]["providerBaseUrl"], "https://relay.example/v1");
+            }
+        }
+        assert_eq!(account_model_api_base(&profile).as_deref(), Some(address));
     }
 
     #[test]

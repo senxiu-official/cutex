@@ -9,6 +9,81 @@ fn root() -> std::path::PathBuf {
 }
 
 #[test]
+fn summary_activity_batches_visible_rows_and_follows_the_committed_log() {
+    for n in [1usize, 100, 1000] {
+        let dir = root();
+        let repo = activity::activity_repository(&dir).unwrap();
+        let names = (0..n).map(|i| format!("session-{i}")).collect::<Vec<_>>();
+        let ids = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let state = activity::SessionActivityState { revision: 1, ..Default::default() };
+        repo.db.write(|tx| {
+            for &id in &ids { repo.put(tx, id, Some(&state))?; }
+            Ok(())
+        }).unwrap();
+        let read = |previous| store::metrics::measure(|| repo.visible_rows(&ids, previous).unwrap());
+        let (first, cold) = read(None);
+        assert_eq!(cold.sql_statements, 1 + n.div_ceil(128) as u64);
+        assert_eq!(cold.rows_materialized, n as u64);
+        let (idle, warm) = read(Some(first));
+        assert_eq!(warm.sql_statements, 1);
+        assert_eq!(warm.bytes_decoded, 0);
+        // A new connection commits without touching any process-local cache.
+        drop(repo);
+        let other = activity::activity_repository(&dir).unwrap();
+        other.update(ids[0], |_, row| { row.as_mut().unwrap().revision = 2; Ok(()) }).unwrap();
+        let (next, delta) = store::metrics::measure(|| other.visible_rows(&ids, Some(idle)).unwrap());
+        assert_eq!(delta.sql_statements, 3);
+        assert_eq!(delta.bytes_decoded, cold.bytes_decoded / n as u64);
+        assert_eq!(next.get(ids[0]).unwrap().unwrap().revision, 2);
+        other.forget(ids[0]).unwrap();
+        let after_delete = other.visible_rows(&ids, Some(next)).unwrap();
+        assert_eq!(after_delete.get(ids[0]), Some(None));
+        if n > 1 {
+            assert_eq!(after_delete.get(ids[1]), Some(Some(&state)));
+            other.db.write(|tx| {
+                other.put(tx, ids[1], None)?;
+                let seq = i64::try_from(tx.head(store::spec(other.id))?.seq)?;
+                let removed = tx.sql().execute(
+                    "DELETE FROM store_changes WHERE store=? AND seq=? AND row_key=?",
+                    params![other.id, seq, ids[1]],
+                )?;
+                assert_eq!(removed, 1, "remove exactly the newly committed tombstone change");
+                Ok(())
+            }).unwrap();
+            let (rebuilt, resync) = store::metrics::measure(|| {
+                other.visible_rows(&ids, Some(after_delete)).unwrap()
+            });
+            assert_eq!(rebuilt.get(ids[1]), Some(None), "gap requires a fresh read");
+            assert_eq!(resync.rows_materialized, (n - 2) as u64, "reloaded all remaining live rows");
+        }
+    }
+}
+
+#[test]
+fn summary_activity_isolates_bad_rows_and_never_reuses_another_database() {
+    let one = activity::activity_repository(&root()).unwrap();
+    let two = activity::activity_repository(&root()).unwrap();
+    for (repo, revision) in [(&one, 1), (&two, 2)] {
+        repo.db.write(|tx| {
+            let state = activity::SessionActivityState { revision, ..Default::default() };
+            repo.put(tx, "ok", Some(&state))?;
+            repo.put(tx, "bad", Some(&state))?;
+            tx.sql().execute("UPDATE session_rows SET data=? WHERE id='bad'",
+                [br#"{"revision":"broken"}"#.as_slice()])?;
+            Ok(())
+        }).unwrap();
+    }
+    let ids = ["ok", "bad", "missing"];
+    let first = one.visible_rows(&ids, None).unwrap();
+    assert_eq!(first.get("ok").unwrap().unwrap().revision, 1);
+    assert!(first.get("bad").is_none());
+    assert_eq!(first.get("missing"), Some(None));
+    let second = two.visible_rows(&["ok"], Some(first)).unwrap();
+    assert_eq!(second.get("ok").unwrap().unwrap().revision, 2);
+    assert!(second.get("missing").is_none());
+}
+
+#[test]
 fn activity_import_is_atomic_validated_and_keeps_source_and_deletion_fences() {
     let root = root();
     let source = root.join("session-activity-state.json");

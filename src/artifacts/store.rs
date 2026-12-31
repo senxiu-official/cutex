@@ -7,10 +7,14 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde_json::Value;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::{json, Value};
 
 use super::{ArtifactSummary, ArtifactVersion, GitInfo, Producer, Scope, Which};
+use crate::agent_management::{AgentManagementStore, ProjectId};
+
+#[path = "project_delete.rs"]
+pub(crate) mod project_delete;
 
 /// Open turn windows count as ending at most this long after their start.
 pub const OPEN_WINDOW_CAP_MS: i64 = 24 * 60 * 60 * 1000;
@@ -22,7 +26,7 @@ const CAPTURE_REQUESTED_PREFIX: &str = "captureRequestedAt:";
 #[test]
 #[ignore = "requires an explicitly marked release business copy"]
 fn release_data_copy_capture_metadata_validate_and_reopen() {
-    let home = PathBuf::from(std::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy"));
+    let home = PathBuf::from(crate::config::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy"));
     assert!(home.is_absolute() && home.join(".cutex-release-data-copy").is_file());
     assert_eq!(crate::config::paths::config_dir().unwrap().canonicalize().unwrap(), home.canonicalize().unwrap());
     let root = home.join("runtime/artifacts");
@@ -120,6 +124,7 @@ impl Content {
 
 #[derive(Clone, Debug)]
 pub struct NewVersion {
+    pub notify_readers: bool,
     pub scope: Scope,
     pub name: String,
     /// An explicit kind (also changes the artifact's kind).
@@ -152,6 +157,58 @@ pub struct Patch {
     pub kind: Option<String>,
     pub starred: Option<bool>,
     pub archived: Option<bool>,
+}
+
+pub(super) struct ArchiveBatch<'a> {
+    pub references: &'a [String],
+    pub archived: bool,
+    pub expected_revision: Option<u64>,
+    pub action_id: &'a str,
+    pub digest: &'a str,
+}
+
+pub(super) struct ArchiveAuthority<'a> {
+    session: &'a str,
+    project: Option<ProjectId>,
+    director: bool,
+    directory: AgentManagementStore,
+    probe: Option<Connection>,
+    revision: u64,
+}
+
+impl<'a> ArchiveAuthority<'a> {
+    pub(super) fn prepare(session: &'a str) -> anyhow::Result<Self> {
+        let directory = AgentManagementStore::open_default()?;
+        let snapshot = directory.directory_snapshot_shared()?;
+        let probe = directory.open_directory_revision_probe()?;
+        let project = crate::memory::project_for_session(&snapshot, session);
+        let director = project.as_ref().is_some_and(|project| snapshot.projects.get(project)
+            .is_some_and(|row| row.authorized_director_session.as_str() == session));
+        Ok(Self { session, project, director, directory, probe, revision: snapshot.store_revision })
+    }
+
+    pub(super) fn project(&self) -> Option<&str> {
+        self.project.as_ref().map(ProjectId::as_str)
+    }
+
+    fn commit(&self, transaction: Transaction<'_>) -> Result<bool, StoreError> {
+        // Artifact updates and their receipt are already staged. A roster
+        // writer can wait for another store, so never block on this fence.
+        let Some(_guard) = self.directory.try_lock_delivery_mutations().map_err(anyhow::Error::new)? else {
+            return Ok(false);
+        };
+        if !self.directory.directory_revision_is_current(self.probe.as_ref(), self.revision)? {
+            return Ok(false);
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
+}
+
+fn archive_receipt_id(action_id: &str) -> String {
+    // '/' is outside the Agent Bus action ID alphabet. Publishing continues
+    // to use its original unqualified keys, including existing receipts.
+    format!("artifact_archive/{action_id}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -241,7 +298,8 @@ pub fn decode_cursor(cursor: &str) -> Option<(String, String)> {
 const ARTIFACT_COLUMNS: &str = "a.artifact_id, a.scope_kind, a.scope_id, a.name, a.kind, a.latest_version, a.revision, a.starred, \
      a.archived_at, a.created_at, a.updated_at, a.audience, a.purpose, cutex_file_kind(v.media_type, v.source_path)";
 const VERSION_COLUMNS: &str =
-    "v.artifact_id, v.version, v.storage, v.sha256, v.bytes, v.media_type, v.source_path, v.source_mtime_ms, v.note, v.producer, v.git, v.created_at";
+    "v.artifact_id, v.version, v.storage, v.sha256, v.bytes, v.media_type, v.source_path, v.source_mtime_ms, v.note, v.producer, v.git, v.created_at,
+     (SELECT n.notified_at FROM artifact_notice_outbox n WHERE n.artifact_id=v.artifact_id AND n.version=v.version)";
 
 fn version_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<ArtifactVersion> {
     let artifact_id: String = row.get(at)?;
@@ -264,6 +322,7 @@ fn version_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<ArtifactVe
         producer: serde_json::from_str(&producer).unwrap_or_default(),
         git: git.and_then(|git| serde_json::from_str(&git).ok()),
         created_at: row.get(at + 11)?,
+        notified_at: row.get::<_, Option<i64>>(at + 12)?.and_then(chrono::DateTime::from_timestamp_millis),
     })
 }
 
@@ -366,7 +425,7 @@ impl ArtifactStore {
         &self.dir
     }
 
-    fn connection(&self) -> anyhow::Result<Connection> {
+    pub(super) fn connection(&self) -> anyhow::Result<Connection> {
         crate::management::client_tokens::ensure_private_dir(&self.dir)?;
         let path = self.dir.join("artifacts-v1.sqlite3");
         let mut connection = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
@@ -454,6 +513,7 @@ impl ArtifactStore {
             Ok(super::paths::file_kind(&args.get::<String>(0)?, &args.get::<String>(1)?))
         })?;
         migrate_audience(&mut connection)?;
+        super::version_notices::ensure_schema(&connection)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -490,6 +550,9 @@ impl ArtifactStore {
     pub fn publish(&self, new: NewVersion, quota_bytes: u64, now: DateTime<Utc>) -> Result<Outcome, StoreError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if new.scope.kind == "project" && project_delete::project_is_deleted(&transaction, &new.scope.id)? {
+            return Err(StoreError::Invalid("project_deleted".into()));
+        }
         let at = crate::asks::now_rfc3339(now);
         let existing = transaction
             .query_row(
@@ -576,7 +639,7 @@ impl ArtifactStore {
             Content::Blob { sha256, .. } => ("blob", Some(sha256.clone())),
             Content::External { sha256, .. } => ("external", sha256.clone()),
         };
-        let result = (|| -> Result<String, StoreError> {
+        let result = (|| -> Result<(String, u64), StoreError> {
             let (artifact_id, version) = match &existing {
                 Some(current) => {
                     let version = current.latest_version + 1;
@@ -640,9 +703,12 @@ impl ArtifactStore {
                 transaction.execute("INSERT INTO artifact_source_stamps (artifact_id, version, stamp) VALUES (?1, ?2, ?3)",
                     params![artifact_id, version as i64, serde_json::to_string(stamp).map_err(anyhow::Error::from)?])?;
             }
-            Ok(artifact_id)
+            if version > 1 && new.notify_readers {
+                super::version_notices::queue(&transaction, &artifact_id, version, None, now)?;
+            }
+            Ok((artifact_id, version))
         })();
-        let artifact_id = match result.and_then(|id| transaction.commit().map(|()| id).map_err(StoreError::from)) {
+        let (artifact_id, published_version) = match result.and_then(|id| transaction.commit().map(|()| id).map_err(StoreError::from)) {
             Ok(id) => id,
             Err(error) => {
                 if let Some(sha) = wrote_blob {
@@ -651,8 +717,7 @@ impl ArtifactStore {
                 return Err(error);
             }
         };
-        let artifact = self.get(&artifact_id)?.ok_or(StoreError::NotFound)?;
-        let version = artifact.latest.clone();
+        let (artifact, version) = self.version(&artifact_id, Which::Version(published_version))?.ok_or(StoreError::NotFound)?;
         Ok(Outcome { artifact, version, new_version: true, changes })
     }
 
@@ -660,8 +725,11 @@ impl ArtifactStore {
         if !super::is_artifact_id(artifact_id) {
             return Ok(None);
         }
-        let connection = self.connection()?;
-        Ok(connection
+        Ok(Self::get_in(&self.connection()?, artifact_id)?)
+    }
+
+    fn get_in(connection: &Connection, artifact_id: &str) -> rusqlite::Result<Option<ArtifactSummary>> {
+        connection
             .query_row(
                 &format!(
                     "SELECT {ARTIFACT_COLUMNS}, {VERSION_COLUMNS} FROM artifacts a
@@ -671,7 +739,7 @@ impl ArtifactStore {
                 [artifact_id],
                 summary_of,
             )
-            .optional()?)
+            .optional()
     }
 
     /// All versions, newest first.
@@ -683,17 +751,46 @@ impl ArtifactStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Read just the local policy facts needed before a durable mention receipt.
+    /// Never migrate, create or wait for the writer on this path. The dispatcher
+    /// still performs the full permission and version check at release.
+    pub(crate) fn grantable_blob(&self, id: &str, version: i64) -> anyhow::Result<bool> {
+        let path = self.dir.join("artifacts-v1.sqlite3");
+        if !path.try_exists()? { return Ok(false); }
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM artifacts a JOIN artifact_versions v USING(artifact_id)
+             WHERE a.artifact_id=?1 AND v.version=?2 AND v.storage='blob' AND a.archived_at IS NULL)",
+            params![id, version], |row| row.get(0),
+        )?)
+    }
+
     /// The artifact and one of its versions.
     pub fn version(&self, artifact_id: &str, which: Which) -> anyhow::Result<Option<(ArtifactSummary, ArtifactVersion)>> {
-        let Some(artifact) = self.get(artifact_id)? else {
+        if !super::is_artifact_id(artifact_id) {
+            return Ok(None);
+        }
+        Self::version_in(&self.connection()?, artifact_id, which)
+    }
+
+    pub(crate) fn prepare_version_reader(&self) -> anyhow::Result<Connection> {
+        let db = self.connection()?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(db)
+    }
+
+    pub(crate) fn version_in(
+        db: &Connection, artifact_id: &str, which: Which,
+    ) -> anyhow::Result<Option<(ArtifactSummary, ArtifactVersion)>> {
+        let Some(artifact) = Self::get_in(db, artifact_id)? else {
             return Ok(None);
         };
         let number = match which {
             Which::Latest => return Ok(Some((artifact.clone(), artifact.latest))),
             Which::Version(number) => number,
         };
-        let connection = self.connection()?;
-        let version = connection
+        let version = db
             .query_row(
                 &format!("SELECT {VERSION_COLUMNS} FROM artifact_versions v WHERE v.artifact_id = ?1 AND v.version = ?2"),
                 params![artifact_id, number as i64],
@@ -855,18 +952,19 @@ impl ArtifactStore {
     ) -> Result<(ArtifactSummary, Vec<&'static str>), StoreError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = transaction
-            .query_row(
-                &format!(
-                    "SELECT {ARTIFACT_COLUMNS}, {VERSION_COLUMNS} FROM artifacts a
-                     JOIN artifact_versions v ON v.artifact_id = a.artifact_id AND v.version = a.latest_version
-                     WHERE a.artifact_id = ?1"
-                ),
-                [artifact_id],
-                summary_of,
-            )
-            .optional()?
-            .ok_or(StoreError::NotFound)?;
+        let current = Self::get_in(&transaction, artifact_id)?.ok_or(StoreError::NotFound)?;
+        let result = Self::patch_in(&transaction, current, expected_revision, patch, now)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    fn patch_in(
+        transaction: &Connection,
+        current: ArtifactSummary,
+        expected_revision: u64,
+        patch: Patch,
+        now: DateTime<Utc>,
+    ) -> Result<(ArtifactSummary, Vec<&'static str>), StoreError> {
         if current.revision != expected_revision {
             return Err(StoreError::RevisionConflict { revision: current.revision });
         }
@@ -926,7 +1024,7 @@ impl ArtifactStore {
         transaction.execute(
             "UPDATE artifacts SET name = ?2, kind = ?3, starred = ?4, archived_at = ?5, revision = ?6, updated_at = ?7 WHERE artifact_id = ?1",
             params![
-                artifact_id,
+                current.artifact_id,
                 next.name,
                 next.kind,
                 i64::from(next.starred),
@@ -935,8 +1033,86 @@ impl ArtifactStore {
                 next.updated_at
             ],
         )?;
-        transaction.commit()?;
         Ok((next, changes))
+    }
+
+    /// Archive updates and their replay receipt share a transaction. Return
+    /// events only for updates that this invocation actually committed.
+    pub(super) fn archive(
+        &self,
+        authority: &ArchiveAuthority<'_>,
+        batch: ArchiveBatch<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(Value, Vec<Value>), StoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let receipt_id = archive_receipt_id(batch.action_id);
+        match Self::replay_in(&transaction, authority.session, &receipt_id, batch.digest)? {
+            Ok(Some(result)) => return Ok((result, Vec::new())),
+            Err(()) => return Ok((json!({"ok":false,"code":"idempotency_conflict",
+                "detail":"This action_id was used for a different request. Use a new one."}), Vec::new())),
+            Ok(None) => {}
+        }
+        let mut results = Vec::with_capacity(batch.references.len());
+        let mut events = Vec::new();
+        for reference in batch.references {
+            results.push(Self::archive_one(&transaction, authority, &batch, reference, now, &mut events)?);
+        }
+        let result = json!({"ok":true,"results":results});
+        Self::remember_in(&transaction, authority.session, &receipt_id, batch.digest, &result, now)?;
+        if !authority.commit(transaction)? {
+            return Ok((json!({"ok":false,"code":"artifact_authority_changed","retryable":true,
+                "detail":"Project authority changed or is busy. Retry with the same action_id."}), Vec::new()));
+        }
+        Ok((result, events))
+    }
+
+    fn archive_one(
+        transaction: &Connection,
+        authority: &ArchiveAuthority<'_>,
+        batch: &ArchiveBatch<'_>,
+        reference: &str,
+        now: DateTime<Utc>,
+        events: &mut Vec<Value>,
+    ) -> Result<Value, StoreError> {
+        let Some((id, which)) = super::parse_ref(reference).filter(|_| reference.chars().count() <= 200) else {
+            return Ok(json!({"ok":false,"code":"invalid_arguments",
+                "detail":"Use an artifact ID, artifact ref, or cutex:artifact link."}));
+        };
+        let hidden = || json!({"ok":false,"artifactId":id,"code":"artifact_not_found",
+            "detail":"No such artifact you may manage in your project."});
+        let Some(current) = Self::get_in(transaction, &id)?.filter(|artifact| {
+            artifact.scope.kind == "project" && Some(artifact.scope.id.as_str()) == authority.project()
+        }) else {
+            return Ok(hidden());
+        };
+        if !authority.director {
+            let first: Option<Producer> = transaction
+                .query_row(
+                    &format!("SELECT {VERSION_COLUMNS} FROM artifact_versions v WHERE v.artifact_id = ?1 AND v.version = 1"),
+                    [&id],
+                    |row| Ok(version_at(row, 0)?.producer),
+                )
+                .optional()?;
+            if !first.is_some_and(|p| p.kind == "agent" && p.session_id.as_deref() == Some(authority.session)) {
+                return Ok(hidden());
+            }
+        }
+        if matches!(which, Which::Version(version) if version > current.latest_version) {
+            return Ok(hidden());
+        }
+        let revision = batch.expected_revision.unwrap_or(current.revision);
+        let patch = Patch { archived: Some(batch.archived), ..Patch::default() };
+        match Self::patch_in(transaction, current, revision, patch, now) {
+            Ok((artifact, changes)) => {
+                events.extend(changes.iter().map(|change| super::publish::updated_event(&artifact, change)));
+                Ok(json!({"ok":true,"artifactId":id,"archived":batch.archived,
+                    "revision":artifact.revision,"changed":!changes.is_empty()}))
+            }
+            Err(StoreError::RevisionConflict { revision }) => Ok(json!({"ok":false,"artifactId":id,
+                "code":"artifact_revision_conflict","revision":revision})),
+            Err(error) => Err(error),
+        }
     }
 
     /// Delete an artifact with all versions; blobs nothing else uses are
@@ -1015,7 +1191,10 @@ impl ArtifactStore {
     /// A remembered result for `(caller, action_id)`; `Err(())` when the id
     /// was used for a different request.
     pub fn replay(&self, caller: &str, action_id: &str, request_sha256: &str) -> anyhow::Result<Result<Option<Value>, ()>> {
-        let connection = self.connection()?;
+        Self::replay_in(&self.connection()?, caller, action_id, request_sha256)
+    }
+
+    fn replay_in(connection: &Connection, caller: &str, action_id: &str, request_sha256: &str) -> anyhow::Result<Result<Option<Value>, ()>> {
         let found: Option<(String, String)> = connection
             .query_row(
                 "SELECT request_sha256, result FROM actions WHERE caller = ?1 AND action_id = ?2",
@@ -1031,7 +1210,10 @@ impl ArtifactStore {
     }
 
     pub fn remember(&self, caller: &str, action_id: &str, request_sha256: &str, result: &Value, now: DateTime<Utc>) -> anyhow::Result<()> {
-        let connection = self.connection()?;
+        Self::remember_in(&self.connection()?, caller, action_id, request_sha256, result, now)
+    }
+
+    fn remember_in(connection: &Connection, caller: &str, action_id: &str, request_sha256: &str, result: &Value, now: DateTime<Utc>) -> anyhow::Result<()> {
         connection.execute(
             "INSERT OR REPLACE INTO actions (caller, action_id, request_sha256, result, at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![caller, action_id, request_sha256, result.to_string(), crate::asks::now_rfc3339(now)],
@@ -1240,6 +1422,96 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn archive_rolls_back_when_the_director_rotates_while_waiting_for_sqlite() {
+        archive_while_roster_changes(false);
+    }
+
+    #[test]
+    fn archive_rolls_back_when_the_publisher_moves_while_waiting_for_sqlite() {
+        archive_while_roster_changes(true);
+    }
+
+    fn archive_while_roster_changes(member_moves: bool) {
+        use crate::agent_management::{CurrentProjectMembership, ManagedAgentRecord, ProjectAuthority};
+        let home = crate::profiles::lifecycle::tests::TestHome::new();
+        let directory = AgentManagementStore::open_default().unwrap();
+        let caller = "cutex.archive-caller";
+        let successor = "cutex.archive-successor";
+        let project = ProjectId::new("archive-project").unwrap();
+        let now = Utc::now();
+        directory.with_state(true, |mut roster| {
+            let director = if member_moves { successor } else { caller };
+            let authority: ProjectAuthority = serde_json::from_value(json!({
+                "project_id":project,"authorized_director_session":director,"authority_epoch":1,
+                "updated_at":"2026-12-23T00:00:00Z"
+            })).unwrap();
+            roster.projects.insert(project.clone(), authority);
+            if member_moves {
+                let member: ManagedAgentRecord = serde_json::from_value(json!({
+                    "project_id":project,"created_by_director_session":director,"cutex_session_id":caller,
+                    "native_session_id":"native-archive-caller","created_at":"2026-12-23T00:00:00Z",
+                    "spec":{"name":"Publisher","cwd":home.root(),"profile":"fixture","runtime_backend":"cute-alden",
+                        "model":"model","reasoning":"medium","permissions":"workspace-write",
+                        "approval_policy":"never","sandbox_mode":"workspace-write","groups":[]}
+                })).unwrap();
+                roster.agents.insert(member.cutex_session_id.clone(), member);
+            }
+            Ok((roster, (), true))
+        }).unwrap();
+        let store = ArtifactStore::at(home.root().join("artifacts"));
+        let owner = if member_moves { agent(caller) } else { Producer::owner() };
+        let original = store.publish(blob(&Scope::project(project.as_str()), "file", "contents", owner), 1024, now)
+            .unwrap().artifact;
+        let refs = [original.artifact_id.clone()];
+        let batch = || ArchiveBatch {
+            references: &refs, archived: true, expected_revision: Some(original.revision),
+            action_id: "race", digest: "race-digest",
+        };
+        let (result, events) = std::thread::scope(|tasks| {
+            let mut connection = store.connection().unwrap();
+            let writer = connection.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let (prepared, ready) = std::sync::mpsc::channel();
+            let parallel_store = ArtifactStore::at(store.dir());
+            let pending = tasks.spawn(move || {
+                let authority = ArchiveAuthority::prepare(caller).unwrap();
+                assert_eq!(authority.project(), Some("archive-project"));
+                assert_eq!(authority.director, !member_moves);
+                prepared.send(()).unwrap();
+                parallel_store.archive(&authority, batch(), now).unwrap()
+            });
+            ready.recv().unwrap();
+            {
+                let _fence = directory.lock_mutations().unwrap();
+                directory.with_state(true, |mut roster| {
+                    if member_moves {
+                        let membership: CurrentProjectMembership = serde_json::from_value(json!({
+                            "cutex_session_id":caller,"project_id":null,"revision":1,"updated_at":"2026-12-23T00:00:00Z"
+                        })).unwrap();
+                        roster.current_project_memberships.insert(membership.cutex_session_id.clone(), membership);
+                    } else {
+                        let authority = roster.projects.get_mut(&project).unwrap();
+                        authority.authorized_director_session = crate::role_revision::CutexSessionId::new(successor.to_string()).unwrap();
+                        authority.authority_epoch += 1;
+                    }
+                    Ok((roster, (), true))
+                }).unwrap();
+            }
+            writer.commit().unwrap();
+            pending.join().unwrap()
+        });
+        assert_eq!(result["code"], "artifact_authority_changed");
+        assert_eq!(result["retryable"], true);
+        assert!(events.is_empty());
+        assert_eq!(store.get(&original.artifact_id).unwrap().unwrap(), original);
+        assert_eq!(store.replay(caller, &archive_receipt_id("race"), "race-digest").unwrap(), Ok(None));
+        // A new call by the same session observes the changed authority.
+        let fresh = ArchiveAuthority::prepare(caller).unwrap();
+        let (denied, events) = store.archive(&fresh, batch(), now).unwrap();
+        assert_eq!(denied["results"][0]["code"], "artifact_not_found", "{denied}");
+        assert!(events.is_empty());
+    }
+
+    #[test]
     fn capture_cursor_failure_rolls_back_the_turn_window() {
         let (store, root) = temp_store("capture-cursor-atomic");
         let connection = store.connection().unwrap();
@@ -1270,6 +1542,7 @@ pub(crate) mod tests {
 
     pub fn blob(scope: &Scope, name: &str, text: &str, producer: Producer) -> NewVersion {
         NewVersion {
+            notify_readers: false,
             scope: scope.clone(),
             name: name.into(),
             kind: None,
@@ -1322,6 +1595,22 @@ pub(crate) mod tests {
         assert_eq!(store.read_blob(&sha).unwrap(), b"new bytes");
         drop(connection);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn owner_ingress_media_checks_pinned_blob_during_an_uncommitted_write() {
+        let (store, dir) = temp_store("grant-preview");
+        let first = store.publish(blob(&Scope::project("proj-a"), "note.md", "one", agent("cutex.a")),
+            u64::MAX, Utc::now()).unwrap();
+        let id = first.artifact.artifact_id;
+        let db = store.connection().unwrap();
+        db.execute_batch("BEGIN IMMEDIATE; UPDATE artifacts SET archived_at='archived'").unwrap();
+        assert!(store.grantable_blob(&id,1).unwrap());
+        assert!(!store.grantable_blob(&id,2).unwrap());
+        db.execute_batch("COMMIT").unwrap();
+        assert!(!store.grantable_blob(&id,1).unwrap());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

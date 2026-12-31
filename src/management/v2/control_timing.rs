@@ -3,13 +3,19 @@
 //! a fixed-size message correlation key; metrics remain unlabeled.
 //! Stages are sequential: repeated visits are summed for one request, then
 //! recorded once in that stage's histogram. Snapshots are approximate during
-//! concurrent updates; no global lock or per-request heap allocation is used.
+//! concurrent updates. In particular, inFlight samples starts and finishes
+//! independently. slowLogsSuppressed counts rate limits only. Policy skips
+//! (including fast owner-held retry events) never consume a logging window.
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     OnceLock,
 };
 use std::time::Instant;
+
+pub mod admission;
+pub mod http;
+pub(crate) mod file_log;
 
 const SLOW_NS: u64 = 250_000_000;
 const LOG_INTERVAL_NS: u64 = 1_000_000_000;
@@ -64,8 +70,16 @@ pub enum Path {
     EventRepositoryLock,
     EventReplayLock,
     OwnerHeldDelivery,
+    AdmissionProjection,
+    ProjectDelegationTree,
+    QueueSteer,
+    QueueMove,
+    QueueYield,
+    QueueUpdate,
+    QueueMerge,
+    InterruptSend,
 }
-const PATHS: [Path; 35] = [
+const PATHS: [Path; 43] = [
     Path::InputSubmit,
     Path::InputHistory,
     Path::InputNative,
@@ -101,8 +115,28 @@ const PATHS: [Path; 35] = [
     Path::EventRepositoryLock,
     Path::EventReplayLock,
     Path::OwnerHeldDelivery,
+    Path::AdmissionProjection,
+    Path::ProjectDelegationTree,
+    Path::QueueSteer,
+    Path::QueueMove,
+    Path::QueueYield,
+    Path::QueueUpdate,
+    Path::QueueMerge,
+    Path::InterruptSend,
 ];
 impl Path {
+    pub(super) fn control_method(method: &str) -> Self {
+        match method {
+            "cutex/userInput/submit" => Self::UserInput,
+            super::queue_order::STEER_METHOD => Self::QueueSteer,
+            super::queue_order::MOVE_METHOD => Self::QueueMove,
+            super::queue_order::YIELD_METHOD => Self::QueueYield,
+            "cutex/userInput/queue/update" => Self::QueueUpdate,
+            "cutex/userInput/queue/merge" => Self::QueueMerge,
+            "cutex/input/interruptSend" => Self::InterruptSend,
+            _ => Self::ControlOther,
+        }
+    }
     pub fn from_tool(name: &str) -> Self {
         match name {
             "agent_delegate" => Self::McpAgentDelegate,
@@ -129,6 +163,12 @@ impl Path {
             Self::InputQueue => "input.queue",
             Self::BusFanout => "bus.fanout",
             Self::UserInput => "user_input",
+            Self::QueueSteer => "input.queue.steer",
+            Self::QueueMove => "input.queue.move",
+            Self::QueueYield => "input.queue.yield",
+            Self::QueueUpdate => "input.queue.update",
+            Self::QueueMerge => "input.queue.merge",
+            Self::InterruptSend => "input.interrupt_send",
             Self::ManagementRead => "management_read",
             Self::AsksAdmission => "asks.admission",
             Self::AsksDispatch => "asks.dispatch",
@@ -158,6 +198,8 @@ impl Path {
             Self::EventRepositoryLock => "management.repository_lock",
             Self::EventReplayLock => "management.replay_lock",
             Self::OwnerHeldDelivery => "input.held_delivery",
+            Self::AdmissionProjection => "admission.projection",
+            Self::ProjectDelegationTree => "projects.delegation_tree",
         }
     }
 }
@@ -208,22 +250,23 @@ impl Stage {
     }
 }
 
-struct Histogram {
+#[derive(Default)]
+pub(crate) struct Histogram {
     count: AtomicU64,
     sum_ns: AtomicU64,
     max_ns: AtomicU64,
     buckets: [AtomicU64; BUCKETS],
 }
 impl Histogram {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             count: AtomicU64::new(0),
             sum_ns: AtomicU64::new(0),
             max_ns: AtomicU64::new(0),
-            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            buckets: [const { AtomicU64::new(0) }; BUCKETS],
         }
     }
-    fn record(&self, ns: u64) {
+    pub(crate) fn record(&self, ns: u64) {
         self.count.fetch_add(1, Ordering::Relaxed);
         let _ = self
             .sum_ns
@@ -237,7 +280,7 @@ impl Histogram {
             .unwrap_or(UPPER_NS.len());
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
-    fn snapshot(&self) -> Value {
+    pub(crate) fn snapshot(&self) -> Value {
         let buckets = self.buckets.each_ref().map(|bucket| bucket.load(Ordering::Relaxed));
         let samples = buckets.iter().sum::<u64>();
         let p95_upper_ns = if samples == 0 {
@@ -262,6 +305,8 @@ struct Counters {
     status_classes: [AtomicU64; 7],
     slow: AtomicU64,
     suppressed: AtomicU64,
+    metrics_only: AtomicU64,
+    under_authority: AtomicU64,
     next_log_ns: AtomicU64,
 }
 impl Counters {
@@ -274,6 +319,8 @@ impl Counters {
             status_classes: std::array::from_fn(|_| AtomicU64::new(0)),
             slow: AtomicU64::new(0),
             suppressed: AtomicU64::new(0),
+            metrics_only: AtomicU64::new(0),
+            under_authority: AtomicU64::new(0),
             next_log_ns: AtomicU64::new(0),
         }
     }
@@ -296,7 +343,7 @@ impl Registry {
         total: u64,
         stages: &[u64; STAGES.len()],
         seen: &[bool; STAGES.len()],
-        now_ns: u64,
+        log_time_ns: Option<u64>,
     ) -> bool {
         let counters = &self.paths[path as usize];
         counters.total.record(total);
@@ -316,10 +363,20 @@ impl Registry {
         // Owner-held retries are also diagnostic events. The two delivery
         // workers back off on this result, so even fast deferrals are bounded.
         let held_retry = path == Path::OwnerHeldDelivery && status == 503;
-        if total < SLOW_NS {
-            return held_retry;
+        if total >= SLOW_NS {
+            counters.slow.fetch_add(1, Ordering::Relaxed);
+        } else if !held_retry {
+            return false;
         }
-        counters.slow.fetch_add(1, Ordering::Relaxed);
+        let Some(now_ns) = log_time_ns else {
+            counters.metrics_only.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        if admission::under_authority() {
+            counters.under_authority.fetch_add(1, Ordering::Relaxed);
+            admission::Reason::SuppressedUnderAuthority.count();
+            return false;
+        }
         if held_retry {
             return true;
         }
@@ -360,7 +417,9 @@ impl Registry {
             }
             paths.insert(path.name().into(), json!({"started":started,"inFlight":started.saturating_sub(counters.total.count.load(Ordering::Relaxed)),
                 "total":counters.total.snapshot(),"stages":stages,"statusClasses":counters.status_classes.each_ref().map(|count| count.load(Ordering::Relaxed)),
-                "slow":counters.slow.load(Ordering::Relaxed),"slowLogsSuppressed":counters.suppressed.load(Ordering::Relaxed)}));
+                "slow":counters.slow.load(Ordering::Relaxed),"slowLogsSuppressed":counters.suppressed.load(Ordering::Relaxed),
+                "logsSkippedMetricsOnly":counters.metrics_only.load(Ordering::Relaxed),
+                "logsSkippedUnderAuthority":counters.under_authority.load(Ordering::Relaxed)}));
         }
         json!({"schema":1,"scope":"process","approximate":true,"slowThresholdMs":250,"slowLogIntervalMs":1000,
             "bucketUpperMs":[1,5,10,50,100,250,500,1000,5000,null],"statusClassLabels":["unset","1xx","2xx","3xx","4xx","5xx","other"],"paths":paths})
@@ -513,13 +572,17 @@ impl Trace {
     pub fn dispatch_step<T>(&mut self, step: &'static str, run: impl FnOnce() -> T) -> T {
         let started = Instant::now();
         let result = run();
-        let elapsed = nanos(started.elapsed());
+        self.record_dispatch_step(step, started.elapsed());
+        result
+    }
+
+    pub(super) fn record_dispatch_step(&mut self, step: &'static str, elapsed: std::time::Duration) {
+        let elapsed = nanos(elapsed);
         if let Some((_, sum)) = self.dispatch_steps.iter_mut().find(|(name, _)| *name == step) {
             *sum = sum.saturating_add(elapsed);
         } else {
             self.dispatch_steps.push((step, elapsed));
         }
-        result
     }
 
     pub fn dispatch_steps(&self) -> Value {
@@ -536,6 +599,12 @@ impl Trace {
         // Wall clock identifies when the completed slow sample was emitted.
         let mut record = json!({"schema":1,"timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "path":self.path.name(),"status":self.status,"totalNs":total,"stagesNs":stages});
+        if let Some(id) = http::request_id() {
+            record["requestId"] = json!(id.to_string());
+        }
+        if let Some(client) = super::error_log::client() {
+            record["client"] = client;
+        }
         if !self.dispatch_steps.is_empty() {
             record["dispatchStepsNs"] = self.dispatch_steps();
         }
@@ -569,22 +638,19 @@ impl Drop for Trace {
         self.registry.paths[self.path as usize].active_stages[self.current as usize]
             .fetch_sub(1, Ordering::Relaxed);
         let total = nanos(self.started.elapsed());
+        http::component(self.path, total);
         if self.registry.record(
             self.path,
             self.status,
             total,
             &self.elapsed,
             &self.seen,
-            nanos(self.registry.origin.elapsed()),
-        ) && self.emit_slow_log {
+            self.emit_slow_log.then(|| nanos(self.registry.origin.elapsed())),
+        ) {
             // Numeric status is supplied by the caller (MCP uses logical
             // success/refusal/error classes); no original error is logged.
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "cutex-control-slow {}",
-                self.slow_record(total)
-            );
+            let value = self.slow_record(total);
+            crate::platform::lock_accounting::async_report("cutex-control-slow", move || value.to_string());
         }
     }
 }
@@ -593,7 +659,15 @@ impl Drop for Trace {
 /// have separate registries. No filesystem, environment, token or RPC reads.
 pub fn snapshot() -> Value {
     let mut value = registry().snapshot();
+    value["admission"] = admission::snapshot();
+    value["http"] = http::snapshot();
+    value["fileLog"] = file_log::counters();
     value["scheduler"] = crate::asks::scheduler::diagnostics();
+    value["presence"] = crate::asks::scheduler_health::SCHEDULER.presence_snapshot();
+    value["ledgerBackgroundPublish"] = super::input_ledger::publisher_counts();
+    value["ownerIngressDispatch"] = super::owner_ingress::dispatch_counts();
+    value["askHistoryColdMergesDiscarded"] = json!(crate::asks::store::history_cold_merge_discarded());
+    value["sessionActivityLoadFailures"] = json!(super::session::activity_load_failures());
     value
 }
 
@@ -661,18 +735,44 @@ mod tests {
         let seen = [false; STAGES.len()];
         let path = Path::McpAgentTell;
         for ns in [0, 1_000_000, 1_000_001, 5_000_000_001] {
-            local.record(path, 200, ns, &stages, &seen, 0);
+            local.record(path, 200, ns, &stages, &seen, Some(0));
         }
         let counters = &local.paths[path as usize];
         assert_eq!(counters.total.buckets[0].load(Ordering::Relaxed), 2);
         assert_eq!(counters.total.buckets[1].load(Ordering::Relaxed), 1);
         assert_eq!(counters.total.buckets[9].load(Ordering::Relaxed), 1);
         // The >5s sample above logged at monotonic t=0.
-        assert!(!local.record(path, 500, SLOW_NS, &stages, &seen, LOG_INTERVAL_NS - 1));
-        assert!(local.record(path, 500, SLOW_NS, &stages, &seen, LOG_INTERVAL_NS));
+        assert!(!local.record(path, 500, SLOW_NS, &stages, &seen, Some(LOG_INTERVAL_NS - 1)));
+        assert!(local.record(path, 500, SLOW_NS, &stages, &seen, Some(LOG_INTERVAL_NS)));
         assert_eq!(counters.slow.load(Ordering::Relaxed), 3);
         assert_eq!(counters.suppressed.load(Ordering::Relaxed), 1);
     }
+    #[test]
+    fn policy_skips_never_spend_the_next_slow_log_window() {
+        let local = Registry::new();
+        let path = Path::UserInput;
+        let counters = &local.paths[path as usize];
+        let record = |at| {
+            counters.started.fetch_add(1, Ordering::Relaxed);
+            local.record(path, 200, SLOW_NS, &[0; STAGES.len()], &[false; STAGES.len()], at)
+        };
+        assert!(!record(None));
+        {
+            let _scope = admission::authority_scope();
+            assert!(!record(Some(0)));
+            assert!(!record(None)); // metrics-only takes precedence
+        }
+        assert_eq!(counters.next_log_ns.load(Ordering::Relaxed), 0);
+        assert!(record(Some(0)));
+        assert!(!record(Some(1)));
+        let count = &local.snapshot()["paths"]["user_input"];
+        assert_eq!(count["slow"], 5);
+        assert_eq!(count["slowLogsSuppressed"], 1);
+        assert_eq!(count["logsSkippedMetricsOnly"], 2);
+        assert_eq!(count["logsSkippedUnderAuthority"], 1);
+        assert_eq!(count["inFlight"], 0);
+    }
+
     #[test]
     fn concurrent_requests_keep_exact_counts_and_status_classes() {
         let local = std::sync::Arc::new(Registry::new());
@@ -690,7 +790,7 @@ mod tests {
                             10_000_000,
                             &[0; STAGES.len()],
                             &[false; STAGES.len()],
-                            0,
+                            Some(0),
                         );
                     }
                 });
@@ -718,7 +818,7 @@ mod tests {
         assert_eq!(record["inputMessageKey"], id);
         assert_eq!(record["inputPhases"]["ask_prepare"]["ns"], 12_000_000);
         assert_eq!(record["inputPhases"]["ask_prepare"]["count"], 1);
-        assert!(local.record(Path::OwnerHeldDelivery, 503, 15_000_000, &[0; STAGES.len()], &[false; STAGES.len()], 0));
+        assert!(local.record(Path::OwnerHeldDelivery, 503, 15_000_000, &[0; STAGES.len()], &[false; STAGES.len()], Some(0)));
         assert!(!record.to_string().contains("arbitrary caller data"));
     }
 

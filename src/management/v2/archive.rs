@@ -167,6 +167,16 @@ pub(super) fn dispatch_session_retire(
     session: &Value,
     request: &ValidatedCutexRequest,
 ) -> Result<Value, UserInputExecutionError> {
+    dispatch_session_retire_with(event_repository, mutate_session, cutex_session_id, session, request)
+}
+
+pub(super) fn dispatch_session_retire_with(
+    event_repository: &EventRepository,
+    mutate_session: impl FnOnce(&str, &str, Value) -> Result<Value, UserInputExecutionError>,
+    cutex_session_id: &str,
+    session: &Value,
+    request: &ValidatedCutexRequest,
+) -> Result<Value, UserInputExecutionError> {
     let object = check_retire_fences(session, request)?;
     let result = mutate_session(cutex_session_id, &request.method, request.params.clone())?;
     validate_archive_transition_result(&result, cutex_session_id, "retired")?;

@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use super::store::ArtifactStore;
-use super::ArtifactVersion;
+use super::{ArtifactVersion, Scope};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Located {
@@ -17,15 +17,16 @@ pub struct Located {
     pub external_changed: Option<bool>,
 }
 
-pub fn locate(store: &ArtifactStore, version: &ArtifactVersion) -> Located {
+pub fn locate(store: &ArtifactStore, version: &ArtifactVersion, scope: &Scope) -> Located {
     if version.storage == "blob" {
         let path = version.sha256.as_deref().map(|sha| store.blob_path(sha)).filter(|path| path.is_file());
         return Located { path, external_changed: None };
     }
     let path = PathBuf::from(&version.source_path);
-    let workspace = super::paths::PrivateWorkspace::published(version);
+    let workspace = super::paths::PrivateWorkspace::published(version, scope);
     let current = super::paths::validate_local_path(&path).ok()
         .and_then(|_| super::paths::canonical(&path))
+        .filter(|real| real == &path)
         .filter(|real| super::paths::forbidden_reason_with_workspace(real, workspace.as_ref()).is_none());
     let unchanged = current.as_ref().and_then(|real| {
         if let Some(workspace) = workspace.as_ref().filter(|workspace| workspace.contains(real)) {
@@ -44,9 +45,12 @@ pub fn window(path: &std::path::Path, offset: u64, max: usize) -> std::io::Resul
     file_window(std::fs::File::open(path)?, offset, max, None)
 }
 
-pub fn window_for_version(path: &std::path::Path, offset: u64, max: usize, version: &ArtifactVersion) -> std::io::Result<(Vec<u8>, u64)> {
-    let workspace = (version.storage == "external").then(|| super::paths::PrivateWorkspace::published(version)).flatten();
+pub fn window_for_version(path: &std::path::Path, offset: u64, max: usize, version: &ArtifactVersion, scope: &Scope) -> std::io::Result<(Vec<u8>, u64)> {
+    let workspace = (version.storage == "external").then(|| super::paths::PrivateWorkspace::published(version, scope)).flatten();
     if version.storage == "external" {
+        if path != std::path::Path::new(&version.source_path) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the external artifact source path changed"));
+        }
         super::paths::validate_local_path(path).map_err(|error| std::io::Error::other(error.to_string()))?;
         if super::paths::forbidden_reason_with_workspace(path, workspace.as_ref()).is_some() {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the external artifact source is no longer permitted"));

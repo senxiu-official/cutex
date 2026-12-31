@@ -135,6 +135,7 @@ pub fn retire_cutex_session<T: CutexSessionArchiveTransaction>(
 ) -> Result<CutexSessionArchiveTransition, CutexSessionArchiveError> {
     let before = transaction.load_session_including_retired(cutex_session_id)?;
     validate_retire_preconditions(&before, expected_revision, expected_runtime_generation)?;
+    crate::management::v2::voice::end_for_policy(cutex_session_id, "archived");
     if !transaction.runtime_is_offline(&before)? {
         transaction.stop_runtime(&before)?;
     }

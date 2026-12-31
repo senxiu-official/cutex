@@ -30,21 +30,24 @@ pub(crate) struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
 
 impl EnvGuard {
     pub(crate) fn set(pairs: &[(&str, &str)]) -> Self {
-        let saved = pairs
-            .iter()
-            .map(|(key, value)| {
-                let old = std::env::var_os(key);
-                unsafe { std::env::set_var(key, value) };
-                (key.to_string(), old)
-            })
-            .collect();
+        let mut saved = Vec::new();
+        for &(key, value) in pairs {
+            // Avoid redirecting a fixture through an inherited override.
+            if key.starts_with("CUTEX_") {
+                let alias = crate::config::env::current_name(key).into_owned();
+                saved.push((alias.clone(), std::env::var_os(&alias)));
+                unsafe { std::env::remove_var(alias) };
+            }
+            saved.push((key.to_owned(), std::env::var_os(key)));
+            unsafe { std::env::set_var(key, value) };
+        }
         Self(saved)
     }
 }
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        for (key, old) in self.0.drain(..) {
+        for (key, old) in self.0.drain(..).rev() {
             unsafe {
                 match old {
                     Some(value) => std::env::set_var(&key, value),
@@ -264,6 +267,7 @@ fn device_code_login_drives_the_cli_and_installs_the_credential() {
         ("CUTEX_TEST_PRIVATE_HOME", &home.root().display().to_string()),
         (crate::profiles::kimi::TEST_CLI_ENV, &cli),
         ("CUTEX_R266_HOST_SECRET_MUST_NOT_LEAK", "sk-host-secret"),
+        ("TETHYS_UNE_R266_HOST_SECRET_MUST_NOT_LEAK", "sk-alias-secret"),
     ]);
     let account = add("Login", KimiRegion::Global).unwrap();
     let (started, created) = start_login(&account.id, LOGIN_CODE_WAIT).unwrap();
@@ -288,7 +292,9 @@ fn device_code_login_drives_the_cli_and_installs_the_credential() {
     let args = std::fs::read_to_string(tools.path().join("decision.args")).unwrap();
     assert_eq!(args.trim(), "login --region global");
     let env = std::fs::read_to_string(tools.path().join("decision.env")).unwrap();
-    assert!(!env.contains("sk-host-secret") && !env.contains("CUTEX_R266_HOST_SECRET"), "{env}");
+    for forbidden in ["sk-host-secret", "sk-alias-secret", "CUTEX_R266_HOST_SECRET", "TETHYS_UNE_R266_HOST_SECRET"] {
+        assert!(!env.contains(forbidden), "private variable escaped into the login process");
+    }
     for expected in ["KIMI_CODE_WATCH=0", "KIMI_DISABLE_TELEMETRY=1", "KIMI_DISABLE_CRON=1", "KIMI_CODE_NO_AUTO_UPDATE=1", "KIMI_CODE_REGION_MARKER=off"] {
         assert!(env.lines().any(|line| line == expected), "{expected} in {env}");
     }
@@ -405,8 +411,8 @@ fn windows_login_job_process_fixture() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::process::CommandExt;
 
-    let Ok(mode) = std::env::var("CUTEX_TEST_KIMI_JOB_MODE") else { return };
-    let ready = PathBuf::from(std::env::var_os("CUTEX_TEST_KIMI_JOB_READY").unwrap());
+    let Ok(mode) = crate::config::env::var("CUTEX_TEST_KIMI_JOB_MODE") else { return };
+    let ready = PathBuf::from(crate::config::env::var_os("CUTEX_TEST_KIMI_JOB_READY").unwrap());
     if mode == "browser" {
         let _lock = OpenOptions::new().create(true).truncate(true).read(true).write(true).share_mode(0)
             .open(std::env::temp_dir().join("browser.db")).unwrap();
@@ -417,6 +423,7 @@ fn windows_login_job_process_fixture() {
     let mut browser = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "profiles::kimi_accounts::tests::windows_login_job_process_fixture", "--nocapture"])
         .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .env_remove("TETHYS_UNE_TEST_KIMI_JOB_MODE")
         .env("CUTEX_TEST_KIMI_JOB_MODE", "browser")
         .spawn().unwrap();
     let until = Instant::now() + Duration::from_secs(15);

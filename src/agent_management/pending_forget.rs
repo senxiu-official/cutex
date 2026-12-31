@@ -16,7 +16,7 @@ use crate::platform::file_stamp::FileStamp;
 
 const FILE_NAME: &str = "deleted-sessions-pending-forget.json";
 
-fn path() -> anyhow::Result<std::path::PathBuf> {
+pub(crate) fn path() -> anyhow::Result<std::path::PathBuf> {
     Ok(crate::config::paths::runtime_dir()?
         .join("agent-management")
         .join(FILE_NAME))
@@ -30,6 +30,39 @@ struct Cached {
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 static WRITE: Mutex<()> = Mutex::new(());
 
+thread_local! {
+    static OBSERVED: std::cell::RefCell<Option<Arc<BTreeSet<String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct Prepared {
+    path: std::path::PathBuf,
+    stamp: Option<FileStamp>,
+    ids: Arc<BTreeSet<String>>,
+}
+
+impl Prepared {
+    pub(crate) fn read() -> anyhow::Result<Option<Self>> {
+        let path = path()?;
+        Ok(admission_view()?.map(|(stamp, ids)| Self { path, stamp, ids: Arc::new(ids) }))
+    }
+
+    pub(crate) fn current(&self) -> anyhow::Result<bool> {
+        Ok(FileStamp::of(&self.path) == self.stamp && (self.stamp.is_some() || !self.path.try_exists()?))
+    }
+
+    /// Discard the projection on unwind as well as on ordinary return.
+    pub(crate) fn with_ids<T>(&self, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Arc<BTreeSet<String>>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OBSERVED.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+        let _restore = Restore(OBSERVED.with(|slot| slot.replace(Some(self.ids.clone()))));
+        run()
+    }
+}
+
 fn read(path: &std::path::Path) -> anyhow::Result<BTreeSet<String>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
@@ -38,9 +71,20 @@ fn read(path: &std::path::Path) -> anyhow::Result<BTreeSet<String>> {
     }
 }
 
+/// Versioned admission reads cannot silently treat an unreadable deletion
+/// marker as empty. Reject replacement while reading the atomically written file.
+pub(crate) fn admission_view() -> anyhow::Result<Option<(Option<FileStamp>, BTreeSet<String>)>> {
+    let path = path()?;
+    let stamp = FileStamp::of(&path);
+    let ids = read(&path)?;
+    let stable = stamp == FileStamp::of(&path) && (stamp.is_some() || !path.try_exists()?);
+    Ok(stable.then_some((stamp, ids)))
+}
+
 /// The current set (empty when the file is absent or unreadable: a reader
 /// never fails because of this marker).
 pub fn pending() -> Arc<BTreeSet<String>> {
+    if let Some(ids) = OBSERVED.with(|slot| slot.borrow().clone()) { return ids; }
     let Ok(path) = path() else {
         return Arc::default();
     };

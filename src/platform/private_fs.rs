@@ -7,6 +7,9 @@
 //! rename entries within it, which closes the pathname race available to an
 //! untrusted local identity.
 
+mod creation;
+pub(crate) use creation::{create_private_directory, open_registry_lock};
+
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
@@ -35,7 +38,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandleEx, MoveFileExW, CREATE_NEW, FILE_ALL_ACCESS,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL,
     WRITE_DAC, WRITE_OWNER,
 };
@@ -150,6 +153,79 @@ fn open_path(
         return Err(io::Error::last_os_error().into());
     }
     Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Hold a directory against rename or replacement without following a junction.
+/// This validates the object type only, not its ownership or ACL.
+pub(crate) fn hold_direct_directory(path: &Path) -> Result<File, PrivateFsError> {
+    let file = hold_root_component(path)?;
+    validate_type(&file, true)?;
+    Ok(file)
+}
+
+/// Pin an entry of the configured root itself, including any trusted junction.
+/// FILE_READ_ATTRIBUTES alone does not participate in delete sharing.
+pub(crate) fn hold_root_component(path: &Path) -> Result<File, PrivateFsError> {
+    let file = open_path(path, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, OPEN_EXISTING, true, false)?;
+    if attributes(&file)?.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(PrivateFsError::WrongType);
+    }
+    Ok(file)
+}
+
+/// Pin a direct directory under the existing Windows owner policy. This
+/// requests no write access and does not change ownership or permissions.
+pub(crate) fn hold_owned_directory(path: &Path) -> Result<File, PrivateFsError> {
+    let file = open_path(
+        path, READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, OPEN_EXISTING, true, false,
+    )?;
+    validate_type(&file, true)?;
+    validate_owner(&file)?;
+    Ok(file)
+}
+
+/// Pin the junction itself. The caller must independently authorize this
+/// location and check the physical target before using it.
+pub(crate) fn hold_owned_junction(path: &Path) -> Result<File, PrivateFsError> {
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
+    let file = open_path(
+        path, READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, OPEN_EXISTING, true, false,
+    )?;
+    let info = attributes(&file)?;
+    let required = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+    if info.FileAttributes & required != required || info.ReparseTag != IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(PrivateFsError::WrongType);
+    }
+    validate_owner(&file)?;
+    Ok(file)
+}
+
+/// The caller still holds the parent chain. Reopen only the leaf with
+/// DELETE access and check its identity on the very handle being disposed.
+pub(crate) fn remove_same_empty_directory(path: &Path, expected: FileIdentity) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+    };
+    let file = match open_path(path, DELETE | FILE_READ_ATTRIBUTES, OPEN_EXISTING, true, false) {
+        Ok(file) => file,
+        Err(PrivateFsError::Io(e)) => return Err(e),
+        Err(e) => return Err(io::Error::other(e)),
+    };
+    validate_type(&file, true).map_err(io::Error::other)?;
+    if identity(&file).map_err(io::Error::other)? != expected {
+        return Err(io::Error::other("managed directory changed"));
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(), FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn attributes(file: &File) -> Result<FILE_ATTRIBUTE_TAG_INFO, PrivateFsError> {
@@ -415,21 +491,57 @@ fn private_and_user_owned(file: &File, directory: bool) -> Result<bool, PrivateF
     Ok(validate_private_acl(file, directory).is_ok())
 }
 
+#[cfg(feature = "external-subagents")]
+/// Observe an existing owner-private tree without requesting ACL write access.
+/// Descendants may inherit this user's ACL from the protected root.
+pub(crate) fn open_owner_tree_member(
+    path: &Path,
+    directory: bool,
+    root: bool,
+) -> Result<(File, FileIdentity), PrivateFsError> {
+    let access = READ_CONTROL | FILE_READ_ATTRIBUTES | if directory { 0 } else { GENERIC_READ };
+    let file = open_path(path, access, OPEN_EXISTING, directory, false)?;
+    validate_type(&file, directory)?;
+    let sid = current_user_sid()?;
+    let (owner, dacl, descriptor) = security_info(&file)?;
+    validate_current_user_owner(owner)?;
+    if dacl.is_null() {
+        return Err(PrivateFsError::DaclNotPrivate);
+    }
+    if root {
+        validate_protected_dacl(dacl, &descriptor)?;
+    }
+    validate_private_aces(dacl, sid.as_ptr() as PSID, directory)?;
+    if !directory {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || info.nNumberOfLinks != 1
+        {
+            return Err(PrivateFsError::WrongType);
+        }
+    }
+    let id = identity(&file)?;
+    Ok((file, id))
+}
+
 fn validate_private_acl(file: &File, directory: bool) -> Result<(), PrivateFsError> {
     let sid = current_user_sid()?;
     let sid_pointer = sid.as_ptr() as PSID;
     let (owner, dacl, descriptor) = security_info(file)?;
     validate_token_owner(owner)?;
-    if dacl.is_null() {
-        return Err(PrivateFsError::DaclNotPrivate);
-    }
-    let mut control = 0;
-    let mut revision = 0;
-    let control_ok =
-        unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) };
-    if control_ok == 0 || control & SE_DACL_PROTECTED == 0 {
-        return Err(PrivateFsError::DaclNotPrivate);
-    }
+    validate_protected_dacl(dacl, &descriptor)?;
+    validate_private_aces(dacl, sid_pointer, directory)
+}
+
+// The caller holds the security descriptor and SID for this entire check.
+fn validate_private_aces(
+    dacl: *mut ACL,
+    sid_pointer: PSID,
+    directory: bool,
+) -> Result<(), PrivateFsError> {
     let mut size: ACL_SIZE_INFORMATION = unsafe { zeroed() };
     let acl_info_ok = unsafe {
         GetAclInformation(
@@ -464,6 +576,45 @@ fn validate_private_acl(file: &File, directory: bool) -> Result<(), PrivateFsErr
     }
     if !effective_full_access || !inheritable_full_access {
         return Err(PrivateFsError::DaclNotPrivate);
+    }
+    Ok(())
+}
+
+fn validate_protected_dacl(
+    dacl: *mut ACL,
+    descriptor: &SecurityDescriptor,
+) -> Result<(), PrivateFsError> {
+    let mut control = 0;
+    let mut revision = 0;
+    if dacl.is_null()
+        || unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0
+        || control & SE_DACL_PROTECTED == 0
+    {
+        return Err(PrivateFsError::DaclNotPrivate);
+    }
+    Ok(())
+}
+
+/// Validate a registered PA's directory without excluding its sandbox ACEs.
+/// PA workspaces contain agent files and are created with a protected DACL.
+pub(crate) fn validate_pa_workspace_directory(path: &Path) -> Result<(), PrivateFsError> {
+    let file = open_path(
+        path,
+        READ_CONTROL | FILE_READ_ATTRIBUTES,
+        OPEN_EXISTING,
+        true,
+        true,
+    )?;
+    validate_type(&file, true)?;
+    let (owner, dacl, descriptor) = security_info(&file)?;
+    validate_current_user_owner(owner)?;
+    validate_protected_dacl(dacl, &descriptor)
+}
+
+fn validate_current_user_owner(owner: PSID) -> Result<(), PrivateFsError> {
+    let user = current_user_sid()?;
+    if owner.is_null() || unsafe { EqualSid(owner, user.as_ptr() as PSID) } == 0 {
+        return Err(PrivateFsError::OwnerMismatch);
     }
     Ok(())
 }
@@ -816,6 +967,17 @@ mod tests {
         validate_private_file(&child).unwrap();
     }
 
+    #[test]
+    fn pa_workspace_requires_the_token_user_as_owner() {
+        let user = current_user_sid().unwrap();
+        let other = administrators_sid().unwrap();
+        validate_current_user_owner(user.as_ptr() as PSID).unwrap();
+        assert!(matches!(
+            validate_current_user_owner(other.as_ptr() as PSID),
+            Err(PrivateFsError::OwnerMismatch)
+        ));
+    }
+
     fn security_writes() -> usize {
         SECURITY_WRITES.with(|count| count.get())
     }
@@ -892,6 +1054,27 @@ mod tests {
         .unwrap();
         validate_private_file(&file).unwrap();
         open_validated_directory(&fixture.0).unwrap();
+    }
+
+    #[test]
+    fn owned_directory_and_junction_pins_are_distinct_and_deny_rename() -> anyhow::Result<()> {
+        let fixture = TestRoot::new("owned-pins");
+        let target = fixture.0.join("target");
+        let link = fixture.0.join("link");
+        std::fs::create_dir(&target)?;
+        crate::platform::shared_assets::link_directory(&target, &link)?;
+        assert!(hold_owned_junction(&target).is_err());
+        assert!(hold_owned_directory(&link).is_err());
+        {
+            let directory = hold_owned_directory(&target)?;
+            let junction = hold_owned_junction(&link)?;
+            assert_ne!(identity(&directory)?, identity(&junction)?);
+            assert!(std::fs::rename(&target, fixture.0.join("other")).is_err());
+            assert!(std::fs::rename(&link, fixture.0.join("changed")).is_err());
+        }
+        std::fs::remove_dir(&link)?;
+        std::fs::rename(&target, fixture.0.join("other"))?;
+        Ok(())
     }
 
     #[test]

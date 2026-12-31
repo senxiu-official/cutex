@@ -27,7 +27,7 @@ use super::claude::{ClaudeDeployment, ClaudeSession};
 use crate::config::atomic::write_private_pretty_json_atomic;
 use crate::session::model::CutexSessionRecord;
 use crate::session::store::{
-    cutex_sessions_path, save_locked_session_store, with_locked_session_store,
+    cutex_sessions_path, update_session_row,
 };
 
 pub const PENDING_FILE: &str = "pending-deployment.json";
@@ -42,6 +42,48 @@ pub struct PendingPin {
     pub previous: ClaudeDeployment,
     pub deployment: ClaudeDeployment,
     pub requested_at: String,
+}
+
+/// Only the two typed deployment sidecars are runtime references. Broken
+/// sidecars must not look like missing pins during destructive cleanup.
+fn saved<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    ensure!(meta.is_file() && meta.len() <= 1024 * 1024, "invalid saved Claude pin");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(meta.file_attributes() & 0x400 == 0, "linked Claude pin");
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    ensure!(file.metadata()?.is_file(), "invalid saved Claude pin");
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 1024 * 1024, "invalid saved Claude pin");
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| anyhow::anyhow!("unreadable saved Claude pin"))
+}
+
+pub(crate) fn pending_reference(state_dir: &Path) -> anyhow::Result<Option<PendingPin>> {
+    saved(&state_dir.join(PENDING_FILE))
+}
+
+pub(crate) fn previous_reference(state_dir: &Path) -> anyhow::Result<Option<ClaudeDeployment>> {
+    saved(&state_dir.join(PREVIOUS_FILE))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -105,14 +147,7 @@ pub fn for_session(current: &ClaudeDeployment, target: &ClaudeDeployment) -> Cla
     ClaudeDeployment { claude_home: current.claude_home.clone(), ..target.clone() }
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
-        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
-        norm(a) == norm(b)
-    } else {
-        a == b
-    }
-}
+use super::claude_accounts::same_path;
 
 /// True when `Start` would spawn a fresh adapter for this session: none is
 /// reachable and the recorded adapter pid (if any) is not running.
@@ -141,9 +176,26 @@ fn skipped(record: &CutexSessionRecord, reason: String) -> RepinReport {
     }
 }
 
+// A hint for other processes, never an authority for pin state. A failed
+// hint (including a crash between writes) is covered by the watcher's sweep.
+pub(crate) fn pending_marker() -> anyhow::Result<std::path::PathBuf> {
+    Ok(super::claude::deployment_path()?.with_file_name("pending-repins.changed"))
+}
+
+fn note_pending_change() {
+    if let Ok(path) = pending_marker() {
+        let _ = crate::config::atomic::write_private_bytes_atomic(&path, uuid::Uuid::new_v4().as_bytes());
+    }
+}
+
 fn remove_if_present(path: &Path) -> anyhow::Result<()> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if path.file_name() == Some(std::ffi::OsStr::new(PENDING_FILE)) {
+                note_pending_change();
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
     }
@@ -191,19 +243,15 @@ fn commit_pin(
     std::fs::create_dir_all(&expected.state_dir)?;
     write_private_pretty_json_atomic(&previous_file, &expected.deployment, "previous Claude deployment")?;
     let path = cutex_sessions_path()?;
-    with_locked_session_store(&path, |store| {
-        let current = store
-            .sessions
-            .get_mut(id)
-            .context("session removed during re-pin")?;
+    update_session_row(&path, id, |current| {
         ensure!(
             current.claude_session.as_ref() == Some(expected),
             "Claude configuration changed during re-pin; retry"
         );
         current.claude_session.as_mut().unwrap().deployment = next.clone();
         current.updated_at = chrono::Utc::now().to_rfc3339();
-        save_locked_session_store(&path, store)
-    })?;
+        Ok(())
+    })?.context("session removed during re-pin")?;
     remove_if_present(&expected.state_dir.join(PENDING_FILE))?;
     Ok(previous_file)
 }
@@ -215,6 +263,12 @@ pub fn repin(id: &str, target: &ClaudeDeployment, dry_run: bool) -> anyhow::Resu
     // publish that target if a concurrent prune removed its dependencies.
     target.validate()?;
     let initial = super::claude::record(id)?;
+    // Archived agents move offline; permanently retired ones never move (unreadable authority: skip).
+    if initial.is_retired() {
+        if let Err(error) = crate::agent_management::ensure_agent_not_permanently_retired(&initial) {
+            return Ok(skipped(&initial, format!("{error:#}")));
+        }
+    }
     let session = initial.claude_session.clone().unwrap();
     let next = match plan_pin(&session.deployment, &for_session(&session.deployment, target)) {
         Ok(next) => next,
@@ -262,7 +316,14 @@ pub fn repin(id: &str, target: &ClaudeDeployment, dry_run: bool) -> anyhow::Resu
         return Ok(skipped(&record, format!("{error:#}")));
     }
     if adapter_offline(&record, &session) {
-        report.previous_file = Some(commit_pin(id, &session, &next)?);
+        let previous_file = commit_pin(id, &session, &next)?;
+        // An archived agent keeps no undo record, so the upgrade releases the old version.
+        report.previous_file = if record.is_retired() {
+            remove_if_present(&previous_file)?;
+            None
+        } else {
+            Some(previous_file)
+        };
         report.outcome = RepinOutcome::Applied;
     } else {
         write_private_pretty_json_atomic(
@@ -274,6 +335,7 @@ pub fn repin(id: &str, target: &ClaudeDeployment, dry_run: bool) -> anyhow::Resu
             },
             "pending Claude deployment",
         )?;
+        note_pending_change();
         report.outcome = RepinOutcome::Deferred;
         report.reason = Some("online: applies at the next start".into());
     }

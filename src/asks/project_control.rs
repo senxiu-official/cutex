@@ -153,12 +153,32 @@ pub fn outcomes_with_membership(state:&AskState,ctx:&RoutingContext,membership:&
     }).collect()
 }
 
-fn view_control(state:&AskState,ctx:&RoutingContext,control:&RunControl)->Value {
-    let pending=control.members.difference(&control.excluded_session_ids).any(|s|member_busy(state,s));
+fn phase(state:&AskState,control:&RunControl)->&'static str {
+    let pending=control.members.difference(&control.excluded_session_ids).any(|s|member_busy(state,s)
+        || super::automatic_gate::project_status(state,s,control)==Some(super::automatic_gate::Status::Pending));
     let unknown=control.members.difference(&control.excluded_session_ids).any(|s|
         state.presence.get(s).is_none() || (member_busy(state,s)
             && (control.interrupt_unknown.contains(s) || (control.mode==Mode::Interrupt && occurrence(state,s).is_none()))));
-    let phase=if control.pause_id.is_none(){"running"}else if unknown{"partial"}else if pending{"pausing"}else{"paused"};
+    if control.pause_id.is_none(){"running"}else if unknown{"partial"}else if pending{"pausing"}else{"paused"}
+}
+
+pub(super) fn refresh_result(state:&AskState,result:&mut Value) {
+    let Some(project)=result["runControl"]["projectId"].as_str() else {return;};
+    let Some(control)=state.project_control.projects.get(project) else {return;};
+    if control.pause_id.is_none() || control.pause_id.as_deref()!=result["runControl"]["pauseId"].as_str() {return;}
+    result["runControl"]["phase"]=json!(phase(state,control));
+    if let Some(rows)=result["memberOutcomes"].as_array_mut() {
+        for row in rows {
+            let Some(id)=row["sessionId"].as_str() else {continue;};
+            let (phase,reason)=paused_status(state,id,control);
+            row["phase"]=json!(phase);
+            row["reasonCode"]=json!(reason);
+        }
+    }
+}
+
+fn view_control(state:&AskState,ctx:&RoutingContext,control:&RunControl)->Value {
+    let phase=phase(state,control);
     let mut value=serde_json::to_value(control).expect("run control serializes");
     value.as_object_mut().unwrap().remove("members");
     value.as_object_mut().unwrap().remove("noticeClaimed");
@@ -207,14 +227,23 @@ fn member_outcome(session:&str,host:&str,phase:&str,reason:Option<&str>,now:Date
 }
 
 fn paused_status(state:&AskState,session:&str,control:&RunControl)->(&'static str,Option<&'static str>) {
+    use super::automatic_gate::{project_status,Status};
+    let reason=match project_status(state,session,control) {
+        Some(Status::Pending)=>Some("automatic_turn_gate_pending"),
+        Some(Status::Unsupported)=>Some("automatic_turn_gate_unsupported"),
+        _=>Some("project_pause_active"),
+    };
     if member_busy(state,session) {
-        if control.mode==Mode::AfterTurn {return ("pendingTurnEnd",Some("project_pause_active"));}
+        if control.mode==Mode::AfterTurn {return ("pendingTurnEnd",reason);}
         if control.interrupt_unknown.contains(session) {return ("unknown",Some("interrupt_outcome_unknown"));}
         if occurrence(state,session).is_none() {return ("unknown",Some("runtime_occurrence_unavailable"));}
-        return ("pendingInterrupt",Some("project_pause_active"));
+        return ("pendingInterrupt",reason);
     }
     if !state.presence.contains_key(session) {return ("unknown",Some("presence_unavailable"));}
-    ("paused",Some("project_pause_active"))
+    if super::automatic_gate::project_status(state,session,control)==Some(super::automatic_gate::Status::Pending) {
+        return ("pendingTurnEnd",Some("automatic_turn_gate_pending"));
+    }
+    ("paused",reason)
 }
 
 /// Removing one reason does not imply a running/idle runtime or open gate.
@@ -228,7 +257,10 @@ fn remaining_status(state:&AskState,session:&str)->(&'static str,Option<&'static
         if project_status.is_none()||status.0=="pendingInterrupt" {project_status=Some(status);}
     }
     if let Some(status)=project_status {return status;}
-    if state.presence.get(session).is_some_and(|p|p.agent_pause.is_some()) {
+    if let Some(pause)=state.presence.get(session).and_then(|p|p.agent_pause.as_ref()) {
+        if pause.automatic_turn_gate==Some(super::automatic_gate::Status::Pending) {
+            return ("pendingTurnEnd",Some("automatic_turn_gate_pending"));
+        }
         return (if member_busy(state,session){"pendingTurnEnd"}else{"paused"},Some("agent_pause_active"));
     }
     if state.pauses.contains_key(session) {
@@ -282,14 +314,29 @@ fn queue_interrupts(state:&mut AskState,project:&str,now:DateTime<Utc>) {
     let Some(control)=state.project_control.projects.get(project)
         .filter(|p|p.pause_id.is_some()&&p.mode==Mode::Interrupt) else {return};
     let pause_id=control.pause_id.clone().unwrap();
+    let queued: BTreeSet<_> = state.commands.iter().filter_map(|item| match &item.command {
+        super::store::RuntimeCommand::ProjectPauseInterrupt {
+            project_id, pause_id: queued_pause, cutex_session_id, runtime_generation, turn_id,
+        } if project_id == project && queued_pause == &pause_id => {
+            Some((cutex_session_id.as_str(), *runtime_generation, turn_id.as_str()))
+        }
+        _ => None,
+    }).collect();
     let occurrences:Vec<_>=control.members.difference(&control.excluded_session_ids)
         .filter(|id|!control.interrupt_unknown.contains(*id)).filter_map(|id|{
-            occurrence(state,id).map(|(generation,turn)|(id.clone(),generation,turn))
+            let (generation, turn) = occurrence(state, id)?;
+            (!queued.contains(&(id.as_str(), generation, turn.as_str())))
+                .then(|| (id.clone(), generation, turn))
         }).collect();
     for (session,generation,turn_id) in occurrences {
-        super::control::queue_command(state,super::store::RuntimeCommand::ProjectPauseInterrupt{
-            project_id:project.into(),pause_id:pause_id.clone(),cutex_session_id:session,runtime_generation:generation,turn_id,
-        },now);
+        state.commands.push(super::store::QueuedCommand {
+            command_id: super::new_id("cmd"),
+            command: super::store::RuntimeCommand::ProjectPauseInterrupt {
+                project_id: project.into(), pause_id: pause_id.clone(),
+                cutex_session_id: session, runtime_generation: generation, turn_id,
+            },
+            created_at: super::now_rfc3339(now),
+        });
     }
 }
 
@@ -371,7 +418,8 @@ mod tests{
         for value in outcomes {assert_outcome_contract(value,"canonical-host",now,true);}
         assert!(outcomes.iter().any(|v|v["sessionId"]=="busy"&&v["phase"]=="pendingInterrupt"));
         assert!(outcomes.iter().any(|v|v["sessionId"]=="missing-proof"&&v["phase"]=="unknown"&&v["reasonCode"]=="runtime_occurrence_unavailable"));
-        assert!(outcomes.iter().any(|v|v["sessionId"]=="idle"&&v["phase"]=="paused"));
+        assert!(outcomes.iter().any(|v|v["sessionId"]=="idle"&&v["phase"]=="pendingTurnEnd"
+            &&v["reasonCode"]=="automatic_turn_gate_pending"));
         let later=now+chrono::Duration::seconds(5);
         s.project_control.projects.get_mut("p").unwrap().interrupt_unknown.insert("busy".into());
         let before=serde_json::to_vec(&s).unwrap();
@@ -379,6 +427,37 @@ mod tests{
         for value in &projected {assert_outcome_contract(value,"canonical-host",later,false);}
         assert!(projected.iter().any(|v|v["sessionId"]=="busy"&&v["phase"]=="unknown"&&v["reasonCode"]=="interrupt_outcome_unknown"));
         assert_eq!(serde_json::to_vec(&s).unwrap(),before);
+    }
+
+    #[test]
+    fn idle_project_waits_for_each_exact_generation_and_reports_legacy() {
+        use crate::asks::automatic_gate::{pending,acknowledge,Status};
+        let now=Utc::now();
+        let ctx=RoutingContext{project_id:"p".into(),authority_epoch:0,current_director:None,actor:RoutingActor::Owner,operator_may_route:false};
+        let roster=crate::agent_management::AgentManagementSnapshot::empty();
+        let mut s=AskState::default();
+        let membership=Membership{revision:1,members:["cutex.a".into(),"cutex.b".into()].into(),excluded:BTreeSet::new()};
+        for id in &membership.members {
+            let p=s.presence.entry(id.clone()).or_default();
+            p.online=true;
+            p.runtime_generation=Some(6);
+        }
+        let mut result=pause(&mut s,&ctx,&PauseRequest{action_id:"one".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::All,note:None},&membership,"host",now).unwrap();
+        assert_eq!(result["runControl"]["phase"],"pausing");
+        let first=pending(&s,"cutex.a",&roster).unwrap();
+        let second=pending(&s,"cutex.b",&roster).unwrap();
+        assert!(acknowledge(&mut s,"cutex.a",&first,Status::Confirmed));
+        s.presence.get_mut("cutex.b").unwrap().runtime_generation=Some(7);
+        assert!(!acknowledge(&mut s,"cutex.b",&second,Status::Confirmed));
+        refresh_result(&s,&mut result);
+        assert_eq!(result["runControl"]["phase"],"pausing");
+        assert_eq!(result["memberOutcomes"][0]["phase"],"paused");
+        assert_eq!(result["memberOutcomes"][1]["reasonCode"],"automatic_turn_gate_pending");
+        let replacement=pending(&s,"cutex.b",&roster).unwrap();
+        assert!(acknowledge(&mut s,"cutex.b",&replacement,Status::Unsupported));
+        refresh_result(&s,&mut result);
+        assert_eq!(result["runControl"]["phase"],"paused");
+        assert_eq!(result["memberOutcomes"][1]["reasonCode"],"automatic_turn_gate_unsupported");
     }
 
     #[test]

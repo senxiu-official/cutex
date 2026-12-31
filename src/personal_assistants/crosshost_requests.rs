@@ -189,12 +189,23 @@ pub(crate) fn handle(
                         tx.commit()?;
                         Ok(json!({"receipt":receipt}))
                     } else {
+                        let mut director_source = None;
                         let receipt = match lookup(&conn,&key)? {
                             None => Value::Null,
-                            Some((_,r)) => {
-                                let reply:Option<String>=conn.query_row("SELECT reply FROM pa_crosshost_responses WHERE request_id=?1 AND revision=?2",params![r.request_id,r.revision],|row|row.get(0)).optional()?;
+                            Some((intent,r)) => {
+                                let reply:Option<(String,String)>=conn.query_row("SELECT director,reply FROM pa_crosshost_responses WHERE request_id=?1 AND revision=?2",
+                                    params![r.request_id,r.revision],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
                                 match reply {
-                                    Some(value)=>serde_json::from_str(&value)?,
+                                    Some((director,value)) => {
+                                        if serde_json::from_str::<Intent>(&intent).ok().is_some_and(|intent|
+                                            intent.director.session_id.as_deref() == Some(director.as_str())) {
+                                            let name = roster.agent_by_session(&director).filter(|agent| agent.retired_at.is_none())
+                                                .and_then(|agent| super::crosshost_notice::display_name(&agent.spec.name));
+                                            director_source = Some(json!({"requestId":r.request_id,"revision":r.revision,
+                                                "sessionId":director,"displayName":name}));
+                                        }
+                                        serde_json::from_str(&value)?
+                                    }
                                     None if r.state=="clarification" => {
                                         let mut receipt=json!(r);
                                         receipt["reason"]=json!("directorChanged");
@@ -211,7 +222,11 @@ pub(crate) fn handle(
                                 edit.request_id,edit.action_id],|r|r.get::<_,String>(0)).optional()?
                                 .map(|raw|serde_json::from_str::<Receipt>(&raw)).transpose()?
                         } else {None};
-                        Ok(json!({"receipt":receipt,"revisionReceipt":applied}))
+                        let mut reply = json!({"receipt":receipt,"revisionReceipt":applied});
+                        if let Some(source) = director_source {
+                            reply["directorSource"] = source;
+                        }
+                        Ok(reply)
                     }
                 };
                 execute().map_err(peer_fault)
@@ -651,6 +666,9 @@ pub(crate) fn confirm_delivery(
         }
     }
     proof["sessionId"] = json!(session);
+    if let Some(name) = super::crosshost_notice::display_name(&row.config.name) {
+        proof["assistantName"] = json!(name);
+    }
     proof["actionId"] = json!(q.action_id);
     proof["digest"] = json!(q.digest);
     Ok(proof)
@@ -768,8 +786,10 @@ pub(crate) fn dispatch_one(
                         notice["ownerImages"]=director_images::commit(&tx,images,&id,&target,&peer.label)?;
                         notice["imageReadTool"]=json!("director_request_image_read");
                     }
-                    tx.execute("INSERT INTO pa_notices(id,recipient,message,retry_at) VALUES(?1,?2,?3,?4)",
-                        params![format!("crosshost-{id}-queued-{request_revision}"),target,notice.to_string(),chrono::Utc::now().timestamp()])?;
+                    use super::crosshost_notice::{Role as NoticeRole, Source};
+                    let source = Source::remote(current, Some((NoticeRole::PersonalAssistant, session, proof["assistantName"].as_str())));
+                    super::store::enqueue_crosshost_notice(&tx, &format!("crosshost-{id}-queued-{request_revision}"), &target,
+                        &notice, source, Some(&intent.draft.outcome))?;
                 }
                 tx.commit()?; Ok(())
             };

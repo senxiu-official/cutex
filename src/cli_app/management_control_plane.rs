@@ -4,6 +4,7 @@
 //! particular it never reads `CUTEX_AGENT_ID` and never submits an Agent
 //! occurrence as a Human TUI caller.
 
+use cutex::platform::lock_accounting::checked_operation;
 use cutex::agent_management::{CutexProjectWorkspace, ProjectId, ProjectPresentationSettings};
 use cutex::management::control_plane::{
     HumanManagementOperatorActionRequest, HumanManagementOperatorReceipt,
@@ -27,9 +28,36 @@ pub(super) fn read_pa_project_activity(
     projects: &[String],
 ) -> anyhow::Result<std::collections::BTreeMap<String, cutex::personal_assistants::project_activity::Sample>> {
     use cutex::personal_assistants::project_activity::LOCAL_PATH;
+    let client = local_pa_management_client()?;
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(projects.iter().map(|id| ("projectId", id)))
+        .finish();
+    client.request_with_timeout("GET", &format!("{LOCAL_PATH}?{query}"), None, Duration::from_secs(2))
+}
+
+pub(super) fn read_pa_runtime_observation(
+    session: &str,
+) -> anyhow::Result<Option<cutex::personal_assistants::runtime_policy::RuntimeObservation>> {
+    use cutex::personal_assistants::runtime_policy::{ObservationRequest, RuntimeObservation, OBSERVATION_PATH};
+    // A runtime launched in this process can be connected before Management's
+    // observer adopts it. Use its own live connection when present.
+    if let Some(status) = super::management_context::load_app_server_runtime_status(session)?
+        .filter(|status| status.connected)
+    {
+        return Ok(Some(RuntimeObservation::from(status)));
+    }
+    let request = ObservationRequest {
+        cutex_session_id: cutex::role_revision::CutexSessionId::new(session.to_owned())
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
+    };
+    local_pa_management_client()?.request_with_timeout("POST", OBSERVATION_PATH,
+        Some(&serde_json::to_vec(&request)?), Duration::from_secs(2))
+}
+
+fn local_pa_management_client() -> anyhow::Result<ManagementControlClient> {
     let config = cutex::config::store::load_codez_config_checked()?;
-    let root = management_root_credential(&config, None)?;
-    let base = match cutex::config::instance::management_url_override(&config)? {
+    let root_bearer = management_root_credential(&config, None)?.to_owned();
+    let base_url = match cutex::config::instance::management_url_override(&config)? {
         Some(value) => {
             let endpoint = url::Url::parse(&value)?;
             anyhow::ensure!(endpoint.scheme() == "http" && endpoint.username().is_empty()
@@ -38,20 +66,35 @@ pub(super) fn read_pa_project_activity(
                     Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
                     Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
                     _ => false,
-                }, "project activity requires local Management TCP");
+                }, "Personal Assistant observation requires local Management TCP");
             value
         }
         None => management_base_url(cutex::management::service::management_port(&config)),
     };
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(projects.iter().map(|id| ("projectId", id)))
-        .finish();
-    let response = management_http_json_with_timeout(&base, "GET", &format!("{LOCAL_PATH}?{query}"),
-        Some(root), None, Duration::from_secs(2))?;
-    Ok(serde_json::from_value(response)?)
+    Ok(ManagementControlClient { base_url, root_bearer })
 }
 
 impl ManagementControlClient {
+    pub(super) fn acp_connected(&self, id: &str, generation: u64) -> anyhow::Result<bool> {
+        let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+        let session: serde_json::Value = self.request("GET", &format!("/v2/sessions/{id}"), None)?;
+        Ok(session.pointer("/runtime/runtimeGeneration").and_then(serde_json::Value::as_u64) == Some(generation)
+            && session.pointer("/runtime/appServerConnected").and_then(serde_json::Value::as_bool) == Some(true))
+    }
+
+    pub(super) fn online_acp(&self, id: &str, generation: u64) -> anyhow::Result<()> {
+        let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+        self.request_with_timeout::<serde_json::Value>(
+            "POST",
+            &format!("/v2/sessions/{id}/cutex/requests"),
+            Some(&serde_json::to_vec(&serde_json::json!({
+                "requestId": uuid::Uuid::new_v4().to_string(), "method": "cutex/runtime/online",
+                "params": {"expectedRuntimeGeneration": generation},
+            }))?),
+            Duration::from_secs(120),
+        ).map(drop)
+    }
+
     pub(super) fn reapprove_paths(&self, id: &str) -> anyhow::Result<serde_json::Value> {
         let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
         self.request("POST", &format!("/v2/sessions/{id}/reapprove-paths"), Some(b"{}"))
@@ -236,20 +279,20 @@ impl ManagementControlClient {
                             return Ok(receipt);
                         }
                         if let Some(error) = receipt.error {
-                            anyhow::bail!("runtime_start_failed: {error}; action {}; inspect with cutex human action {}",
+                            anyhow::bail!("runtime_start_failed: {error}; action {}; inspect with tethys-une-core human action {}",
                                 action_id.as_str(), action_id.as_str());
                         }
                     }
                     if status.state != "in_progress" || std::time::Instant::now() >= deadline {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(500)));
                 }
                 Err(_) => break,
             }
         }
         Err(original_error.context(format!(
-            "runtime_result_unknown: inspect the original action with cutex human action {}; do not start it again until its state is known",
+            "runtime_result_unknown: inspect the original action with tethys-une-core human action {}; do not start it again until its state is known",
             action_id.as_str()
         )))
     }
@@ -319,11 +362,11 @@ impl ManagementControlClient {
 
     fn connect_with_config(config: &CodezConfig) -> anyhow::Result<Self> {
         let root_bearer = management_root_credential(config, None)?.to_string();
-        if let Some(value) = std::env::var_os("CUTEX_MANAGEMENT_URL") {
+        if let Some(value) = cutex::config::env::var_os("CUTEX_MANAGEMENT_URL") {
             cutex::config::instance::management_url_override(config)?;
-            let base_url=value.into_string().map_err(|_|anyhow::anyhow!("CUTEX_MANAGEMENT_URL must be UTF-8"))?;
+            let base_url=value.into_string().map_err(|_|anyhow::anyhow!("TETHYS_UNE_MANAGEMENT_URL (or CUTEX_MANAGEMENT_URL) must be UTF-8"))?;
             let url=url::Url::parse(&base_url)?;
-            anyhow::ensure!(url.scheme()=="http" && url.host_str().is_some() && url.username().is_empty() && url.password().is_none(), "CUTEX_MANAGEMENT_URL must be an http endpoint without embedded credentials");
+            anyhow::ensure!(url.scheme()=="http" && url.host_str().is_some() && url.username().is_empty() && url.password().is_none(), "TETHYS_UNE_MANAGEMENT_URL (or CUTEX_MANAGEMENT_URL) must be an http endpoint without embedded credentials");
             return Ok(Self {base_url,root_bearer});
         }
         cutex::management::launch::require_management_api_running(config, cutex::management::service::management_port(config))?;

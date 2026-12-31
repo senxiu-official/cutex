@@ -1,15 +1,20 @@
-//! Formal-name mutation for Management and an admitted PA self-rename. The provider supplies the scope/Director
+//! Formal-name mutation for Management and admitted PA renames. The provider supplies the scope/Director
 //! and holds the ordinary authority -> session lane -> session store fences.
 use super::*;
 use crate::agent_names::{NameError, NameScope, RenameCommit, RenameRequest};
 use crate::management::control_plane::HumanManagementPrincipal;
 use crate::personal_assistants::{
+    paset::{MemberAccess, RENAME_CAPABILITY},
     self_actions::{self, EffectIntent},
     Store as PaStore,
 };
 
 enum NameActor<'a> {
     Management(&'a RenameRequest),
+    PersonalAssistantMember {
+        access: &'a MemberAccess<'a>,
+        request: &'a RenameRequest,
+    },
     PersonalAssistant {
         store: &'a PaStore,
         intent: &'a EffectIntent,
@@ -85,6 +90,20 @@ impl AgentManagementProvider {
         )
     }
 
+    pub(crate) fn rename_personal_assistant_member(
+        &self,
+        access: &MemberAccess<'_>,
+        request: &RenameRequest,
+    ) -> anyhow::Result<RenameCommit> {
+        request.validate_typed()?;
+        self.rename_formal_name_as(
+            access.target().as_str(),
+            Some(access.project()),
+            NameActor::PersonalAssistantMember { access, request },
+        )?
+        .ok_or_else(|| AgentManagementError::InvalidStore.into())
+    }
+
     fn rename_formal_name_in_project(
         &self,
         _principal: &HumanManagementPrincipal,
@@ -121,6 +140,9 @@ impl AgentManagementProvider {
             .map(Ok)
             .unwrap_or_else(crate::session::store::cutex_sessions_path)?;
         let snapshot = self.store().directory_snapshot()?;
+        if let NameActor::PersonalAssistantMember { access, .. } = &actor {
+            access.check(&snapshot, RENAME_CAPABILITY)?;
+        }
         if let Some(expected) = expected_project {
             let current = snapshot
                 .agents
@@ -129,7 +151,11 @@ impl AgentManagementProvider {
             if current.as_ref() != Some(expected) {
                 return Err(NameError::new(
                     "binding_conflict",
-                    "The Personal Assistant session changed coordination project.",
+                    if matches!(&actor, NameActor::PersonalAssistant { .. }) {
+                        "The Personal Assistant session changed coordination project."
+                    } else {
+                        "The target member no longer belongs to the expected project."
+                    },
                 )
                 .into());
             }
@@ -187,6 +213,22 @@ impl AgentManagementProvider {
         };
         match actor {
             NameActor::Management(request) => commit(request, "human-management"),
+            NameActor::PersonalAssistantMember { access, request } => {
+                access.with_write(&snapshot, RENAME_CAPABILITY, |_| {
+                    let caller = access.caller();
+                    let actor = format!("personal-assistant:{}:{}", caller.assistant_id(), caller.session_id().as_str());
+                    if let Some(replay) = crate::session::store::formal_name_replay_at(&path, session, request)? {
+                        if replay.event.actor != actor || replay.event.scope != scope {
+                            return Err(NameError::new(
+                                "idempotency_conflict",
+                                "The action ID is already bound to a different rename.",
+                            ).into());
+                        }
+                        return Ok(Some(replay));
+                    }
+                    commit(request, &actor)
+                })
+            }
             NameActor::PersonalAssistant { store, intent } => {
                 self_actions::with_provider_rename(store, intent, |row, journal| {
                     super::projects::self_record::verify_bound_session(

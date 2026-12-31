@@ -605,7 +605,7 @@ pub fn assert_never(trace: &Trace, input_id: &str, label_prefix: &str) {
 // history, the owner route's legacy events and submit marker, the session's
 // deliveries meanwhile, the longest gap in settle-thread writes, and the
 // Management slow-lock / slow-path lines whose interval overlaps the stay
-// (`cutex-asks-lock-slow`, `cutex-control-slow`, `cutex-submit-slow`,
+// (`cutex-delegations-lock-slow` or `cutex-asks-lock-slow`, `cutex-control-slow`, `cutex-submit-slow`,
 // `cutex-lock-accounting`). Test-only; read-only.
 
 /// Inputs named by deadline violations (`#<entry> …: <input> left … after
@@ -685,8 +685,12 @@ pub fn deadline_report(trace: &Trace, errors: &[String], management_log: Option<
                 }
                 "legacy" if entry.source != "host" && p["params"]["clientUserMessageId"] == input.as_str() => {
                     if let Some(id) = p["params"]["managementRequestId"].as_str() {
-                        if !request_ids.iter().any(|known| known == id) {
-                            request_ids.push(id.to_string());
+                        // Older stderr logs use the raw request id. New ones
+                        // use a canonical UUID or a fixed digest.
+                        for key in [id.to_owned(), cutex::management::v2::control_timing::input_message_key(id)] {
+                            if !request_ids.contains(&key) {
+                                request_ids.push(key);
+                            }
                         }
                     }
                     let facts: Vec<String> = ["state", "disposition", "queuedReason", "reason", "code"]
@@ -762,7 +766,8 @@ pub fn deadline_report(trace: &Trace, errors: &[String], management_log: Option<
             .filter(|line| line.starts_with("cutex-"))
             .filter_map(|line| {
                 if line.starts_with("cutex-submit-slow") {
-                    return request_ids.iter().any(|id| line.contains(id.as_str())).then(|| (i64::MAX, line.to_string()));
+                    let key = line.split_ascii_whitespace().find_map(|word| word.strip_prefix("request="))?;
+                    return request_ids.iter().any(|id| id == key).then(|| (i64::MAX, line.to_string()));
                 }
                 let (start, end, ms) = log_interval(line, 1_000)?;
                 (start <= until + 1_000 && end >= first - 1_000).then(|| (ms, line.to_string()))
@@ -1192,11 +1197,14 @@ mod tests {
         let errors = errors_of(&t);
         assert!(errors.iter().any(|e| e.contains("m1 left received")), "{errors:?}");
         assert_eq!(deadline_inputs(&errors), vec![("m1".to_string(), Some(3))]);
+        let key = cutex::management::v2::control_timing::input_message_key("req-1");
         let log = [
             format!("cutex-asks-lock-slow {}", json!({"timestamp": iso(T0 + 15_000), "holdNs": 16_000_000_000u64, "waitNs": 1_000_000u64, "site": "src/x.rs:1"})),
             format!("cutex-control-slow {}", json!({"timestamp": iso(T0 - 60_000), "totalNs": 9_000_000_000u64})),
             format!("cutex-control-slow {}", json!({"timestamp": iso(T0 + 1_000), "totalNs": 10_000_000u64})),
             "cutex-submit-slow request=req-1 total_ms=22517".to_string(),
+            format!("cutex-submit-slow request={key} total_ms=22517"),
+            "cutex-submit-slow request=req-10 total_ms=12".to_string(),
             "cutex-submit-slow request=req-2 total_ms=9".to_string(),
         ].join("
 ");
@@ -1205,6 +1213,7 @@ mod tests {
         assert!(report.contains("waiting{agentOffline}") && report.contains("legacy cutex/userInput/routeAccepted"), "{report}");
         assert!(report.contains("offline") && report.contains("during the stay: 1; longest gap 15900 ms"), "{report}");
         assert!(report.contains("src/x.rs:1") && report.contains("request=req-1"), "{report}");
+        assert!(report.contains(&key) && !report.contains("request=req-10"), "{report}");
         assert!(!report.contains("9000000000") && !report.contains("req-2") && !report.contains("10000000"), "{report}");
 
         let mut stuck = Trace::default();

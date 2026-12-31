@@ -15,7 +15,7 @@ use cutex::management::v2::model::EventSource;
 use cutex::management::v2::model::PendingEvent;
 use cutex::management::v2::repository::management_v2_repository;
 use cutex::platform::host::current_host_name;
-use cutex::session::model::CutexSessionReconcileOutcome;
+use cutex::session::model::{CutexSessionReconcileOutcome, CutexSessionStore};
 use cutex::session::runtime_reconciliation::{
     reconcile_cutex_session_store_for_registration, registration_cutex_session_id,
     registration_is_recent_heartbeat,
@@ -24,7 +24,8 @@ use cutex::session::service::{
     reconcile_cutex_session_store_from_agent, reconcile_cutex_session_store_from_im_registration,
 };
 use cutex::session::store::{
-    cutex_sessions_path, with_cutex_session_store, with_locked_session_rows,
+    commit_registration_evidence_at, cutex_sessions_path, registration_evidence_at,
+    with_cutex_session_store, with_locked_session_rows,
 };
 
 // The writers below run the whole-store reconciliation on a sessions-only
@@ -65,6 +66,8 @@ pub(crate) fn reconcile_cutex_session_registration(
 ) -> anyhow::Result<RegistrationDisposition> {
     let timestamp = Utc::now().to_rfc3339();
     let host_id = current_host_name();
+    let path = cutex_sessions_path()?;
+    let store = registration_evidence_at(&path, agent)?;
     // Claude's native thread ID is not its Codex session ID, so its exact
     // durable mapping must be resolved by the no-write precheck before the
     // generic runtime-identity resolver. Nothing is published until lane
@@ -72,139 +75,76 @@ pub(crate) fn reconcile_cutex_session_registration(
     let fast_path = if ready_reconnect.is_some() {
         None
     } else {
-        registration_without_store_write(agent, &host_id, &timestamp)?
+        registration_without_store_write(&store, agent, &host_id, &timestamp)?
     };
     let target = match fast_path.as_ref() {
         Some(fast_path) => Some(fast_path.cutex_session_id.clone()),
-        None => with_cutex_session_store(|store| {
-            registration_cutex_session_id(store, agent)
-        })??,
+        None => registration_cutex_session_id(&store, agent)?,
     };
     let Some(target) = target else {
         anyhow::ensure!(!agent.id.starts_with("claude."), "Claude registration has no saved session");
-        return with_locked_session_rows(&cutex_sessions_path()?, |rows| {
-            if registration_cutex_session_id(rows.committed(), agent)?.is_some() {
-                return Ok(RegistrationDisposition::Deferred);
-            }
-            commit_roster(agent)?;
-            Ok(RegistrationDisposition::Committed)
-        });
+        return Ok(commit_registration_evidence_at(&path, agent, &store, Vec::new(), || {
+            commit_roster(agent)
+        })?.map_or(RegistrationDisposition::Deferred, |_| RegistrationDisposition::Committed));
     };
-    let lane = session_lane(&target)?;
-    let reservation = match lane.try_lock() {
-        Ok(reservation) => Some(reservation),
-        Err(ReservationError::WouldBlock) => None,
-        Err(error) => return Err(error.into()),
-    };
-    if let (None, Some(permit)) = (&reservation, ready_reconnect) {
-        // The reconnect owns the lane and only needs to refresh the roster.
-        // Revalidate and publish under the durable store fence without
-        // rewriting the session or allowing an ordinary heartbeat through.
-        return with_locked_session_rows(&cutex_sessions_path()?, |rows| {
-            let store = rows.committed();
-            if registration_cutex_session_id(store, agent)?.as_deref() != Some(target.as_str()) {
-                return Ok(RegistrationDisposition::Deferred);
-            }
-            let Some((record, contract)) =
-                cutex::session::reviewed_registration::preserve_reviewed_groups(store, agent, &host_id)?
-            else {
-                return Ok(RegistrationDisposition::Deferred);
-            };
-            if !permit.matches(&record, agent) {
-                return Ok(RegistrationDisposition::Deferred);
-            }
-            let bundle = cutex::launch::stock::StockBundle::load_running(&contract)?;
-            super::stock_lifecycle::verify_stock_process_with_bundle(
-                record.app_server_runtime.as_ref().expect("matched Ready reconnect binding"),
-                &bundle,
-            )?;
-            commit_roster(agent)?;
-            Ok(RegistrationDisposition::Committed)
-        });
-    }
-    let fast_path_was_resolved = fast_path.is_some();
-    let fast_path = if reservation.is_some() && fast_path.is_some() {
-        // The lane may have changed hands after the optimistic snapshot. Once
-        // admitted, revalidate before publishing a no-write roster refresh.
-        registration_without_store_write(agent, &host_id, &timestamp)?
-    } else {
-        fast_path
-    };
-    if fast_path_was_resolved && fast_path.is_none() {
-        return Ok(RegistrationDisposition::Deferred);
-    }
     if let Some(fast_path) = fast_path {
-        anyhow::ensure!(
-            fast_path.cutex_session_id == target,
-            "registration target changed during heartbeat admission"
-        );
+        let lane = session_lane(&target)?;
+        let reservation = try_registration_lane(&lane)?;
         if reservation.is_none() && !fast_path.busy_callback_safe {
             return Ok(RegistrationDisposition::Deferred);
         }
+        let current = registration_evidence_at(&path, agent)?;
+        if current.sessions != store.sessions || current.explicit_launch_receipts != store.explicit_launch_receipts {
+            return Ok(RegistrationDisposition::Deferred);
+        }
         commit_roster(agent)?;
-        drop(reservation);
         return Ok(RegistrationDisposition::Committed);
     }
+
     anyhow::ensure!(!agent.id.starts_with("claude."), "Claude registration has no saved session");
-    let result = with_locked_session_rows(&cutex_sessions_path()?, |rows| {
-        if registration_cutex_session_id(rows.committed(), agent)?.as_deref()
-            != Some(target.as_str())
-        {
-            return Ok(RegistrationStoreResult::Deferred);
-        }
-        let reviewed = cutex::session::reviewed_registration::preserve_reviewed_groups(
-            rows.committed(),
-            agent,
-            &host_id,
-        )?;
-        let pending_occurrence = registration_can_commit_while_session_busy(
-            rows.committed(),
-            agent,
-            &host_id,
-            reviewed.as_ref(),
-        );
-        if reservation.is_none() && !pending_occurrence {
-            return Ok(RegistrationStoreResult::Deferred);
-        }
-        let bundle = reviewed
-            .as_ref()
-            .map(|(_, running_contract)| {
-                cutex::launch::stock::StockBundle::load_running(running_contract)
-            })
-            .transpose()?;
-        if let Some((record, _)) = &reviewed {
-            super::stock_lifecycle::verify_stock_process_with_bundle(
-                record
-                    .app_server_runtime
-                    .as_ref()
-                    .expect("validated binding"),
-                bundle.as_ref().expect("validated bundle"),
-            )?;
-        }
-        let mut store = rows.sessions_copy();
-        let reconciliation = reconcile_cutex_session_store_for_registration(
-            &mut store, agent, &host_id, &timestamp,
-        )?;
-        if !reconciliation.store_fence_required {
-            return Ok(RegistrationStoreResult::Deferred);
-        }
-        if let Some((record, _)) = &reviewed {
-            super::stock_lifecycle::verify_stock_process_with_bundle(
-                record
-                    .app_server_runtime
-                    .as_ref()
-                    .expect("validated binding"),
-                bundle.as_ref().expect("validated bundle"),
-            )?;
-        }
-        rows.replace_sessions(&store)?;
-        rows.commit()?;
-        Ok(RegistrationStoreResult::Reconciled(reconciliation.outcome))
-    })?;
-    let RegistrationStoreResult::Reconciled(outcome) = result else {
-        return Ok(RegistrationDisposition::Deferred);
+    let mut candidate = agent.clone();
+    let reviewed = cutex::session::reviewed_registration::preserve_reviewed_groups(
+        &store, &mut candidate, &host_id,
+    )?;
+    let pending_occurrence = registration_can_commit_while_session_busy(
+        &store, &candidate, &host_id, reviewed.as_ref(),
+    );
+    let mut next = CutexSessionStore {
+        sessions: store.sessions.clone(),
+        ..Default::default()
     };
-    if let Some(outcome) = outcome {
+    let reconciliation = reconcile_cutex_session_store_for_registration(
+        &mut next, &candidate, &host_id, &timestamp,
+    )?;
+    if !reconciliation.store_fence_required {
+        return Ok(RegistrationDisposition::Deferred);
+    }
+    let changes = next.sessions.into_iter()
+        .filter(|(key, record)| store.sessions.get(key) != Some(record))
+        .collect::<Vec<_>>();
+    if let Some((record, contract)) = &reviewed {
+        verify_reviewed_registration(record, contract)?;
+    }
+    let lane = session_lane(&target)?;
+    let reservation = try_registration_lane(&lane)?;
+    if let (None, Some(permit)) = (&reservation, ready_reconnect) {
+        if !reviewed.as_ref().is_some_and(|(record, _)| permit.matches(record, &candidate)) {
+            return Ok(RegistrationDisposition::Deferred);
+        }
+        if commit_registration_evidence_at(&path, agent, &store, Vec::new(), || commit_roster(&candidate))?.is_none() {
+            return Ok(RegistrationDisposition::Deferred);
+        }
+        *agent = candidate;
+        return Ok(RegistrationDisposition::Committed);
+    }
+    if reservation.is_none() && !pending_occurrence {
+        return Ok(RegistrationDisposition::Deferred);
+    }
+    if commit_registration_evidence_at(&path, agent, &store, changes, || Ok(()))?.is_none() {
+        return Ok(RegistrationDisposition::Deferred);
+    }
+    *agent = candidate;
+    if let Some(outcome) = reconciliation.outcome {
         append_cutex_session_reconcile_events(&outcome, agent, &timestamp)?;
     }
     commit_roster(agent)?;
@@ -212,9 +152,25 @@ pub(crate) fn reconcile_cutex_session_registration(
     Ok(RegistrationDisposition::Committed)
 }
 
-enum RegistrationStoreResult {
-    Reconciled(Option<CutexSessionReconcileOutcome>),
-    Deferred,
+fn try_registration_lane(
+    lane: &cutex::management::v2::session_coordination::OperationLane,
+) -> anyhow::Result<Option<cutex::management::v2::session_coordination::OperationReservation<'_>>> {
+    match lane.try_lock() {
+        Ok(reservation) => Ok(Some(reservation)),
+        Err(ReservationError::WouldBlock) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn verify_reviewed_registration(
+    record: &cutex::session::model::CutexSessionRecord,
+    contract: &cutex::agent_management::ExplicitLaunchContract,
+) -> anyhow::Result<()> {
+    let bundle = cutex::launch::stock::StockBundle::load_running(contract)?;
+    super::stock_lifecycle::verify_stock_process_with_bundle(
+        record.app_server_runtime.as_ref().expect("validated binding"),
+        &bundle,
+    )
 }
 
 fn registration_matches_pending_occurrence(
@@ -306,11 +262,12 @@ enum RegistrationPrecheck {
 /// the registration can use this path. The returned durable identity must remain
 /// covered by the caller's session reservation through roster persistence.
 fn registration_without_store_write(
+    store: &CutexSessionStore,
     agent: &mut AgentBusAgent,
     host_id: &str,
     timestamp: &str,
 ) -> anyhow::Result<Option<RegistrationFastPath>> {
-    let precheck = with_cutex_session_store(|store| -> anyhow::Result<RegistrationPrecheck> {
+    let precheck = (|| -> anyhow::Result<RegistrationPrecheck> {
         if let Some(record) = store.sessions.values().find(|r| {
             r.claude_session
                 .as_ref()
@@ -357,7 +314,7 @@ fn registration_without_store_write(
             cutex_session_id,
             busy_callback_safe,
         })
-    })??;
+    })()?;
     match precheck {
         RegistrationPrecheck::Claude {
             cutex_session_id,

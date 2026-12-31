@@ -48,10 +48,28 @@ async def test_disabled_native_tools_and_diagnostics(ph):
     assert 'WebSearch' not in exclusions(ph.settings)
     # Cross-session messaging stays off even with full write / exec.
     full=replace(ph.settings,allow_write=True,allow_exec=True)
-    assert {'SendMessage','ListAgents','SendFile'} <= set(exclusions(full))
+    assert {'ListAgents','SendFile'} <= set(exclusions(full))
+    assert 'SendMessage' not in exclusions(full)  # Each destination is checked in PreToolUse.
     assert 'Bash' not in exclusions(replace(ph.settings,allow_exec=True))
     result=await ph.call('claude/tools/list',{'threadId':tid})
     assert result['preset']=='claude_code' and result['observedTools'] is None
+
+
+async def test_disabled_subagent_resume_is_hidden_and_denied(ph):
+    ph.engine.settings = replace(ph.settings, subagent_resume=False)
+    _, _, bridge = await begin(ph)
+    options = ph.sdk.clients[0].options
+    assert 'SendMessage' in options.disallowed_tools
+    prompt = ph.engine.settings.preset_append('')
+    assert 'SendMessage' not in prompt
+    assert 'cannot be resumed after it restarts' in prompt
+    decision = await bridge.pre_tool(
+        {'session_id': bridge.sid, 'tool_name': 'SendMessage', 'tool_input': {}}, 'send-disabled', {})
+    assert decision['hookSpecificOutput']['permissionDecisionReason'] == 'Tool is not enabled by this runtime configuration'
+    legacy = await bridge.pre_tool(
+        {'session_id': bridge.sid, 'tool_name': 'Agent', 'tool_input': {'resume': 'old-child'}}, 'agent-resume', {})
+    assert legacy['hookSpecificOutput']['permissionDecisionReason'] == (
+        'Agent cannot resume a subagent in this configuration. Start a new subagent.')
 
 
 def test_preview_bounds_large_native_outputs_and_omits_binary():
@@ -99,6 +117,78 @@ async def test_native_bash_uses_existing_command_approval_ui(ph):
         assert (await task)['allow']
     finally:
         if not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
+
+
+@pytest.mark.parametrize(('name', 'command'), [('Bash', 'printf *'), ('PowerShell', 'Get-Location')])
+async def test_shell_approval_hides_inexact_session_and_project_rules(ph, name, command):
+    ph.engine.settings = replace(ph.settings, allow_exec=True)
+    tid, _, bridge = await begin(ph)
+    ask_mode(ph, tid)
+    args = {'command': command}
+    await bridge.pre_tool({'session_id': bridge.sid, 'tool_name': name, 'tool_input': args}, 'shell', {})
+    task = asyncio.create_task(bridge.native.approve(name, args, SimpleNamespace(tool_use_id='shell')))
+    try:
+        async with asyncio.timeout(2):
+            while not ph.server.approvals.pending:
+                await asyncio.sleep(.001)
+        request = next(message for message in ph.out if message.get('method') == 'item/commandExecution/requestApproval')
+        assert request['params']['availableDecisions'] == ['accept', 'decline', 'cancel']
+        await ph.server.handle(ph.peer, {'id': request['id'], 'result': {'decision': 'acceptForSession'}})
+        assert await task == {'allow': True, 'session': False, 'interrupt': False}
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def approve_with_suggestions(ph, name, command, contents, decision):
+    """Answer one shell approval through the SDK callback; returns (request params, SDK result)."""
+    ph.engine.settings = replace(ph.settings, allow_exec=True)
+    tid, _, bridge = await begin(ph)
+    ask_mode(ph, tid)
+    args = {'command': command}
+    await bridge.pre_tool({'session_id': bridge.sid, 'tool_name': name, 'tool_input': args}, 'shell', {})
+    context = SimpleNamespace(tool_use_id='shell', suggestions=[{
+        'type': 'addRules', 'behavior': 'allow', 'destination': 'projectSettings',
+        'rules': [{'toolName': name, **({'ruleContent': content} if content else {})} for content in contents],
+    }])
+    invoke = ph.sdk.clients[0].options.can_use_tool
+    task = asyncio.create_task(invoke(name, args, context))
+    try:
+        async with asyncio.timeout(2):
+            while not ph.server.approvals.pending:
+                await asyncio.sleep(.001)
+        request = next(message for message in ph.out if message.get('method') == 'item/commandExecution/requestApproval')
+        await ph.server.handle(ph.peer, {'id': request['id'], 'result': {'decision': decision}})
+        return request['params'], await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_session_approval_keeps_the_exact_command_not_a_wider_suggestion(ph):
+    command = 'git push origin topic'
+    params, result = await approve_with_suggestions(ph, 'Bash', command, ['git push:*'], 'acceptForSession')
+    assert 'acceptForSession' in params['availableDecisions']
+    # The project option still offers (and shows) the runtime's own suggestion.
+    assert params['claudePermissionRules'] == ['Bash(git push:*)']
+    assert result.behavior == 'allow'
+    [update] = result.updated_permissions
+    assert update.destination == 'session'
+    assert [(rule.tool_name, rule.rule_content) for rule in update.rules] == [('Bash', command)]
+
+
+@pytest.mark.parametrize(('name', 'command', 'contents', 'offered'), [
+    ('Bash', 'python -c "print(1)"', ['python:*'], ['Bash(python:*)']),
+    ('PowerShell', 'Get-ChildItem *.txt', [None, '*', 'Get-ChildItem *.txt'], ['PowerShell(Get-ChildItem *.txt)']),
+])
+async def test_suggestion_without_an_exact_rule_offers_no_session_option(ph, name, command, contents, offered):
+    # An unoffered session answer allows this call only and keeps no rule.
+    params, result = await approve_with_suggestions(ph, name, command, contents, 'acceptForSession')
+    assert 'acceptForSession' not in params['availableDecisions']
+    assert params['claudePermissionRules'] == offered
+    assert result.behavior == 'allow' and not result.updated_permissions
 
 
 async def test_full_access_declines_claude_safety_checks_without_asking(ph):

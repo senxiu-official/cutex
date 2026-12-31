@@ -347,6 +347,81 @@ fn bounded_bus_legacy_wire_is_unchanged_and_pages_recover_omitted_rows() {
 }
 
 #[test]
+fn indexed_history_limits_body_reads_and_statements_for_long_sessions() {
+    for size in [100, 10_000] {
+        let root = TestRoot::new();
+        let mut rows = Vec::new();
+        for n in 0..size {
+            let mut message = row(&format!("old-{n:05}"), "delivered", Some("old"));
+            message.meta.as_mut().unwrap().facts.sender_turn_id = Some("old".into());
+            if n == 0 {
+                message.queued_at = Some("2026-11-16T10:00:00.123+10:00".into());
+            }
+            rows.push(message);
+        }
+        let mut visible = row("visible", "failed", Some("visible"));
+        visible.meta.as_mut().unwrap().facts.sender_turn_id = Some("visible".into());
+        rows.push(visible);
+        let expected = store(rows);
+        fs::write(root.path().join(AGENT_BUS_STATE_FILE), serde_json::to_vec(&expected).unwrap()).unwrap();
+        let repo = AgentBusMessageRepository::open(root.path()).unwrap();
+        repo.migrate_legacy_v1().unwrap();
+
+        let window = Window::from_native(&json!({"result":{"thread":{"turns":[{"id":"visible"}]}}}));
+        for (session, direction) in [("recipient", Direction::Received), ("sender", Direction::Sent)] {
+            let (answer, work) = crate::store::metrics::measure(|| repo.bounded_bootstrap(session, &window));
+            assert_eq!(answer.unwrap(), bounded(&expected, session, &window).unwrap());
+            assert!(work.rows_visited <= 3 && work.bytes_decoded < 4096, "{work:?}");
+            assert!(work.sql_statements <= 10, "{work:?}");
+            for before in [None, Some(key(&expected.messages["old-00002"]))] {
+                let query = Query { direction, limit: 1, before, window: None };
+                let (answer, work) = crate::store::metrics::measure(|| repo.history_page(session, &query));
+                assert_eq!(answer.unwrap(), page(&expected, session, &query).unwrap());
+                assert!(work.rows_visited <= 3 && work.bytes_decoded < 4096, "{work:?}");
+                assert!(work.sql_statements <= 8, "{work:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_history_preserves_unlinked_fallback_and_old_database_reads() {
+    let root = TestRoot::new();
+    let mut rows = Vec::new();
+    let mut window = Window::default();
+    for n in 0..80 {
+        let id = format!("m-{n:02}");
+        if n >= 50 { window.items.insert(id.clone()); }
+        let mut message = row(&id, if n == 0 { "pending" } else { "delivered" }, None);
+        if n == 1 {
+            message.queued_at = None;
+        } else if n == 2 {
+            message.canonical_envelope = Some(serde_json::from_value(json!({
+                "id":id, "from":"sender", "to":"recipient", "triggerTurn":false,
+                "createdAtEpochSecs":2000000000
+            })).unwrap());
+        }
+        rows.push(message);
+    }
+    let expected = store(rows);
+    fs::write(root.path().join(AGENT_BUS_STATE_FILE), serde_json::to_vec(&expected).unwrap()).unwrap();
+    let repo = AgentBusMessageRepository::open(root.path()).unwrap();
+    repo.migrate_legacy_v1().unwrap();
+    for indexed in [true, false] {
+        if !indexed {
+            let db = rusqlite::Connection::open(repo.database_path()).unwrap();
+            db.execute_batch("DROP INDEX agent_bus_window_received; DROP INDEX agent_bus_window_sent").unwrap();
+        }
+        for session in ["recipient", "sender"] {
+            for selection in [&window, &Window::default()] {
+                assert_eq!(repo.bounded_bootstrap(session, selection).unwrap(),
+                    bounded(&expected, session, selection).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
 fn indexed_history_matches_legacy_projection_and_skips_other_sessions() {
     let root = TestRoot::new();
     let mut selected = vec![
@@ -442,6 +517,7 @@ fn bounded_bus_all_optional_fields_match_full_mode_rows_in_both_directions() {
     meta.delivered_at = Some("2026-11-16T00:01:00Z".into());
     meta.facts = crate::agent_bus::model::AgentSenderFacts { owner_image_refs:vec![],
         mention_grant_contact: false,
+        assistant_project: None,
         narrower_capabilities: true,
         reply_only: true,
         wake_chain: Some(2),
@@ -485,14 +561,14 @@ fn bounded_bus_all_optional_fields_match_full_mode_rows_in_both_directions() {
         "body":"full body","deliveryKind":"note",
         "sender":{"id":"sender","name":"Sender","runtime":"codex"},
         "recipient":{"id":"recipient","name":"Recipient","runtime":"claude"},
-        "narrowerCapabilities":true,"replyOnly":true,"wakeDowngraded":true,"senderTurnId":"sender-turn",
+        "narrowerCapabilities":true,"replyOnly":true,"wakeDowngraded":true,"wakeDowngradedReason":"loop_guard","senderTurnId":"sender-turn",
         "contextTurnId":"recipient-turn","deliveredAt":"2026-11-16T00:01:00Z","queuedAt":"2026-11-16T00:00:00Z",
         "settlement":settlement
     }).as_object().unwrap().clone());
     let expected_sent = json!({"messageId":"rich","toCutexSessionId":"recipient",
         "recipient":{"id":"recipient","name":"Recipient","runtime":"claude"},"deliveryMode":"passive",
         "deliveryKind":"note","body":"full body","state":"failed","sentAt":"2026-11-16T00:00:00Z",
-        "contextTurnId":"recipient-turn","deliveredAt":"2026-11-16T00:01:00Z","wakeDowngraded":true,"senderTurnId":"sender-turn",
+        "contextTurnId":"recipient-turn","deliveredAt":"2026-11-16T00:01:00Z","wakeDowngraded":true,"wakeDowngradedReason":"loop_guard","senderTurnId":"sender-turn",
         "error":{"code":"send_failed","message":"full failure reason","details":{"retryable":false}},"settlement":settlement});
     let store = store(vec![rich]);
     let window = Window::from_native(
@@ -598,7 +674,7 @@ fn bounded_bus_scale_fixture_reports_wire_size_and_time() {
 #[test]
 #[ignore]
 fn bounded_bus_live_capture_replays_private_copy_without_touching_live_state() {
-    let capture = std::env::var("CUTEX_BUS_SCALE_CAPTURE").expect("private capture path");
+    let capture = crate::config::env::var("CUTEX_BUS_SCALE_CAPTURE").expect("private capture path");
     let raw = fs::read(capture).unwrap();
     let response: Value = serde_json::from_slice(&raw).unwrap();
     let session = response["cutexSessionId"].as_str().unwrap();

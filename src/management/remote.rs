@@ -1,5 +1,6 @@
 //! Management API remote tunnel and blocking HTTP client helpers.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::process::Command;
 use std::time::Duration;
 
@@ -40,14 +41,14 @@ pub fn ensure_management_remote_tunnel(
     if !command_exists_in_path("bridgeboard") {
         anyhow::bail!("bridgeboard not found; start the management tunnel manually: {fallback}");
     }
-    let status = Command::new("bridgeboard")
+    let status = checked_operation!(ProcessStart, Command::new("bridgeboard")
         .arg("up")
         .arg("--peer")
         .arg(host)
         .arg("--local-port")
         .arg(local_port.to_string())
         .arg(service_id)
-        .status()
+        .status())
         .with_context(|| {
             format!(
                 "Failed to run bridgeboard up --peer {host} --local-port {local_port} {service_id}"
@@ -59,7 +60,7 @@ pub fn ensure_management_remote_tunnel(
         );
     }
     for _ in 0..20 {
-        std::thread::sleep(Duration::from_millis(250));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(250)));
         if management_api_healthy(local_port, token) {
             return Ok(());
         }

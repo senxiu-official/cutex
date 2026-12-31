@@ -73,6 +73,12 @@
             "executable": { "$ref": "#/$defs/nullableString" }
           }
         },
+        "managedTelemetry": {
+          "type": "object",
+          "description": "Reporting for new managed profile launches on the selected versions. An off switch alone does not verify a vendor CLI. Existing processes and older session pins are outside this projection.",
+          "required": ["native", "claude", "antigravity", "kimi", "dsh"],
+          "additionalProperties": { "enum": ["off", "unknown"] }
+        },
         "native": { "type": "array", "items": { "$ref": "#/$defs/entry" } },
         "claude": { "type": "array", "items": { "$ref": "#/$defs/entry" } },
         "unpinnedAgentCount": { "type": "integer", "minimum": 0, "description": "Non-retired host agents without an explicit-launch pin (they launch on the selected package)." }

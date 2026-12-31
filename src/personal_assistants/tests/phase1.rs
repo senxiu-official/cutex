@@ -525,7 +525,7 @@ fn r298_export_retains_new_state_and_never_gives_an_old_agent_owner_note_authori
             .unwrap()
             .is_empty()
     );
-    if let Some(dest) = std::env::var_os("CUTEX_PA_R298_EXPORT_DEST") {
+    if let Some(dest) = crate::config::env::var_os("CUTEX_PA_R298_EXPORT_DEST") {
         let dest = std::path::PathBuf::from(dest);
         assert!(dest.is_absolute());
         crate::management::client_tokens::ensure_private_dir(&dest).unwrap();

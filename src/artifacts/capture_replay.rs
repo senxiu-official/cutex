@@ -1,5 +1,6 @@
 //! Durable replay, bounded ingress: notices only wake a cursor-based consumer
 //! of the already-durable Management journal. No disk I/O on the producer.
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use crate::management::v2::{model::EventEnvelope, repository::{EventRepository, ReplayError, ReplayQuery}};
 use serde::{Deserialize, Serialize};
@@ -247,12 +248,12 @@ fn run(receiver: mpsc::Receiver<()>) {
             backoff = RetryBackoff::default();
         }
         let received = if more || retry {
-            receiver.recv_timeout(if more { Duration::ZERO } else { backoff.remaining(std::time::Instant::now()).unwrap_or_default() })
+            checked_operation!(ThreadWait, receiver.recv_timeout(if more { Duration::ZERO } else { backoff.remaining(std::time::Instant::now()).unwrap_or_default() }))
         } else {
             // Other CLI processes can append while this process has no live
             // SSE subscribers/follower. A cheap checkpoint probe recovers those
             // turns too; unchanged journals are not continuously scanned.
-            receiver.recv_timeout(Duration::from_secs(5))
+            checked_operation!(ThreadWait, receiver.recv_timeout(Duration::from_secs(5)))
         };
         match received {
             Ok(()) => {}

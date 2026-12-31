@@ -141,6 +141,48 @@ pub struct StepCounts {
     pub cached: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowInitiator {
+    OwnerRequest,
+    AgentProposal,
+}
+
+pub const MAX_WORKFLOW_REASON_CHARS: usize = 300;
+
+/// Persisted before a supplemental decision can be consumed. The proposed
+/// account ids are covered by the digest, but not yet part of the live plan.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountIntent {
+    pub account: String,
+    pub approval_id: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepPermissions {
+    pub permissions: crate::config::new_thread::LaunchPermissions,
+    pub allow_write: bool,
+    pub allow_exec: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlanApproval {
+    Owner,
+    OwnerRule,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepOrigin {
+    pub author: Author,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_approval: Option<PlanApproval>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRecord {
@@ -149,9 +191,17 @@ pub struct RunRecord {
     pub seq: u64,
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiated: Option<WorkflowInitiator>,
     #[serde(default)]
     pub phases: Vec<PhaseMeta>,
     pub author: Author,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_permissions: Option<StepPermissions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_approval: Option<PlanApproval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub cwd: String,
@@ -166,6 +216,11 @@ pub struct RunRecord {
     /// Profiles steps may use (approved with the plan).
     #[serde(default)]
     pub step_profiles: Vec<String>,
+    /// Script reference -> approved immutable id. Empty for pre-binding journals.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_ids: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_intent: Option<AccountIntent>,
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +258,8 @@ pub struct RunRecord {
     /// The author was told (completion notice queued).
     #[serde(default)]
     pub notified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_notice_attempts: Option<u8>,
     #[serde(default)]
     pub revision: u64,
 }

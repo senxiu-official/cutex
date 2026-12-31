@@ -150,6 +150,7 @@ fn worker_agent_execution_and_update_are_gated_like_managed() {
     );
 }
 
+#[track_caller]
 fn wait_for(timeout: u64, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(timeout);
     while !check() {
@@ -214,6 +215,12 @@ impl Drop for Running {
 
 #[test]
 fn worker_real_process_routes_restart_idle_handover_and_stop() {
+    // Both generations and the heartbeat child inherit the test environment.
+    if crate::test_support::test_runs_in_private_home(
+        "services::supervisor::worker_tests::worker_real_process_routes_restart_idle_handover_and_stop",
+    ) {
+        return;
+    }
     let root = Fixture::new();
     let store = store(&root);
     let events = Arc::new(Mutex::new(Vec::new()));

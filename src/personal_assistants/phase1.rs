@@ -253,7 +253,9 @@ impl Store {
             "scopeRules",
             &(id, revision, rules),
             |tx| {
+                let before = Self::read(tx, id)?;
                 let reply = super::self_local::scope_roles_in(tx, id, revision, rules)?;
+                super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &before, &Self::read(tx, id)?, crate::agent_bus::operation_notices::Actor::Owner)?;
                 Ok((id.into(), reply, json!({"rules":rules})))
             },
         )
@@ -532,11 +534,14 @@ pub fn tick(
                     }
                     let text=format!("Write the scheduled Personal Assistant brief for {}. Read pa_agenda_read, selected projects and pa_owner_notes_read, then save a concise sourced summary using pa_brief_write with runId {}. This is a scheduler reminder, not a new owner authorization. Do not confirm project actions unless the current scope role permits it.",run.scheduled_at.to_rfc3339(),run.id);
                     stage="alarmPersist";
-                    let alarm=crate::agent_bus::alarms::set_system_notice(
+                    let data = serde_json::json!({"kind":"paBrief", "code":"pa_brief",
+                        "runId":run.id, "scheduledAt":run.scheduled_at.to_rfc3339()});
+                    let alarm=crate::agent_bus::alarms::set_system_notice_with_data(
                         BRIEF_OWNER,
                         &run.id,
                         &session,
                         &text,
+                        Some(&data),
                     )?;
                     stage="recordQueued";
                     store.mark_brief_queued_with_evidence(&row.id, &run.id,now,(alarm.state=="queued").then_some(now))

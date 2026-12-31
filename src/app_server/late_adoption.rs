@@ -53,8 +53,30 @@ pub fn adoption_candidate(
     current_host: &str,
     process_is_live: impl Fn(&CutexSessionRecord, u32) -> bool,
 ) -> Option<RuntimeOccurrence> {
-    if crate::agent_management::agent_execution_blocked(&record)
-        || record.claude_session.is_some()
+    candidate_if(record, current_host, process_is_live, || {
+        !crate::agent_management::agent_execution_blocked(record)
+    })
+}
+
+/// Discovery only. Adoption itself must recheck against fresh authority.
+pub fn adoption_candidate_in(
+    directory: &crate::agent_management::AgentManagementSnapshot,
+    record: &CutexSessionRecord,
+    current_host: &str,
+    process_is_live: impl Fn(&CutexSessionRecord, u32) -> bool,
+) -> Option<RuntimeOccurrence> {
+    candidate_if(record, current_host, process_is_live, || {
+        !crate::agent_management::agent_execution_blocked_in(directory, record)
+    })
+}
+
+fn candidate_if(
+    record: &CutexSessionRecord,
+    current_host: &str,
+    process_is_live: impl Fn(&CutexSessionRecord, u32) -> bool,
+    allowed: impl FnOnce() -> bool,
+) -> Option<RuntimeOccurrence> {
+    if record.is_retired() || record.claude_session.is_some()
         || !crate::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, current_host)
         || record
             .app_server_launch_claim_id
@@ -69,7 +91,7 @@ pub fn adoption_candidate(
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())?;
-    if binding.pid == 0 || !process_is_live(record, binding.pid) {
+    if binding.pid == 0 || !allowed() || !process_is_live(record, binding.pid) {
         return None;
     }
     Some(RuntimeOccurrence {
@@ -197,6 +219,12 @@ impl LateAdoptionPlanner {
         let changed = self.last_seen != seen;
         self.last_seen = seen;
         changed || self.wake_at.is_some_and(|at| at <= now)
+    }
+
+    /// A busy authority did not produce a plan. Retry the same revision
+    /// without discarding per-occurrence settle and retry history.
+    pub fn defer_scan(&mut self) {
+        self.last_seen = None;
     }
 
     /// The occurrences to adopt now. `candidates` are this tick's
@@ -469,6 +497,16 @@ mod tests {
     /// binding, same generation). The loop notices without a store change,
     /// reconnects after the grace, and a link that keeps dropping is
     /// reconnected at most once per [`RECONNECT_INTERVAL`].
+    #[test]
+    fn deferred_runtime_scan_retries_an_unchanged_revision() {
+        let mut planner = LateAdoptionPlanner::default();
+        let now = Instant::now();
+        assert!(planner.should_plan(4, 0, now));
+        planner.defer_scan();
+        assert!(planner.should_plan(4, 0, now + TICK));
+        assert!(!planner.should_plan(4, 0, now + TICK + TICK));
+    }
+
     #[test]
     fn a_dropped_same_generation_connection_is_reconnected_rate_limited() {
         let worker = occurrence("cutex.worker", 42);

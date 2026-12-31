@@ -118,7 +118,7 @@ fn store_unavailable(error: anyhow::Error) -> RouteError {
     RouteError {
         status: 503,
         code: "asks_unavailable",
-        message: "the ask store could not be read".into(),
+        message: "the delegation store could not be read".into(),
         details: json!({ "diagnostic": format!("{error:#}") }),
     }
 }
@@ -199,12 +199,26 @@ fn route_json_with_receipt_loader(
     store: &AskStore, full_path: &str, route: &Route,
     read_receipts: &dyn Fn(&[&crate::asks::model::AskRecord]) -> crate::asks::receipt_uncertainty::read_views::ReceiptReadContext,
 ) -> Result<Value, RouteError> {
+    read_route(store, full_path, route, read_receipts, None)
+}
+
+pub(super) fn scoped_collection(
+    store: &AskStore, full_path: &str, visibility: crate::asks::collection_window::Visibility<'_>,
+) -> Result<Value, RouteError> {
+    read_route(store, full_path, &Route::Collection, &crate::asks::receipt_uncertainty::read_context::load, Some(visibility))
+}
+
+fn read_route(
+    store: &AskStore, full_path: &str, route: &Route,
+    read_receipts: &dyn Fn(&[&crate::asks::model::AskRecord]) -> crate::asks::receipt_uncertainty::read_views::ReceiptReadContext,
+    visibility: Option<crate::asks::collection_window::Visibility<'_>>,
+) -> Result<Value, RouteError> {
     let unavailable = store_unavailable;
     let query = |key: &str| crate::http::query::query_value(full_path, key);
     match route {
         Route::Close(_) => Err(bad_request("use POST to close an ask")),
         Route::Collection => {
-            if let Some(value) = short_id_route(store, full_path, |_| true)? {
+            if let Some(value) = short_id_route(store, full_path, |ask| visibility.is_none_or(|v| v.allows(ask)))? {
                 return Ok(value);
             }
             let filter = list_filter(query);
@@ -233,65 +247,97 @@ fn route_json_with_receipt_loader(
             if cursor.is_some() && updated_before.is_none() {
                 return Err(bad_request("cursor requires updatedBefore"));
             }
-            let state = store.readonly_history_snapshot().map_err(unavailable)?;
-            if updated_before.is_some() {
-                let page = crate::asks::view::cleanup_page(
-                    &state, &filter, peer.as_deref(), updated_before.as_deref(), cursor.as_deref(), limit,
-                ).map_err(|error| RouteError {
-                    status: if error.code == "invalid_request" { 400 } else { 503 },
-                    code: error.code, message: error.detail, details: json!({}),
-                })?;
-                let positions = admission_positions(store, &state, &page.asks).map_err(unavailable)?;
-                let receipts = read_receipts(&page.asks);
-                return Ok(json!({
-                    "hostId": crate::platform::host::current_host_name(),
-                    "asks": page.asks.into_iter()
-                        .map(|ask| crate::asks::view::summary_with_receipts(
-                            &state, ask, positions.get(&ask.ask_id).copied(), &receipts,
-                        ))
-                        .collect::<Vec<_>>(),
-                    "hasMore": page.has_more,
-                    "nextCursor": page.next_cursor,
-                }));
-            }
-            let mut asks: Vec<_> = state.asks.values().map(|ask| &**ask).filter(|ask| filter.matches(ask) && matches_peer(ask, peer.as_deref())).collect();
-            asks.sort_by_key(|ask| std::cmp::Reverse(ask.seq));
-            let has_more = asks.len() > limit;
-            asks.truncate(limit);
-            // history_snapshot returned owned data and released AskStore.
-            // Bus receipt + independent current session reads happen here.
+            let invalid_page = |error: crate::asks::store::AskError| RouteError {
+                status: if error.code == "invalid_request" { 400 } else { 503 },
+                code: error.code, message: error.detail, details: json!({}),
+            };
+            let bounds = updated_before.as_deref().map(|cutoff| {
+                crate::asks::view::CleanupBounds::parse(
+                    &filter, peer.as_deref(), Some(cutoff), cursor.as_deref(), limit,
+                )
+            }).transpose().map_err(invalid_page)?;
+            let state;
+            let window = if let Some(v) = visibility {
+                if bounds.is_some() { return Err(bad_request("scoped cleanup pagination is unavailable")); }
+                store.scoped_window(&filter, peer.as_deref(), limit, v)
+            } else {
+                store.collection_window(&filter, peer.as_deref(), limit, bounds.as_ref())
+            };
+            let (asks, has_more, next_cursor) = if let Some(page) = window.map_err(unavailable)? {
+                state = page.state;
+                let asks = page.ids.iter().map(|id| &*state.asks[id]).collect::<Vec<_>>();
+                (asks, page.more, page.cursor)
+            } else {
+                // Only a pre-SQLite store. Index installation is optional.
+                state = store.legacy_overview().map_err(unavailable)?;
+                if updated_before.is_some() {
+                    let page = crate::asks::view::cleanup_page(
+                        &state, &filter, peer.as_deref(), updated_before.as_deref(), cursor.as_deref(), limit,
+                    ).map_err(invalid_page)?;
+                    (page.asks, page.has_more, page.next_cursor)
+                } else {
+                    let mut asks: Vec<_> = state.asks.values().map(|ask| &**ask)
+                        .filter(|ask| filter.matches(ask) && matches_peer(ask, peer.as_deref())).collect();
+                    asks.sort_by_key(|ask| std::cmp::Reverse(ask.seq));
+                    let mut has_more = asks.len() > limit;
+                    asks.truncate(limit);
+                    if let Some(v) = visibility {
+                        asks.retain(|ask| v.allows(ask));
+                        has_more |= asks.len() > v.limit;
+                        asks.truncate(v.limit);
+                    }
+                    (asks, has_more, None)
+                }
+            };
+            // The WAL snapshot is released before any queue/receipt I/O.
             let positions = admission_positions(store, &state, &asks).map_err(unavailable)?;
             let receipts = read_receipts(&asks);
-            Ok(json!({
+            let mut response = json!({
                 "hostId": crate::platform::host::current_host_name(),
-                "asks": asks
-                    .into_iter()
-                    .map(|ask| crate::asks::view::summary_with_receipts(
-                        &state, ask, positions.get(&ask.ask_id).copied(), &receipts,
-                    ))
-                    .collect::<Vec<_>>(),
+                "asks": asks.into_iter().map(|ask| crate::asks::view::summary_with_receipts(
+                    &state, ask, positions.get(&ask.ask_id).copied(), &receipts,
+                )).collect::<Vec<_>>(),
                 "hasMore": has_more,
-            }))
+            });
+            if updated_before.is_some() {
+                response["nextCursor"] = json!(next_cursor);
+            }
+            Ok(response)
         }
         Route::Ask(ask_id) => {
-            let state = store.lookup_snapshot(&[ask_id]).map_err(unavailable)?;
+            let state = store.detail_snapshot(ask_id).map_err(unavailable)?;
             let ask = state
                 .asks
                 .get(ask_id)
-                .ok_or_else(|| not_found("ask_not_found", "no ask has this id", json!({"askId": ask_id})))?;
+                .ok_or_else(|| not_found("ask_not_found", "no delegation matches this ID", json!({"askId": ask_id})))?;
             let positions = admission_positions(store, &state, &[ask]).map_err(unavailable)?;
             let receipts = read_receipts(&[ask]);
-            let view = crate::asks::view::owner_view_with_receipts(
+            let mut view = crate::asks::view::owner_view_with_receipts(
                 &state, ask, positions.get(&ask.ask_id).copied(), &receipts,
             );
+            let review = super::incoming_review::Store::open_default().map_err(unavailable)?;
+            let mut dispositions = Vec::new();
+            for delivery in state.deliveries.values().filter(|delivery| delivery.ask_id == *ask_id) {
+                if review.abandoned_delivery(&delivery.delivery_id).map_err(unavailable)? {
+                    dispositions.push(json!({
+                        "deliveryId": delivery.delivery_id, "kind": delivery.kind,
+                        "answerId": (delivery.kind == crate::asks::model::DeliveryKind::Answer)
+                            .then_some(delivery.ref_id.as_str()),
+                        "incomingDisposition": "abandoned",
+                    }));
+                }
+            }
+            if !dispositions.is_empty() {
+                view["incomingDispositions"] = json!(dispositions);
+            }
             Ok(json!({ "ask": view }))
         }
         Route::Answer(ask_id) => {
-            let state = store.lookup_snapshot(&[ask_id]).map_err(unavailable)?;
+            let state = store.detail_snapshot(ask_id).map_err(unavailable)?;
             let ask = state
                 .asks
                 .get(ask_id)
-                .ok_or_else(|| not_found("ask_not_found", "no ask has this id", json!({"askId": ask_id})))?;
+                .ok_or_else(|| not_found("ask_not_found", "no delegation matches this ID", json!({"askId": ask_id})))?;
             let cursor = match query("cursor") {
                 None => 0,
                 Some(value) => value.parse::<usize>().map_err(|_| bad_request("cursor must be a byte offset"))?,
@@ -384,12 +430,13 @@ pub fn owner_close(
                 &canonical,
                 now,
                 |state| {
-                    let result = crate::asks::tools::close_in_state(
+                    let result = crate::asks::tools::close_in_state_with_authority(
                         state,
                         None,
                         ask_id,
                         &request.outcome,
                         false,
+                        true,
                         now,
                     )?;
                     let ask = state
@@ -496,7 +543,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
         Ok(store) => store,
         Err(error) => {
             return super::server::write_v2_error(stream, 503, "Service Unavailable", "asks_unavailable",
-                "the ask store is unavailable", true, json!({"diagnostic": format!("{error:#}")}))
+                "the delegation store is unavailable", true, json!({"diagnostic": format!("{error:#}")}))
         }
     };
     match route_json(&store, &request.path, &route) {
@@ -537,17 +584,7 @@ fn owner_need_for_delivery_failure(params: &Value) {
 }
 
 pub fn publish_pending_notices(store: &AskStore) {
-    // Called every scheduler pass: look before taking the write lock (which
-    // copies the whole store).
-    match store.inspect(|state| state.notices.is_empty()) {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(error) => {
-            eprintln!("asks: could not read notices: {error:#}");
-            return;
-        }
-    }
-    let notices = match store.with_state(|state| std::mem::take(&mut state.notices)) {
+    let notices = match store.take_pending_notices() {
         Ok(notices) => notices,
         Err(error) => {
             eprintln!("asks: could not read notices: {error:#}");
@@ -585,9 +622,10 @@ pub fn publish_pending_notices(store: &AskStore) {
 // resume / reopen on an ask it sees whose requester or target is `{id}`
 // (P2 access, `access::ask_command_target`); create and pause / resume
 // stay the owner's:
-// - `cutex/ask/create {text, actionId, followUp?, review?, ifBusy?,
+// - `cutex/ask/create {text, actionId, followUp?, projectId?, review?, ifBusy?,
 //   attachments?}`: an owner ask to session `{id}` (never gated) →
-//   `{ask, created}`.
+//   `{ask, created}`. Send `projectId` only if the host advertises `project-agendas-v1`.
+//   Omit the entire field on r329 and r330. Both reject it even when its value is `null`.
 // - `cutex/ask/stop {askId}`: dequeue, or interrupt the running attempt
 //   with the gate-preserving interrupt → `{ask, stopping}`.
 // - `cutex/ask/close {askId, outcome: accepted|abandoned}` → `{ask}`.
@@ -672,6 +710,9 @@ pub fn execute_command(
     };
     match method {
         CREATE_METHOD => {
+            let owner_project: Option<crate::agent_management::ProjectId> =
+                serde_json::from_value(params["projectId"].clone())
+                    .map_err(|_| AskError::new("invalid_project_id", "Invalid owner project ID"))?;
             let directory = world.directory()?;
             let target = directory.resolve(None, cutex_session_id)?.clone();
             crate::personal_assistants::boundaries::delegation_handler(&target.cutex_session_id)?;
@@ -705,6 +746,7 @@ pub fn execute_command(
             }
             let body = crate::asks::tools::ask_body(store, text, attachments, &[target.cutex_session_id.clone()], now)?;
             let new = crate::asks::store::NewAsk {
+                owner_project,
                 ask_id: None,
                 action_id: action_id.to_string(),
                 requester: Requester::Owner,
@@ -724,7 +766,7 @@ pub fn execute_command(
         STOP_METHOD => {
             let ask_id = str_param(params, "askId")?;
             let stop_jobs = params.get("stopJobs").and_then(Value::as_bool).unwrap_or(false);
-            let result = crate::asks::tools::close_ask_with(store, None, ask_id, "stop", stop_jobs, now)?;
+            let result = close_owner_command(store, ask_id, "stop", stop_jobs, now)?;
             let mut out = json!({"ask": ask_view(ask_id)?, "stopping": result["stopping"]});
             if stop_jobs {
                 out["cancellingJobs"] = result["cancellingJobs"].clone();
@@ -748,7 +790,7 @@ pub fn execute_command(
                     "outcome: accepted, abandoned or changesRequested (cutex/ask/stop stops)",
                 ));
             }
-            crate::asks::tools::close_ask(store, None, ask_id, outcome, now)?;
+            close_owner_command(store, ask_id, outcome, false, now)?;
             Ok(json!({"ask": ask_view(ask_id)?}))
         }
         ASK_RESUME_METHOD => {
@@ -788,6 +830,15 @@ pub fn execute_command(
             )?;
             Ok(json!({"question": question}))
         }
+        RESUME_METHOD if params.get("pauseId").is_some() => {
+            if !params.as_object().is_some_and(|p| p.len() == 1) {
+                return Err(AskError::new("invalid_arguments", "expected only pauseId"));
+            }
+            let id = str_param(params, "pauseId")?;
+            crate::asks::control::owner_resume_checked(store,cutex_session_id,now,Some(id))
+                .map_err(unavailable)?
+                .ok_or_else(||AskError::new("agent_pause_changed","the expected asks pause is no longer current"))
+        }
         PAUSE_METHOD | RESUME_METHOD => {
             if !params.as_object().is_some_and(|params| params.is_empty()) {
                 return Err(AskError::new("invalid_arguments", "params must be an empty object"));
@@ -800,9 +851,11 @@ pub fn execute_command(
         }
         AGENT_PAUSE_METHOD | AGENT_RESUME_METHOD if params.as_object().is_some_and(|p| p.is_empty()) => {
             if method == AGENT_PAUSE_METHOD {
-                crate::asks::agent_pause::pause_in_store(store, cutex_session_id, "owner", None, now)
+                crate::asks::agent_pause::pause_owner_request(store, cutex_session_id, now, None, None)
             } else {
-                crate::asks::agent_pause::resume_in_store(store, cutex_session_id)
+                crate::asks::agent_pause::resume_manual_in_store(
+                    store, cutex_session_id, None, crate::management::users::caller_is_explicit_owner().then_some(now),
+                )
             }
         }
         AGENT_RESUME_METHOD => {
@@ -813,10 +866,51 @@ pub fn execute_command(
             }
             let args: ConditionalResume = serde_json::from_value(params.clone())
                 .map_err(|error| AskError::new("invalid_arguments", error.to_string()))?;
-            crate::asks::agent_pause::resume_if_current(store, cutex_session_id, &args.expected_pause)
+            crate::asks::agent_pause::resume_manual_in_store(
+                store, cutex_session_id, Some(&args.expected_pause),
+                crate::management::users::caller_is_explicit_owner().then_some(now),
+            )
         }
-        AGENT_PAUSE_METHOD => Err(AskError::new("invalid_arguments", "params must be an empty object")),
+        AGENT_PAUSE_METHOD => {
+            // The owner's maintenance kit marks its own pauses. The pause stays
+            // `by: "owner"`; only its ID carries the reserved prefix.
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            enum PauseReason { Maintenance }
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct ReasonedPause {
+                #[allow(dead_code)]
+                reason: PauseReason,
+                operation_id: Option<uuid::Uuid>,
+                operation_pid: Option<u32>,
+                maintenance_active: Option<bool>,
+                expected_pause: Option<crate::asks::agent_pause::ExpectedPause>,
+            }
+            let request = serde_json::from_value::<ReasonedPause>(params.clone()).map_err(|_| AskError::new(
+                "invalid_arguments", "params must be an empty object or {\"reason\":\"maintenance\"}"))?;
+            let pause_id = match request.operation_id {
+                Some(id) if !id.is_nil() && params["operationId"] == id.to_string() =>
+                    format!("{}{id}", crate::asks::agent_pause::MAINTENANCE_PAUSE_PREFIX),
+                None if params.get("operationId").is_none() => crate::asks::agent_pause::maintenance_pause_id(),
+                _ => return Err(AskError::new("invalid_arguments", "operationId requires a non-nil canonical UUID")),
+            };
+            let evidence = crate::asks::agent_pause::Registration::parse(
+                params, request.expected_pause, request.maintenance_active, request.operation_pid,
+            )?;
+            crate::asks::agent_pause::pause_owner_request(store, cutex_session_id, now, Some(&pause_id), evidence)
+        }
         other => Err(AskError::new("invalid_arguments", format!("unknown ask method {other}"))),
+    }
+}
+
+fn close_owner_command(
+    store: &AskStore, ask_id: &str, outcome: &str, stop_jobs: bool, now: chrono::DateTime<chrono::Utc>,
+) -> Result<Value, crate::asks::store::AskError> {
+    if crate::management::users::caller_is_explicit_owner() {
+        crate::asks::tools::close_ask_as_owner(store, ask_id, outcome, stop_jobs, now)
+    } else {
+        crate::asks::tools::close_ask_with(store, None, ask_id, outcome, stop_jobs, now)
     }
 }
 
@@ -919,6 +1013,8 @@ mod tests {
             user_input::{parse_user_input_submit_params, QueueEnqueueDecision},
         };
         let (store, dir) = temp_store("numbered-ask-position");
+        // Enqueue checks the default disposal ledger even for a fixture queue.
+        let _instance = crate::asks::store::tests::private_authority(&dir);
         let queue = store.queue_repository().unwrap();
         let now = chrono::Utc::now();
         let first = store.with_state(|state| {
@@ -941,6 +1037,7 @@ mod tests {
         let old_list = route_json_with_receipt_loader(&store, "/v2/asks", &Route::Collection, &|_| {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
+                    let _instance = crate::asks::store::tests::private_authority(&dir);
                     queue.move_admission_item(TARGET, &owner.queue_id, initial.order_revision,
                         Some(&AdmissionRef::ask(first.clone())), true).unwrap();
                     store.with_state(|state| {
@@ -954,6 +1051,8 @@ mod tests {
         assert_eq!(old_list["asks"][0]["queuePosition"], 1);
 
         let current = queue.admission(TARGET).unwrap();
+        // The indexed page must include off-page work when numbering the queue.
+        store.prepare_project_history_indexes().unwrap();
         let list = cleanup_list(&store, "/v2/asks?limit=1").ok().unwrap();
         assert_eq!(list["asks"][0]["askId"], current.items[2].id);
         assert_eq!(list["asks"][0]["queuePosition"], 3);
@@ -967,6 +1066,143 @@ mod tests {
 
     fn cleanup_list(store: &AskStore, path: &str) -> Result<Value, RouteError> {
         route_json_with_receipt_loader(store, path, &Route::Collection, &|_| Default::default())
+    }
+
+    #[test]
+    fn desktop_history_budget_includes_cold_rows_and_revision_chains() {
+        use crate::asks::{overview::Scope,overview_cost::*};
+        let (store,dir)=temp_store("history-budget");
+        seed_history(&store,true);
+        let (before,cpu)=baseline(&store);
+        let io=io_bytes();
+        let first=cpu_us();
+        let (list,after)=measure(||cleanup_list(&store,"/v2/asks?limit=4").ok().unwrap());
+        println!("desktop first process_read={}",io_bytes()-io);
+        assert_eq!(list["asks"].as_array().unwrap().len(),4);
+        assert_eq!(list["asks"][0]["revisions"].as_array().unwrap().len(),MAX_REVISIONS);
+        assert!(after<1024*1024,"4-row desktop page read {after} bytes");
+        for _ in 1..32 {std::hint::black_box(cleanup_list(&store,"/v2/asks?limit=4").ok().unwrap());}
+        println!("desktop page 2048x20 before={before}B {cpu}us after={after}B {}us/call", (cpu_us()-first)/32);
+        for scope in [Scope::Agent,Scope::Active,Scope::Admission] {
+            let (state,cost)=measure(||store.overview(scope).unwrap());
+            assert_eq!(state.asks.len(),1);
+            assert!(cost<1024*1024,"active projection read {cost} bytes");
+            println!("active projection bytes={cost}");
+        }
+        let (counts,cost)=measure(|| {
+            let active = format!("ask-{:032x}", 2047);
+            let request = store.submission_rows("target", "m", Some(&[active])).unwrap();
+            let envelope = store.submission_rows("target", "m", None).unwrap();
+            let pending = store.inspect_live_deliveries(|s| s.deliveries.len()).unwrap();
+            let delivery = store.hot_deliveries(&["missing"]).unwrap();
+            let session = store.overview_session("target").unwrap();
+            (request.asks.len(), envelope.events.len(), pending, delivery.deliveries.len(), session.leases.len())
+        });
+        assert_eq!(counts,(1,0,0,0,0));
+        assert!(cost<1024*1024,"injection checks read {cost} bytes");
+        println!("injection checks bytes={cost}");
+        let wanted = ["job-1", "job-1500", "second-2", "second-1501"].into_iter().map(String::from).collect();
+        let (jobs,cost)=measure(||store.overview_receipts(&Default::default(), &Default::default(), &wanted).unwrap());
+        assert_eq!(jobs.asks.len(),4);
+        assert!(jobs.asks.values().all(|a| a.body.text.is_empty() && a.revisions.iter().all(|r| r.text.is_empty())));
+        for id in wanted {assert!(jobs.asks.values().any(|ask| ask.job(&id).is_some()));}
+        println!("receipt jobs from 2048 job-bearing asks miss={cost}");
+        assert!(cost<1024*1024,"job overview read {cost} bytes");
+        let (ids,cost)=measure(||store.overview_ids().unwrap());
+        assert!(ids.len()>=1024 && cost<1024*1024,"ID view read {cost} bytes");
+        let (headers,cost)=measure(||store.overview_headers(Some("absent"),false).unwrap());
+        assert!(headers.is_empty());
+        assert!(cost<1024*1024,"unrelated project read {cost} bytes");
+        drop(store);
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn indexed_collection_matches_history_across_archive_filters_and_pages() {
+        use crate::management::v2::hot_store;
+        let (store, dir) = temp_store("collection-window");
+        let now = crate::asks::parse_time("2026-10-30T00:00:00Z").unwrap();
+        store.with_state(|state| {
+            let (template, _) = state.create_ask(new_ask("seed", "some work"), now).unwrap();
+            state.asks.clear();
+            for i in 0..256 {
+                let mut a = template.clone();
+                a.ask_id = format!("ask-{i:04}");
+                a.seq = u64::MAX - 512 + i;
+                a.execution = ExecutionState::Answered;
+                if i % 3 == 0 { a.closed = Some(CloseOutcome::Completed); }
+                if i % 2 == 0 { a.project_id = Some("even".into()); }
+                if i == 255 {
+                    a.updated_at = "2026-10-30T08:00:00+10:00".into();
+                    a.answer_id = Some("answer".into());
+                }
+                if i == 254 {
+                    a.requester = Requester::Peer { peer_id:"peer-X".into(), cutex_session_id:"remote".into(), name:None, label:"test".into() };
+                }
+                if i == 253 { a.requester = Requester::Owner; }
+                state.asks.insert(a.ask_id.clone(), a.into());
+            }
+            state.answers.insert("answer".into(), AnswerRecord {
+                answer_id:"answer".into(), ask_id:"ask-0255".into(), attempt:1, revision:1,
+                status:AnswerStatus::Completed, artifact_id:None, bytes:17, metadata:AnswerMetadata::default(),
+                created_at:"t".into(), preview:Some("cold preview".into()),
+            });
+            state.questions.insert("question".into(), QuestionRecord {
+                question_id:"question".into(), ask_id:"ask-0254".into(), attempt:1, runtime_generation:1,
+                native:NativeQuestionRef {thread_id:"t".into(),turn_id:"u".into(),item_id:"i".into(),request_id:json!(1)},
+                questions:json!([]), route:QuestionRoute::Owner, routed_to_owner_at:None, state:QuestionState::Open,
+                resolution:None, created_at:"t".into(),
+            });
+        }).unwrap();
+        let db = dir.join(hot_store::DATABASE_FILE);
+        let generation = hot_store::generation(&db,"asks").unwrap().unwrap();
+        crate::asks::archive::move_rows(&db,generation,&[
+            ("asks".into(),"ask-0255".into()), ("answers".into(),"answer".into()),
+            ("asks".into(),"ask-0252".into()),
+        ].into(),now,now).unwrap();
+        route::pin("ask-0255", route::Pin {
+            controller: Ok(Some("new-controller".into())),
+            history: vec!["previous-controller".into()], questions: None,
+        });
+        let cleanup = "/v2/asks?updatedBefore=2026-10-30T00:00:00Z&limit=2";
+        let first = cleanup_list(&store, cleanup).ok().unwrap();
+        let paths = [
+            "/v2/asks?limit=3".to_owned(), "/v2/asks?state=open&limit=3".into(),
+            "/v2/asks?state=closed&limit=3".into(), "/v2/asks?state=answered&project=alpha&limit=5".into(),
+            format!("/v2/asks?target={TARGET}&requester={REQUESTER}&limit=4"),
+            "/v2/asks?requester=owner".into(), "/v2/asks?peer=peer-X".into(),
+            "/v2/asks?requester=peer".into(), "/v2/asks?project=none".into(),
+            "/v2/asks?involving=previous-controller&state=closed&limit=1".into(),
+            "/v2/asks?involving=new-controller&limit=1".into(),
+            cleanup.into(), format!("{cleanup}&cursor={}", first["nextCursor"].as_str().unwrap()),
+        ];
+        let expected = paths.each_ref().map(|p|cleanup_list(&store,p).ok().unwrap());
+        assert_eq!(expected[0]["asks"][0]["answerPreview"], "cold preview");
+        assert_eq!(expected[0]["asks"][1]["ownerQuestions"], 1);
+        assert_eq!(expected[6]["asks"][0]["askId"], "ask-0254");
+        assert_eq!(expected[9]["asks"][0]["askId"], "ask-0255");
+        assert!(store.prepare_project_history_indexes().unwrap());
+        for (p, before) in paths.iter().zip(expected) {
+            assert_eq!(cleanup_list(&store,p).ok().unwrap(),before,"{p}");
+        }
+        let page = store.collection_window(&AskFilter::default(),None,3,None).unwrap().unwrap();
+        assert_eq!(page.state.asks.len(),3);
+        assert_eq!(page.state.answers.len(),1);
+        assert_eq!(page.state.questions.len(),1);
+        assert_eq!(hot_store::generation(&db,"asks").unwrap(),Some(generation+1));
+        // An older writer updates the source rows without knowing about the
+        // list indexes. SQLite must move the ask between buckets by itself.
+        store.with_state(|state| {
+            state.update_ask("ask-0254", now, |ask| ask.closed = Some(CloseOutcome::Completed));
+        }).unwrap();
+        let closed = cleanup_list(&store,"/v2/asks?state=closed&limit=2").ok().unwrap();
+        assert_eq!(closed["asks"][1]["askId"],"ask-0254");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("UPDATE asks_archive_rows SET sha256='invalid' WHERE collection='answers' AND row_key='answer'",[]).unwrap();
+        drop(conn);
+        assert_eq!(cleanup_list(&store,"/v2/asks?limit=1").err().unwrap().code,"asks_unavailable");
+        println!("collection limit=3, hydrated asks before=256 after={} (mixed hot/archive)",page.state.asks.len());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1218,6 +1454,79 @@ mod tests {
     }
 
     #[test]
+    fn owner_resume_records_activity_in_the_same_revision() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let (world, dir) = crate::asks::scheduler::tests::world("owner-resume-activity");
+        let (store, store_dir) = temp_store("owner-resume-activity");
+        let now = chrono::Utc::now();
+        let activity = || store.latest_pair_owner_activity(TARGET, REQUESTER).unwrap();
+        let run = |method, params: Value, at| {
+            execute_command(&store, &world, TARGET, method, &params, at)
+        };
+        run(AGENT_PAUSE_METHOD, json!({}), now).unwrap();
+        run(AGENT_RESUME_METHOD, json!({}), now).unwrap();
+        assert_eq!(activity(), None, "internal calls carry no owner proof");
+        let _owner = crate::management::users::authenticated_owner_request(true);
+        let pause = run(AGENT_PAUSE_METHOD, json!({}), now).unwrap();
+        let mut expected = json!({"expectedPause": {
+            "by": "owner", "requestedAt": pause["agentPause"]["requestedAt"], "pauseId": "wrong"
+        }});
+        assert_eq!(run(AGENT_RESUME_METHOD, expected.clone(), now).unwrap_err().code, "agent_pause_changed");
+        assert_eq!(activity(), None);
+        expected["expectedPause"]["pauseId"] = pause["agentPause"]["pauseId"].clone();
+        for (method, params, at) in [
+            (AGENT_RESUME_METHOD, expected, now),
+            (AGENT_RESUME_METHOD, json!({}), now + chrono::Duration::seconds(1)),
+            (RESUME_METHOD, json!({}), now + chrono::Duration::seconds(2)),
+        ] {
+            let before = store.shared().unwrap().revision;
+            run(method, params, at).unwrap();
+            store.clear_test_snapshot();
+            assert_eq!(activity(), Some(at));
+            assert_eq!(store.shared().unwrap().revision, before + 1);
+        }
+        run(AGENT_RESUME_METHOD, json!({}), now).unwrap();
+        assert_eq!(activity(), Some(now + chrono::Duration::seconds(2)));
+        std::fs::remove_dir_all(store_dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn conditional_layer_resumes_record_only_the_authenticated_current_identity() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let (world, dir) = crate::asks::scheduler::tests::world("conditional-layer-resume");
+        let (store, store_dir) = temp_store("conditional-layer-resume");
+        let now = chrono::Utc::now();
+        let run = |method, params: Value, seconds| {
+            execute_command(&store, &world, TARGET, method, &params, now + chrono::Duration::seconds(seconds))
+        };
+        let _owner = crate::management::users::authenticated_owner_request(true);
+        let owner = run(AGENT_PAUSE_METHOD, json!({}), 0).unwrap();
+        let kit = run(AGENT_PAUSE_METHOD, json!({"reason":"maintenance"}), 0).unwrap();
+        let asks = run(PAUSE_METHOD, json!({}), 0).unwrap();
+        let exact = json!({"expectedPause": {
+            "by":"owner", "requestedAt":kit["agentPause"]["requestedAt"], "pauseId":kit["agentPause"]["pauseId"]
+        }});
+        for (method, params, seconds) in [
+            (AGENT_RESUME_METHOD, exact, 1),
+            (RESUME_METHOD, json!({"pauseId":asks["asksPaused"]["pauseId"]}), 3),
+        ] {
+            let before = store.shared().unwrap().revision;
+            assert_eq!(run(method, params.clone(), seconds).unwrap()["changed"], true);
+            assert_eq!(run(method, params, seconds + 1).unwrap_err().code, "agent_pause_changed");
+            store.clear_test_snapshot();
+            assert_eq!(store.shared().unwrap().revision, before + 1);
+            assert_eq!(store.latest_pair_owner_activity(TARGET, REQUESTER).unwrap(),
+                       Some(now + chrono::Duration::seconds(seconds)));
+            let saved = store.shared().unwrap();
+            let current = saved.presence[TARGET].agent_pause.as_ref().unwrap();
+            assert_eq!(current.pause_id.as_deref(), owner["agentPause"]["pauseId"].as_str());
+        }
+        std::fs::remove_dir_all(store_dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn owner_commands() {
         let (world, dir) = crate::asks::scheduler::tests::world("v2cmd");
         world.inputs.borrow_mut().target = crate::asks::gate::tests::party(
@@ -1227,6 +1536,8 @@ mod tests {
             "x",
         );
         let (store, store_dir) = temp_store("v2cmd");
+        // Manual resume also opens the instance's incoming review store.
+        let _instance = crate::asks::store::tests::private_authority(&store_dir);
         let now = chrono::Utc::now();
         let target = crate::asks::store::tests::TARGET;
         let params = json!({"text": "Review the parser", "actionId": "owner-1"});
@@ -1286,8 +1597,186 @@ mod tests {
         assert!(store.snapshot().unwrap().presence[target].agent_pause.is_some());
         let resumed = execute_command(&store, &world, target, AGENT_RESUME_METHOD, &json!({}), now).unwrap();
         assert_eq!(resumed, json!({"agentPause": null, "changed": true}));
+        // The maintenance kit marks its pause: still by the owner, reserved ID.
+        for bad in [json!({"reason": "upgrade"}), json!({"reason": "maintenance", "x": 1}), json!({"x": 1})] {
+            assert_eq!(
+                execute_command(&store, &world, target, AGENT_PAUSE_METHOD, &bad, now).unwrap_err().code,
+                "invalid_arguments", "{bad}"
+            );
+        }
+        assert!(store.snapshot().unwrap().presence[target].agent_pause.is_none());
+        let kit = execute_command(&store, &world, target, AGENT_PAUSE_METHOD, &json!({"reason": "maintenance"}), now).unwrap();
+        assert_eq!(kit["changed"], true);
+        assert_eq!(kit["agentPause"]["by"], "owner");
+        assert!(kit["agentPause"]["pauseId"].as_str().unwrap().starts_with(crate::asks::agent_pause::MAINTENANCE_PAUSE_PREFIX));
+        assert!(crate::asks::agent_pause::is_maintenance_pause(
+            store.snapshot().unwrap().presence[target].agent_pause.as_ref().unwrap()));
+        // An existing pause is reported unchanged, never re-labelled.
+        let again = execute_command(&store, &world, target, AGENT_PAUSE_METHOD, &json!({"reason": "maintenance"}), now).unwrap();
+        assert_eq!(again["changed"], false);
+        assert_eq!(again["agentPause"]["pauseId"], kit["agentPause"]["pauseId"]);
+        let expected = json!({"expectedPause": {
+            "requestedAt": kit["agentPause"]["requestedAt"], "by": "owner", "pauseId": kit["agentPause"]["pauseId"]}});
+        let resumed = execute_command(&store, &world, target, AGENT_RESUME_METHOD, &expected, now).unwrap();
+        assert_eq!(resumed, json!({"agentPause": null, "changed": true}));
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn layered_pause_commands_preserve_old_clients_and_reject_cross_source_replays() {
+        let (world,_world_dir) = crate::asks::scheduler::tests::world("r355-owner");
+        let (store,_dir) = temp_store("r355-owner");
+        let target=crate::asks::store::tests::TARGET;
+        let now=chrono::Utc::now();
+        let call=|method:&str,params:Value| execute_command(&store,&world,target,method,&params,now);
+        let op="c4080d9b-140f-4c42-b797-155fd5ea9c16";
+        let kit=call(AGENT_PAUSE_METHOD,json!({"reason":"maintenance","operationId":op})).unwrap();
+        assert_eq!(kit["agentPause"]["pauseId"],format!("maintenance:{op}"));
+        let again=call(AGENT_PAUSE_METHOD,json!({"reason":"maintenance"})).unwrap();
+        assert_eq!(again["changed"],false);
+        assert_eq!(again["agentPause"],kit["agentPause"]);
+        for bad in [json!({"operationId":op}),json!({"reason":"maintenance","operationId":"fake"}),
+                    json!({"reason":"maintenance","operationId":null})] {
+            assert_eq!(call(AGENT_PAUSE_METHOD,bad).unwrap_err().code,"invalid_arguments");
+        }
+        let owner=call(AGENT_PAUSE_METHOD,json!({})).unwrap();
+        let asks=call(PAUSE_METHOD,json!({})).unwrap();
+        let ask_id=asks["asksPaused"]["pauseId"].as_str().unwrap();
+        let reasons=store.inspect(|s|crate::asks::agent_pause::reasons(s,&s.project_control,target,&mut Default::default())).unwrap();
+        assert_eq!(reasons.iter().map(|v| v["source"].as_str().unwrap()).collect::<Vec<_>>(), ["owner","maintenance","asks"]);
+        assert_eq!(reasons[2]["pauseId"],ask_id);
+        let exact=|id:&Value| json!({"expectedPause":{"requestedAt":kit["agentPause"]["requestedAt"],"by":"owner","pauseId":id}});
+        assert_eq!(call(RESUME_METHOD,json!({"pauseId":owner["agentPause"]["pauseId"]})).unwrap_err().code,"agent_pause_changed");
+        assert_eq!(call(AGENT_RESUME_METHOD,exact(&asks["asksPaused"]["pauseId"])).unwrap_err().code,"agent_pause_changed");
+        let remaining=call(AGENT_RESUME_METHOD,json!({})).unwrap();
+        assert_eq!(remaining["agentPause"],kit["agentPause"]);
+        assert_eq!(call(AGENT_RESUME_METHOD,json!({})).unwrap()["changed"],false);
+        assert_eq!(call(AGENT_RESUME_METHOD,exact(&kit["agentPause"]["pauseId"])).unwrap()["changed"],true);
+        assert_eq!(call(RESUME_METHOD,json!({"pauseId":ask_id})).unwrap()["changed"],true);
+        let next=call(PAUSE_METHOD,json!({})).unwrap();
+        assert_ne!(next["asksPaused"]["pauseId"],ask_id);
+        assert_eq!(call(RESUME_METHOD,json!({"pauseId":ask_id})).unwrap_err().code,"agent_pause_changed");
+        assert_eq!(call(RESUME_METHOD,json!({})).unwrap()["changed"],true);
+    }
+
+    #[test]
+    fn kit_evidence_requires_a_current_receipt_and_never_releases_or_recreates_it() {
+        use super::super::contract_validation::validate_cutex_request;
+        let (world, _world_dir) = crate::asks::scheduler::tests::world("r355-kit");
+        let (store, dir) = temp_store("r355-kit");
+        let now = chrono::Utc::now();
+        let call = |params: Value| execute_command(&store,&world,TARGET,AGENT_PAUSE_METHOD,&params,now);
+        let valid = |params: &Value| validate_cutex_request(&json!({
+            "method": AGENT_PAUSE_METHOD, "requestId":"r-1", "params":params
+        })).is_ok();
+        let read = || {
+            let state = AskStore::at(&dir).snapshot().unwrap();
+            let reasons = crate::asks::agent_pause::reasons(
+                &state, &state.project_control, TARGET, &mut Default::default()
+            );
+            assert!(reasons.iter().filter(|r| r["kind"]!="maintenance")
+                .all(|r| r.get("maintenanceActive").is_none()));
+            reasons.into_iter().find(|r| r["kind"]=="maintenance")
+        };
+        let op = uuid::Uuid::new_v4().to_string();
+        let pid = std::process::id();
+        let acquire = json!({"reason":"maintenance", "operationId":op, "operationPid":pid});
+        assert!(valid(&acquire));
+        let owner = call(json!({})).unwrap();
+        let kit = call(acquire.clone()).unwrap()["agentPause"].clone();
+        assert_eq!(read().unwrap()["maintenanceActive"],true);
+        assert_eq!(call(acquire.clone()).unwrap()["changed"],false);
+        assert!(kit.get("maintenanceActive").is_none());
+        let receipt = json!({"requestedAt":kit["requestedAt"], "by":"owner", "pauseId":kit["pauseId"]});
+        let mut start = acquire.clone();
+        start["expectedPause"] = receipt.clone();
+        start["maintenanceActive"] = json!(true);
+        let close = json!({"reason":"maintenance","operationId":op,
+            "expectedPause":receipt,"maintenanceActive":false});
+        assert!(valid(&start) && valid(&close));
+        assert_eq!(call(start.clone()).unwrap()["changed"],false);
+        for invalid in [
+            json!({"reason":"maintenance","operationPid":pid}),
+            json!({"reason":"maintenance","operationId":op,"operationPid":0}),
+            json!({"reason":"maintenance","operationId":op,"maintenanceActive":false}),
+            json!({"reason":"maintenance","operationId":op,"expectedPause":receipt}),
+            json!({"reason":"maintenance","operationId":op,"expectedPause":receipt,"maintenanceActive":true}),
+            json!({"reason":"maintenance","operationId":op,"expectedPause":receipt,"maintenanceActive":false,"operationPid":pid}),
+        ] {
+            assert!(!valid(&invalid),"{invalid}");
+            assert_eq!(call(invalid).unwrap_err().code,"invalid_arguments");
+        }
+        for (field, wrong) in [("pauseId",owner["agentPause"]["pauseId"].clone()),
+            ("by",json!("director")),("requestedAt",json!("2025-01-01T00:00:00Z"))] {
+            let mut stale = close.clone();
+            stale["expectedPause"][field] = wrong;
+            assert_eq!(call(stale).unwrap_err().code,"agent_pause_changed");
+        }
+        let mut unrelated = close.clone();
+        unrelated["operationId"] = json!(uuid::Uuid::new_v4().to_string());
+        assert_eq!(call(unrelated).unwrap_err().code,"agent_pause_changed");
+        assert_eq!(read().unwrap()["maintenanceActive"],true);
+        assert_eq!(call(close.clone()).unwrap()["changed"],true);
+        assert_eq!(call(close.clone()).unwrap()["changed"],false);
+        assert_eq!(call(start).unwrap_err().code,"agent_pause_changed");
+        assert_eq!(call(acquire).unwrap()["changed"],false);
+        assert_eq!(read().unwrap()["maintenanceActive"],false);
+        let resume = |params| execute_command(&store,&world,TARGET,AGENT_RESUME_METHOD,&params,now).unwrap();
+        assert_eq!(resume(json!({}))["agentPause"],kit);
+        assert_eq!(read().unwrap()["maintenanceActive"],false);
+        assert_eq!(resume(json!({"expectedPause":receipt}))["changed"],true);
+        assert_eq!(call(close).unwrap_err().code,"agent_pause_changed");
+        assert!(read().is_none());
+        assert!(store.snapshot().unwrap().presence[TARGET].maintenance_evidence.is_none());
+
+        // A legacy kit can bind a receipt after the upgrade.
+        let legacy = call(json!({"reason":"maintenance"})).unwrap()["agentPause"].clone();
+        assert!(read().unwrap().get("maintenanceActive").is_none());
+        let suffix = legacy["pauseId"].as_str().unwrap().strip_prefix("maintenance:").unwrap();
+        let bind = json!({"reason":"maintenance","operationId":suffix,"operationPid":pid,"maintenanceActive":true,
+            "expectedPause":{"by":"owner","pauseId":legacy["pauseId"],"requestedAt":legacy["requestedAt"]}});
+        assert_eq!(call(bind).unwrap()["changed"],true);
+        assert_eq!(read().unwrap()["maintenanceActive"],true);
+    }
+
+    #[test]
+    fn pa_pause_contract_preserves_attribution_and_allows_exact_owner_resume() {
+        use crate::asks::agent_pause;
+        use super::super::contract_validation::{
+            validate_cutex_event_message, validate_cutex_request, validate_cutex_response,
+        };
+
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let (world, _world_dir) = crate::asks::scheduler::tests::world("pa-pause-contract");
+        let (store, _store_dir) = temp_store("pa-pause-contract");
+        let now = chrono::Utc::now();
+        let result = store.with_state(|state| {
+            agent_pause::pause(state, TARGET, agent_pause::PA_ACTOR, Some(REQUESTER), now)
+        }).unwrap();
+        let pause = &result["agentPause"];
+        validate_cutex_response(&json!({
+            "contractVersion":2,"requestId":"pa-pause","cutexSessionId":TARGET,
+            "cutex":{"method":AGENT_PAUSE_METHOD,"result":result},
+        })).unwrap();
+        validate_cutex_event_message(&json!({
+            "method":agent_pause::CHANGED_EVENT,"params":{"agentPause":pause},
+        })).unwrap();
+
+        let refusal = agent_pause::resume_director_pause_in_store(&store, TARGET).unwrap_err();
+        assert_eq!(refusal.code, "agent_pause_owner_only");
+        assert!(refusal.detail.contains("a Personal Assistant paused this agent"));
+
+        let params = json!({"expectedPause":{
+            "by":pause["by"],"byCutexSessionId":pause["byCutexSessionId"],
+            "pauseId":pause["pauseId"],"requestedAt":pause["requestedAt"],
+        }});
+        validate_cutex_request(&json!({
+            "requestId":"pa-resume","method":AGENT_RESUME_METHOD,"params":params,
+        })).unwrap();
+        let _owner = crate::management::users::authenticated_owner_request(true);
+        let resumed = execute_command(&store, &world, TARGET, AGENT_RESUME_METHOD, &params, now).unwrap();
+        assert_eq!(resumed, json!({"agentPause":null,"changed":true}));
     }
 
     #[test]
@@ -1295,19 +1784,32 @@ mod tests {
         use super::super::contract_validation::{validate_cutex_request, validate_cutex_response};
         let request = |method: &str, params: Value| json!({"requestId": "r-1", "method": method, "params": params});
         validate_cutex_request(&request(CREATE_METHOD, json!({"text": "hi", "actionId": "a-1", "review": true}))).unwrap();
+        validate_cutex_request(&request(CREATE_METHOD, json!({"text":"hi","actionId":"selected","projectId":"alpha"}))).unwrap();
+        assert!(validate_cutex_request(&request(CREATE_METHOD, json!({"text":"hi","actionId":"bad","projectId":"invalid project"}))).is_err());
         validate_cutex_request(&request(STOP_METHOD, json!({"askId": "ask-1"}))).unwrap();
         validate_cutex_request(&request(RETRY_METHOD, json!({"askId": "ask-1"}))).unwrap();
         validate_cutex_request(&request(CLOSE_METHOD, json!({"askId": "ask-1", "outcome": "accepted"}))).unwrap();
         validate_cutex_request(&request(RESPOND_METHOD, json!({"questionId": "q-1", "answers": {}}))).unwrap();
         validate_cutex_request(&request(AGENT_RESUME_METHOD, json!({}))).unwrap();
+        validate_cutex_request(&request(RESUME_METHOD,json!({"pauseId":"asks:one"}))).unwrap();
+        assert!(validate_cutex_request(&request(RESUME_METHOD,json!({"pauseId":""}))).is_err());
+        let op="c4080d9b-140f-4c42-b797-155fd5ea9c16";
+        validate_cutex_request(&request(AGENT_PAUSE_METHOD,json!({"reason":"maintenance","operationId":op}))).unwrap();
+        assert!(validate_cutex_request(&request(AGENT_PAUSE_METHOD,json!({"operationId":op}))).is_err());
         validate_cutex_request(&request(AGENT_RESUME_METHOD, json!({"expectedPause": {
             "requestedAt": "2026-11-28T23:00:00.000Z",
             "pausedAt": "2026-11-28T23:00:00.015Z",
             "by": "owner"
         }}))).unwrap();
+        // pausedAt is optional (accepted from older kits, not compared).
+        validate_cutex_request(&request(AGENT_RESUME_METHOD, json!({"expectedPause": {
+            "requestedAt": "2026-11-28T23:00:00.000Z", "by": "owner", "pauseId": "maintenance:x"
+        }}))).unwrap();
         assert!(validate_cutex_request(&request(AGENT_RESUME_METHOD, json!({"expectedPause": {
             "requestedAt": "2026-11-28T23:00:00.000Z"
         }}))).is_err());
+        validate_cutex_request(&request(AGENT_PAUSE_METHOD, json!({"reason": "maintenance"}))).unwrap();
+        assert!(validate_cutex_request(&request(AGENT_PAUSE_METHOD, json!({"reason": "upgrade"}))).is_err());
         assert!(validate_cutex_request(&request(CREATE_METHOD, json!({"text": "hi"}))).is_err());
         assert!(validate_cutex_request(&request(CLOSE_METHOD, json!({"askId": "a", "outcome": "stop"}))).is_err());
         validate_cutex_response(&json!({"contractVersion": 2, "requestId": "r-1", "cutexSessionId": "cutex.x",

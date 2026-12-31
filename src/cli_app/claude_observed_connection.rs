@@ -10,6 +10,15 @@ use std::{
     },
 };
 
+#[cfg(target_os = "linux")]
+use cutex::platform::process::process_start_ticks as process_birth;
+#[cfg(target_os = "linux")]
+type Birth = u64;
+#[cfg(not(target_os = "linux"))]
+use cutex::platform::process::process_started_at as process_birth;
+#[cfg(not(target_os = "linux"))]
+type Birth = chrono::DateTime<chrono::Utc>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Proof {
     occurrence: Occurrence,
@@ -17,7 +26,7 @@ pub(super) struct Proof {
     state_dir: PathBuf,
     deployment: cutex::runtime::claude::ClaudeDeployment,
     host: String,
-    birth: Option<chrono::DateTime<chrono::Utc>>,
+    birth: Option<Birth>,
     ticket: u64,
     delivery_blocked: bool,
 }
@@ -54,7 +63,7 @@ pub(super) fn prepare(record: &CutexSessionRecord) -> anyhow::Result<Proof> {
         .ok_or_else(|| anyhow::anyhow!("Claude occurrence missing after connect"))?;
     let session = record.claude_session.as_ref().unwrap();
     let proof = Proof {
-        birth: cutex::platform::process::process_started_at(occurrence.pid).ok(),
+        birth: process_birth(occurrence.pid).ok(),
         occurrence,
         native_session: session.native_session_id.clone(),
         state_dir: session.state_dir.clone(),
@@ -118,7 +127,7 @@ pub(super) fn current_for_probe(record: &CutexSessionRecord) -> anyhow::Result<O
     }
     if let (Some(before), Ok(now)) = (
         proof.birth,
-        cutex::platform::process::process_started_at(proof.occurrence.pid),
+        process_birth(proof.occurrence.pid),
     ) {
         if before != now {
             return Ok(None);

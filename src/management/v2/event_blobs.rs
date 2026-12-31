@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[path = "event_blob_fs.rs"]
 mod blob_fs;
+pub(super) use blob_fs::with_private_directory;
 use std::{
     io::{self, Write},
     path::PathBuf,

@@ -34,6 +34,11 @@ pub fn resolve_profile_name(profile: &str) -> anyhow::Result<String> {
 pub fn inherited(profile: &str) -> anyhow::Result<NewSessionDefaults> {
     let accounts: AccountsStore = serde_json::from_slice(&std::fs::read(super::paths::accounts_path()?)?)?;
     let account = find_profile(&accounts, profile)?;
+    inherited_for_account(account)
+}
+
+/// Read defaults from the selected account without resolving its name again.
+pub fn inherited_for_account(account: &crate::profiles::model::StoredAccount) -> anyhow::Result<NewSessionDefaults> {
     match account.cli_kind {
         crate::profiles::model::CliKind::Dsh => {
             account.options.dsh.validate()?;

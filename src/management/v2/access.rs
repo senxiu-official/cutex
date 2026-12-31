@@ -68,8 +68,10 @@ pub enum Scoped {
     /// (project-events): a granted
     /// project; rows of visible agents (asks: visible asks; workflows: owner).
     ProjectEvents,
+    ProjectAgenda,
     ProjectList,
     ProjectRead,
+    ProjectIconPicture,
     AskList,
     AskRead,
     AskAnswer,
@@ -200,8 +202,12 @@ macro_rules! owner_prefixes {
 const SCOPED_RULES: &[Rule] = &[
     Rule { methods: ANY, matcher: Matcher::Shape(|path| super::scoped_mcp::parse_path(path).is_some()), class: Class::OwnerOnly },
     Rule { methods: ANY, matcher: Matcher::Shape(super::attention::is_path), class: Class::OwnerOnly },
+    Rule { methods: ANY, matcher: Matcher::Shape(crate::owner_variables::api::is_path), class: Class::OwnerOnly },
+    #[cfg(feature = "external-subagents")]
+    Rule { methods: ANY, matcher: Matcher::Exact(super::external_subagents_api::PATH), class: Class::OwnerOnly },
     Rule { methods: ANY, matcher: Matcher::Shape(super::runtime_skills::is_path), class: Class::OwnerOnly },
     Rule { methods: ANY, matcher: Matcher::Exact(super::archive::batch::PATH), class: Class::OwnerOnly },
+    Rule { methods: ANY, matcher: Matcher::Exact(super::archive::batch::account_cleanup::PATH), class: Class::OwnerOnly },
     Rule {methods:ANY,matcher:Matcher::Prefix("/v2/pairing/"),class:Class::OwnerOnly},
     Rule {methods:POST,matcher:Matcher::Exact("/v2/job-service/close-follow-up"),class:Class::OwnerOnly},
     Rule {methods:ANY,matcher:Matcher::Shape(super::feature_profiles::is_path),class:Class::OwnerOnly},
@@ -219,6 +225,8 @@ const SCOPED_RULES: &[Rule] = &[
     Rule { methods: POST, matcher: Matcher::Exact(super::pairing::PAIR_PATH), class: Class::Public },
     Rule { methods: GET, matcher: Matcher::Exact("/v2/capabilities"), class: Class::HostRead },
     Rule { methods: GET, matcher: Matcher::Exact("/v2/host"), class: Class::HostRead },
+    Rule { methods: GET, matcher: Matcher::Exact(super::project_workspace_root::PATH), class: Class::HostRead },
+    Rule { methods: ANY, matcher: Matcher::Exact(super::project_workspace_root::PATH), class: Class::OwnerOnly },
     Rule { methods: GET, matcher: Matcher::Exact(super::identity_api::CHALLENGE_PATH), class: Class::AnyPrincipal },
     Rule { methods: POST, matcher: Matcher::Exact(super::identity_api::CLAIM_PATH), class: Class::AnyPrincipal },
     Rule { methods: GET, matcher: Matcher::Exact(super::session_search::PATH), class: Class::Scoped(Scoped::SessionSearch) },
@@ -231,6 +239,9 @@ const SCOPED_RULES: &[Rule] = &[
     Rule { methods: GET, matcher: Matcher::Shape(session_blob_shape), class: Class::Scoped(Scoped::SessionBlob) },
     Rule { methods: GET, matcher: Matcher::Shape(session_avatar_shape), class: Class::Scoped(Scoped::SessionAvatar) },
     Rule { methods: ANY, matcher: Matcher::Shape(session_avatar_shape), class: Class::OwnerOnly },
+    Rule { methods: ANY, matcher: Matcher::Shape(super::fork_reminder::is_path), class: Class::OwnerOnly },
+    Rule { methods: ANY, matcher: Matcher::Shape(super::profile_switch_groups::is_path), class: Class::OwnerOnly },
+    Rule { methods: ANY, matcher: Matcher::Shape(|path| super::voice::session(path).is_some()), class: Class::OwnerOnly },
     // r290 P4
     Rule { methods: GET, matcher: Matcher::Shape(session_media_shape), class: Class::Scoped(Scoped::SessionMedia) },
     Rule { methods: GET, matcher: Matcher::Shape(attachment_read_shape), class: Class::Scoped(Scoped::AttachmentRead) },
@@ -243,8 +254,12 @@ const SCOPED_RULES: &[Rule] = &[
     Rule { methods: GET, matcher: Matcher::Exact("/v2/events/stream"), class: Class::Scoped(Scoped::EventStream) },
     Rule { methods: GET, matcher: Matcher::Exact(super::summary::SUMMARY_PATH), class: Class::Scoped(Scoped::Summary) },
     Rule { methods: GET, matcher: Matcher::Exact(super::summary::SUMMARY_EVENTS_PATH), class: Class::Scoped(Scoped::SummaryEvents) },
+    Rule { methods: GET, matcher: Matcher::Shape(|path| super::project_agendas::parse(path).is_some()), class: Class::Scoped(Scoped::ProjectAgenda) },
+    Rule { methods: POST, matcher: Matcher::Shape(super::project_agendas::is_lookup), class: Class::Scoped(Scoped::ProjectAgenda) },
+    Rule { methods: ANY, matcher: Matcher::Shape(|path| super::project_agendas::parse(path).is_some()), class: Class::OwnerOnly },
     Rule { methods: GET, matcher: Matcher::Shape(project_events_shape), class: Class::Scoped(Scoped::ProjectEvents) },
     Rule { methods: GET, matcher: Matcher::Exact("/v2/agent-management/projects"), class: Class::Scoped(Scoped::ProjectList) },
+    Rule { methods: GET, matcher: Matcher::Exact(super::project_icon_pictures::PATH), class: Class::Scoped(Scoped::ProjectIconPicture) },
     // r290 P1: artifacts of visible projects / agents, read-only.
     Rule { methods: GET, matcher: Matcher::Shape(artifact_read_shape), class: Class::Scoped(Scoped::ArtifactRead) },
     Rule { methods: GET, matcher: Matcher::Shape(project_read_shape), class: Class::Scoped(Scoped::ProjectRead) },
@@ -270,6 +285,7 @@ const SCOPED_RULES: &[Rule] = &[
     Rule { methods: GET, matcher: Matcher::Exact(super::clients_api::CLIENTS_PATH), class: Class::AnyPrincipal },
     Rule { methods: POST, matcher: Matcher::Shape(client_close_shape), class: Class::AnyPrincipal },
     Rule { methods: POST, matcher: Matcher::Shape(client_closing_shape), class: Class::AnyPrincipal },
+    Rule { methods: ANY, matcher: Matcher::Shape(super::file_data::is_path), class: Class::OwnerOnly },
 ];
 
 /// Every other route family: owner only (explicitly listed so the
@@ -282,16 +298,17 @@ const OWNER_RULES: &[Rule] = owner_prefixes![
     "/v2/schedules", // r290 P5 schedules: owner-only configuration and history.
     "/v2/personal-assistants",
     "/v2/browser-identities",
-    "/v2/admission", "/v2/agent-bus", "/v2/agent-management", "/v2/alarms", "/v2/antigravity", "/v2/approval-rules", "/v2/approvals",
+    "/v2/admission", "/v2/agent-bus", "/v2/agent-management", "/v2/agents/", "/v2/alarms", "/v2/antigravity", "/v2/approval-rules", "/v2/approvals",
     "/v2/artifact-store", "/v2/artifacts", "/v2/asks", "/v2/browser", "/v2/capabilities",
     "/v2/claude", "/v2/client-tokens", "/v2/clients", "/v2/codex", "/v2/components", "/v2/director-rotations",
     "/v2/diagnostics", "/v2/documents", "/v2/events", "/v2/experimental", "/v2/fs", "/v2/health", "/v2/host", "/v2/human", "/v2/identity",
     "/v2/inbound-mail", "/v2/items", "/v2/job-service", "/v2/kimi", "/v2/nci-verification", "/v2/notes",
     "/v2/notification-levels", "/v2/notifications", "/v2/owner-notifications", "/v2/owner-pins", "/v2/pair",
     "/v2/pan", "/v2/peers", "/v2/profile-auto-pick", "/v2/profile-imports", "/v2/profile-link", "/v2/profile-presets", "/v2/profiles", "/v2/projects",
-    "/v2/model-overload-retry", "/v2/quota-auto-continue", "/v2/record-archive", "/v2/release", "/v2/runtime-packages", "/v2/safety-checks",
+    "/v2/profile-quota-alerts",
+    "/v2/model-overload-retry", "/v2/quota-auto-continue", "/v2/quota-guard", "/v2/record-archive", "/v2/release", "/v2/runtime-packages", "/v2/safety-checks",
     "/v2/runtimes", "/v2/services", "/v2/sessions", "/v2/settings", "/v2/side-chats",
-    "/v2/storage", "/v2/summary", "/v2/task-service", "/v2/tasks", "/v2/terminals", "/v2/test", "/v2/upgrade", "/v2/usage",
+    "/v2/storage", "/v2/summary", "/v2/task-files/read", "/v2/task-service", "/v2/tasks", "/v2/terminals", "/v2/test", "/v2/upgrade", "/v2/usage",
     "/v2/user-instructions", "/v2/users", "/v2/workflows",
     "/v2/relay", "/v2/service-relay", "/v2/relay-certificate", "/v2/relay-enrollment",
 ];
@@ -308,10 +325,18 @@ fn rule_matches(rule: &Rule, method: &str, path: &str) -> bool {
 /// The explicit class of a route, `None` when no rule covers it (treated as
 /// `OwnerOnly`).
 pub fn classify(method: &str, path: &str) -> Option<Class> {
+    if super::project_profile_scope::project(path).is_some() {
+        return Some(Class::OwnerOnly);
+    }
+    if super::chat_bubbles::matches(path) {
+        return Some(Class::AnyPrincipal);
+    }
     if super::mention_grants::matches(path)
         || super::personal_assistants::contacts_project(path).is_some()
         || path == super::project_batch::PATH
+        || super::managed_worktrees::ownership::matches(path)
         || path == crate::personal_assistants::project_activity::LOCAL_PATH
+        || path == crate::personal_assistants::runtime_policy::OBSERVATION_PATH
     {
         return Some(Class::OwnerOnly);
     }
@@ -502,6 +527,11 @@ pub fn gate(
     context: ManagementRequestContext,
 ) -> Gate {
     let path = request.path.split('?').next().unwrap_or(&request.path);
+    if super::file_data::is_read(&request.method,path) {
+        // The resource handler checks both current session visibility and
+        // the exact per-device lease. No generic owner dispatch follows it.
+        return Gate::Continue;
+    }
     let class = classify(&request.method, path).unwrap_or(Class::OwnerOnly);
     if !matches!(principal, Principal::Owner) && super::owner_images::received_image_path(path).is_some() {
         return not_found(stream, "image_not_found");
@@ -649,7 +679,23 @@ fn scoped_gate(
             if let Some(gate) = session_gate(stream, &id) {
                 return Ok(gate);
             }
-            if scope.may_send(&id) { Gate::Continue } else { send_not_granted(stream) }
+            if !scope.may_send(&id) {
+                return Ok(send_not_granted(stream));
+            }
+            // Owner decision 2026-12-24: a sender answers questions and single
+            // command / file-change approvals; lasting rules and permission
+            // requests are the owner's (with a full device).
+            let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            let method = server_request_method(request)(&id, &native_response_id(&body));
+            match server_response_need(method.as_deref(), &body) {
+                ScopeNeed::Full => deny(
+                    stream,
+                    "owner_required",
+                    "only the host owner answers this request this way (lasting rules, permission requests)",
+                    json!({ "method": method }),
+                ),
+                ScopeNeed::Chat | ScopeNeed::Read => Gate::Continue,
+            }
         }
         Scoped::CutexRequest => {
             let id = srv::cutex_request_session_id_from_path(path).unwrap_or_default();
@@ -834,6 +880,13 @@ fn scoped_gate(
             };
             Gate::Handled(super::summary::handle_events_filtered(stream, request, &mut visible))
         }
+        Scoped::ProjectAgenda => {
+            if super::project_agendas::parse(path).is_some_and(|route| scope.sees_project(route.project.as_str())) {
+                Gate::Continue
+            } else {
+                not_found(stream, "project_not_found")
+            }
+        }
         Scoped::ProjectEvents => {
             let Some(route) = super::project_events::parse_route(path) else {
                 return Ok(not_found(stream, "project_not_found"));
@@ -876,6 +929,14 @@ fn scoped_gate(
                 .unwrap_or_default();
             if scope.sees_project(&id) { Gate::Continue } else { not_found(stream, "project_not_found") }
         }
+        Scoped::ProjectIconPicture => {
+            match super::project_icon_pictures::query(&request.path) {
+                Some((id, _)) if !scope.sees_project(id.as_str()) => {
+                    not_found(stream, "project_icon_picture_not_found")
+                }
+                _ => Gate::Continue,
+            }
+        }
         Scoped::AskList => {
             // Cleanup keyset cursors describe the host-wide owner collection.
             // Scoped visibility filtering after an owner page would skip rows.
@@ -894,20 +955,9 @@ fn scoped_gate(
             // Filter the newest asks the owner could list, then apply the limit.
             let limit = query("limit").and_then(|v| v.parse::<usize>().ok()).filter(|l| (1..=super::asks::MAX_LIMIT).contains(l)).unwrap_or(super::asks::DEFAULT_LIMIT);
             let full = rewrite_query(&request.path, "limit", &super::asks::MAX_LIMIT.to_string());
-            match super::asks::route_json(&store, &full, &super::asks::Route::Collection) {
-                Ok(mut value) => {
-                    let state = store.snapshot()?;
-                    retain_array(&mut value, "asks", |ask| {
-                        ask["askId"].as_str().is_some_and(|id| ask_visible(&state, id, scope))
-                    });
-                    let owner_more = value["hasMore"].as_bool().unwrap_or(false);
-                    if let Some(items) = value["asks"].as_array_mut() {
-                        let more = items.len() > limit;
-                        items.truncate(limit);
-                        value["hasMore"] = json!(more || owner_more);
-                    }
-                    Gate::Handled(write_json_response(stream, 200, "OK", &value))
-                }
+            let visibility = crate::asks::collection_window::Visibility { sessions: scope.sessions(), limit };
+            match super::asks::scoped_collection(&store, &full, visibility) {
+                Ok(value) => Gate::Handled(write_json_response(stream, 200, "OK", &value)),
                 Err(error) => Gate::Handled(write_v2_error(stream, error.status,
                     super::server::http_reason_for(error.status), error.code, &error.message,
                     error.status >= 500, json!({}))),
@@ -920,8 +970,8 @@ fn scoped_gate(
                 Some(super::asks::Route::Ask(id) | super::asks::Route::Answer(id)) => id,
                 _ => String::new(),
             };
-            let state = crate::asks::store::AskStore::open_default()?.lookup_snapshot(&[&id])?;
-            if ask_visible(&state, &id, scope) { Gate::Continue } else { not_found(stream, "ask_not_found") }
+            let ask = crate::asks::store::AskStore::open_default()?.overview_ask(&id)?;
+            if ask.as_ref().is_some_and(|a| ask_record_visible(a, scope)) { Gate::Continue } else { not_found(stream, "ask_not_found") }
         }
     })
 }
@@ -936,10 +986,12 @@ pub enum ScopeNeed {
     Read,
     /// Talking to agents: input, queue, interrupt / stop, attachments,
     /// answering an agent's question (native `item/tool/requestUserInput`,
-    /// `mcpServer/elicitation/request`, `cutex/ask/respond`); editing the
+    /// `mcpServer/elicitation/request`, `cutex/ask/respond`), approving or
+    /// declining one command or file change in a session; editing the
     /// caller's own home page (user-home).
     Chat,
-    /// Everything else: approvals, settings, profiles, users, devices,
+    /// Everything else: other approvals (permission requests, lasting allow
+    /// rules, owner approvals), settings, profiles, users, devices,
     /// peers, pairing codes, agent create / archive, runtime operations,
     /// terminals input, every other write.
     Full,
@@ -953,9 +1005,56 @@ pub const CUTEX_CHAT: &[&str] = &["cutex/ask/respond"];
 /// device may answer them.
 pub const NATIVE_QUESTIONS: &[&str] = &["item/tool/requestUserInput", "mcpServer/elicitation/request"];
 
+/// Approvals of one command or file change in a session (every runtime raises
+/// these two). Owner decision 2026-12-24 (audit56-1b F4): a `chat` device may
+/// answer them, and so may a user with send rights who is not the owner.
+pub const NATIVE_SESSION_APPROVALS: &[&str] = &["item/commandExecution/requestApproval", "item/fileChange/requestApproval"];
+
+/// Decisions on a [`NATIVE_SESSION_APPROVALS`] request that a `chat` device may
+/// send, like a sender who is not the owner. Object decisions
+/// (`acceptWithExecpolicyAmendment`, `acceptWithClaudeRules`,
+/// `applyNetworkPolicyAmendment`, …) add lasting allow rules, an approval policy
+/// change that stays the owner's with a `full` device.
+const CHAT_APPROVAL_DECISIONS: &[&str] = &["accept", "acceptForSession", "decline", "cancel"];
+
+/// A server response answering a session approval with a decision a `chat`
+/// device may make: a result holding only `decision`, one of
+/// [`CHAT_APPROVAL_DECISIONS`], or a JSON-RPC error. Any other result key
+/// (`permissions`, …) could grant more than the decision, so it needs `full`.
+fn chat_approval_answer(body: &Value) -> bool {
+    let Some(message) = body.pointer("/native/message") else { return false };
+    let Some(result) = message.get("result") else {
+        return message.get("error").is_some_and(Value::is_object);
+    };
+    result.as_object().is_some_and(|result| {
+        result.len() == 1
+            && result
+                .get("decision")
+                .and_then(Value::as_str)
+                .is_some_and(|decision| CHAT_APPROVAL_DECISIONS.contains(&decision))
+    })
+}
+
+/// The id of the native request a server response body answers.
+fn native_response_id(body: &Value) -> Value {
+    body.pointer("/native/message/id").cloned().unwrap_or(Value::Null)
+}
+
+/// What answering the native server request `method` (`None` = unknown) with
+/// `body` needs: `Chat` for a question or a single command / file-change
+/// decision ([`chat_approval_answer`]), else `Full`. The same line splits
+/// narrowed devices (scope) and senders who are not the owner (user gate).
+fn server_response_need(method: Option<&str>, body: &Value) -> ScopeNeed {
+    match method {
+        Some(method) if NATIVE_QUESTIONS.contains(&method) => ScopeNeed::Chat,
+        Some(method) if NATIVE_SESSION_APPROVALS.contains(&method) && chat_approval_answer(body) => ScopeNeed::Chat,
+        _ => ScopeNeed::Full,
+    }
+}
+
 /// The scope a request needs. `pending_method` answers the method of the
-/// pending native server request a server response answers (`None` =
-/// unknown: treated as an approval).
+/// pending native server request a server response answers, in the runtime
+/// generation it names (`None` = unknown: treated as an approval).
 pub fn scope_need(
     method: &str,
     path: &str,
@@ -964,6 +1063,17 @@ pub fn scope_need(
     pending_method: impl Fn(&str, &Value) -> Option<String>,
 ) -> ScopeNeed {
     use super::server as srv;
+    if super::chat_bubbles::matches(path) {
+        return match method {
+            "GET" | "HEAD" => ScopeNeed::Read,
+            "PATCH" if super::chat_bubbles::own_appearance(path) => ScopeNeed::Chat,
+            _ => ScopeNeed::Full,
+        };
+    }
+    if method == "POST" && super::project_agendas::is_lookup(path) { return ScopeNeed::Read; }
+    if super::file_data::is_read(method,path) {
+        return ScopeNeed::Read;
+    }
     if path == super::profile_link::SECRET_PATH || super::attention::is_path(path) {
         return ScopeNeed::Full;
     }
@@ -1009,11 +1119,7 @@ pub fn scope_need(
         };
     }
     if let Some(session) = srv::server_response_session_id_from_path(path) {
-        let id = body.pointer("/native/message/id").cloned().unwrap_or(Value::Null);
-        return match pending_method(&session, &id) {
-            Some(method) if NATIVE_QUESTIONS.contains(&method.as_str()) => ScopeNeed::Chat,
-            _ => ScopeNeed::Full,
-        };
+        return server_response_need(pending_method(&session, &native_response_id(body)).as_deref(), body);
     }
     if super::attachments::session_id_from_path(path).is_some() {
         return ScopeNeed::Chat;
@@ -1021,13 +1127,17 @@ pub fn scope_need(
     ScopeNeed::Full
 }
 
-/// The method of the pending native server request `id` of a session.
-fn pending_server_request_method(session: &str, id: &Value) -> Option<String> {
-    super::server_requests::pending_all()
-        .ok()?
-        .into_iter()
-        .find(|(owner, _, native, _)| owner == session && native.get("id") == Some(id))
-        .and_then(|(_, _, native, _)| native["method"].as_str().map(str::to_string))
+/// The method of the native server request `id` of a session in the runtime
+/// generation the response names (`If-Match`): the record delivery would
+/// claim. Native request ids restart with every connection, so another
+/// generation's request with the same id says nothing about this answer.
+/// No valid `If-Match` = unknown (the response handler refuses it anyway).
+fn server_request_method(request: &SimpleHttpRequest) -> impl Fn(&str, &Value) -> Option<String> {
+    let generation = request
+        .headers
+        .get("if-match")
+        .and_then(|value| super::server::parse_runtime_generation_precondition(value).ok());
+    move |session, id| super::server_requests::request_method(session, generation?, id).ok().flatten()
 }
 
 fn scope_allows(scope: DeviceScope, need: ScopeNeed) -> bool {
@@ -1063,8 +1173,18 @@ pub fn device_scope_gate(stream: &mut TcpStream, request: &SimpleHttpRequest, sc
         Value::Null
     };
     let token = crate::management::listeners::current_client_token().map(|token| token.token_id);
-    let need = scope_need(&request.method, path, &body, token.as_deref(), pending_server_request_method);
+    let need = scope_need(&request.method, path, &body, token.as_deref(), server_request_method(request));
     if !scope_allows(scope, need) {
+        if request.method == "POST"
+            && super::server::cutex_request_session_id_from_path(path).is_some()
+            && body["method"].as_str() == Some("cutex/session/autoOnlineOnBoot/update")
+        {
+            return if crate::management::users::caller_is_owner() {
+                deny(stream, "cutex_method_denied", "only the owner with full access can change boot auto-online", json!({}))
+            } else {
+                deny(stream, "owner_required", "this cutex method is the host owner's", json!({ "method": body["method"] }))
+            };
+        }
         let required = if need == ScopeNeed::Chat { "chat" } else { "full" };
         return deny(
             stream,
@@ -1134,15 +1254,7 @@ pub fn ask_visible(state: &crate::asks::store::AskState, ask_id: &str, scope: &S
 }
 
 fn ask_record_visible(ask: &crate::asks::model::AskRecord, scope: &Scope) -> bool {
-    if ask.remote.is_some() || ask.peer_inbound.is_some() {
-        return false;
-    }
-    let requester_ok = match &ask.requester {
-        crate::asks::model::Requester::Owner => true,
-        crate::asks::model::Requester::Agent { cutex_session_id, .. } => scope.sees_session(cutex_session_id),
-        crate::asks::model::Requester::Peer { .. } => false,
-    };
-    requester_ok && scope.sees_session(&ask.target_cutex_session_id)
+    crate::asks::collection_window::Visibility { sessions: scope.sessions(), limit: 1 }.allows(ask)
 }
 
 enum AskTarget {
@@ -1206,25 +1318,22 @@ pub(super) fn scoped_ask_command_authorized(session:&str,method:&str,params:&Val
     Ok(matches!(ask_command_target(&state,method,params,session,&scope),AskTarget::Allowed|AskTarget::Invalid))
 }
 
-/// Lazily loaded ask store snapshot for event filtering.
+/// Cache only the last requested ask for event filtering.
 #[derive(Default)]
 struct AskVisibility {
-    state: std::cell::RefCell<Option<(std::time::Instant, crate::asks::store::AskState)>>,
+    state: std::cell::RefCell<Option<(std::time::Instant, crate::asks::model::AskRecord)>>,
 }
 
 impl AskVisibility {
     fn visible(&self, ask_id: &str, scope: &Scope) -> bool {
         let mut cell = self.state.borrow_mut();
-        let stale = cell.as_ref().is_none_or(|(at, state)| {
-            at.elapsed() > std::time::Duration::from_secs(2) || !state.asks.contains_key(ask_id)
-        });
-        if stale {
-            match crate::asks::store::AskStore::open_default().and_then(|store| store.lookup_snapshot(&[ask_id])) {
-                Ok(state) => *cell = Some((std::time::Instant::now(), state)),
-                Err(_) => return false,
+        if cell.as_ref().is_none_or(|(at, ask)| at.elapsed() > std::time::Duration::from_secs(2) || ask.ask_id != ask_id) {
+            match crate::asks::store::AskStore::open_default().and_then(|store| store.overview_ask(ask_id)) {
+                Ok(Some(ask)) => *cell = Some((std::time::Instant::now(), ask)),
+                _ => return false,
             }
         }
-        cell.as_ref().is_some_and(|(_, state)| ask_visible(state, ask_id, scope))
+        cell.as_ref().is_some_and(|(_, ask)| ask_record_visible(ask, scope))
     }
 }
 
@@ -1244,13 +1353,25 @@ fn current_user_id() -> Option<String> {
 fn event_visible(event: &super::model::EventEnvelope, scope: &Scope, asks: &AskVisibility, user: Option<&str>) -> bool {
     if event.cutex_session_id == HOST_EVENTS {
         return match (&event.cutex, user) {
+            (Some(message), Some(user)) if message.method == crate::chat_bubbles::CHANGED_EVENT => {
+                match message.params["area"].as_str() {
+                    Some("library") => true,
+                    Some("user" | "colors") => message.params["userId"].as_str() == Some(user),
+                    _ => false,
+                }
+            }
+            (Some(message), Some(user)) if message.method == crate::peers::profiles::USERS_CHANGED
+                && message.params["reason"] == "chatBubble" => {
+                message.params["userId"].as_str() == Some(user)
+            }
             (Some(message), Some(user)) if message.method == crate::management::user_layout::CHANGED => {
                 message.params["docKey"].as_str() == Some(user)
             }
             (Some(message), Some(user)) if message.method.starts_with("cutex/client/") => {
                 super::clients_api::event_for_user(&message.params, user)
             }
-            (Some(message), _) if message.method == super::project_events::APPENDED_EVENT => {
+            (Some(message), _) if message.method == super::project_agendas::CHANGED
+                || message.method == super::project_events::APPENDED_EVENT => {
                 message.params["projectId"].as_str().is_some_and(|project| scope.sees_project(project))
             }
             _ => false,
@@ -1308,6 +1429,9 @@ pub fn summary_event_visible(name: &str, data: &Value, scope: &Scope) -> bool {
 }
 
 pub fn filter_summary(value: &mut Value, scope: &Scope) {
+    if let Some(summary) = value.as_object_mut() {
+        summary.remove("workflowNeeds");
+    }
     retain_array(value, "agents", |row| row["id"].as_str().is_some_and(|id| scope.sees_session(id)));
     let projects: HashSet<String> = value["agents"]
         .as_array()
@@ -1338,6 +1462,9 @@ pub fn filter_projects(value: &mut Value, scope: &Scope) {
 }
 
 fn write_host_read(stream: &mut TcpStream, path: &str, principal: &Principal) -> anyhow::Result<()> {
+    if path == super::project_workspace_root::PATH {
+        return super::project_workspace_root::get(stream);
+    }
     if path == "/v2/host" {
         let mut host = super::host_info::host_resource();
         if !principal.is_owner() {
@@ -1375,6 +1502,12 @@ pub fn capabilities_for(principal: &Principal) -> Value {
     // on the host, on a loopback listener: the local or an SSH-tunnelled
     // desktop). Root-identity actions also need `scope` full.
     value["user"]["ownerLocal"] = json!(crate::management::users::request_is_owner_local());
+    if principal.is_owner() && crate::maintenance::is_configured() {
+        value["features"]["hostMaintenanceV1"] = json!(true);
+        if let Some(features) = value["featureList"].as_array_mut() {
+            features.push(json!("host-maintenance-v1"));
+        }
+    }
     value
 }
 

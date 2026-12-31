@@ -618,6 +618,12 @@ mod tests {
     #[test]
     fn lightweight_read_returns_live_generation_params_without_history() {
         let id = format!("cutex.pending-read-{}", uuid::Uuid::new_v4());
+        // Recording, reading and clearing each resolve the pending-request store anew.
+        let root = std::env::temp_dir().join(&id);
+        std::fs::create_dir(&root).unwrap();
+        let _instance = crate::config::instance::scoped_test_selection(
+            crate::config::instance::Selection::Custom(root.clone()),
+        );
         let native = json!({"id":1,"method":"item/tool/requestUserInput","params":{"questions":[{"id":"q","question":"Which?","options":[]}]}});
         record_request(&id, 3, native.clone()).unwrap();
         let mut session = json!({"cutexSessionId":id,"runtime":{"status":"online","appServerConnected":true,"runtimeGeneration":3}});
@@ -634,6 +640,7 @@ mod tests {
         session["runtime"]["runtimeGeneration"] = json!(4);
         assert_eq!(resource(&session).unwrap()["requests"], json!([]));
         clear_session(&id).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
         assert_eq!(session_id_from_path("/v2/sessions/cutex%2Ea/server-requests"), Some("cutex.a".into()));
         for path in ["/v2/sessions//server-requests", "/v2/sessions/a%2fb/server-requests", "/v2/sessions/a/b/server-requests", "/v2/sessions/a/server-requests/extra"] {
             assert!(session_id_from_path(path).is_none());
@@ -964,6 +971,25 @@ pub fn pending_summaries(
         }));
     }
     Ok(summaries)
+}
+
+/// The method of the native server request `id` of one runtime generation:
+/// the record a response with that `If-Match` generation would claim (same
+/// match as [`claim_response`]; ids are unique within a generation). A
+/// resolved or claimed record still names its method, so a retry of the same
+/// answer reaches the idempotent replay instead of an unknown-request refusal.
+pub fn request_method(cutex_session_id: &str, runtime_generation: u64, id: &Value) -> anyhow::Result<Option<String>> {
+    read_store(|store| {
+        Ok(store
+            .requests
+            .iter()
+            .find(|request| {
+                request.cutex_session_id == cutex_session_id
+                    && request.runtime_generation == runtime_generation
+                    && request_id(&request.native) == Some(id)
+            })
+            .and_then(|request| request.native["method"].as_str().map(str::to_string)))
+    })
 }
 
 /// Every pending native server request of this host as

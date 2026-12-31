@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::sync::Arc;
 
 const ID: &str = "user-input";
-const DATABASE_FILE: &str = "owner-input.sqlite3";
+pub(super) const DATABASE_FILE: &str = "owner-input.sqlite3";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS owner_sessions(
  session TEXT PRIMARY KEY, revision INTEGER NOT NULL, admission_revision INTEGER NOT NULL, asks_revision INTEGER NOT NULL,
@@ -555,11 +555,73 @@ mod tests;
 /// Preserve the existing 30-day bookkeeping policy. Only expired, resolved,
 /// unqueued identities are deleted. No retained body is decoded or reencoded.
 /// Import and read paths never prune. All cleanup rolls back if the mutation fails.
+const EXPIRED: &str = "expires_at<=?1 AND (expires_at<?1 OR expires_sub<?2) AND NOT EXISTS(SELECT 1 FROM owner_inputs q WHERE q.session=owner_identities.session AND q.client_id=owner_identities.id)";
+
+/// Bound the cleanup done under AskStore. Pick keys in the same read
+/// snapshot as the queue and recheck their eligibility under BEGIN IMMEDIATE.
+/// The submitted identity must be considered even beyond the first batch.
+pub(super) struct EnqueueExpiry {
+    now: chrono::DateTime<Utc>,
+    keys: Vec<(String, String)>,
+}
+
+pub(super) fn selected_for_enqueue(
+    db: &Connection, session: &str, id: &str,
+) -> anyhow::Result<(Option<SessionInputState>, u64, EnqueueExpiry)> {
+    let now = Utc::now();
+    let (mut before, revision) = selected(db, session, &[id], true)?;
+    query();
+    let mut keys = db.prepare(&format!(
+        "SELECT session,id FROM owner_identities WHERE {EXPIRED} ORDER BY expires_at,expires_sub,session,id LIMIT 16"
+    ))?.query_map(
+        params![now.timestamp(), i64::from(now.timestamp_subsec_nanos())],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?.collect::<Result<Vec<_>, _>>()?;
+    if let Some(state) = &mut before {
+        if state.identities.contains_key(id) && !state.items.iter().any(|row| row.item.client_user_message_id == id) {
+            let listed = keys.iter().any(|(s, key)| s == session && key == id);
+            if !listed && keys.len() == 16 {
+                query();
+                let expired: bool = db.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM owner_identities WHERE session=?3 AND id=?4 AND {EXPIRED})"),
+                    params![now.timestamp(), i64::from(now.timestamp_subsec_nanos()), session, id],
+                    |row| row.get(0),
+                )?;
+                if expired { keys.push((session.into(), id.into())); }
+            }
+            if keys.iter().any(|(s, key)| s == session && key == id) {
+                state.identities.remove(id);
+            }
+        }
+    }
+    Ok((before, revision, EnqueueExpiry { now, keys }))
+}
+
+impl EnqueueExpiry {
+    pub(super) fn apply(self, tx: &mut WriteTx<'_>) -> anyhow::Result<Vec<String>> {
+        if self.keys.is_empty() { return Ok(Vec::new()); }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut deleted = 0;
+        let mut stmt = tx.sql().prepare(&format!(
+            "DELETE FROM owner_identities WHERE session=?3 AND id=?4 AND {EXPIRED}"
+        ))?;
+        for (session, key) in self.keys {
+            query();
+            if stmt.execute(params![self.now.timestamp(), i64::from(self.now.timestamp_subsec_nanos()), session, key])? > 0 {
+                ids.insert(session);
+                deleted += 1;
+            }
+        }
+        drop(stmt);
+        note_pruned(tx, ids.into_iter().collect(), deleted)
+    }
+}
+
 pub(super) fn prune(
     tx: &mut WriteTx<'_>,
     now: chrono::DateTime<Utc>,
 ) -> anyhow::Result<Vec<String>> {
-    let predicate = "expires_at<=?1 AND (expires_at<?1 OR expires_sub<?2) AND NOT EXISTS(SELECT 1 FROM owner_inputs q WHERE q.session=owner_identities.session AND q.client_id=owner_identities.id)";
+    let predicate = EXPIRED;
     query();
     let ids = {
         let mut stmt = tx.sql().prepare(&format!(
@@ -581,6 +643,10 @@ pub(super) fn prune(
         &format!("DELETE FROM owner_identities WHERE {predicate}"),
         params![now.timestamp(), i64::from(now.timestamp_subsec_nanos())],
     )?;
+    note_pruned(tx, ids, deleted)
+}
+
+fn note_pruned(tx: &mut WriteTx<'_>, ids: Vec<String>, deleted: usize) -> anyhow::Result<Vec<String>> {
     store::metrics::note(
         ID,
         OpCounts {

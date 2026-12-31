@@ -17,7 +17,7 @@ pub(crate) fn current_live_agent_context(
 ) -> anyhow::Result<(CodezConfig, AgentBusAgent, Vec<AgentBusAgent>)> {
     let config = agent_bus_config::ensure_agent_bus_config(true, None)?;
     agent_bus_runtime::ensure_agent_bus_running(&config, true)?;
-    let current_agent_id = std::env::var(CUTEX_AGENT_ID_ENV_VAR)
+    let current_agent_id = cutex::config::env::var(CUTEX_AGENT_ID_ENV_VAR)
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -27,10 +27,10 @@ pub(crate) fn current_live_agent_context(
             .iter()
             .find(|agent| agent.id == id)
             .cloned()
-            .ok_or_else(|| anyhow!("Current cutex agent is not registered on the bus: {id}"))?,
+            .ok_or_else(|| anyhow!("Current TethysUNE Core agent is not registered on the bus: {id}"))?,
         claimed => claude_shell_agent(&agents, claimed)?.ok_or_else(|| {
             anyhow!(
-                "No current cutex agent is visible. Start cute-codex through `cutex --agent` or `cutex run <profile> --agent`."
+                "No current TethysUNE Core agent is visible. Start cute-codex through `tethys-une-core --agent` or `tethys-une-core run <profile> --agent`."
             )
         })?,
     };

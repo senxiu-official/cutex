@@ -1,4 +1,5 @@
 //! Owner-managed, app-side API credentials. The agent Profile store never reads this directory.
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
@@ -84,7 +85,8 @@ pub(crate) fn is_reserved(id: &str) -> bool {
 }
 
 pub const AGENT_REFUSAL_CODE: &str = "feature_profile_unavailable";
-pub const AGENT_REFUSAL_MESSAGE: &str = "The requested Profile is unavailable for agent use.";
+const AGENT_REFUSAL_MESSAGE: &str = "The requested account is unavailable for agent use.";
+pub(super) const MANAGEMENT_REFUSAL_MESSAGE: &str = "The requested Profile is unavailable for agent use.";
 
 #[derive(Debug)]
 pub struct AgentRefusal;
@@ -102,7 +104,7 @@ impl AgentRefusal {
         super::user_input::UserInputExecutionError {
             stage: "route".into(),
             code: AGENT_REFUSAL_CODE.into(),
-            message: AGENT_REFUSAL_MESSAGE.into(),
+            message: MANAGEMENT_REFUSAL_MESSAGE.into(),
             retryable: false,
             outcome_unknown: false,
             details: json!({}),
@@ -173,7 +175,7 @@ struct Inventory {
 }
 
 fn records(root: &Path) -> anyhow::Result<Inventory> {
-    let entries = match fs::read_dir(root) {
+    let entries = match checked_operation!(DirectoryScan, fs::read_dir(root)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Inventory::default()),
         Err(error) => return Err(error.into()),
@@ -237,7 +239,8 @@ fn clean_model(raw: &str) -> anyhow::Result<&str> {
 fn view(record: &Record) -> Value {
     json!({
         "id":record.id, "name":record.name, "protocol":record.protocol,
-        "baseUrl":record.base_url, "model":record.model, "quotaType":record.quota_type,
+        "baseUrl":crate::profiles::interface_urls::public_base_url(&record.base_url),
+        "model":record.model, "quotaType":record.quota_type,
         "keyPresent":true
     })
 }
@@ -374,6 +377,9 @@ fn apply(method: &str, id: Option<&str>, body: &[u8]) -> Result<(u16, Value), Fa
     let mut record = match (method, id) {
         ("POST", None) => {
             let input: Create = serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
+            if crate::profiles::interface_urls::has_hidden_path(&input.base_url) {
+                return Err(Failure::Invalid);
+            }
             if storage(records(&root))?.profiles.len() >= MAX_ENTRIES {
                 return Err(Failure::Full);
             }
@@ -402,7 +408,10 @@ fn apply(method: &str, id: Option<&str>, body: &[u8]) -> Result<(u16, Value), Fa
                 record.protocol = protocol;
             }
             if let Some(base) = patch.base_url {
-                record.base_url = base;
+                if !crate::profiles::interface_urls::display_echo(Some(&record.base_url), &base)
+                    .map_err(|_| Failure::Invalid)? {
+                    record.base_url = base;
+                }
             }
             if let Some(model) = patch.model {
                 record.model = model;
@@ -565,7 +574,7 @@ mod tests {
         let api = refusal.user_input_error();
         assert_eq!(api.code, AGENT_REFUSAL_CODE);
         assert_eq!(api.details, json!({}));
-        assert_eq!(api.message, AGENT_REFUSAL_MESSAGE);
+        assert_eq!(api.message, MANAGEMENT_REFUSAL_MESSAGE);
         let placement = super::super::profile_auto_pick::resolve_live(
             id,
             &super::super::profile_auto_pick::Spend::default(),
@@ -587,6 +596,38 @@ mod tests {
                 .is::<AgentRefusal>()
         );
         assert!(!root().unwrap().exists());
+    }
+
+    #[test]
+    fn feature_profiles_hide_legacy_urls_and_keep_private_routes_on_edit() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let raw = "https://relay.example/v1/private-fixture";
+        let input = json!({"name":"Gateway", "protocol":"openaiResponses", "baseUrl":raw,
+            "model":"fixture", "quotaType":"balance", "apiKey":"demo"});
+        let (_, created) = apply("POST", None, &serde_json::to_vec(&input).unwrap()).ok().unwrap();
+        let id = created["profile"]["id"].as_str().unwrap();
+        let shown = &created["profile"]["baseUrl"];
+        assert_eq!(shown, "https://relay.example/...");
+        let draft = json!({"draft":{"protocol":"openaiResponses","baseUrl":shown,
+            "model":"fixture","apiKey":"demo"}});
+        assert!(matches!(connectivity::apply(&serde_json::to_vec(&draft).unwrap()), Err(Failure::Invalid)));
+        let echoed = json!({"name":"Renamed","baseUrl":shown});
+        let (_, edited) = apply("PATCH", Some(id), &serde_json::to_vec(&echoed).unwrap()).ok().unwrap();
+        assert_eq!(edited["profile"]["name"], "Renamed");
+        assert!(!edited.to_string().contains("private-fixture"));
+        assert_eq!(provider(id).unwrap().unwrap().endpoint.as_str(), format!("{raw}/responses"));
+        let stale = json!({"baseUrl":"https://other.example/..."});
+        assert!(matches!(apply("PATCH", Some(id), &serde_json::to_vec(&stale).unwrap()), Err(Failure::Invalid)));
+        assert_eq!(read(&root().unwrap(), id).unwrap().unwrap().base_url, raw);
+        let root = root().unwrap();
+        let mut record = read(&root, id).unwrap().unwrap();
+        record.base_url = "https://sample-user:sample-pass@relay.example/sample-path?sample-key#sample-fragment".into();
+        std::fs::write(path(&root, id).unwrap(), serde_json::to_vec(&record).unwrap()).unwrap();
+        for target in [None, Some(id)] {
+            let (_, view) = apply("GET", target, &[]).ok().unwrap();
+            assert!(!view.to_string().contains("sample-"));
+        }
+        assert!(provider(id).is_err(), "legacy credentials must still fail request validation");
     }
 
     #[test]

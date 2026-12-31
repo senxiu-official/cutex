@@ -18,8 +18,8 @@ async function adapter(kimi, { kimiHome = kimi.dirs.kimiHome, state = kimi.dirs.
   const client = await connect(server.endpoint, config.token);
   kimi.onClose(async () => { client.close(); await server.close(); });
   await client.request('thread/start', {});
-  const say = async text => {
-    const turnId = (await client.request('turn/start', { threadId, input: [{ type: 'text', text }] })).turn.id;
+  const say = async (text, clientUserMessageId) => {
+    const turnId = (await client.request('turn/start', { threadId, input: [{ type: 'text', text }], clientUserMessageId })).turn.id;
     await poll(() => client.notifications.find(n => n.method === 'turn/completed' && n.params.turn.id === turnId), Boolean, `turn ${text}`, 60000);
     return { turnId, text: client.notifications.filter(n => n.method === 'item/agentMessage/delta' && n.params.turnId === turnId).map(n => n.params.delta).join('') };
   };
@@ -29,7 +29,7 @@ async function adapter(kimi, { kimiHome = kimi.dirs.kimiHome, state = kimi.dirs.
 test('revert cuts Kimi\'s own context and the timeline; fork copies a prefix into another home', { skip: !install, timeout: 240000 }, async t => {
   const kimi = await privateKimi(t, { label: 'ops' });
   const a = await adapter(kimi);
-  const one = await a.say('first message');
+  const one = await a.say('first message', 'owner-parent-one');
   const two = await a.say('second message');
   await a.say('third message');
   const status = await a.client.request('dsh/runtime/status', { threadId: a.threadId });
@@ -59,6 +59,7 @@ test('revert cuts Kimi\'s own context and the timeline; fork copies a prefix int
   const reverted = await adapter(kimi, { threadId: a.threadId });
   const history = await reverted.client.request('thread/read', { threadId: a.threadId, includeTurns: true });
   assert.deepEqual(history.thread.turns.map(turn => turn.id), [one.turnId]);
+  assert.equal(history.thread.turns[0].items.find(item => item.type === 'userMessage').clientId, 'owner-parent-one');
   const context = await reverted.say('CONTEXT?');
   assert.match(context.text, /user turns: 2 \[first message \| CONTEXT\?\]/, context.text);
   // Usage is not counted again from the cut log.
@@ -72,6 +73,7 @@ test('revert cuts Kimi\'s own context and the timeline; fork copies a prefix int
   assert.equal(childHistory.thread.turns.length, 1);
   assert.notEqual(childHistory.thread.turns[0].id, one.turnId, 'the child has its own turn ids');
   assert.equal(childHistory.thread.turns[0].items.find(item => item.type === 'agentMessage').text, 'echo: first message');
+  assert.equal(childHistory.thread.turns[0].items.find(item => item.type === 'userMessage').clientId, undefined);
   const childContext = await child.say('CONTEXT?');
   assert.match(childContext.text, /user turns: 2 \[first message \| CONTEXT\?\]/, childContext.text);
   assert.equal((await child.client.request('dsh/runtime/status', { threadId: child.threadId })).nativeSessionId, fork.nativeSessionId);

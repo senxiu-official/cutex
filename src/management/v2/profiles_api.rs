@@ -31,6 +31,9 @@
 //! Create / duplicate / delete / rename go through
 //! `crate::profiles::lifecycle` (the CLI's profile layout).
 
+#[path = "profile_fingerprint.rs"]
+mod profile_fingerprint;
+
 use std::net::TcpStream;
 
 use serde_json::{json, Map, Value};
@@ -45,6 +48,10 @@ use crate::profiles::codex_profile::{CodexProfileConfigPatch, MODEL_REASONING_SU
 use crate::profiles::lifecycle::{self, LifecycleError, NewProfile, NewProfileKind};
 use crate::profiles::settings_api::{self, ApiKey, ProfileApiPatch, MAX_API_KEY_BYTES};
 use crate::profiles::transfer;
+
+#[path = "profile_key_check.rs"]
+mod key_check;
+pub(super) use key_check::PATH as KEY_CHECK_PATH;
 
 pub const PRESETS_PATH: &str = "/v2/profile-presets";
 pub const PROFILES_CHANGED_EVENT: &str = "cutex/profiles/changed";
@@ -118,6 +125,7 @@ pub fn is_profiles_path(path: &str) -> bool {
     is_list_path(path)
         || super::profile_variants_api::parse_path(path).is_some()
         || path == PRESETS_PATH
+        || path == KEY_CHECK_PATH
         || parse_item_path(path).is_some()
         || parse_duplicate_path(path).is_some()
         || parse_export_path(path).is_some()
@@ -201,7 +209,7 @@ impl CreateFailure {
     }
 }
 
-fn lifecycle_failure(profile: &str, failure: LifecycleError) -> CreateFailure {
+pub(super) fn lifecycle_failure(profile: &str, failure: LifecycleError) -> CreateFailure {
     let message = failure.to_string();
     let (status, reason, code, retryable, details) = match failure {
         LifecycleError::Invalid(_) => (400, "Bad Request", "invalid_request", false, json!({})),
@@ -219,6 +227,9 @@ fn lifecycle_failure(profile: &str, failure: LifecycleError) -> CreateFailure {
         LifecycleError::NameConflict(name) => {
             (409, "Conflict", "profile_name_conflict", false, json!({ "name": name }))
         }
+        LifecycleError::NameIsAgent { name, suggestion } => (
+            409, "Conflict", "name_is_agent", false, json!({ "name": name, "suggestion": suggestion })
+        ),
         LifecycleError::InUse(sessions) => (
             409,
             "Conflict",
@@ -229,6 +240,10 @@ fn lifecycle_failure(profile: &str, failure: LifecycleError) -> CreateFailure {
         LifecycleError::IsDefault(name) => {
             (409, "Conflict", "profile_is_default", false, json!({ "profile": name }))
         }
+        LifecycleError::DeleteIdentityChanged => (409, "Conflict", "profile_delete_identity_changed", false,
+            json!({"retryAction":"refreshAndRetry"})),
+        LifecycleError::DeletePlanChanged { sessions, review_token } => (409, "Conflict", "profile_delete_plan_changed", false,
+            json!({"retryAction":"reviewAndRetry","sessions":sessions,"deletePlanToken":review_token})),
         LifecycleError::Store(error) => (
             503,
             "Service Unavailable",
@@ -383,6 +398,9 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, path: 
     if let Some(route) = super::profile_variants_api::parse_path(path) {
         return super::profile_variants_api::handle(stream, request, route);
     }
+    if path == KEY_CHECK_PATH {
+        return key_check::handle(stream, request);
+    }
     if path == PRESETS_PATH {
         if request.method != "GET" {
             return method_not_allowed(stream, "use GET for /v2/profile-presets");
@@ -448,7 +466,8 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, path: 
             let Some(account) = settings_api::find(&store, &profile) else {
                 return not_found(stream, &profile);
             };
-            let item = detail_item(account);
+            let mut item = detail_item(account);
+            profile_fingerprint::attach(&mut item, account);
             write_json_response(stream, 200, "OK", &json!({ "contractVersion": 2, "profile": item }))
         }
         "PATCH" => {
@@ -513,7 +532,7 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, path: 
                 Err(error) => {
                     // Keep PATCH all-or-nothing: undo the rename.
                     if let Some((from, _)) = &renamed {
-                        if let Err(revert) = lifecycle::rename_profile_locked(&account_id, from) {
+                        if let Err(revert) = lifecycle::revert_profile_rename_locked(&account_id, from) {
                             eprintln!("profile PATCH: could not revert rename of {account_id} to {from}: {revert}");
                         }
                     }
@@ -522,27 +541,25 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, path: 
             }
         }
         "DELETE" => {
-            let archived = match archived_references(&request.path) {
-                Ok(archived) => archived,
+            let (archived, expected_id, replacement) = match delete_query(&request.path) {
+                Ok(query) => query,
                 Err(message) => return bad_request(stream, &message),
             };
-            match lifecycle::delete_profile_with(&profile, archived) {
+            let Some(id) = expected_id.or_else(|| uuid::Uuid::parse_str(&profile).ok().map(|_| profile.clone())) else {
+                return super::server::write_v2_error(stream, 409, "Conflict", "profile_delete_identity_required",
+                    "account deletion requires the reviewed account ID", false, json!({"retryAction":"refreshAndRetry"}));
+            };
+            let outcome = match replacement.as_deref() {
+                Some(review) => lifecycle::delete_profile_with_updated_review(&profile, &id, archived, review),
+                None => lifecycle::delete_profile_reviewed(&profile, &id, archived),
+            };
+            match outcome {
             Ok(outcome) => {
                 write_json_response(
                 stream,
                 200,
                 "OK",
-                &json!({
-                    "contractVersion": 2,
-                    "deleted": { "id": outcome.removed.id, "name": outcome.removed.name },
-                    "backupPath": outcome.backup_path.map(|path| path.display().to_string()),
-                    "backupError": outcome.backup_error,
-                    "clearedReferences": {
-                        "globalConfig": outcome.references.global_config_changed,
-                        "quickRunState": outcome.references.quick_state_changed,
-                    },
-                    "detachedSessions": outcome.detached_sessions,
-                }),
+                    &delete_receipt(outcome),
             )
             }
             Err(failure) => lifecycle_error(stream, &profile, failure),
@@ -652,22 +669,43 @@ fn write_image(
     result
 }
 
-/// `DELETE /v2/profiles/{p}?archived=detach|refuse` (default refuse; see
-/// `lifecycle::ArchivedReferences`).
-fn archived_references(path: &str) -> Result<lifecycle::ArchivedReferences, String> {
+pub(super) fn delete_receipt(outcome: lifecycle::DeleteOutcome) -> Value {
+    let backup_path = outcome.backup_path.map(|path| path.display().to_string());
+    let backup = match &backup_path {
+        Some(path) => json!({"state":"saved","path":path}),
+        None => json!({"state":"failed","code":"profile_backup_failed","retryable":true}),
+    };
+    json!({
+        "contractVersion":2,
+        "deleted":{"id":outcome.removed.id,"name":outcome.removed.name},
+        "backupPath":backup_path,"backupError":outcome.backup_error,"backup":backup,
+        "clearedReferences":{"globalConfig":outcome.references.global_config_changed,"quickRunState":outcome.references.quick_state_changed},
+        "detachedSessions":outcome.detached_sessions,
+    })
+}
+
+fn delete_query(path: &str) -> Result<(lifecycle::ArchivedReferences, Option<String>, Option<String>), String> {
     let Some((_, query)) = path.split_once('?') else {
-        return Ok(lifecycle::ArchivedReferences::Refuse);
+        return Ok((lifecycle::ArchivedReferences::Refuse, None, None));
     };
     let mut archived = lifecycle::ArchivedReferences::Refuse;
+    let mut expected_id = None;
+    let mut replacement = None;
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         match pair.split_once('=').unwrap_or((pair, "")) {
             ("archived", "detach") => archived = lifecycle::ArchivedReferences::Detach,
             ("archived", "refuse") => archived = lifecycle::ArchivedReferences::Refuse,
             ("archived", _) => return Err("archived must be detach or refuse".into()),
+            ("expectedProfileId", id) if expected_id.is_none() && !id.is_empty() && id.len() <= 128
+                && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') => expected_id = Some(id.to_string()),
+            ("expectedProfileId", _) => return Err("expectedProfileId must be one stable account ID".into()),
+            ("replaceDeletePlan", token) if replacement.is_none() && token.len() == 64
+                && token.bytes().all(|byte| byte.is_ascii_hexdigit()) => replacement = Some(token.to_string()),
+            ("replaceDeletePlan", _) => return Err("replaceDeletePlan must be the reviewed delete plan token".into()),
             (key, _) => return Err(format!("unknown query parameter {key}")),
         }
     }
-    Ok(archived)
+    Ok((archived, expected_id, replacement))
 }
 
 fn transfer_error(stream: &mut TcpStream, profile: &str, failure: transfer::TransferError) -> anyhow::Result<()> {
@@ -890,6 +928,9 @@ pub(crate) fn parse_create(body: &[u8]) -> Result<NewProfile, String> {
         })
     })?;
     let base_url = optional(&body, "baseUrl", http_url)?;
+    if base_url.as_deref().is_some_and(crate::profiles::interface_urls::has_hidden_path) {
+        return Err("baseUrl: enter the complete gateway URL".into());
+    }
     let model = optional(&body, "model", visible_string(200))?;
     let api_key = optional(&body, "apiKey", api_key_value)?;
     if kind != NewProfileKind::ApiKey && (preset.is_some() || base_url.is_some() || (api_key.is_some() && kind != NewProfileKind::Dsh)) {
@@ -1309,15 +1350,8 @@ fn positive_count(value: &Value) -> Result<u64, String> {
 }
 
 fn http_url(value: &Value) -> Result<String, String> {
-    let text = value.as_str().ok_or("must be a string or null")?.trim();
-    let url = url::Url::parse(text).map_err(|error| format!("invalid URL: {error}"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err("must be an http(s) URL with a host".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("must not embed credentials".into());
-    }
-    Ok(text.to_string())
+    let text = value.as_str().ok_or("must be a string or null")?;
+    crate::profiles::interface_urls::normalize_base_url(text)
 }
 
 /// v2 keys; the legacy `chatgpt` is accepted as codex.
@@ -1636,9 +1670,10 @@ mod tests {
             r#"{"name":"dsh relay","kind":"dsh","interfaceBaseUrls":{"deepseekNative":"http://127.0.0.1:9/anthropic"}}"#, false);
         assert_eq!(status, 201, "{dsh}");
         assert_eq!(dsh["profile"]["providerInterfaces"][0]["baseUrl"], "http://127.0.0.1:9/anthropic");
-        for name in ["ds relay addr", "dsh relay"] {
-            let (status, _) = call("DELETE", &format!("/v2/profiles/{}", name.replace(' ', "%20")), "", false);
-            assert!(status == 200 || status == 204, "{name}: {status}");
+        for profile in [&created["profile"], &dsh["profile"]] {
+            let id = profile["id"].as_str().unwrap();
+            let (status, _) = call("DELETE", &format!("/v2/profiles/{id}"), "", false);
+            assert!(status == 200 || status == 204, "{id}: {status}");
         }
 
         let (status, created) = call("POST", "/v2/profiles", r#"{"name":"ds relay","kind":"apiKey","preset":"deepseek","baseUrl":"https://relay.example/v1"}"#, false);
@@ -1799,6 +1834,8 @@ mod tests {
             r#"{"name":"x","kind":"api-key"}"#,
             r#"{"name":"x","preset":"nope"}"#,
             r#"{"name":"x","baseUrl":"ftp://x"}"#,
+            r#"{"name":"x","baseUrl":"https://relay.example/v1?key=fixture"}"#,
+            r#"{"name":"x","baseUrl":"https://relay.example/v1#fixture"}"#,
             r#"{"name":"x","kind":"chatgpt","preset":"zai"}"#,
             r#"{"name":"x","kind":"claude","apiKey":"k"}"#,
             r#"{"name":"x","apiKey":"has space"}"#,
@@ -1806,6 +1843,19 @@ mod tests {
             r#"[]"#,
         ] {
             assert!(parse_create(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn patch_rejects_nonpublic_provider_base_urls() {
+        for url in [
+            "https://relay.example/v1?key=fixture",
+            "https://relay.example/v1#fixture",
+            "https://fixture:fixture@relay.example/v1",
+        ] {
+            let body = serde_json::to_vec(&json!({"providerBaseUrl": url})).unwrap();
+            let error = parse_patch(&body).unwrap_err();
+            assert!(!error.contains("fixture"));
         }
     }
 
@@ -2202,7 +2252,8 @@ mod tests {
             headers: Default::default(),
             body: body.as_bytes().to_vec(),
         };
-        handle(&mut stream, &request, path).unwrap();
+        let route = path.split('?').next().unwrap_or(path);
+        handle(&mut stream, &request, route).unwrap();
         crate::management::listeners::set_current_connection(None);
         drop(stream);
         let response = client.join().unwrap();
@@ -2419,7 +2470,8 @@ mod tests {
         let (_, renamed) = call("PATCH", "/v2/profiles/Style", r#"{"name":"Renamed","avatarStyle":{"kind":"portrait","portraitThemes":["future-pack/theme"]}}"#, false);
         assert_eq!(renamed["profile"]["id"], id);
         assert_eq!(renamed["profile"]["appearance"]["avatarStyle"]["kind"], "portrait");
-        assert_eq!(call("DELETE", "/v2/profiles/Renamed", "", false).0, 200);
+        let (status, deleted) = call("DELETE", &format!("/v2/profiles/Renamed?expectedProfileId={id}"), "", false);
+        assert_eq!(status, 200, "{deleted}");
         let (status, recreated) = create("Renamed");
         assert_eq!(status, 201, "{recreated}");
         assert_ne!(recreated["profile"]["id"], id);
@@ -2495,9 +2547,28 @@ mod tests {
         assert_eq!(call("GET", "/v2/profiles/Picture/avatar", "", false).0, 404);
 
         // Profile delete removes the intro portrait too.
-        assert_eq!(call("DELETE", "/v2/profiles/Picture", "", false).0, 200);
+        assert_eq!(call("DELETE", &format!("/v2/profiles/{id}"), "", false).0, 200);
         let images = profile_avatar::ProfileAvatarStore::open_default().unwrap().snapshot().unwrap();
         assert!(images.avatars.is_empty() && images.intro_portraits.is_empty());
+    }
+
+    #[test]
+    fn profile_delete_rejects_a_stale_window_after_name_reuse() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let create = |name| call("POST", "/v2/profiles", &json!({"name":name,"kind":"claude"}).to_string(), false).1;
+        let original = create("Reused");
+        let id = original["profile"]["id"].as_str().unwrap();
+        assert_eq!(call("PATCH", "/v2/profiles/Reused", r#"{"name":"Renamed"}"#, false).0, 200);
+        let replacement = create("Reused");
+        let (status, stale) = call("DELETE", &format!("/v2/profiles/Reused?expectedProfileId={id}"), "", false);
+        assert_eq!((status, &stale["error"]["code"]), (409, &json!("profile_delete_identity_changed")));
+        let (status, legacy) = call("DELETE", "/v2/profiles/Reused", "", false);
+        assert_eq!((status, &legacy["error"]["code"]), (409, &json!("profile_delete_identity_required")));
+        let (status, deleted) = call("DELETE", &format!("/v2/profiles/{id}"), "", false);
+        assert_eq!((status, &deleted["deleted"]["id"]), (200, &json!(id)));
+        assert_eq!(deleted["backup"]["state"], "saved");
+        assert_eq!(call("DELETE", &format!("/v2/profiles/{id}"), "", false), (status, deleted));
+        assert_eq!(call("GET", "/v2/profiles/Reused", "", false).1["profile"]["id"], replacement["profile"]["id"]);
     }
 
     #[test]

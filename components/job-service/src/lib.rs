@@ -23,7 +23,7 @@ pub fn private_runner_main(args: &[String]) -> Result<(), JobError> {
 }
 
 #[doc(hidden)]
-pub fn private_sentinel_main(args: &[String]) -> Result<(), JobError> {
-    process::sentinel_main(args)
+pub fn private_supervisor_main(args: &[String]) -> Result<(), JobError> {
+    process::supervisor_main(args)
 }
 pub use completion::{CompletionDeliveryConfig, CompletionDeliveryWorker};

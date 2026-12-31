@@ -6,7 +6,7 @@ use crate::asks::{
     store::AskState,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -149,8 +149,25 @@ pub struct AdmissionNextStep {
     pub preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement: Option<super::agent_bus_settlement_model::SettlementView>,
+    /// A reported idle delivery stall (`delivery_stall`): the observer kept
+    /// skipping this input while the agent was idle. Omitted otherwise.
+    /// Added on Management reads from daemon memory; never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_stall: Option<super::delivery_stall::DeliveryStallView>,
     #[serde(skip)]
     pub eligible: bool,
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    pub(crate) fn next_step(id: &str) -> super::AdmissionNextStep {
+        super::AdmissionNextStep {
+            id: id.into(), delivery_kind: "bus".into(), label: None, enqueued_at: chrono::Utc::now().to_rfc3339(),
+            timing: "afterTurn".into(), next_step_at: None, wait_reason: None, held: None, ask_id: None,
+            from: None, from_host: None, from_peer_instance_id: None, from_cutex_session_id: None, preview: None,
+            settlement: None, delivery_stall: None, eligible: true,
+        }
+    }
 }
 
 /// Longest `preview` of a next-step ride-along, in characters (with `…`).
@@ -219,6 +236,14 @@ struct OrderEntry {
 }
 
 impl StoredAdmission {
+    pub(super) fn park_owner(&mut self, id: &str) -> anyhow::Result<()> {
+        if let Some(item) = self.snapshot.items.iter_mut().find(|item| item.kind == "owner" && item.id == id && item.state != "held") {
+            item.state = "held".into();
+            self.snapshot.revision = super::user_input::next_revision(self.snapshot.revision)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn persisted_eq(&self, other: &Self) -> bool {
         let mut left = self.clone();
         let mut right = other.clone();
@@ -510,7 +535,7 @@ pub(crate) fn ask_next_step(state: &AskState, session: &str) -> Vec<AdmissionNex
             ask_id: Some(delivery.ask_id.clone()), from, from_cutex_session_id, preview,
             from_host: peer.map(|peer| crate::peers::wire::sanitize_name(&peer.label)),
             from_peer_instance_id: peer.filter(|peer| crate::peers::valid_id(&peer.peer_id)).map(|peer| peer.peer_id.clone()),
-            settlement: None,
+            settlement: None, delivery_stall: None,
             eligible: crate::asks::returns::delivery_admissible(state, session, delivery)
                 && crate::asks::delivery::actionable(state, delivery),
         }
@@ -522,10 +547,48 @@ pub(crate) fn ask_next_step(state: &AskState, session: &str) -> Vec<AdmissionNex
 /// An owner stop holds every ride-along: neither the idle head start nor the
 /// 30 s owner liveness bound (`admission_wait`) releases it.
 pub fn delivery_may_start(session: &str, id: &str) -> anyhow::Result<bool> {
+    Ok(delivery_start(session, id)?.is_ok())
+}
+
+/// Optimistic plan checks before a ride-along start (bus, queue and ask
+/// revisions are host-wide). A busy host may change one between the read
+/// and the check; only that stale plan is retried, a few times, before
+/// reporting `admissionStale`. A busy lifecycle fence or Ask store
+/// (`fenceBusy`) and an unavailable plan (`admissionUnavailable`) are not
+/// retried here: the caller's next pass checks again.
+const DELIVERY_START_ATTEMPTS: usize = 3;
+
+/// [`delivery_may_start`] with the stage that refused the start (an idle
+/// delivery stall diagnostic, `delivery_stall::STAGES`).
+pub fn delivery_start(session: &str, id: &str) -> anyhow::Result<Result<(), &'static str>> {
     let queue = super::user_input::user_input_repository()?;
-    let owner_first = owner_first(session);
-    crate::asks::pause_admission::with_state_or(&queue.ask_store(), Ok(false), |state, _|
-        delivery_may_start_first(&queue, session, id, state, owner_first))?
+    let store = queue.ask_store();
+    for _ in 0..DELIVERY_START_ATTEMPTS {
+        if super::owner_held::blocks_delivery(session)? {
+            return Ok(Err("ownerHeld"));
+        }
+        let snapshot = store.shared()?;
+        let Some(plan) = queue.prepare_scheduler_admission(session, &snapshot, true)? else {
+            return Ok(Err("admissionUnavailable"));
+        };
+        // A timed-out owner lane can publish a held input while the Bus
+        // projection waits. Its durable queue is separate from this plan.
+        if super::owner_held::blocks_delivery(session)? {
+            return Ok(Err("ownerHeld"));
+        }
+        let owner_first = owner_first(session);
+        // None: the fence or Ask store was busy; Some(None): the plan is stale.
+        let decided = crate::asks::pause_admission::with_state_or(&store, None, |state, _| {
+            Some(queue.scheduler_admission_is_current(session, state, true, &plan)
+                .then(|| delivery_start_first(session, id, state, owner_first, &plan.snapshot)))
+        })?;
+        match decided {
+            None => return Ok(Err("fenceBusy")),
+            Some(Some(decided)) => return Ok(decided),
+            Some(None) => continue,
+        }
+    }
+    Ok(Err("admissionStale"))
 }
 
 pub(crate) fn project_result_window(
@@ -548,60 +611,105 @@ pub(crate) fn project_result_window(
 
 #[cfg(test)]
 pub(crate) fn delivery_may_start_with(queue: &super::user_input::UserInputRepository, session: &str, id: &str, state: &AskState) -> anyhow::Result<bool> {
-    delivery_may_start_first(queue, session, id, state, owner_first(session))
+    if super::owner_held::blocks_delivery(session)? {
+        return Ok(false);
+    }
+    let admission = queue.admission_with_state(session, state)?;
+    Ok(delivery_may_start_first(session, id, state, owner_first(session), &admission))
 }
 
 /// `owner_first` (decision 1, [`owner_first`]): a ride-along waits while the
 /// first waiting admission item is the owner's. Only then: an ask queued
 /// ahead of the owner keeps today's order (the ask may wait for ride-alongs,
 /// so blocking them too would deadlock all three).
-fn delivery_may_start_first(queue: &super::user_input::UserInputRepository, session: &str, id: &str, state: &AskState, owner_first: bool) -> anyhow::Result<bool> {
-    {
-        if crate::asks::agent_pause::is_paused(state, session)
-            || state.leases.contains_key(session) || crate::asks::control::stop_held(state, session) { return Ok(false); }
-        let admission = queue.admission_with_state(session, state)?;
-        if owner_first && !owner_priority(session)
-            && admission.items.iter().find(|item| item.state == "waiting").is_some_and(|item| item.kind == "owner")
-        {
-            return Ok(false);
-        }
-        if owner_priority(session) {
-            if admission.items.iter().any(|item| item.kind == "owner" && item.state == "waiting") {
-                return Ok(false);
-            }
-            owner_started(session);
-        }
-        Ok(admission.next_step.iter().any(|item| item.id == id && item.eligible))
+fn delivery_may_start_first(
+    session: &str, id: &str, state: &AskState, owner_first: bool, admission: &AdmissionSnapshot,
+) -> bool {
+    delivery_start_first(session, id, state, owner_first, admission).is_ok()
+}
+
+fn delivery_start_first(
+    session: &str, id: &str, state: &AskState, owner_first: bool, admission: &AdmissionSnapshot,
+) -> Result<(), &'static str> {
+    if crate::asks::agent_pause::is_paused(state, session) { return Err("paused"); }
+    if state.leases.contains_key(session) { return Err("lease"); }
+    if crate::asks::control::stop_held(state, session) { return Err("stopHold"); }
+    if crate::member_requests::is_director_wake_id(id) && waiting_owner(admission) {
+        return Err("ownerFirst");
     }
+    if owner_first && !owner_priority(session)
+        && admission.items.iter().find(|item| item.state == "waiting").is_some_and(|item| item.kind == "owner")
+    {
+        return Err("ownerFirst");
+    }
+    if owner_priority(session) {
+        if admission.items.iter().any(|item| item.kind == "owner" && item.state == "waiting") {
+            return Err("ownerPriority");
+        }
+        owner_started(session);
+    }
+    if admission.next_step.iter().any(|item| item.id == id && item.eligible) { Ok(()) } else { Err("notEligible") }
+}
+
+pub fn waiting_owner(admission: &AdmissionSnapshot) -> bool {
+    admission.items.iter().any(|item| item.kind == "owner" && item.state == "waiting")
 }
 
 /// Owner precedence used by an idle automatic batch's triggering member.
-pub fn owner_defers_delivery(session: &str, admission: &AdmissionSnapshot) -> bool {
+pub fn owner_defers_delivery(session: &str, admission: &AdmissionSnapshot) -> anyhow::Result<bool> {
+    if super::owner_held::blocks_delivery(session)? {
+        return Ok(true);
+    }
     let waiting = || admission.items.iter().filter(|item| item.state == "waiting");
     if owner_priority(session) {
         if waiting().any(|item| item.kind == "owner") {
-            return true;
+            return Ok(true);
         }
         owner_started(session);
     } else if owner_first(session) {
-        return waiting().next().is_some_and(|item| item.kind == "owner");
+        return Ok(waiting().next().is_some_and(|item| item.kind == "owner"));
     }
-    false
+    Ok(false)
 }
 
 // Notifications are coalesced per session and consumed outside source-store
 // locks. The runtime driver performs both projection publication and idle flush.
 #[derive(Default)]
-struct AdmissionChanges(BTreeMap<String, std::time::Instant>);
+struct AdmissionChanges {
+    due: BTreeMap<String, std::time::Instant>,
+    retry_pending: BTreeSet<String>,
+    deferrals: BTreeMap<String, (u32, std::time::Instant)>,
+}
 impl AdmissionChanges {
-    fn retry(&mut self, session: &str, at: std::time::Instant) {
+    fn retry(&mut self, session: &str, now: std::time::Instant) -> u32 {
+        self.deferrals.retain(|_, (_, at)| now.saturating_duration_since(*at) < ADMISSION_RETRY_STREAK_RESET);
+        let entry = self.deferrals.entry(session.into()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+        let streak = entry.0;
+        // Two quick retries ride out a short hold; then 2 s, 4 s, 8 s.
+        let delay = ADMISSION_RETRY_DELAY * (1u32 << streak.saturating_sub(2).min(ADMISSION_RETRY_MAX_SHIFT));
+        let at = now + delay;
         // Repeated deferrals cannot postpone an existing wake or multiply it.
-        self.0.entry(session.into()).and_modify(|due| *due = (*due).min(at)).or_insert(at);
+        self.due.entry(session.into()).and_modify(|due| *due = (*due).min(at)).or_insert(at);
+        self.retry_pending.insert(session.into());
+        streak
+    }
+    fn settle(&mut self, session: &str) {
+        // A flush can schedule a retry and return Ok, or another worker can
+        // defer concurrently. Preserve the streak along with that pending wake.
+        if !self.retry_pending.contains(session) {
+            self.deferrals.remove(session);
+        }
     }
     fn take_ready(&mut self, now: std::time::Instant) -> Vec<String> {
-        let ready: Vec<_> = self.0.iter().filter(|(_, at)| **at <= now).map(|(session, _)| session.clone()).collect();
-        for session in &ready { self.0.remove(session); }
+        let ready: Vec<_> = self.due.iter().filter(|(_, at)| **at <= now).map(|(session, _)| session.clone()).collect();
+        for session in &ready { self.consume(session); }
         ready
+    }
+    fn consume(&mut self, session: &str) {
+        self.due.remove(session);
+        self.retry_pending.remove(session);
     }
 }
 const ADMISSION_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -610,8 +718,10 @@ fn changes() -> &'static (std::sync::Mutex<AdmissionChanges>, std::sync::Condvar
     CHANGES.get_or_init(Default::default)
 }
 pub fn changed(session: &str) {
+    // Independent of the admission worker's consumable change queue.
+    crate::asks::scheduler::busy_queue::invalidate(session);
     let (pending, wake) = changes();
-    pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.insert(session.into(), std::time::Instant::now());
+    pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).due.insert(session.into(), std::time::Instant::now());
     wake.notify_one();
 }
 /// Consecutive deferrals per session (r273 stab). A session whose admission
@@ -622,43 +732,32 @@ pub fn changed(session: &str) {
 /// minute, resets the streak.
 const ADMISSION_RETRY_MAX_SHIFT: u32 = 3;
 const ADMISSION_RETRY_STREAK_RESET: std::time::Duration = std::time::Duration::from_secs(60);
-fn deferrals() -> &'static std::sync::Mutex<BTreeMap<String, (u32, std::time::Instant)>> {
-    static DEFERRALS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, (u32, std::time::Instant)>>> = std::sync::OnceLock::new();
-    DEFERRALS.get_or_init(Default::default)
-}
-fn next_deferral(session: &str, now: std::time::Instant) -> (u32, std::time::Duration) {
-    let mut streaks = deferrals().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    streaks.retain(|_, (_, at)| now.saturating_duration_since(*at) < ADMISSION_RETRY_STREAK_RESET);
-    let entry = streaks.entry(session.into()).or_insert((0, now));
-    entry.0 = entry.0.saturating_add(1);
-    entry.1 = now;
-    let streak = entry.0;
-    // Two quick retries ride out a short hold; then 2 s, 4 s, 8 s.
-    (streak, ADMISSION_RETRY_DELAY * (1u32 << streak.saturating_sub(2).min(ADMISSION_RETRY_MAX_SHIFT)))
-}
-/// The admission pass for `session` completed: the next deferral starts at 1 s.
+/// Reset the streak after a completed admission pass with no outstanding retry.
 pub fn admission_settled(session: &str) {
-    deferrals().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(session);
+    changes().0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).settle(session);
 }
 /// A busy lifecycle fence is a temporary hold, not a consumed admission change.
 /// Returns how many consecutive deferrals this session has had (1 = first).
 pub fn retry_later(session: &str) -> u32 {
     let now = std::time::Instant::now();
-    let (streak, delay) = next_deferral(session, now);
     let (pending, wake) = changes();
-    pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retry(session, now + delay);
+    let streak = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retry(session, now);
     wake.notify_one();
     streak
 }
 /// `Some(streak)` when the error was a deferral (and a retry is scheduled).
 pub fn retry_deferred(session: &str, error: &anyhow::Error) -> Option<u32> {
-    error.is::<crate::asks::pause_admission::Deferred>().then(|| retry_later(session))
+    // The worker consumes the wake before reading the queue projection.
+    // Verifying the Ask store later need not generate another queue change.
+    // Keep the retry local to this session and reuse the bounded backoff.
+    (error.is::<crate::asks::pause_admission::Deferred>()
+        || error.is::<crate::asks::store::UnverifiedAskOverview>())
+    .then(|| retry_later(session))
 }
 pub fn take_change(session: &str) -> bool {
     let mut pending = changes().0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if pending.0.get(session).is_some_and(|at| *at <= std::time::Instant::now()) {
-        pending.0.remove(session); true
+    if pending.due.get(session).is_some_and(|at| *at <= std::time::Instant::now()) {
+        pending.consume(session); true
     } else { false }
 }
 pub fn take_changes() -> Vec<String> {
@@ -668,7 +767,7 @@ pub fn wait_for_changes(timeout: std::time::Duration) {
     let (pending, wake) = changes();
     let guard = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
-    let delay = guard.0.values().min().map(|at| at.saturating_duration_since(now).min(timeout)).unwrap_or(timeout);
+    let delay = guard.due.values().min().map(|at| at.saturating_duration_since(now).min(timeout)).unwrap_or(timeout);
     if !delay.is_zero() { let _ = wake.wait_timeout(guard, delay); }
 }
 #[derive(Default)]
@@ -815,12 +914,72 @@ pub(crate) fn current_turn(session: &str, asks: &AskState) -> Option<AdmissionCu
 #[cfg(test)]
 mod tests {
     #[test]
+    fn idle_owner_admission_retries_a_consumed_wake_only_for_unverified_ask_metadata() {
+        use crate::management::v2::user_input::{parse_user_input_submit_params, UserInputRepository};
+
+        let session = format!("cutex.admission-overview-{}", uuid::Uuid::new_v4());
+        let other = format!("{session}-other");
+        let root = std::env::temp_dir().join(&session);
+        let queue = UserInputRepository::open(&root).unwrap();
+        let input = parse_user_input_submit_params(&serde_json::json!({
+            "clientUserMessageId":"idle", "origin":{"kind":"other","clientId":"desktop"},
+            "strategy":"auto","input":[{"type":"text","text":"idle","text_elements":[]}]
+        })).unwrap();
+        // An absent store is allowed. A present but unverified one is not.
+        assert!(queue.list_admission(&session).unwrap().1.is_empty());
+        let asks = queue.ask_store();
+        asks.with_state(|state| state.next_seq += 1).unwrap();
+        // Enqueue requires a verified store. Simulate metadata becoming
+        // unavailable after the durable enqueue but before the worker lists it.
+        let _ = take_change(&session);
+        queue.enqueue_from_submit(&session, "thread", "request", &input).unwrap();
+        let db = rusqlite::Connection::open(root.join("asks/management-state.sqlite3")).unwrap();
+        assert_eq!(db.execute("UPDATE hot_store_meta SET verified=0 WHERE store='asks' AND verified=1", []).unwrap(), 1);
+        // Match run_admission: take the queue's change *before* listing.
+        assert!(take_change(&session));
+        let error = queue.list_admission(&session).unwrap_err().context("queue projection");
+        assert!(error.is::<crate::asks::store::UnverifiedAskOverview>());
+        assert!(!crate::asks::pause_admission::is_deferred(&error));
+        let fallback = asks.legacy_overview().unwrap_err();
+        assert!(fallback.is::<crate::asks::store::UnverifiedAskOverview>());
+        let start = std::time::Instant::now();
+        assert_eq!(retry_deferred(&session, &error), Some(1));
+        let due = changes().0.lock().unwrap().due[&session];
+        assert!(due >= start + ADMISSION_RETRY_DELAY);
+        assert!(retry_deferred(&session, &fallback).is_some());
+        assert_eq!(changes().0.lock().unwrap().due[&session], due);
+        changed(&other);
+        assert!(take_change(&other), "another session need not wait for this retry");
+        assert_eq!(db.execute("UPDATE hot_store_meta SET verified=1 WHERE store='asks' AND verified=0", []).unwrap(), 1);
+        // No fresh queue change, list, manual flush or owner request.
+        std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+        assert!(take_change(&session), "the only wake was lost");
+        assert!(!take_change(&session), "duplicate retry");
+        let (_, items, _, _) = queue.list_admission(&session).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].client_user_message_id, "idle");
+        admission_settled(&session);
+        let _ = take_change(&session);
+
+        // Unsupported formats, even with verified=0, remain hard errors.
+        assert_eq!(db.execute("UPDATE hot_store_meta SET format_version=999, verified=0 WHERE store='asks'", []).unwrap(), 1);
+        let bad = queue.list_admission(&session).unwrap_err();
+        assert!(bad.to_string().contains("unsupported"), "{bad:#}");
+        assert_eq!(retry_deferred(&session, &bad), None);
+        assert_eq!(retry_deferred(&session, &anyhow::anyhow!("refusing unverified ask rows")), None);
+        assert!(!changes().0.lock().unwrap().due.contains_key(&session));
+        drop(db);
+        drop(queue);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn idle_owner_admission_retry_coalesces_without_postponing_or_spinning() {
         let now = std::time::Instant::now();
         let due = now + super::ADMISSION_RETRY_DELAY;
         let mut changes = super::AdmissionChanges::default();
-        changes.retry("image", due);
-        for _ in 0..100 { changes.retry("image", due + super::ADMISSION_RETRY_DELAY); }
+        changes.retry("image", now);
+        for _ in 0..100 { changes.retry("image", now); }
         assert!(changes.take_ready(now).is_empty(), "deferred work must not hot-loop");
         assert_eq!(changes.take_ready(due), vec!["image"]);
         assert!(changes.take_ready(due + super::ADMISSION_RETRY_DELAY).is_empty(), "one wake only");
@@ -828,16 +987,31 @@ mod tests {
 
     #[test]
     fn repeated_deferrals_back_off_and_success_resets() {
-        let session = format!("cutex.admission-backoff-{}", uuid::Uuid::new_v4());
-        let now = std::time::Instant::now();
-        let delays: Vec<_> = (0..6).map(|_| super::next_deferral(&session, now).1.as_secs()).collect();
-        assert_eq!(delays, vec![1, 1, 2, 4, 8, 8], "bounded exponential backoff");
-        super::admission_settled(&session);
-        assert_eq!(super::next_deferral(&session, now), (1, super::ADMISSION_RETRY_DELAY));
+        use std::time::{Duration, Instant};
+
+        let session = "cutex.admission-backoff";
+        let mut changes = super::AdmissionChanges::default();
+        let mut now = Instant::now();
+        for (index, seconds) in [1, 1, 2, 4, 8, 8].into_iter().enumerate() {
+            assert_eq!(changes.retry(session, now), index as u32 + 1);
+            // run_admission settles an Ok result even if the flush deferred.
+            changes.settle(session);
+            assert!(changes.take_ready(now).is_empty());
+            let due = now + Duration::from_secs(seconds);
+            assert!(changes.take_ready(due - Duration::from_millis(1)).is_empty());
+            assert_eq!(changes.take_ready(due), [session]);
+            now = due;
+        }
+        // Another input arriving during a successful pass keeps its wake but
+        // does not inherit the successful pass's earlier backoff.
+        changes.due.insert(session.into(), now);
+        changes.settle(session);
+        assert_eq!(changes.take_ready(now), [session]);
+        assert_eq!(changes.retry(session, now), 1);
         // A quiet minute also starts a fresh streak.
-        let later = now + super::ADMISSION_RETRY_STREAK_RESET + std::time::Duration::from_secs(1);
-        assert_eq!(super::next_deferral(&session, later).0, 1);
-        super::admission_settled(&session);
+        now += super::ADMISSION_RETRY_STREAK_RESET;
+        assert_eq!(changes.take_ready(now), [session]);
+        assert_eq!(changes.retry(session, now), 1);
     }
 
     #[test]
@@ -845,7 +1019,7 @@ mod tests {
         let session = format!("cutex.admission-retry-{}", uuid::Uuid::new_v4());
         super::retry_deferred(&session, &anyhow::anyhow!("unrelated native failure"));
         assert!(!super::take_change(&session));
-        assert!(!super::changes().0.lock().unwrap().0.contains_key(&session));
+        assert!(!super::changes().0.lock().unwrap().due.contains_key(&session));
         super::retry_deferred(&session, &anyhow::Error::new(crate::asks::pause_admission::Deferred).context("projection"));
         assert!(!super::take_change(&session));
         super::changed(&session);
@@ -1242,6 +1416,24 @@ mod tests {
         drop(pin);
         super::super::admission_wait::clear(&session);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn owner_message_passes_a_queued_director_request_at_turn_end() {
+        let session = format!("director-queue-{}", uuid::Uuid::new_v4());
+        let id = format!("{}fixture", crate::member_requests::DIRECTOR_WAKE_PREFIX);
+        let mut admission = AdmissionSnapshot::default();
+        let mut queued: AdmissionNextStep = serde_json::from_value(serde_json::json!({
+            "id": id, "deliveryKind": "alarm", "enqueuedAt": "2026-12-20T00:00:00Z", "timing": "afterTurn"
+        })).unwrap();
+        queued.eligible = true;
+        admission.next_step.push(queued);
+        let state = AskState::default();
+        assert!(delivery_may_start_first(&session, &id, &state, false, &admission));
+        admission.items.push(item("owner", "later-owner-message", 2));
+        assert!(!delivery_may_start_first(&session, &id, &state, false, &admission));
+        admission.items.clear();
+        assert!(delivery_may_start_first(&session, &id, &state, false, &admission));
     }
 
     /// An explicit delegation pause holds ask results only (`ownerPause`);

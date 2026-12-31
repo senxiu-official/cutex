@@ -529,6 +529,12 @@ mod tests {
 
     #[test]
     fn daemon_guard_and_listener_refuse_strip_before_backup_or_write() {
+        // Concurrent process creation can inherit the lock until exec, after this test drops it.
+        if crate::test_support::test_runs_in_private_home(
+            "peers::strip::tests::daemon_guard_and_listener_refuse_strip_before_backup_or_write",
+        ) {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("cutex-strip-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("asks")).unwrap();
         let original = serde_json::to_vec(&fixture()).unwrap();

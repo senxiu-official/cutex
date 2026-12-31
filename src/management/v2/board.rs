@@ -310,6 +310,11 @@ fn active_memberships(
         .collect()
 }
 
+#[cfg(test)]
+pub(super) fn cold_board(context: ManagementRequestContext, repository: &EventRepository) -> Value {
+    collect(context, repository).unwrap()
+}
+
 fn collect(
     context: ManagementRequestContext,
     repository: &EventRepository,
@@ -333,7 +338,7 @@ fn collect(
     let now = Utc::now();
     let day = local_day(chrono::Local::now())?;
     let store = crate::asks::store::AskStore::open_default().ok();
-    let asks = store.as_ref().and_then(|s| s.shared().ok());
+    let asks = store.as_ref().and_then(|s| s.overview(crate::asks::overview::Scope::Active).ok());
     let today = store
         .as_ref()
         .filter(|_| asks.is_some())
@@ -347,6 +352,7 @@ fn collect(
         (Some(asks), Ok(pending), Ok(approvals), Ok(notifications)) => {
             let sources = NeedSources {
                 native: super::summary::answerable_native_requests(&sessions, pending),
+                workflow_steps: HashMap::new(),
                 approvals: approvals
                     .into_iter()
                     .filter(|a| a.state == crate::approvals::ApprovalState::Pending)
@@ -413,21 +419,19 @@ fn collect(
         .unwrap_or_default();
     let mut plans = BTreeMap::new();
     let mut goals = HashMap::new();
-    for (id, projection) in observations {
-        if let Some(goal) = projection.board_goal {
-            goals.insert(id.clone(), goal);
+    // Probe only listed sessions. Historical projections stay available
+    // for a later reappearance without making each board scan the journal.
+    for session in &sessions {
+        let Some(id) = session["cutexSessionId"].as_str() else { continue };
+        let Some(projection) = observations.get(id) else { continue };
+        if let Some(goal) = &projection.board_goal {
+            goals.insert(id.to_owned(), goal.clone());
         }
-        if let Some(plan) = projection.board_plan.filter(|p| {
-            sessions.iter().any(|s| {
-                s["cutexSessionId"] == id
-                    && s.pointer("/native/threadId").and_then(Value::as_str)
-                        == Some(p.thread_id.as_str())
-                    && s.pointer("/runtime/runtimeGeneration")
-                        .and_then(Value::as_u64)
-                        == Some(p.runtime_generation)
-            })
+        if let Some(plan) = projection.board_plan.as_ref().filter(|p| {
+            session.pointer("/native/threadId").and_then(Value::as_str) == Some(p.thread_id.as_str())
+                && session.pointer("/runtime/runtimeGeneration").and_then(Value::as_u64) == Some(p.runtime_generation)
         }) {
-            plans.insert(id,json!({"threadId":plan.thread_id,"turnId":plan.turn_id,"boardProgress":plan.progress,"updatedAt":plan.updated_at}));
+            plans.insert(id.to_owned(),json!({"threadId":plan.thread_id,"turnId":plan.turn_id,"boardProgress":plan.progress,"updatedAt":plan.updated_at}));
         }
     }
     for id in wanted {
@@ -480,6 +484,11 @@ impl Cache {
         Ok((body, etag))
     }
 }
+#[cfg(test)]
+pub(super) fn cold_cache_read(load: impl FnOnce() -> anyhow::Result<Value>) -> anyhow::Result<Arc<Value>> {
+    Mutex::new(Cache::default()).lock().unwrap().read("fixture", load).map(|v| v.0)
+}
+
 fn matches_etag(header: Option<&str>, etag: &str) -> bool {
     header.is_some_and(|s| {
         s.split(',')

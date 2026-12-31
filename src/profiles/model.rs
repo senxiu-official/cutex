@@ -540,12 +540,17 @@ pub struct CodezConfig {
         skip_serializing_if = "crate::config::agent_security::AgentSecurityConfig::is_default"
     )]
     pub agent_security: crate::config::agent_security::AgentSecurityConfig,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operation_link_facts: Vec<serde_json::Value>,
     /// Uploaded session attachments (size cap, retention).
     #[serde(
         default,
         skip_serializing_if = "crate::config::attachments::AttachmentSettings::is_default"
     )]
     pub attachments: crate::config::attachments::AttachmentSettings,
+    #[serde(default, skip_serializing_if = "crate::management::v2::file_data::Limits::is_default")]
+    pub file_transfer_limits: crate::management::v2::file_data::Limits,
     /// Input overflow → documents (render margin, quota, retention).
     #[serde(default, skip_serializing_if = "crate::config::documents::DocumentSettings::is_default")]
     pub documents: crate::config::documents::DocumentSettings,
@@ -585,6 +590,9 @@ pub struct CodezConfig {
     /// older ignore and drop it.
     #[serde(default, skip_serializing_if = "crate::config::agent_harness::AgentHarnessSettings::is_default")]
     pub agent_harness: crate::config::agent_harness::AgentHarnessSettings,
+    /// Host resource ceilings for command-based continuation waits.
+    #[serde(default, skip_serializing_if = "crate::config::ExternalCommandLimits::is_default")]
+    pub external_command_limits: crate::config::ExternalCommandLimits,
     /// Opt-in stable Responses prompt cache key for native agent launches
     /// (design 034, `promptCacheKey` in `/v2/settings`). Default off.
     #[serde(default, skip_serializing_if = "crate::config::prompt_cache_key::PromptCacheKeySettings::is_default")]
@@ -671,7 +679,9 @@ impl Default for CodezConfig {
             private_job_presentation: None,
             management_api_token: None,
             agent_security: Default::default(),
+            operation_link_facts: Vec::new(),
             attachments: Default::default(),
+            file_transfer_limits: Default::default(),
             documents: Default::default(),
             usage: Default::default(),
             management_listen: None,
@@ -681,6 +691,7 @@ impl Default for CodezConfig {
             notification_levels: Default::default(),
             session_store: Default::default(),
             agent_harness: Default::default(),
+            external_command_limits: Default::default(),
             prompt_cache_key: Default::default(),
             health: Default::default(),
             agent_short_ids: Default::default(),
@@ -699,6 +710,7 @@ fn default_claude_usage_refresh_minutes() -> u8 {
 }
 
 fn default_archive_delete_empty() -> bool {
+    // Missing in old configs means enabled. Fresh homes store false explicitly.
     true
 }
 

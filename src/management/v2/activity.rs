@@ -31,14 +31,16 @@ static ACTIVITY_RECORDER: OnceLock<ActivityRecorder> = OnceLock::new();
 
 /// Pure conversation projection shared by SessionResource and agent_list.
 /// observedAt is a read timestamp, never persisted as conversation activity.
-pub fn agent_projection(activity:Option<&SessionActivityState>,online:Option<bool>,busy:bool,generation:Option<u64>,now:chrono::DateTime<chrono::Utc>)->serde_json::Value {
+pub fn agent_projection(activity:Option<&SessionActivityState>,online:Option<bool>,busy:impl Into<Option<bool>>,generation:Option<u64>,now:chrono::DateTime<chrono::Utc>)->serde_json::Value {
+    // Presence callers know their boolean. Management also has an unconfirmed state.
+    let busy = busy.into();
     let last=activity.and_then(SessionActivityState::conversation_at).filter(|s|DateTime::parse_from_rfc3339(s).is_ok());
     let known=last.is_some();
-    let busy_since=activity.filter(|a|busy&&generation.is_some()&&a.runtime_generation==generation)
+    let busy_since=activity.filter(|a|busy==Some(true)&&generation.is_some()&&a.runtime_generation==generation)
         .and_then(|a|a.last_turn_started_at.as_deref());
     serde_json::json!({"lastActivityAt":last,"activitySource":if known{"conversation"}else{"unknown"},
         "observedAt":now.to_rfc3339(),"busySince":busy_since,
-        "activityStatus":match online{Some(false)=>"offline",Some(true) if busy=>"busy",Some(true) if known=>"idle",_=>"unknown"},
+        "activityStatus":match online{Some(false)=>"offline",Some(true) if busy==Some(true)=>"busy",Some(true) if busy==Some(false)&&known=>"idle",_=>"unknown"},
         "idleThresholdSeconds":7200})
 }
 

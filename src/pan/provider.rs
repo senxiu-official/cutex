@@ -1,19 +1,84 @@
-use super::store::{App, Auth, Secrets, Token};
+use super::store::{App, Auth, Secrets, Token, AUTH_LOCK};
 use super::*;
-use std::time::Duration;
+use crate::platform::lock_accounting::checked_operation;
+use std::time::{Duration, Instant};
+use ureq::unversioned::{
+    resolver::DefaultResolver,
+    transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport},
+};
+use uuid::Uuid;
+
+#[cfg(test)]
+mod concurrency_tests;
+
+const OAUTH_LOCK: &str = "auth-oauth.lock";
+const PROFILE_LOCK: &str = "auth-profile.lock";
+const REFRESH_WAIT: Duration = Duration::from_millis(250);
+
+#[derive(Debug)]
+struct DownloadIdleConnector;
+
+impl Connector<Box<dyn Transport>> for DownloadIdleConnector {
+    type Out = DownloadIdleTransport;
+
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        chained: Option<Box<dyn Transport>>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(DownloadIdleTransport))
+    }
+}
+
+// ureq 3.4 has a whole-body deadline but exposes the underlying socket wait.
+// Bound a silent body read without changing DNS, proxy, TLS or pooling.
+#[derive(Debug)]
+struct DownloadIdleTransport(Box<dyn Transport>);
+
+impl Transport for DownloadIdleTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> std::result::Result<(), ureq::Error> {
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, mut timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+        if timeout.reason == ureq::Timeout::RecvBody {
+            timeout.after = timeout.after.min(Duration::from_secs(20).into());
+        }
+        self.0.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Provider {
     api: String,
     oauth: String,
     test: bool,
+    #[cfg(test)]
+    mock_json: Option<Arc<MockJson>>,
 }
+#[cfg(test)]
+type MockJson = dyn Fn(&str, &[(&str, String)]) -> Result<Value> + Send + Sync;
+
 impl Provider {
     pub fn production() -> Self {
         Self {
             api: "https://pan.baidu.com".into(),
             oauth: "https://openapi.baidu.com".into(),
             test: false,
+            #[cfg(test)]
+            mock_json: None,
         }
     }
     #[cfg(test)]
@@ -22,9 +87,16 @@ impl Provider {
             api: base.into(),
             oauth: base.into(),
             test: true,
+            mock_json: None,
         }
     }
     pub fn agent(&self) -> Result<ureq::Agent> {
+        self.http_agent(false)
+    }
+    pub(super) fn transfer_agent(&self) -> Result<ureq::Agent> {
+        self.http_agent(true)
+    }
+    fn http_agent(&self, transfer: bool) -> Result<ureq::Agent> {
         let proxy = if self.test {
             crate::config::proxy_outbound::OutboundProxy::Direct
         } else {
@@ -32,9 +104,17 @@ impl Provider {
         };
         let builder = ureq::Agent::config_builder()
             .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(60)));
-        Ok(proxy
+            .http_status_as_error(false);
+        let builder = if transfer {
+            builder
+                .timeout_resolve(Some(Duration::from_secs(15)))
+                .timeout_connect(Some(Duration::from_secs(15)))
+                .timeout_send_request(Some(Duration::from_secs(15)))
+                .timeout_recv_response(Some(Duration::from_secs(30)))
+        } else {
+            builder.timeout_global(Some(Duration::from_secs(60)))
+        };
+        let config = proxy
             .apply(builder)
             .map_err(|_| {
                 Error::new(
@@ -43,20 +123,32 @@ impl Provider {
                     false,
                 )
             })?
-            .build()
-            .new_agent())
+            .build();
+        if transfer {
+            Ok(ureq::Agent::with_parts(
+                config,
+                DefaultConnector::default().chain(DownloadIdleConnector),
+                DefaultResolver::default(),
+            ))
+        } else {
+            Ok(config.new_agent())
+        }
     }
     fn json(&self, oauth: bool, path: &str, args: &[(&str, String)]) -> Result<Value> {
+        #[cfg(test)]
+        if let Some(mock) = &self.mock_json {
+            return mock(path, args);
+        }
         let base = if oauth { &self.oauth } else { &self.api };
         let mut url = url::Url::parse(&format!("{base}{path}"))
             .map_err(|_| Error::invalid("invalid provider address"))?;
         url.query_pairs_mut()
             .extend_pairs(args.iter().map(|(k, v)| (*k, v.as_str())));
-        let mut response = self
+        let mut response = checked_operation!(Http, self
             .agent()?
             .get(url.as_str())
             .header("User-Agent", "pan.baidu.com")
-            .call()
+            .call())
             .map_err(|_| {
                 Error::new(
                     "pan_network_error",
@@ -152,25 +244,22 @@ fn check(v: &Value) -> Result<()> {
     })
     .with_provider_reply(v))
 }
-fn needs_auth() -> Error {
+pub(super) fn needs_auth() -> Error {
     Error::new("pan_needs_auth", "Connect the Baidu account again", false)
+}
+fn auth_busy() -> Error {
+    Error::new(
+        "pan_connection_busy",
+        "A Baidu account operation is in progress",
+        true,
+    )
+}
+fn auth_not_found() -> Error {
+    Error::new("pan_not_found", "Authorization attempt not found", false)
 }
 impl Service {
     pub fn connection(&self) -> Result<Value> {
-        let _guard = self.lock("auth.lock")?;
-        let mut secrets = self.secrets()?;
-        if let Some(access) = secrets
-            .token
-            .as_ref()
-            .filter(|t| t.account.is_null())
-            .map(|t| t.access.clone())
-        {
-            if let Ok(account) = self.account_info(&access) {
-                secrets.token.as_mut().unwrap().account = account;
-                self.save_secrets(&secrets)?;
-            }
-        }
-        Ok(connection(&secrets))
+        Ok(connection(&self.enrich_account(None)?))
     }
     pub fn configure(&self, body: &Value) -> Result<Value> {
         let app: App = serde_json::from_value(body.clone())
@@ -181,8 +270,8 @@ impl Service {
         {
             return Err(Error::invalid("invalid application credentials"));
         }
-        let _guard = self.lock("auth.lock")?;
-        let mut secrets = self.secrets()?;
+        let _guard = self.lock(AUTH_LOCK)?;
+        let mut secrets = self.live_secrets()?;
         if secrets.token.is_some() {
             return Err(Error::new(
                 "pan_connection_busy",
@@ -192,11 +281,12 @@ impl Service {
         }
         secrets.app = Some(app);
         secrets.auth = None;
+        secrets.auth_operation = None;
         self.save_secrets(&secrets)?;
         Ok(connection(&secrets))
     }
     pub fn disconnect(&self) -> Result<Value> {
-        let _guard = self.lock("auth.lock")?;
+        let _guard = self.lock(AUTH_LOCK)?;
         // Hold the account lock while fencing creation of new jobs and
         // persisting cancellation of all existing active jobs.
         loop {
@@ -212,27 +302,40 @@ impl Service {
         Ok(json!({"disconnected":true}))
     }
     pub fn begin_auth(&self) -> Result<Value> {
-        let _guard = self.lock("auth.lock")?;
-        let mut s = self.secrets()?;
-        let app = s.app.as_ref().ok_or_else(|| {
-            Error::new(
-                "pan_not_configured",
-                "Configure the existing Baidu application first",
-                false,
-            )
-        })?;
-        if s.token.is_some() {
-            return Err(Error::new(
-                "pan_connection_busy",
-                "The account is already connected",
-                false,
-            ));
-        }
-        if let Some(a) = &s.auth {
-            if a.state == "pending" && a.expires > chrono::Utc::now().timestamp() {
-                return Ok(auth_view(a, &s));
+        let (app, operation, _oauth) = {
+            let _guard = self.lock(AUTH_LOCK)?;
+            let mut s = self.live_secrets()?;
+            let app = s.app.clone().ok_or_else(|| {
+                Error::new(
+                    "pan_not_configured",
+                    "Configure the existing Baidu application first",
+                    false,
+                )
+            })?;
+            if s.token.is_some() {
+                return Err(Error::new(
+                    "pan_connection_busy",
+                    "The account is already connected",
+                    false,
+                ));
             }
-        }
+            if let Some(a) = &s.auth {
+                if a.state == "pending" && a.expires > chrono::Utc::now().timestamp() {
+                    return Ok(auth_view(a, &s));
+                }
+            }
+            let oauth = self.try_lock(OAUTH_LOCK)?.ok_or_else(auth_busy)?;
+            let operation = self.claim_authorization(&mut s)?;
+            (app, operation, oauth)
+        };
+        let reply = self.request_device_code(&app);
+        let s = self.finish_authorization(operation, |s| {
+            s.auth = Some(reply?);
+            Ok(())
+        })?;
+        Ok(auth_view(s.auth.as_ref().unwrap(), &s))
+    }
+    fn request_device_code(&self, app: &App) -> Result<Auth> {
         let v = self.provider.json(
             true,
             "/oauth/2.0/device/code",
@@ -267,8 +370,8 @@ impl Service {
                 false,
             ));
         }
-        let auth = Auth {
-            id: uuid::Uuid::new_v4().to_string(),
+        Ok(Auth {
+            id: Uuid::new_v4().to_string(),
             code: get("device_code")?,
             url,
             user: get("user_code")?,
@@ -278,39 +381,48 @@ impl Service {
             next_poll: 0,
             state: "pending".into(),
             error: None,
-        };
-        s.auth = Some(auth.clone());
-        self.save_secrets(&s)?;
-        Ok(auth_view(&auth, &s))
+        })
     }
     pub fn poll_auth(&self, id: &str) -> Result<Value> {
-        let _guard = self.lock("auth.lock")?;
-        let mut s = self.secrets()?;
-        let mut auth =
-            s.auth.clone().filter(|a| a.id == id).ok_or_else(|| {
-                Error::new("pan_not_found", "Authorization attempt not found", false)
-            })?;
-        if auth.state != "pending" {
-            return Ok(auth_view(&auth, &s));
-        }
-        let at = chrono::Utc::now().timestamp();
-        if at >= auth.expires {
-            auth.state = "expired".into();
-        } else if at >= auth.next_poll {
+        let (app, mut auth, at, operation, oauth) = {
+            let _guard = self.lock(AUTH_LOCK)?;
+            let mut s = self.live_secrets()?;
+            let mut auth = s
+                .auth
+                .clone()
+                .filter(|a| a.id == id)
+                .ok_or_else(auth_not_found)?;
+            let at = chrono::Utc::now().timestamp();
+            if auth.state != "pending" || (at < auth.next_poll && at < auth.expires) {
+                return Ok(auth_view(&auth, &s));
+            }
+            let Some(oauth) = self.try_lock(OAUTH_LOCK)? else {
+                return Ok(auth_view(&auth, &s));
+            };
+            if at >= auth.expires {
+                auth.state = "expired".into();
+                s.auth = Some(auth.clone());
+                self.save_secrets(&s)?;
+                return Ok(auth_view(&auth, &s));
+            }
+            let app = s.app.clone().ok_or_else(needs_auth)?;
             auth.next_poll = at + auth.interval;
             s.auth = Some(auth.clone());
-            self.save_secrets(&s)?;
-            let app = s.app.as_ref().ok_or_else(needs_auth)?;
-            let v = self.provider.json(
-                true,
-                "/oauth/2.0/token",
-                &[
-                    ("grant_type", "device_token".into()),
-                    ("code", auth.code.clone()),
-                    ("client_id", app.client_id.clone()),
-                    ("client_secret", app.client_secret.clone()),
-                ],
-            )?;
+            let operation = self.claim_authorization(&mut s)?;
+            (app, auth, at, operation, oauth)
+        };
+        let reply = self.provider.json(
+            true,
+            "/oauth/2.0/token",
+            &[
+                ("grant_type", "device_token".into()),
+                ("code", auth.code.clone()),
+                ("client_id", app.client_id),
+                ("client_secret", app.client_secret),
+            ],
+        );
+        let s = self.finish_authorization(operation, |s| {
+            let v = reply?;
             match v["error"].as_str() {
                 Some("authorization_pending") => {}
                 Some("slow_down") => {
@@ -323,20 +435,23 @@ impl Service {
                     auth.error = Some(needs_auth());
                 }
                 None => {
-                    let token = self.token_from(&v)?;
-                    let access = token.access.clone();
-                    s.token = Some(token);
+                    s.token = Some(self.token_from(&v, operation)?);
                     auth.state = "connected".into();
-                    s.auth = Some(auth.clone());
-                    self.save_secrets(&s)?;
-                    if let Ok(account) = self.account_info(&access) {
-                        s.token.as_mut().unwrap().account = account;
-                    }
                 }
             }
+            s.auth = Some(auth.clone());
+            Ok(())
+        })?;
+        drop(oauth);
+        if auth.state == "connected" {
+            let current = self.enrich_account(Some(operation))?;
+            let auth = current
+                .auth
+                .as_ref()
+                .filter(|a| a.id == id)
+                .ok_or_else(auth_not_found)?;
+            return Ok(auth_view(auth, &current));
         }
-        s.auth = Some(auth.clone());
-        self.save_secrets(&s)?;
         Ok(auth_view(&auth, &s))
     }
     pub fn authorize_code(&self, body: &Value) -> Result<Value> {
@@ -351,39 +466,75 @@ impl Service {
         if code.code.is_empty() || code.redirect_uri.is_empty() {
             return Err(Error::invalid("code and redirectUri required"));
         }
-        let _guard = self.lock("auth.lock")?;
-        let mut s = self.secrets()?;
-        if s.token.is_some() {
-            return Err(Error::new(
-                "pan_connection_busy",
-                "Disconnect before replacing account authorization",
-                false,
-            ));
-        }
-        let app = s.app.as_ref().ok_or_else(needs_auth)?;
-        let v = self.provider.json(
+        let (app, operation, oauth) = {
+            let _guard = self.lock(AUTH_LOCK)?;
+            let mut s = self.live_secrets()?;
+            if s.token.is_some() {
+                return Err(Error::new(
+                    "pan_connection_busy",
+                    "Disconnect before replacing account authorization",
+                    false,
+                ));
+            }
+            let app = s.app.clone().ok_or_else(needs_auth)?;
+            let oauth = self.try_lock(OAUTH_LOCK)?.ok_or_else(auth_busy)?;
+            let operation = self.claim_authorization(&mut s)?;
+            (app, operation, oauth)
+        };
+        let reply = self.provider.json(
             true,
             "/oauth/2.0/token",
             &[
                 ("grant_type", "authorization_code".into()),
                 ("code", code.code),
                 ("redirect_uri", code.redirect_uri),
-                ("client_id", app.client_id.clone()),
-                ("client_secret", app.client_secret.clone()),
+                ("client_id", app.client_id),
+                ("client_secret", app.client_secret),
             ],
-        )?;
-        check(&v)?;
-        s.token = Some(self.token_from(&v)?);
-        s.auth = None;
-        self.save_secrets(&s)?;
-        let access = s.token.as_ref().unwrap().access.clone();
-        if let Ok(account) = self.account_info(&access) {
-            s.token.as_mut().unwrap().account = account;
-            self.save_secrets(&s)?;
+        );
+        self.finish_authorization(operation, |s| {
+            let v = reply?;
+            check(&v)?;
+            s.token = Some(self.token_from(&v, operation)?);
+            s.auth = None;
+            Ok(())
+        })?;
+        drop(oauth);
+        let s = self.enrich_account(Some(operation))?;
+        if !s
+            .token
+            .as_ref()
+            .is_some_and(|t| t.connection_id == operation)
+        {
+            return Err(needs_auth());
         }
         Ok(connection(&s))
     }
-    fn token_from(&self, v: &Value) -> Result<Token> {
+    // Hold the OAuth lock until the claim has been committed or invalidated.
+    // A stale result cannot write credentials after configure or disconnect.
+    fn claim_authorization(&self, secrets: &mut Secrets) -> Result<Uuid> {
+        let operation = Uuid::new_v4();
+        secrets.auth_operation = Some(operation);
+        self.save_secrets(secrets)?;
+        Ok(operation)
+    }
+    fn finish_authorization(
+        &self,
+        operation: Uuid,
+        apply: impl FnOnce(&mut Secrets) -> Result<()>,
+    ) -> Result<Secrets> {
+        let _guard = self.lock(AUTH_LOCK)?;
+        let mut secrets = self.secrets()?;
+        if secrets.auth_operation != Some(operation) {
+            return Err(auth_not_found());
+        }
+        secrets.auth_operation = None;
+        let result = apply(&mut secrets);
+        self.save_secrets(&secrets)?;
+        result?;
+        Ok(secrets)
+    }
+    fn token_from(&self, v: &Value, connection_id: Uuid) -> Result<Token> {
         let access = v["access_token"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -403,7 +554,41 @@ impl Service {
                     .unwrap_or(2592000)
                     .clamp(1, 31536000),
             account: Value::Null,
+            connection_id,
+            revision: 0,
+            refreshing: false,
         })
+    }
+    fn enrich_account(&self, expected: Option<Uuid>) -> Result<Secrets> {
+        let (connection_id, access, _profile) = {
+            let _guard = self.lock(AUTH_LOCK)?;
+            let s = self.live_secrets()?;
+            let Some(token) = s.token.as_ref().filter(|t| {
+                t.account.is_null()
+                    && !t.refreshing
+                    && expected.is_none_or(|id| t.connection_id == id)
+            }) else {
+                return Ok(s);
+            };
+            let Some(profile) = self.try_lock(PROFILE_LOCK)? else {
+                return Ok(s);
+            };
+            (token.connection_id, token.access.clone(), profile)
+        };
+        let account = self.account_info(&access);
+        let _guard = self.lock(AUTH_LOCK)?;
+        let mut s = self.live_secrets()?;
+        if let Ok(account) = account {
+            if let Some(token) = s
+                .token
+                .as_mut()
+                .filter(|t| t.connection_id == connection_id && t.account.is_null())
+            {
+                token.account = account;
+                self.save_secrets(&s)?;
+            }
+        }
+        Ok(s)
     }
     fn account_info(&self, access: &str) -> Result<Value> {
         let mut user = self.provider.json(
@@ -433,74 +618,102 @@ impl Service {
         Ok(account)
     }
     pub(super) fn access_token(&self) -> Result<String> {
-        let _guard = self.lock("auth.lock")?;
-        let mut s = self.secrets()?;
-        let token = s.token.as_ref().ok_or_else(needs_auth)?;
-        if token.expires > chrono::Utc::now().timestamp() + 60 {
-            return Ok(token.access.clone());
-        }
-        let app = s.app.as_ref().ok_or_else(needs_auth)?;
+        Ok(self.access_token_for(None)?.access)
+    }
+    fn access_token_for(&self, mut expected: Option<Uuid>) -> Result<Token> {
+        let deadline = Instant::now() + REFRESH_WAIT;
+        let (app, token, _refresh) = loop {
+            let guard = self.lock(AUTH_LOCK)?;
+            let mut s = self.live_secrets()?;
+            let token = s.token.as_mut().ok_or_else(needs_auth)?;
+            if *expected.get_or_insert(token.connection_id) != token.connection_id {
+                return Err(needs_auth());
+            }
+            if !token.refreshing && token.expires > chrono::Utc::now().timestamp() + 60 {
+                return Ok(token.clone());
+            }
+            // A live refreshing marker may turn orphaned after live_secrets().
+            // Recheck it on the next iteration instead of replaying it.
+            if !token.refreshing {
+                if let Some(refresh) = self.try_refresh_lock()? {
+                    let app = s.app.clone().ok_or_else(needs_auth)?;
+                    token.refreshing = true;
+                    let token = token.clone();
+                    self.save_secrets(&s)?;
+                    break (app, token, refresh);
+                }
+            }
+            drop(guard);
+            if Instant::now() >= deadline {
+                return Err(auth_busy());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let reply = self.provider.json(
             true,
             "/oauth/2.0/token",
             &[
                 ("grant_type", "refresh_token".into()),
                 ("refresh_token", token.refresh.clone()),
-                ("client_id", app.client_id.clone()),
-                ("client_secret", app.client_secret.clone()),
+                ("client_id", app.client_id),
+                ("client_secret", app.client_secret),
             ],
         );
-        // A failed/uncertain rotating refresh cannot safely be replayed.
-        let v = match reply {
-            Ok(v) if v["access_token"].is_string() && v["refresh_token"].is_string() => v,
-            _ => {
-                s.token = None;
-                s.auth = None;
-                self.save_secrets(&s)?;
-                return Err(needs_auth());
-            }
-        };
-        let old_account = token.account.clone();
-        let new = Token {
-            access: v["access_token"].as_str().unwrap().into(),
-            refresh: v["refresh_token"].as_str().unwrap().into(),
-            expires: chrono::Utc::now().timestamp()
-                + v["expires_in"]
-                    .as_i64()
-                    .unwrap_or(2592000)
-                    .clamp(1, 31536000),
-            account: old_account,
-        };
-        let access = new.access.clone();
-        s.token = Some(new);
+        let _guard = self.lock(AUTH_LOCK)?;
+        let mut s = self.secrets()?;
+        let current = s
+            .token
+            .as_ref()
+            .filter(|current| current.refreshing && current.same_revision(&token))
+            .ok_or_else(needs_auth)?;
+        let result = reply.and_then(|reply| self.token_from(&reply, current.connection_id));
+        if let Ok(mut new) = result {
+            new.account = current.account.clone();
+            new.revision = current.revision + 1;
+            s.token = Some(new.clone());
+            self.save_secrets(&s)?;
+            return Ok(new);
+        }
+        // Invalid or uncertain refreshes require reconnecting. If saving the
+        // cleared state fails, the persisted marker still forbids replay.
+        s.token = None;
+        s.auth = None;
         self.save_secrets(&s)?;
-        Ok(access)
+        Err(needs_auth())
     }
     pub(super) fn call(&self, path: &str, args: &[(&str, String)]) -> Result<Value> {
-        let mut token = self.access_token()?;
+        let mut token = self.access_token_for(None)?;
         let mut args = args.to_vec();
-        args.push(("access_token", token.clone()));
+        args.push(("access_token", token.access.clone()));
         let mut v = self.provider.json(false, path, &args)?;
         if matches!(provider_errno(&v), Some(20016 | 111)) {
             {
-                let _guard = self.lock("auth.lock")?;
+                let _guard = self.lock(AUTH_LOCK)?;
                 let mut s = self.secrets()?;
-                if let Some(current) = s.token.as_mut() {
-                    if current.access == token {
-                        current.expires = 0;
-                        self.save_secrets(&s)?;
-                    }
+                if let Some(current) = s
+                    .token
+                    .as_mut()
+                    .filter(|current| !current.refreshing && current.same_revision(&token))
+                {
+                    current.expires = 0;
+                    self.save_secrets(&s)?;
                 }
             }
-            token = self.access_token().map_err(|e| e.with_provider_reply(&v))?;
-            args.last_mut().unwrap().1 = token.clone();
+            token = self
+                .access_token_for(Some(token.connection_id))
+                .map_err(|e| e.with_provider_reply(&v))?;
+            args.last_mut().unwrap().1 = token.access.clone();
             v = self.provider.json(false, path, &args)?;
         }
         if let Err(e) = check(&v) {
             if e.code == "pan_needs_auth" {
-                let _guard = self.lock("auth.lock")?;
+                let _guard = self.lock(AUTH_LOCK)?;
                 let mut s = self.secrets()?;
-                if s.token.as_ref().is_some_and(|t| t.access == token) {
+                if s
+                    .token
+                    .as_ref()
+                    .is_some_and(|current| !current.refreshing && current.same_revision(&token))
+                {
                     s.token = None;
                     s.auth = None;
                     self.save_secrets(&s)?;

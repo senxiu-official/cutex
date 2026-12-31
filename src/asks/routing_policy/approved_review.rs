@@ -35,7 +35,7 @@ pub(super) fn ensure_grant(
     {
         return Ok(false);
     }
-    let Some(project) = ask.project_id.as_deref() else {
+    let Some(project) = routing_project(ask) else {
         return Ok(false);
     };
     if state.routing.policy(project).member_mode != MemberMode::ApprovalRequired {
@@ -64,7 +64,7 @@ pub(super) fn ensure_grant(
     };
     if root_ref.host_id() != host
         || !state.asks.get(root_ref.id()).is_some_and(|root_ask| {
-            root_ask.remote.is_none() && root_ask.project_id.as_deref() == Some(project)
+            root_ask.remote.is_none() && routing_project(root_ask) == Some(project)
         })
     {
         return Ok(false);
@@ -79,11 +79,13 @@ pub(super) fn ensure_grant(
     if request.target_ref.host_id() != host {
         return Ok(false);
     }
-    // Both participants must still be local members, not merely linked/visible.
-    for reference in [requester, &request.target_ref] {
+    // This exact, one-use grant never establishes contact. Admission still
+    // requires the link or delegate right, and context_of checks the target.
+    for (reference, member_project) in [(requester, project),
+        (&request.target_ref, ask.project_id.as_deref().unwrap_or(project))] {
         if trusted_context(
             snapshot,
-            project,
+            member_project,
             RoutingActor::Agent {
                 reference: reference.clone(),
                 name: None,

@@ -30,6 +30,8 @@ SUMMARY_CHARS = 4000
 # A terminal task_updated / SubagentStop waits this long for the task_notification
 # that carries the summary before the notice goes out without it.
 NOTICE_GRACE_SECONDS = 3.0
+# A task notification can precede the CLI's final transcript flush.
+RESUME_USAGE_FLUSH_SECONDS = 0.5
 SHELL_NOTICE_SECONDS = 60.0
 SHELL_BATCH = 20
 
@@ -157,6 +159,8 @@ class RuntimeTasks:
 
     async def child_stopped(self, agent_id):
         row = self.rows.get(agent_id)
+        if row and row.get('_resumeId'):
+            return  # The authenticated SDK run notification supplies the status and final usage.
         if row and row['status'] not in TERMINAL:
             row['status'] = 'completed'
             await self.activity(row, 'completed')
@@ -230,6 +234,19 @@ class RuntimeTasks:
             await self.engine.emit(self.tid, 'claude/task/updated', {'threadId': self.tid, 'task': self._public(row)})
             row.pop('notifyParent', None)
 
+    async def _finish_resume(self, row):
+        completion = row.pop('_resumeCompletion', None)
+        if completion is None:
+            return
+        timer = self.timers.pop(row['taskId'], None)
+        if timer is not None:
+            timer.cancel()
+        run_id, call_id, status, summary = completion
+        await self._ended(row, summary, final=True)
+        self.engine.subagents.native_finished(self.tid, self.sid, row['taskId'], run_id, call_id, status)
+        await self.engine.emit(self.tid, 'claude/task/updated', {'threadId': self.tid, 'task': self._public(row)})
+        row.pop('notifyParent', None)
+
     async def _usage(self, row):
         """Background subagent usage is billed to its origin turn (best effort)."""
         subagents = getattr(self.engine, 'subagents', None)
@@ -237,9 +254,14 @@ class RuntimeTasks:
         if subagents is None or add is None:
             return
         try:
-            usage = subagents.take_usage(self.sid, row['taskId'])
+            resume_id = row.get('_resumeId')
+            usage = (subagents.take_usage(self.sid, row['taskId'], after=row['_usageBaseline'])
+                     if resume_id else subagents.take_usage(self.sid, row['taskId']))
             if usage and row.get('turnId'):
-                await add(self.tid, row['turnId'], row['taskId'], usage)
+                if resume_id:
+                    await add(self.tid, row['turnId'], row['taskId'], usage, resume_id=resume_id)
+                else:
+                    await add(self.tid, row['turnId'], row['taskId'], usage)
         except Exception as exc:  # A late frame must never fail the reader.
             print(f'claude runtime {self.tid}: background usage not recorded ({type(exc).__name__})', file=sys.stderr)
 
@@ -280,7 +302,12 @@ class RuntimeTasks:
         also waits for the next `thread/resume` (`Store.recovered_events`): cutex's
         observer may be reconnecting (a management restart); cutex queues it once."""
         for row in list(self.rows.values()):
-            if row.get('background') and row['status'] not in TERMINAL and not row.get('ownedBySubagent'):
+            if row.get('_resumeCompletion'):
+                await self._finish_resume(row)
+            unfinished = row['status'] not in TERMINAL or (row.get('_resumeId') and not row.get('_closed'))
+            if unfinished and row.get('_nativeRunId'):
+                self.engine.subagents.stop_requested(self.tid, self.sid, row['taskId'])
+            if unfinished and row.get('background') and not row.get('ownedBySubagent'):
                 row['status'] = 'lost'
                 row['_reason'] = reason
                 await self._ended(row, final=True)
@@ -304,6 +331,26 @@ class RuntimeTasks:
         if not isinstance(task_id, str) or not task_id or len(task_id) > 256:
             return False
         row = self.rows.get(task_id)
+        run_id = field(message, 'run_id')
+        call_id = field(message, 'tool_use_id')
+        bridge = self._bridge()
+        subagents = getattr(self.engine, 'subagents', None)
+        direct_start = (
+            subtype == 'task_started' and field(message, 'session_id') == self.sid
+            and field(message, 'task_type') == 'local_agent' and field(message, 'spawn_depth') == 1
+            and not field(message, 'parent_task_id') and not field(message, 'owned_by_subagent')
+            and isinstance(run_id, str) and 0 < len(run_id) <= 256 and isinstance(call_id, str))
+        resume = None
+        if bridge is not None and task_id in bridge.pending_resumes and subtype == 'task_started':
+            if (direct_start and field(message, 'is_backgrounded') is True
+                    and (row is None or (run_id != row.get('_nativeRunId') and row['status'] in TERMINAL))):
+                resume = bridge.adopt_resume(task_id, call_id)
+            if resume is None:
+                pending = bridge.pending_resumes[task_id]
+                subagents.reject_resume_start(self.tid, self.sid, task_id, pending[0])
+                return True
+        if row and row.get('_nativeRunId') and subtype != 'task_started' and run_id != row['_nativeRunId']:
+            return True
         first = row is None
         if first:
             # Only a start frame has evidence tying a task to the current turn.
@@ -311,7 +358,19 @@ class RuntimeTasks:
                    'taskType': field(message, 'task_type'), 'status': 'running'}
             self.rows[task_id] = row
         restarted = False
-        if subtype == 'task_started' and not first and row['status'] in TERMINAL and row.get('background'):
+        if resume is not None:
+            _, origin, spawn, baseline, prompt = resume
+            timer = self.timers.pop(task_id, None)
+            if timer is not None:
+                timer.cancel()
+            row.clear()
+            notice_id = subagents.resume_notice_id(task_id, call_id)
+            row.update(taskId=task_id, turnId=origin[0], taskType='local_agent', status='running',
+                       background=True, _originBinding=origin, _spawnCallId=spawn, _resumeId=notice_id,
+                       _noticeId=notice_id, _usageBaseline=baseline)
+            await subagents.resume_started(self.tid, self.sid, task_id, spawn, call_id, origin[0], run_id, prompt)
+            restarted = True
+        elif subtype == 'task_started' and not first and row['status'] in TERMINAL and row.get('background'):
             # CLI can finish a child while its background shell runs, then start
             # the same spawn again when the shell completes. Only a fresh SDK
             # start tied to that proven spawn may restore its original binding.
@@ -322,7 +381,11 @@ class RuntimeTasks:
                     or field(message, 'tool_use_id') != row.get('toolUseId')
                     or field(message, 'task_type') not in AGENT_TYPES
                     or field(message, 'is_backgrounded') is not True or bridge is None
-                    or not bridge.resume_background(task_id, row.get('_originBinding'))):
+                    or (row.get('_nativeRunId') and (not direct_start or run_id == row['_nativeRunId']))):
+                return True
+            if row.get('_resumeCompletion'):
+                await self._finish_resume(row)
+            if not bridge.resume_background(task_id, row.get('_originBinding')):
                 return True
             timer = self.timers.pop(task_id, None)
             if timer is not None:
@@ -334,7 +397,9 @@ class RuntimeTasks:
             restarted = True
             subagents = getattr(self.engine, 'subagents', None)
             if subagents is not None:
-                await subagents.background_restarted(self.sid, task_id, row['toolUseId'])
+                await subagents.background_restarted(self.sid, task_id, row.get('_spawnCallId', row['toolUseId']))
+        elif subtype == 'task_started' and row.get('_nativeRunId'):
+            return True  # A duplicate or unrelated start cannot change a running child's binding.
         if subtype == 'task_started':
             start_uuid = field(message, 'uuid')
             if isinstance(start_uuid, str) and start_uuid and len(row.setdefault('_startUuids', set())) < 4096:
@@ -390,15 +455,31 @@ class RuntimeTasks:
         if subtype == 'task_started' and (first or restarted):
             await self.activity(row, 'started')
         if subtype == 'task_started' and row.get('toolUseId') and row.get('taskType') in AGENT_TYPES:
-            await self._transcript_seen(task_id, row.get('turnId'), row['toolUseId'])
+            spawn = row.get('_spawnCallId', row['toolUseId'])
+            if not row.get('_resumeId'):
+                await self._transcript_seen(task_id, row.get('turnId'), spawn)
+            if direct_start and subagents is not None:
+                verified = resume is not None or subagents.native_started(
+                    self.tid, self.sid, task_id, spawn, run_id, restarted=restarted)
+                if verified or row.get('_nativeRunId'):
+                    row['_nativeRunId'] = run_id
         elif row['status'] in TERMINAL and (previous not in TERMINAL or corrected_failure):
             await self.activity(row, 'completed' if row['status'] == 'completed' else 'interrupted')
         elif subtype == 'task_progress' and previous not in TERMINAL:
             await self.activity(row, 'interacted')
-        if row.get('background') and row['status'] in TERMINAL:
+        notification = subtype == 'task_notification'
+        if (notification and subagents is not None and row.get('_nativeRunId')
+                and field(message, 'session_id') == self.sid and call_id == row.get('toolUseId')):
+            if row.get('_resumeId') and status in TERMINAL and not row.get('_closed'):
+                if not row.get('_resumeCompletion'):
+                    row['_resumeCompletion'] = (run_id, call_id, status, field(message, 'summary'))
+                    self.timers[task_id] = asyncio.get_running_loop().call_later(
+                        RESUME_USAGE_FLUSH_SECONDS, lambda: asyncio.ensure_future(self._finish_resume(row)))
+                return True
+            subagents.native_finished(self.tid, self.sid, task_id, run_id, call_id, status)
+        if row.get('background') and row['status'] in TERMINAL and not row.get('_resumeId'):
             # The summary (the subagent's final reply, or the command's) only goes to
             # the parent, in notifyParent; never into the task row itself.
-            notification = subtype == 'task_notification'
             await self._ended(row, field(message, 'summary') if notification else None, final=notification)
         # Deliberately omit summary, output_file and arbitrary patch fields from
         # public diagnostics; the full text belongs to native session history.

@@ -1,16 +1,27 @@
 //! Current project pause membership at existing admission reservations.
 //!
-//! Lock order: session operation lane (where required) -> roster authority
+//! Owner admission reads committed snapshots in `owner`. For mutations and
+//! background work: session operation lane (where required) -> roster authority
 //! fence -> AskStore -> existing subordinate repositories. No runtime IO in
 //! these callbacks. Predicates over AskState remain pure.
 use crate::agent_management::{AgentManagementSnapshot, AgentManagementStore};
 use super::store::{AskState, AskStore};
+use crate::management::v2::control_timing::admission::{authority_scope, Phase, Reason};
+
+mod owner;
+#[cfg(test)]
+mod prepared_tests;
+pub use owner::{owner_gate, owner_migration, owner_migration_blocked, reserve_owner};
+pub(crate) use owner::{owner_start_recheck, owner_start_view};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission<T> { Ready(T), Deferred }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate { Open, Paused, Deferred }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerMigration { Clear, Migrating, Unverified }
 
 #[derive(Debug)]
 pub struct Deferred;
@@ -47,6 +58,7 @@ thread_local! {
 #[track_caller]
 pub fn acquire_worker_fence()->anyhow::Result<()> {
     if worker_fence_held() {return Ok(());}
+    let _wait = Phase::WorkerLockWait.start();
     let fence=AgentManagementStore::open_default()?.lock_mutations()?;
     WORKER_FENCE.with(|held|*held.borrow_mut()=Some(fence));
     Ok(())
@@ -66,14 +78,56 @@ pub fn worker_fence_held()->bool {
 /// very bridge worker. No role-action maintenance/pruning belongs on this path.
 pub fn try_with_authority<T>(run:impl FnOnce(&AgentManagementSnapshot)->anyhow::Result<T>)->anyhow::Result<Admission<T>> {
     let roster=AgentManagementStore::open_default()?;
+    let prepare = Phase::AuthorityPrepare.start();
+    let probe = match roster.presence_directory_probe() {
+        Ok(probe) => probe,
+        Err(e) if crate::management::v2::hot_store::ask_changes::PauseReader::busy(&e) => {
+            Reason::SqliteBusy.count();
+            return Ok(Admission::Deferred);
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(snapshot) = roster.try_authority_directory()? else { return Ok(Admission::Deferred) };
+    let Some(deleted) = crate::agent_management::pending_forget::Prepared::read()? else {
+        Reason::PositionChanged.count();
+        return Ok(Admission::Deferred)
+    };
+    drop(prepare);
+    #[cfg(test)]
+    prepared_tests::before_authority();
     // Under the owner admission worker's fence this succeeds (store.rs).
-    let Some(_fence)=roster.try_lock_delivery_mutations()? else {return Ok(Admission::Deferred)};
-    let snapshot=roster.directory_snapshot_shared()?;
-    crate::director_address::with_authority_snapshot(&snapshot,||run(&snapshot)).map(Admission::Ready)
+    let wait = Phase::AuthorityLockWait.start();
+    let Some(_fence)=roster.try_lock_delivery_mutations()? else {
+        Reason::AuthorityBusy.count();
+        return Ok(Admission::Deferred);
+    };
+    drop(wait);
+    let _hold = Phase::AuthorityHold.start();
+    let _scope = authority_scope();
+    match probe() {
+        Ok(true) if deleted.current()? => {}
+        Ok(_) => { Reason::PositionChanged.count(); return Ok(Admission::Deferred); }
+        Err(e) if crate::management::v2::hot_store::ask_changes::PauseReader::busy(&e) => {
+            Reason::SqliteBusy.count();
+            return Ok(Admission::Deferred);
+        }
+        Err(e) => return Err(e),
+    }
+    deleted.with_ids(|| crate::director_address::with_authority_snapshot(&snapshot,||run(&snapshot))).map(Admission::Ready)
 }
 
 pub fn try_with_state<T>(store:&AskStore,run:impl FnOnce(&mut AskState,&AgentManagementSnapshot)->T)->anyhow::Result<Admission<T>> {
-    try_with_authority(|snapshot|with_state_in(store,snapshot,run))
+    let _admission = Phase::FinalAdmission.start();
+    match try_with_authority(|snapshot| {
+        let deleted = crate::agent_management::pending_forget::pending();
+        store.try_with_state(|state| {
+            reconcile_with_deleted(state, snapshot, &deleted);
+            run(state, snapshot)
+        })
+    })? {
+        Admission::Ready(Some(result)) => Ok(Admission::Ready(result)),
+        Admission::Ready(None) | Admission::Deferred => Ok(Admission::Deferred),
+    }
 }
 
 /// Production boundary. Never infer that a fence is unnecessary from a prior
@@ -91,6 +145,25 @@ pub fn with_state_or<T>(store:&AskStore,deferred:T,run:impl FnOnce(&mut AskState
     match try_with_state(store,run)? {Admission::Ready(result)=>Ok(result),Admission::Deferred=>Ok(deferred)}
 }
 
+/// The entire reservation, including its return value, must be discardable.
+/// As with an initially busy fence, the caller leaves the results pending.
+pub(super) fn try_result_reservation<T>(
+    store: &AskStore, edit: impl FnOnce(&mut AskState) -> Option<T>,
+) -> anyhow::Result<Option<T>> {
+    let _admission = Phase::FinalAdmission.start();
+    let queue = store.queue_repository()?;
+    match try_with_authority(|snapshot| {
+        let deleted = crate::agent_management::pending_forget::pending();
+        store.try_admission_draft(&queue, |state| {
+            reconcile_with_deleted(state, snapshot, &deleted);
+            edit(state)
+        })
+    })? {
+        Admission::Ready(value) => Ok(value.flatten()),
+        Admission::Deferred => Ok(None),
+    }
+}
+
 /// The caller already holds the roster mutation fence. This function never
 /// acquires it recursively and does not read a roster/Directory under AskStore.
 pub fn with_state_in<T>(
@@ -98,8 +171,9 @@ pub fn with_state_in<T>(
     snapshot: &AgentManagementSnapshot,
     run: impl FnOnce(&mut AskState, &AgentManagementSnapshot) -> T,
 ) -> anyhow::Result<T> {
+    let deleted = crate::agent_management::pending_forget::pending();
     store.with_state(|state| {
-        reconcile_in(state, snapshot);
+        reconcile_with_deleted(state, snapshot, &deleted);
         run(state, snapshot)
     })
 }
@@ -107,10 +181,18 @@ pub fn with_state_in<T>(
 /// Pure reconciliation over the same protected snapshot as routing checks.
 /// Preserve each pause's scope, exclusions and sticky history independently.
 pub fn reconcile_in(state: &mut AskState, snapshot: &AgentManagementSnapshot) {
+    reconcile_with_deleted(state, snapshot, &crate::agent_management::pending_forget::pending());
+}
+
+pub(super) fn reconcile_with_deleted(
+    state: &mut AskState,
+    snapshot: &AgentManagementSnapshot,
+    deleted: &std::collections::BTreeSet<String>,
+) {
     let projects: Vec<_> = state.project_control.projects.values()
         .filter(|p| p.pause_id.is_some()).map(|p| p.project_id.clone()).collect();
     for project in projects {
-        let membership = crate::management::v2::delegations::membership(snapshot, &project);
+        let membership = crate::management::v2::delegations::membership_with_deleted(snapshot, &project, deleted);
         super::project_control::reconcile(state, &project, &membership);
     }
 }
@@ -118,9 +200,97 @@ pub fn reconcile_in(state: &mut AskState, snapshot: &AgentManagementSnapshot) {
 /// Explicit IO boundary for callers that only need a fresh gate. Final writes
 /// should use with_state so this check and their durable claim cannot diverge.
 pub fn gate(store:&AskStore,session:&str)->anyhow::Result<Gate> {
-    Ok(match try_with_authority(|roster|store.inspect(|state|is_paused_in(state,roster,session)))? {
-        Admission::Ready(true)=>Gate::Paused, Admission::Ready(false)=>Gate::Open, Admission::Deferred=>Gate::Deferred,
+    let _timing = Phase::Gate.start();
+    let result = gate_inner(store, session)?;
+    match result {
+        Gate::Open => Reason::GateOpen,
+        Gate::Paused => Reason::GatePaused,
+        Gate::Deferred => Reason::GateDeferred,
+    }.count();
+    Ok(result)
+}
+
+fn gate_inner(store:&AskStore,session:&str)->anyhow::Result<Gate> {
+    if crate::management::v2::workspace_migrations::blocks_admission(session)? {
+        Reason::Migration.count();
+        return Ok(Gate::Deferred);
+    }
+    use super::store::pause_probe::Outcome;
+    match simple_pause_check(store, session, false, || ())? {
+        Outcome::Ready(()) => return Ok(Gate::Open),
+        Outcome::Busy => return Ok(Gate::Deferred),
+        Outcome::Paused => return Ok(Gate::Paused),
+        Outcome::Full => Reason::ControlFallback.count(),
+    }
+    session_gate(store, session, is_paused_in)
+}
+
+fn session_gate(
+    store: &AskStore, session: &str,
+    held: fn(&AskState, &AgentManagementSnapshot, &str) -> bool,
+) -> anyhow::Result<Gate> {
+    Ok(match store.try_authorized_gate_controls(session, |state, roster| held(state, roster, session))? {
+        Some(true) => Gate::Paused,
+        Some(false) => Gate::Open,
+        None => Gate::Deferred,
     })
+}
+
+// Neither the probe nor the AskStore shared lock spans a fallback. The
+// positive case always checks with the same lifecycle fence as a full claim.
+fn simple_pause_check<T>(
+    store: &AskStore, session: &str, reserve: bool, run: impl FnOnce() -> T,
+) -> anyhow::Result<super::store::pause_probe::Outcome<T>> {
+    use super::store::pause_probe::{Outcome, Prepared};
+    let mut probe = match store.prepare_pause(session, reserve)? {
+        Prepared::Veto => return Ok(Outcome::Paused),
+        Prepared::Busy => return Ok(Outcome::Busy),
+        Prepared::Full => return Ok(Outcome::Full),
+        Prepared::Probe(probe) => probe,
+    };
+    let roster = AgentManagementStore::open_default()?;
+    let wait = Phase::AuthorityLockWait.start();
+    let Some(_fence) = roster.try_lock_delivery_mutations()? else {
+        Reason::AuthorityBusy.count();
+        return Ok(Outcome::Busy);
+    };
+    drop(wait);
+    let _hold = Phase::AuthorityHold.start();
+    let _scope = authority_scope();
+    probe.finish(session, reserve, run)
+}
+
+/// Reserve only the subordinate C-010 delivery for an ordinary steer. The
+/// callback must not start native IO or mutate AskStore. Project membership
+/// reconciliation and lease promotion still use the existing writer.
+pub fn try_reserve_steer<T>(
+    store: &AskStore, session: &str, reserve: impl FnOnce() -> T,
+) -> anyhow::Result<Admission<Option<T>>> {
+    use super::store::pause_probe::Outcome;
+    let mut reserve = Some(reserve);
+    let result = {
+        let _admission = Phase::FinalAdmission.start();
+        simple_pause_check(store, session, true, || reserve.take().unwrap()())?
+    };
+    match result {
+        Outcome::Ready(v) => Ok(Admission::Ready(Some(v))),
+        Outcome::Busy => Ok(Admission::Deferred),
+        Outcome::Paused => {
+            Reason::FinalPaused.count();
+            Ok(Admission::Ready(None))
+        }
+        Outcome::Full => {
+            Reason::ControlFallback.count();
+            try_with_state(store, |state, _| {
+                if super::agent_pause::is_paused(state, session) {
+                    Reason::FinalPaused.count();
+                    None
+                } else {
+                    Some(reserve.take().unwrap()())
+                }
+            })
+        }
+    }
 }
 
 /// Caller supplies a current snapshot protected by its authority guard. No IO,
@@ -142,6 +312,7 @@ pub fn gate_bounded(store:&AskStore,session:&str)->anyhow::Result<Gate> {
     for attempt in 1..=TRIES {
         let gate = gate(store, session)?;
         if attempt < TRIES && gate == Gate::Deferred {
+            Reason::GateRetry.count();
             std::thread::sleep(STEP);
             continue;
         }
@@ -157,13 +328,11 @@ pub fn delivery_gate(store: &AskStore, session: &str, passive_tell_in_turn: bool
     if !passive_tell_in_turn {
         return gate(store, session);
     }
-    Ok(match try_with_authority(|roster| {
-        store.inspect(|state| passive_tell_held_in(state, roster, session))
-    })? {
-        Admission::Ready(true) => Gate::Paused,
-        Admission::Ready(false) => Gate::Open,
-        Admission::Deferred => Gate::Deferred,
-    })
+    if crate::management::v2::workspace_migrations::blocks_admission(session)? {
+        Reason::Migration.count();
+        return Ok(Gate::Deferred);
+    }
+    session_gate(store, session, passive_tell_held_in)
 }
 
 fn passive_tell_held_in(state: &AskState, roster: &AgentManagementSnapshot, session: &str) -> bool {

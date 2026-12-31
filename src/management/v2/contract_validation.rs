@@ -14,21 +14,32 @@ static CUTEX_EVENT_VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
 static CUTEX_REQUEST_VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
 static CUTEX_RESPONSE_VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
 
+fn event_validator() -> &'static jsonschema::Validator {
+    CUTEX_EVENT_VALIDATOR.get_or_init(|| validator_for_definition("eventMessage"))
+}
+
+/// Compile the shared schema without holding an execution reservation. This
+/// does not validate or publish anything. Append still validates each event.
+pub fn prepare_cutex_event_validation() {
+    event_validator();
+}
+
+#[cfg(test)]
+pub(super) fn event_validation_ready() -> bool {
+    CUTEX_EVENT_VALIDATOR.get().is_some()
+}
+
 pub fn validate_cutex_event_message(message: &Value) -> Result<(), String> {
-    validate_with(
-        CUTEX_EVENT_VALIDATOR.get_or_init(|| validator_for_definition("eventMessage")),
-        message,
-        "cutex event",
-    )?;
+    validate_with(event_validator(), message, "cutex event")?;
     validate_semantic_event_contract(message)
 }
 
+pub(in crate::management) fn request_validator() -> &'static jsonschema::Validator {
+    CUTEX_REQUEST_VALIDATOR.get_or_init(|| validator_for_definition("request"))
+}
+
 pub fn validate_cutex_request(request: &Value) -> Result<(), String> {
-    validate_with(
-        CUTEX_REQUEST_VALIDATOR.get_or_init(|| validator_for_definition("request")),
-        request,
-        "cutex request",
-    )
+    validate_with(request_validator(), request, "cutex request")
 }
 
 pub fn validate_cutex_response(response: &Value) -> Result<(), String> {
@@ -36,7 +47,22 @@ pub fn validate_cutex_response(response: &Value) -> Result<(), String> {
         CUTEX_RESPONSE_VALIDATOR.get_or_init(|| validator_for_definition("response")),
         response,
         "cutex response",
-    )
+    )?;
+    // JSON Schema cannot compare sibling values. A received input is
+    // addressed by the original client identity, including on replay.
+    let cutex = &response["cutex"];
+    let result = &cutex["result"];
+    if cutex["method"] == "cutex/userInput/submit" && result["disposition"] == "received"
+        && result["inputId"] != result["clientUserMessageId"]
+    {
+        return Err("received inputId must match clientUserMessageId".into());
+    }
+    if cutex["method"] == "cutex/input/interruptSend" && result["disposition"] == "received"
+        && result["requestId"] != response["requestId"]
+    {
+        return Err("interrupt receipt must name its request".into());
+    }
+    Ok(())
 }
 
 fn validator_for_definition(definition: &str) -> jsonschema::Validator {
@@ -91,7 +117,7 @@ mod tests {
         assert!(!super::CUTEX_METHOD_SCHEMA.contains('\r'));
         assert_eq!(
             super::cutex_method_schema_sha256(),
-            "821a31e02dbe3ed13de92d5728e547fd0bca401960384e913424f95fd9c10249"
+            "9e8c502b665910c6ca6be7b40350f91f5cebc2183bca546e6d00b1bbd4f5b77a"
         );
     }
 
@@ -111,6 +137,124 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn owner_receipt(legacy: bool) -> Value {
+        let mut result = json!({
+            "clientUserMessageId":"m", "appServerAccepted":false,
+            "nativeRequestId":null, "turnId":null, "queue":null
+        });
+        let mode = if legacy {
+            json!({"disposition":"held","heldBy":"ownerIngress",
+                "heldSince":"2026-12-27T00:00:00Z","heldUntil":"2026-12-27T00:01:00Z"})
+        } else {
+            json!({"disposition":"received","inputId":"m","sequence":1,"durable":true})
+        };
+        result.as_object_mut().unwrap().extend(mode.as_object().unwrap().clone());
+        json!({"contractVersion":2,"requestId":"r","cutexSessionId":"s",
+            "cutex":{"method":"cutex/userInput/submit","result":result}})
+    }
+
+    #[test]
+    fn owner_receipt_requires_durable_identity_without_delivery() {
+        for legacy in [false, true] {
+            let valid = owner_receipt(legacy);
+            validate_cutex_response(&valid).unwrap();
+            let fields = if legacy { ["heldBy", "heldSince", "heldUntil"] }
+                else { ["durable", "sequence", "inputId"] };
+            for key in fields {
+                let mut missing = valid.clone();
+                missing["cutex"]["result"].as_object_mut().unwrap().remove(key);
+                // A plain held response may omit heldBy; it is then not an ingress receipt.
+                if key != "heldBy" {
+                    assert!(validate_cutex_response(&missing).is_err(), "missing {key}: {missing}");
+                }
+                let mut mixed = owner_receipt(!legacy);
+                mixed["cutex"]["result"][key] = valid["cutex"]["result"][key].clone();
+                assert!(validate_cutex_response(&mixed).is_err(), "{mixed}");
+            }
+            for (key, value) in [("appServerAccepted", json!(true)), ("turnId", json!("turn")),
+                ("nativeRequestId", json!(1))] {
+                let mut wrong = valid.clone();
+                wrong["cutex"]["result"][key] = value;
+                assert!(validate_cutex_response(&wrong).is_err(), "{wrong}");
+            }
+        }
+    }
+
+    #[test]
+    fn owner_receipt_request_flags_do_not_depend_on_shape_or_strategy() {
+        for strategy in ["auto", "queue", "interrupt"] {
+            for flags in [json!({}), json!({"allowHeld":true}),
+                json!({"ingress":true,"allowHeld":true,"startIfOffline":true})] {
+                let mut params = json!({
+                    "clientUserMessageId":"m", "origin":{"kind":"other","clientId":"desktop"},
+                    "strategy":strategy,
+                    "input":[{"type":"text","text":"message"},{"type":"localImage","path":"image.gif"},
+                        {"type":"image","url":"data:image/gif;base64,R0lGODlh"},
+                        {"type":"mention","name":"file","path":"notes.txt"},
+                        {"type":"skill","name":"format","path":"SKILL.md"}]
+                });
+                params.as_object_mut().unwrap().extend(flags.as_object().unwrap().clone());
+                let mut request = json!({"requestId":"r","method":"cutex/userInput/submit","params":params});
+                validate_cutex_request(&request).unwrap();
+                request["params"]["ingress"] = json!("true");
+                assert!(validate_cutex_request(&request).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn owner_receipt_interrupt_is_distinct_from_the_selected_input() {
+        let mut get = json!({"requestId":"read","method":"cutex/input/get",
+            "params":{"interruptRequestId":"command"}});
+        validate_cutex_request(&get).unwrap();
+        get["params"]["inputIds"] = json!(["m"]);
+        assert!(validate_cutex_request(&get).is_err());
+        let mut receipt = json!({"contractVersion":2,"requestId":"command","cutexSessionId":"s",
+            "cutex":{"method":"cutex/input/interruptSend","result":{
+                "requestId":"command","sequence":4,"disposition":"received","durable":true,"appServerAccepted":false}}});
+        validate_cutex_response(&receipt).unwrap();
+        for (key, value) in [("inputId", json!("m")), ("requestId", json!("other")),
+            ("appServerAccepted", json!(true)), ("sequence", json!(0)), ("durable", json!(false))] {
+            let mut invalid = receipt.clone();
+            invalid["cutex"]["result"][key] = value;
+            assert!(validate_cutex_response(&invalid).is_err(), "{invalid}");
+        }
+        receipt["requestId"] = json!("read");
+        receipt["cutex"] = json!({"method":"cutex/input/get","result":{
+            "requestId":"command","sequence":4,"state":"received","outcome":null}});
+        validate_cutex_response(&receipt).unwrap();
+        receipt["cutex"]["result"]["state"] = json!("failed");
+        assert!(validate_cutex_response(&receipt).is_err());
+        receipt["cutex"]["result"]["outcome"] = json!({
+            "code":"revision_conflict","message":"input changed","outcomeUnknown":false});
+        validate_cutex_response(&receipt).unwrap();
+    }
+
+    #[test]
+    fn owner_receipt_interrupt_failure_identifies_the_command_and_selection() {
+        let mut event = json!({"method":"cutex/input/interruptSend/failed","params":{
+            "managementRequestId":"command","inputIds":["a","b"],"stage":"admission",
+            "error":{"source":"cutex","code":"revision_conflict","message":"changed",
+                "retryable":false,"details":{"outcomeUnknown":false}},
+            "failedAt":"2026-12-27T00:00:00Z"}});
+        validate_cutex_event_message(&event).unwrap();
+        event["params"]["error"]["retryable"] = json!(true);
+        assert!(validate_cutex_event_message(&event).is_err());
+        event["params"]["error"]["retryable"] = json!(false);
+        event["params"]["inputIds"] = json!([]);
+        assert!(validate_cutex_event_message(&event).is_err());
+    }
+
+    #[test]
+    fn owner_receipt_sequence_and_id_are_checked() {
+        for (key, value) in [("sequence", json!(0)), ("sequence", json!(1.1)),
+            ("sequence", json!(9_007_199_254_740_992_u64)), ("inputId", json!("other"))] {
+            let mut wrong = owner_receipt(false);
+            wrong["cutex"]["result"][key] = value;
+            assert!(validate_cutex_response(&wrong).is_err(), "{wrong}");
+        }
+    }
 
     #[test]
     fn owner_attachment_refs_validate_on_all_submit_outputs() {

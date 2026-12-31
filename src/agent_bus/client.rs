@@ -30,7 +30,6 @@ use crate::agent_bus::service::agent_bus_port;
 use crate::config::env::CUTEX_AGENT_ID_ENV_VAR;
 use crate::config::env::CUTEX_AGENT_NAME_ENV_VAR;
 use crate::http::client::http_json_request;
-use crate::http::client::http_local_root_status_ok;
 use crate::http::client::HttpJsonRequest;
 use crate::profiles::model::CodezConfig;
 use crate::role_revision::RuntimeAgentId;
@@ -55,6 +54,16 @@ pub fn agent_bus_unavailable(error: &anyhow::Error) -> bool {
                 && matches!(status.status, 429 | 502 | 503 | 504)
         }
         None => agent_bus_unavailable_text(&cause.to_string()),
+    })
+}
+
+/// The registration transaction deferred its write. Other HTTP 409 replies
+/// can be real occurrence conflicts and must keep their existing behavior.
+pub fn agent_registration_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<crate::http::client::HttpStatusError>().is_some_and(|status| {
+            status.status == 409 && status.code.as_deref() == Some("registration_busy")
+        })
     })
 }
 
@@ -89,6 +98,11 @@ impl AgentBusHttpClient {
     }
 
     pub fn register(&self, request: &AgentBusRegisterRequest) -> anyhow::Result<()> {
+        let timeout = match crate::app_server::startup::registration_deadline() {
+            Some(deadline) => crate::app_server::startup::remaining(deadline, "Agent Bus registration")?
+                .min(AGENT_REGISTRATION_RESPONSE_TIMEOUT),
+            None => AGENT_REGISTRATION_RESPONSE_TIMEOUT,
+        };
         let ticket = super::ready_reconnect::sending_ticket(request)?;
         let body = if let Some(ticket) = &ticket {
             let mut body = serde_json::to_value(request)?;
@@ -103,7 +117,7 @@ impl AgentBusHttpClient {
             "/api/agents/register",
             self.token.as_deref(),
             Some(&body),
-            AGENT_REGISTRATION_RESPONSE_TIMEOUT,
+            timeout,
         )?;
         require_ok_response(&response, "agent registration")
     }
@@ -145,6 +159,22 @@ impl AgentBusHttpClient {
     /// observers have their own wake/deadline and must not long-poll each seat.
     pub fn poll_now(&self, agent_id: &str) -> anyhow::Result<Vec<AgentBusMessage>> {
         self.poll_with_wait(agent_id, "0")
+    }
+
+    /// Claude's immediate ack poll. A full recheck uses the same watermark so
+    /// the server can distinguish revalidation from a new batch in the audit.
+    pub fn poll_watermarked(
+        &self, agent_id: &str, known: Option<&str>, recheck: bool,
+    ) -> anyhow::Result<AgentBusPollResponse> {
+        let mut path = agent_bus_poll_path(agent_id, "0");
+        let suffix = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("watermark", known.unwrap_or_default())
+            .append_pair("recheck", if recheck { "1" } else { "0" })
+            .finish();
+        path.push('&');
+        path.push_str(&suffix);
+        serde_json::from_value(self.request("GET", &path, None)?)
+            .context("Failed to parse watermarked agent poll response")
     }
 
     fn poll_with_wait(&self, agent_id: &str, wait_ms: &str) -> anyhow::Result<Vec<AgentBusMessage>> {
@@ -234,6 +264,7 @@ impl AgentBusHttpClient {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&[u8]>) -> anyhow::Result<Value> {
+        crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::Http);
         agent_bus_http_json(&self.base_url, method, path, self.token.as_deref(), body)
     }
 }
@@ -259,7 +290,10 @@ pub fn agent_bus_fetch_agents(config: &CodezConfig) -> anyhow::Result<Vec<AgentB
 }
 
 pub fn agent_bus_healthy(port: u16, token: Option<&str>) -> bool {
-    http_local_root_status_ok(port, token, Duration::from_millis(250))
+    use super::service_identity::{probe, service_root, Probe};
+    token.filter(|value| !value.is_empty()).is_some_and(|token| {
+        service_root().and_then(|root| probe(port, token, &root)).ok() == Some(Probe::Verified)
+    })
 }
 
 pub fn agent_bus_fetch_agents_if_healthy(config: &CodezConfig) -> Vec<AgentBusAgent> {
@@ -317,7 +351,7 @@ pub fn agent_bus_send_agent_message(
 ) -> anyhow::Result<AgentBusSendResponse> {
     let external_message_id = normalize_external_message_id(external_message_id)?;
     let sender = resolve_agent_sender_name(config, explicit_from);
-    let from_agent_id = std::env::var(CUTEX_AGENT_ID_ENV_VAR)
+    let from_agent_id = crate::config::env::var(CUTEX_AGENT_ID_ENV_VAR)
         .ok()
         .filter(|value| !value.trim().is_empty());
     let request = agent_message_send_request(
@@ -466,7 +500,7 @@ pub fn agent_bus_automatic_managed_online(
 pub fn agent_bus_submit_agent_management(
     config: &CodezConfig,
     request: &crate::agent_management::AgentManagementRequest,
-) -> anyhow::Result<crate::agent_management::AgentManagementResponse> {
+) -> anyhow::Result<serde_json::Value> {
     let response = submit_authenticated_agent_control(
         config,
         "/api/agent-management/v1/actions",
@@ -475,8 +509,15 @@ pub fn agent_bus_submit_agent_management(
         "Agent Management",
         AGENT_MANAGEMENT_ACTION_TIMEOUT,
     )?;
-    serde_json::from_slice(&response)
-        .context("Failed to parse typed Cutex Agent Management response")
+    let mut response: serde_json::Value = serde_json::from_slice(&response)?;
+    let ultrafast = response.as_object_mut().and_then(|object| object.remove("ultrafastPolicy"));
+    let typed: crate::agent_management::AgentManagementResponse = serde_json::from_value(response)
+        .context("Failed to parse typed Cutex Agent Management response")?;
+    let mut response = serde_json::to_value(typed)?;
+    if let Some(ultrafast) = ultrafast {
+        response["ultrafastPolicy"] = ultrafast;
+    }
+    Ok(response)
 }
 
 fn submit_authenticated_agent_control(
@@ -487,7 +528,7 @@ fn submit_authenticated_agent_control(
     label: &str,
     response_timeout: Duration,
 ) -> anyhow::Result<Vec<u8>> {
-    let sender = std::env::var(CUTEX_AGENT_ID_ENV_VAR)
+    let sender = crate::config::env::var(CUTEX_AGENT_ID_ENV_VAR)
         .ok()
         .filter(|value| !value.trim().is_empty())
         .with_context(|| format!("CUTEX_AGENT_ID is required for {label}"))?;
@@ -579,6 +620,16 @@ pub fn fetch_mcp_toolset(port: u16, token: &str, sender: &RuntimeAgentId) -> any
     Ok(serde_json::from_slice(&response)?)
 }
 
+pub(super) fn fetch_catalog_revision(port: u16, token: &str, sender: &RuntimeAgentId) -> anyhow::Result<Value> {
+    let response = submit_authenticated_agent_control_with_fence(
+        port, token, sender, crate::agent_bus::agent_auth::TOOLSET_PATH,
+        br#"{"catalogRevisionOnly":true}"#, "MCP catalog revision", Duration::from_secs(2), None,
+    )?;
+    let value: Value = serde_json::from_slice(&response)?;
+    anyhow::ensure!(value["ok"] == true && value["catalogRevision"].is_string(), "MCP catalog revision unavailable");
+    Ok(value)
+}
+
 pub fn submit_mcp_control(
     port: u16,
     token: &str,
@@ -588,6 +639,27 @@ pub fn submit_mcp_control(
     body: &Value,
 ) -> anyhow::Result<Value> {
     submit_mcp_control_with_wait(port, token, sender, fence, path, body, None)
+}
+
+pub(super) fn read_task_file(
+    port: u16,
+    token: &str,
+    sender: &RuntimeAgentId,
+    fence: &crate::agent_bus::mcp::CallerFence,
+    arguments: &Value,
+) -> anyhow::Result<Value> {
+    let body = serde_json::to_vec(arguments)?;
+    anyhow::ensure!(token.starts_with("cxa1.") && !token.contains(['\r', '\n'])
+        && body.len() <= crate::management::v2::file_data::TASK_FILE_READ_BODY_LIMIT,
+        "invalid task file read");
+    let response = submit_authenticated_agent_control_with_fence(
+        port, token, sender, crate::management::v2::file_data::TASK_FILE_READ_PATH,
+        &body, "Management task file", Duration::from_secs(10), Some(fence),
+    )?;
+    let response: Value = serde_json::from_slice(&response)?;
+    anyhow::ensure!(response["ok"].is_boolean() || response["http_status"].is_u64(),
+        "invalid Management task file response");
+    Ok(response)
 }
 
 /// Fixed PA command-hook route, with a bounded read budget shorter than Native's
@@ -765,6 +837,7 @@ fn submit_authenticated_agent_control_with_headers(
     let bounded_mcp = fence.is_some()
         && (path == "/api/agent-management/v1/actions"
             || path == crate::management::v2::member_settings::BUS_PATH
+            || path == crate::management::v2::file_data::TASK_FILE_READ_PATH
             || path == crate::agent_bus::agent_auth::MCP_AGENT_LIST_PATH);
     // Native Management adapter limit: 1 MiB body. Bound framing too before allocating
     // an unbounded response; other existing callers retain their limits.
@@ -869,18 +942,18 @@ fn resolve_agent_sender_name(config: &CodezConfig, explicit_from: Option<&str>) 
     if let Some(from) = explicit_from.filter(|value| !value.trim().is_empty()) {
         return from.to_string();
     }
-    if let Ok(agent_id) = std::env::var(CUTEX_AGENT_ID_ENV_VAR) {
+    if let Ok(agent_id) = crate::config::env::var(CUTEX_AGENT_ID_ENV_VAR) {
         if let Ok(agents) = agent_bus_fetch_agents(config) {
             if let Some(agent) = agents.iter().find(|agent| agent.id == agent_id) {
                 return agent_sender_label(agent);
             }
         }
-        return std::env::var(CUTEX_AGENT_NAME_ENV_VAR)
+        return crate::config::env::var(CUTEX_AGENT_NAME_ENV_VAR)
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(agent_id);
     }
-    std::env::var(CUTEX_AGENT_NAME_ENV_VAR)
+    crate::config::env::var(CUTEX_AGENT_NAME_ENV_VAR)
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "cutex".to_string())

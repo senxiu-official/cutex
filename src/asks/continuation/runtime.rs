@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 // These describe the authenticated bridges implemented by this daemon.
 // Native child presentation events do not yet prove immutable terminal facts.
-pub const WAKE_KINDS: &[&str] = &["after", "children"];
+pub const WAKE_KINDS: &[&str] = &["after", "children", "command", "processExit", "file", "http"];
 pub const CHILD_KINDS: &[&str] = &["delegation"];
 
 pub fn ask_error(error: Error) -> AskError {
@@ -19,6 +19,23 @@ pub fn ask_error(error: Error) -> AskError {
         error.code(),
         format!("bounded continuation: {}", error.code()),
     )
+}
+
+fn declaration_error(error: Error, current_revision: Option<u64>) -> AskError {
+    match error {
+        Error::RevisionConflict => {
+            let detail = match current_revision {
+                Some(revision) => format!("The current continuation revision is {revision}. To replace the declaration, set continuation.expectedRevision to {revision} and use a new action_id."),
+                None => "There is no continuation revision for this declaration. Omit continuation.expectedRevision and use a new action_id.".into(),
+            };
+            AskError::new(error.code(), detail).with(json!({"expectedRevision": current_revision}))
+        }
+        Error::UnverifiedChild => AskError::new(error.code(),
+            "A listed child could not be verified as a delegation created in this attempt. Use the delegation IDs returned by agent_delegate in the current attempt, or choose a timed wake."),
+        Error::ConditionUnsupported => AskError::new(error.code(),
+            "Child wake conditions support cutex delegations. Use kind=delegation for a child created in this attempt, or choose a timed wake."),
+        _ => ask_error(error),
+    }
 }
 
 pub fn current_director(ask: &AskRecord) -> Option<String> {
@@ -46,7 +63,6 @@ pub enum ClaudeTaskWake {
     Ordinary,
     Held,
     Captured,
-    Passive,
 }
 
 fn waiting_after(ask: &AskRecord) -> Option<&ContinuationRecord> {
@@ -153,15 +169,15 @@ pub fn capture_claude_task(
         return Ok(Ordinary);
     }
     let id = candidate.ask_id.clone();
-    store.with_state(|state| {
+    store.edit_background_notice(&id, session, |state| {
         let Some(ask) = state.asks.get(&id) else { return Ordinary };
         let Some((index, stage)) = task_source(ask, session, generation, turn) else { return Ordinary };
         if let Some(previous) = &stage.background_notice {
             let disposition = background_disposition(ask, previous);
-            return if previous.message_id == message.id || disposition == Ordinary {
+            return if previous.message_id == message.id {
                 disposition
             } else {
-                Passive
+                Ordinary
             };
         }
         let source = &stage.source;
@@ -169,7 +185,7 @@ pub fn capture_claude_task(
             &record.declaration.source == source && matches!(record.declaration.wake, Some(WakeCondition::After { .. })))
         {
             if record.state == Phase::Resuming {
-                return Passive;
+                return Ordinary;
             }
         }
         if waiting_after(ask).is_none_or(|record| &record.declaration.source != source)
@@ -201,15 +217,7 @@ pub(in crate::asks) fn private_task_text(ask: &AskRecord, from_attempt: u32) -> 
         .map(|notice| notice.text.as_str())
 }
 
-fn exact_lease(state: &AskState, context: &AttemptIdentity) -> bool {
-    if state
-        .presence
-        .get(&context.owner_session_id)
-        .and_then(|p| p.runtime_generation)
-        .is_some_and(|generation| generation != context.runtime_generation)
-    {
-        return false;
-    }
+fn matches_bound_lease(state: &AskState, context: &AttemptIdentity) -> bool {
     state.leases.get(&context.owner_session_id).is_some_and(|lease| {
         lease.runtime_generation == context.runtime_generation && lease.turn_id.as_deref() == Some(&context.parent_turn_id)
             && matches!(&lease.holder, LeaseHolder::Ask { ask_id, attempt }
@@ -221,20 +229,27 @@ pub fn projection(data: &ContinuationData) -> Value {
     let Some(record) = &data.current else {
         return Value::Null;
     };
-    json!({"state": record.state, "roundNumber": record.round_number,
-        "budgetEpoch": record.budget_epoch, "startedAt": record.started_at,
-        "emptyWakes": record.empty_wakes, "stallThreshold": STALL_WAKES,
-        "waitingFor": record.declaration.wake,
-        "nextWakeAt": (record.state != Phase::Paused).then_some(record.next_wake_at).flatten(),
-        "sourceAttemptId": record.declaration.source.attempt_id,
-        "revision": record.revision, "limitReason": record.limit_reason, "blockedReason": record.blocked_reason,
-        "legacyLimitMigratedAt": data.legacy_limit_migrated_at})
+    let mut value = super::view::facts(record);
+    value["roundNumber"] = json!(record.round_number);
+    value["startedAt"] = json!(record.started_at);
+    value["waitingFor"] = super::view::waiting_for(record, true);
+    value["sourceAttemptId"] = json!(record.declaration.source.attempt_id);
+    value["blockedReason"] = json!(record.blocked_reason);
+    value["legacyLimitMigratedAt"] = json!(data.legacy_limit_migrated_at);
+    value
 }
 
 /// Tool/HTTP entry. Caller and guards are authenticated server values; caller
 /// cannot name another handler or supply a context/generation/turn in JSON.
 /// Existing progress text/ack path calls this only when continuation is present.
 pub fn declare_current(
+    state: &mut AskState, caller: &str, ask_id: &str, request: &DeclareRequest,
+    guards: Guards, now: DateTime<Utc>, current_director: Option<&str>,
+) -> Result<Value, AskError> {
+    declare_registered(state, caller, ask_id, request, guards, now, current_director, None)
+}
+
+pub(in crate::asks) fn declare_registered(
     state: &mut AskState,
     caller: &str,
     ask_id: &str,
@@ -242,6 +257,7 @@ pub fn declare_current(
     mut guards: Guards,
     now: DateTime<Utc>,
     current_director: Option<&str>,
+    registration: Option<&mut external::Registration>,
 ) -> Result<Value, AskError> {
     let ask = state
         .asks
@@ -281,7 +297,9 @@ pub fn declare_current(
             .flatten()
         })
         .ok_or_else(|| ask_error(Error::NotCurrentHandler))?;
-    if !exact_lease(state, &context) || request.expected_attempt_id != context.attempt_id {
+    let live_generation_matches = state.presence.get(caller).and_then(|presence| presence.runtime_generation)
+        .is_none_or(|generation| generation == context.runtime_generation);
+    if !live_generation_matches || !matches_bound_lease(state, &context) || request.expected_attempt_id != context.attempt_id {
         return Err(ask_error(Error::NotCurrentHandler));
     }
     guards.stopped |= ask
@@ -293,25 +311,27 @@ pub fn declare_current(
         .awaiting
         .as_ref()
         .is_some_and(|wait| ask.current_attempt().is_some_and(|a| a.n == wait.attempt));
-    let child_facts=super::delegation_children::collect(state,&context,request.wake.as_ref()).map_err(ask_error)?;
-    let receipt = state
-        .update_ask(ask_id, now, |ask| {
-            let mut data=ask.bounded_continuation.clone();
-            super::delegation_children::apply(&mut data,child_facts)?;
-            let result=data.declare(
-                &actor,
-                &context,
-                request,
-                awaiting,
-                guards,
-                ConditionSupport{native_children:false,delegation_children:true},
-                now,
-            )?;
-            ask.bounded_continuation=data;
-            Ok(result)
-        })
-        .ok_or_else(|| ask_error(Error::NotCurrentHandler))?
-        .map_err(ask_error)?;
+    if let Some(detail) = request.argument_issue() {
+        return Err(AskError::new(Error::InvalidArguments.code(), detail));
+    }
+    let child_facts=super::delegation_children::collect(state,&context,request.wake.as_ref())
+        .map_err(|error| declaration_error(error, None))?;
+    // Validate against a private draft even on the preflight pass. Host
+    // probes are never run for a forged lease, stale revision or replay.
+    let mut data = ask.bounded_continuation.clone();
+    super::delegation_children::apply(&mut data, child_facts).map_err(ask_error)?;
+    let receipt = data.declare_authenticated(
+        &actor, &context, request, awaiting, guards,
+        ConditionSupport { native_children: false, delegation_children: true }, now,
+    ).map_err(|error| declaration_error(error, data.current.as_ref().map(|plan| plan.revision)))?;
+    if request.wake.as_ref().and_then(WakeCondition::external).is_some() {
+        if guards.paused { return Err(ask_error(Error::Guarded)); }
+        let registration = registration.ok_or_else(|| ask_error(Error::ConditionUnsupported))?;
+        data.current.as_mut().expect("declared").external =
+            registration.validate(state, &context, request.wake.as_ref(), now)?;
+    }
+    state.update_ask(ask_id, now, |ask| ask.bounded_continuation = data)
+        .ok_or_else(|| ask_error(Error::NotCurrentHandler))?;
     changed_and_notice(state, ask_id, current_director, now);
     Ok(
         json!({"accepted": true, "continuation": projection_record(&receipt.continuation), "replayed": receipt.replayed}),
@@ -364,146 +384,72 @@ pub fn has_active_plan(ask: &AskRecord, attempt: u32) -> bool {
     })
 }
 
-const PROGRESS_HISTORY: usize = 4;
-const TOOL_DIGEST_LIMIT: usize = 64;
-
-fn normalize_poll_output(text: &str) -> String {
-    const UNITS: &[&str] = &[
-        "ns", "us", "ms", "s", "sec", "secs", "second", "seconds", "m", "min", "mins",
-        "minute", "minutes", "h", "hr", "hrs", "hour", "hours", "d", "day", "days",
-        "w", "week", "weeks", "month", "months", "year", "years",
-    ];
-    let trim_spacing = |ch| matches!(ch, ' ' | '\t');
-    let mut output = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(|ch: char| ch.is_ascii_digit()) {
-        let (mut prefix, number) = rest.split_at(start);
-        let bytes = number.as_bytes();
-        let timestamp = bytes.get(4) == Some(&b'-') && bytes.get(7) == Some(&b'-');
-        if timestamp {
-            let end = number.find(|ch: char| {
-                !ch.is_ascii_digit() && !matches!(ch, '-' | '+' | ':' | '.' | 'T' | 't' | 'Z' | 'z')
-            }).unwrap_or(number.len());
-            if DateTime::parse_from_rfc3339(&number[..end]).is_ok() {
-                output.push_str(prefix);
-                output.push_str("<n>");
-                rest = &number[end..];
-                continue;
-            }
-        }
-        let mut end = 1;
-        while bytes.get(end).is_some_and(|byte| byte.is_ascii_digit()
-            || (matches!(*byte, b'.' | b':' | b'-' | b'/')
-                && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)))
-        {
-            end += 1;
-        }
-        rest = &number[end..];
-        let unit = rest.trim_start_matches(trim_spacing);
-        let unit_end = unit.find(|ch: char| !ch.is_ascii_alphabetic()).unwrap_or(unit.len());
-        if UNITS.contains(&&unit[..unit_end]) {
-            rest = &unit[unit_end..];
-            let after_unit = rest.trim_start_matches(trim_spacing);
-            if after_unit.len() < rest.len() {
-                if let Some(after_ago) = after_unit.strip_prefix("ago").filter(|tail|
-                    !tail.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')) {
-                    rest = after_ago;
-                    if let Some(before_about) = prefix.strip_suffix("about ").filter(|before|
-                        !before.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')) {
-                        prefix = before_about;
-                    }
-                }
-            }
-        }
-        output.push_str(prefix);
-        output.push_str("<n>");
-    }
-    output.push_str(rest);
-    output
-}
-
-fn normalize_poll_blocks(blocks: &[Value]) -> Vec<Value> {
-    blocks.iter().cloned().map(|mut block| {
-        if let Some(text) = block.get_mut("text") {
-            if let Some(output) = text.as_str() {
-                *text = json!(normalize_poll_output(output));
-            }
-        }
-        block
-    }).collect()
-}
-
 pub fn observe_tool_progress(activity: &mut model::Activity, item: &Value) {
-    let text = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
-    let evidence = match item["type"].as_str() {
-        Some("commandExecution") if item["status"] == "completed"
-            && item["exitCode"].as_i64().is_none_or(|code| code == 0)
-            && text(&item["aggregatedOutput"]) =>
-                json!(["commandExecution", item["command"],
-                    normalize_poll_output(item["aggregatedOutput"].as_str().unwrap())]),
-        Some("fileChange") if item["status"] == "completed"
-            && item["changes"].as_array().is_some_and(|changes| !changes.is_empty()) => {
+    if item["status"] != "completed" {
+        return;
+    }
+    match item["type"].as_str() {
+        Some("fileChange") if item["changes"].as_array().is_some_and(|changes| !changes.is_empty()) => {
             activity.continuation_tool_effect = true;
-            return;
         }
-        Some("mcpToolCall") if item["status"] == "completed" && item["error"].is_null()
-            && item["result"]["isError"] != true => {
-            let server = item["server"].as_str().unwrap_or_default();
-            if server == "cutex" && item["tool"] == "artifact_publish" {
-                let Some(output) = super::super::awaits::structured_result(&item["result"]) else { return };
-                if output["new_version"] != true || !text(&output["artifact_id"]) || !output["version"].is_u64() {
-                    return;
-                }
-                json!(["artifact", output["artifact_id"], output["version"]])
-            } else {
-                // Coordination tools can return a fresh receipt on every poll.
-                let Some(blocks) = item["result"]["content"].as_array() else { return };
-                if matches!(server, "cutex" | "cutex_job") || !blocks.iter().any(|block|
-                    if block["type"] == "text" { text(&block["text"]) } else { !block.is_null() }) {
-                    return;
-                }
-                json!(["mcpToolCall", server, item["tool"], normalize_poll_blocks(blocks)])
-            }
+        Some("mcpToolCall") if item["server"] == "cutex" && item["tool"] == "artifact_publish"
+            && item["error"].is_null() && item["result"]["isError"] != true =>
+        {
+            let Some(output) = super::super::awaits::structured_result(&item["result"]) else { return };
+            activity.continuation_artifact_published |= output["new_version"] == true
+                && output["artifact_id"].as_str().is_some_and(|id| !id.is_empty())
+                && output["version"].is_u64();
         }
-        Some("dynamicToolCall") if item["status"] == "completed" && item["success"] == true
-            && item["contentItems"].as_array().is_some_and(|blocks| blocks.iter()
-                .any(|block| text(&block["text"]) || text(&block["imageUrl"]))) =>
-                json!(["dynamicToolCall", item["tool"],
-                    normalize_poll_blocks(item["contentItems"].as_array().unwrap())]),
-        _ => return,
-    };
-    let bytes = serde_json::to_vec(&evidence).expect("tool evidence is JSON");
-    activity.continuation_tool_digests.insert(crate::asks::sha256_hex(&bytes));
-    if activity.continuation_tool_digests.len() > TOOL_DIGEST_LIMIT {
-        activity.continuation_tool_digests.pop_last();
+        _ => {}
     }
 }
 
-fn wake_progressed(state: &AskState, ask: &AskRecord, attempt: &model::AttemptRecord, activity: &model::Activity) -> bool {
-    let previous = || ask.attempts.iter().rev().filter(|a| a.n < attempt.n).take(PROGRESS_HISTORY);
-    if attempt.progress.iter().any(|note| {
-        (!note.text.trim().is_empty() || note.steps.is_some())
-            && !previous().flat_map(|a| &a.progress)
-                .any(|old| old.text.trim() == note.text.trim() && old.steps == note.steps)
-    }) || activity.continuation_tool_effect
-        || activity.continuation_tool_digests.iter().any(|digest|
-            !previous().any(|a| a.activity.continuation_tool_digests.contains(digest)))
-        || attempt.native_diff_artifact.as_ref().is_some_and(|artifact|
-            !previous().any(|a| a.native_diff_artifact.as_ref() == Some(artifact))) {
-        return true;
+pub(crate) fn merge_tool_progress(activity: &mut model::Activity, observation: model::Activity) {
+    activity.continuation_tool_effect |= observation.continuation_tool_effect;
+    activity.continuation_artifact_published |= observation.continuation_artifact_published;
+}
+
+fn wake_progress(
+    state: &AskState, ask: &AskRecord, attempt: &model::AttemptRecord, activity: &model::Activity,
+) -> Option<stall::ProgressEvidence> {
+    use stall::ProgressEvidence::*;
+    let previous = || ask.attempts.iter().filter(|earlier| earlier.n < attempt.n);
+    let high_water = previous().flat_map(|earlier| &earlier.progress)
+        .filter_map(|note| note.steps.as_ref().map(|steps| steps.done)).max().unwrap_or(0);
+    // Report only an increase. Repeated counts, changed estimates and
+    // rewritten step descriptions do not replace the last observation.
+    if let Some(steps) = attempt.progress.iter().rev().filter_map(|note| note.steps.as_ref())
+        .filter(|steps| steps.done > high_water).max_by_key(|steps| steps.done)
+    {
+        return Some(Steps { done: steps.done, total: steps.total });
+    }
+    if activity.continuation_tool_effect { return Some(ToolEffect); }
+    if activity.continuation_artifact_published { return Some(ArtifactPublished); }
+    if attempt.native_diff_artifact.as_ref().is_some_and(|artifact|
+        !previous().any(|earlier| earlier.native_diff_artifact.as_ref() == Some(artifact)))
+    {
+        return Some(NativeDiff);
     }
     let since = ask.bounded_continuation.stages.last().map(|stage| stage.ended_at);
     let new = |at: &str| crate::asks::parse_time(at).is_some_and(|at| since.is_none_or(|since| at > since));
-    ask.jobs.iter().any(|job| job.attempt == attempt.n || job.terminal.as_ref().is_some_and(|done| new(&done.at)))
-        || state.questions.values().any(|question| question.ask_id == ask.ask_id && question.attempt == attempt.n)
-        || state.answers.values().any(|answer| answer.ask_id == ask.ask_id && answer.attempt == attempt.n)
-        || state.asks.values().any(|child| {
-            child.parent_ask.as_deref() == Some(ask.ask_id.as_str())
-                && child.source_lineage.as_ref().is_some_and(|proof| proof.owner_session_id == ask.target_cutex_session_id)
-                && (new(&child.created_at) || child.closed_at.as_deref().is_some_and(new)
-                    || child.current_attempt().is_some_and(|a| a.state == AttemptState::Answered
-                        && a.ended_at.as_deref().is_some_and(new)))
-        })
+    if ask.jobs.iter().any(|job| job.terminal.as_ref().is_some_and(|done| new(&done.at))) {
+        return Some(JobFinished);
+    }
+    if state.questions.values().any(|question| question.ask_id == ask.ask_id
+        && question.state == model::QuestionState::Resolved
+        && question.resolution.as_ref().is_some_and(|resolution| new(&resolution.at)))
+    {
+        return Some(QuestionResolved);
+    }
+    if state.answers.values().any(|answer| answer.ask_id == ask.ask_id && answer.attempt == attempt.n) {
+        return Some(AnswerRecorded);
+    }
+    state.asks.values().any(|child| {
+        child.parent_ask.as_deref() == Some(ask.ask_id.as_str())
+            && child.source_lineage.as_ref().is_some_and(|proof| proof.owner_session_id == ask.target_cutex_session_id)
+            && child.current_attempt().is_some_and(|attempt| attempt.state == AttemptState::Answered
+                && attempt.ended_at.as_deref().is_some_and(new))
+    }).then_some(ChildAnswered)
 }
 
 /// Called only after observe's exact occurrence recheck under the write lock.
@@ -524,7 +470,9 @@ pub fn finish_turn(
     if ask.bounded_continuation.current.is_none() {
         return false;
     }
-    if !exact_lease(state, context)
+    // A completion proves the exact leased occurrence, even if the runtime
+    // has since reported a new generation. New declarations require live authority.
+    if !matches_bound_lease(state, context)
         || ask
             .current_attempt()
             .is_none_or(|attempt| format!("{}#{}", ask.ask_id, attempt.n) != context.attempt_id)
@@ -544,12 +492,12 @@ pub fn finish_turn(
         return false;
     }
     let attempt = ask.current_attempt().expect("current attempt was fenced");
-    let woke = attempt.continuation.as_ref().is_some_and(|c| c.bounded_wake_id.is_some());
+    let wake_id = attempt.continuation.as_ref().and_then(|c| c.bounded_wake_id.clone());
     let mut activity = attempt.activity.clone();
     for item in items {
         observe_tool_progress(&mut activity, item);
     }
-    let progressed = woke && wake_progressed(state, ask, attempt, &activity);
+    let evidence = wake_progress(state, ask, attempt, &activity);
     let disposition = state
         .update_ask(&context.delegation_id, now, |ask| {
             let data = &mut ask.bounded_continuation;
@@ -565,8 +513,18 @@ pub fn finish_turn(
             if disposition == EndDisposition::StageNote {
                 if quota {
                     data.pause(LimitReason::Quota, director);
-                } else if woke {
-                    data.record_wake_progress(progressed, director);
+                } else {
+                    let waited = data.waited_external_wake.take();
+                    if let Some(id) = wake_id.as_ref() {
+                        data.record_wake_progress(evidence.is_some(), waited.as_ref() == Some(id), director);
+                    } else if evidence.is_some() {
+                        if let Some(record) = data.current.as_mut() {
+                            record.last_progress_at = Some(now);
+                        }
+                    }
+                    if let Some(fact) = evidence {
+                        data.last_progress = fact.valid().then_some(fact);
+                    }
                 }
             }
             disposition
@@ -598,7 +556,7 @@ pub fn finish_turn(
                 question.state = QuestionState::Stale;
             }
         }
-        // exact_lease was checked in this transaction; never release another
+        // The bound lease was checked in this transaction; never release another
         // delegation's new lease in response to this old turn.
         state.leases.remove(&context.owner_session_id);
     }
@@ -738,7 +696,7 @@ fn held_reason(state: &AskState, ask: &AskRecord, status: &TargetStatus, guards:
 /// Run before the existing target queue scan. Ready continuations enter the
 /// existing ResumeRecord lane; they never launch an offline runtime.
 fn tick_projection(
-    state:&AskState,ask:&AskRecord,status:&TargetStatus,archived:bool,permitted:bool,quota_low:bool,
+    state:&AskState,ask:&AskRecord,status:&TargetStatus,archived:bool,permitted:bool,
     now:DateTime<Utc>,director:Option<&str>,
 )->Option<(ContinuationData,Option<ResumeRecord>,Option<model::Hold>,bool)> {
     let guards=guards_for(state,ask,status,archived,permitted);
@@ -756,11 +714,14 @@ fn tick_projection(
             if super::delegation_children::apply(&mut next,facts).is_ok(){data=next;}
         }
     }
+    if !guards.cancelled() && !job_lane {
+        data.settle_lost_external(now);
+    }
     let mut eligibility=data.evaluate(guards,now,director);
     let approved_wake = is_approved_wake(&data);
     if matches!(eligibility, Eligibility::Ready | Eligibility::Held)
         && !approved_wake
-        && (quota_low || status.blocked == Some(model::BlockedReason::Quota))
+        && status.blocked == Some(model::BlockedReason::Quota)
         && data.pause(LimitReason::Quota, director)
     {
         eligibility = Eligibility::Limited;
@@ -800,33 +761,6 @@ fn tick_projection(
     (data!=ask.bounded_continuation||resume!=ask.resume||hold!=ask.hold).then_some((data,resume,hold,migrated))
 }
 
-const LOW_QUOTA_PERCENT: f64 = 5.0;
-
-fn quota_gauge_applies(gauge: &crate::profiles::quota::Gauge, model: Option<&str>) -> bool {
-    use crate::management::v2::profile_quota_native::{GAUGE_PRIMARY, GAUGE_SECONDARY};
-    match gauge.source {
-        Some("native") => matches!(gauge.id.as_str(), GAUGE_PRIMARY | GAUGE_SECONDARY),
-        Some("claude") => match gauge.window_label.as_deref() {
-            Some("5h" | "7d") => true,
-            Some("Opus 7d") => model.is_some_and(|model| model.contains("opus")),
-            Some("Sonnet 7d") => model.is_some_and(|model| model.contains("sonnet")),
-            _ => false,
-        },
-        // Custom display gauges lack a model/usage-scope binding. Hard
-        // runtime holds still apply to these profiles.
-        _ => false,
-    }
-}
-
-fn profile_quota_low(profile: &str, model: Option<&str>, now: DateTime<Utc>) -> bool {
-    crate::profiles::store::account_by_key(profile).ok().flatten()
-        .and_then(|account| crate::management::v2::profile_quota::cached_gauges(&account).ok())
-        .is_some_and(|report| report.gauges.iter().any(|gauge|
-            quota_gauge_applies(gauge, model) && !gauge.stale
-                && gauge.error.is_none() && !gauge.past_unobserved_reset(now.timestamp())
-                && gauge.remaining_percent.is_some_and(|percent| (0.0..=LOW_QUOTA_PERCENT).contains(&percent))))
-}
-
 pub fn tick_due(
     world: &dyn SchedulerWorld,
     runtime: &dyn AskRuntime,
@@ -846,12 +780,13 @@ pub fn tick_due(
                         .is_some_and(|r| r.state != Phase::Cancelled)
             })
             .collect();
+    let mut monitors = external::Batch::default();
     if candidates.is_empty() {
+        external::reconcile(store, monitors);
         return Ok(());
     }
     let directory = world.directory().ok();
     let mut changed=Vec::new();
-    let mut quota = std::collections::HashMap::new();
     for ask in candidates {
         let status = runtime.target_status(&ask.target_cutex_session_id);
         let director = world.continuation_director(ask);
@@ -860,28 +795,28 @@ pub fn tick_due(
                 .is_none_or(|a| a.archived)
         });
         let permitted = admission_permission(world, directory.as_ref(), ask);
-        // Read the daemon's local quota cache only for a wake approaching
-        // admission. No profile IO is done under the AskStore transaction.
-        let due = ask.bounded_continuation.current.as_ref().is_some_and(|r|
-            matches!(r.state, Phase::Waiting | Phase::Ready | Phase::Limited)
-                && r.next_wake_at.is_some_and(|at| now >= at));
-        let quota_low = due && !status.profile_switch_pending && !is_approved_wake(&ask.bounded_continuation)
-            && directory.as_ref().and_then(|directory| directory.get(&ask.target_cutex_session_id))
-                .is_some_and(|target| target.profile.as_deref().is_some_and(|profile| {
-                    let model = target.model.as_deref();
-                    *quota.entry((profile, model)).or_insert_with(|| profile_quota_low(profile, model, now))
-                }));
-        if tick_projection(&snapshot,ask,&status,archived,permitted,quota_low,now,director.as_deref()).is_some(){
-            changed.push((ask.ask_id.clone(),ask.revision,status,director,archived,permitted,quota_low));
+        if ask.bounded_continuation.current.as_ref().is_some_and(|record|
+            record.state == Phase::Waiting && !record.lost_external() && record.external.as_ref().is_some_and(|plan| plan.result.is_none()))
+        {
+            let guards = guards_for(&snapshot, ask, &status, archived, permitted);
+            monitors.collect(store, ask, guards, now);
+            // The host worker is the only source of a result. A waiting
+            // condition has no timer admission, so avoid cloning the entire
+            // declaration and private receipts on every idle scheduler pass.
+            if !guards.cancelled() { continue; }
+        }
+        if tick_projection(&snapshot,ask,&status,archived,permitted,now,director.as_deref()).is_some(){
+            changed.push((ask.ask_id.clone(),ask.revision,status,director,archived,permitted));
         }
     }
+    external::reconcile(store, monitors);
     if changed.is_empty(){return Ok(());}
     // One transaction for the dirty batch, never one whole-store draft for
     // every merely waiting continuation. Recheck all mutable guards/facts.
     store.with_state(|state| {
-        for (id,revision,status,director,archived,permitted,quota_low) in changed {
+        for (id,revision,status,director,archived,permitted) in changed {
             let Some(ask)=state.asks.get(&id).filter(|ask|ask.revision==revision) else{continue};
-            let Some((data,resume,hold,migrated))=tick_projection(state,ask,&status,archived,permitted,quota_low,now,director.as_deref()) else{continue};
+            let Some((data,resume,hold,migrated))=tick_projection(state,ask,&status,archived,permitted,now,director.as_deref()) else{continue};
             let continuation_changed=data!=ask.bounded_continuation;
             let old_card = ask.bounded_continuation.approval.clone().filter(|card| migrated && card.decision.is_none());
             state.update_ask(&id,now,|ask|{ask.bounded_continuation=data;ask.resume=resume;ask.hold=hold;});
@@ -926,7 +861,7 @@ pub fn admission_permission(
     let Ok(controller) = ask.controller() else {
         return false;
     };
-    if controller
+    if !ask.assistant_project_route && controller
         .as_deref()
         .is_some_and(|caller| !directory.may_delegate(caller, &ask.target_cutex_session_id))
     {
@@ -965,7 +900,7 @@ pub fn bounded_wake(ask: &AskRecord) -> Option<String> {
         .flatten()
 }
 
-pub fn accepted(ask: &mut AskRecord, attempt_n: u32, turn_id: &str) {
+pub fn accepted(ask: &mut AskRecord, attempt_n: u32, turn_id: &str, now: DateTime<Utc>) {
     let Some(record) = ask.attempts.iter().find(|a| a.n == attempt_n) else {
         return;
     };
@@ -987,7 +922,7 @@ pub fn accepted(ask: &mut AskRecord, attempt_n: u32, turn_id: &str) {
     };
     let _ = ask
         .bounded_continuation
-        .admission_accepted(&wake_id, &context, &message);
+        .admission_accepted(&wake_id, &context, &message, now);
 }
 
 pub fn refused(ask: &mut AskRecord, attempt_n: u32) {
@@ -1038,10 +973,17 @@ pub fn changed_and_notice(
 ) {
     let notice = state
         .update_ask(ask_id, now, |ask| {
-            ask.bounded_continuation.enqueue_limit_notice()
+            let notice = ask.bounded_continuation.enqueue_limit_notice()?;
+            if let Some(record) = &mut ask.bounded_continuation.current {
+                record.paused_at = Some(now);
+            }
+            Some(notice)
         })
         .flatten();
     super::super::stop_settlement::close_cancelled_continuation(state, ask_id, now);
+    if notice.as_ref().is_some_and(|n| n.reason == LimitReason::Stall) {
+        super::stall::enqueue(state, ask_id, now);
+    }
     notify_continuation_changed(state, ask_id);
     if let Some((notice, ask)) = notice.zip(state.asks.get(ask_id)) {
         let mut sessions = vec![crate::management::v2::services::HOST_EVENT_SESSION_ID.to_string()];

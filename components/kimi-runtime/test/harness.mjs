@@ -38,13 +38,12 @@ export function kimiConfig({ baseUrl, keyEnv = 'KIMI_CUTEX_API_KEY', models = [{
     if (model.efforts) lines.push(`support_efforts = ${JSON.stringify(model.efforts)}`, `default_effort = ${JSON.stringify(model.defaultEffort ?? model.efforts[0])}`);
     lines.push('');
   }
-  lines.push('[[permission.rules]]', 'decision = "allow"', 'pattern = "mcp__cutex__*"', '');
   return lines.join('\n');
 }
 
 /** The tools a read-only agent keeps and its PreToolUse hook (mirror of src/runtime/kimi.rs READ_ONLY_TOOLS / read_only_hook). */
 export const READ_ONLY_TOOLS = ['Read', 'Grep', 'Glob', 'ReadMediaFile', 'SetTodoList', 'TodoList', 'TaskList', 'TaskOutput', 'WaitFor',
-  'WebSearch', 'FetchURL', 'ExitPlanMode', 'GetGoal', 'select_tools', 'NotifyUser', 'mcp__cutex__.*'];
+  'WebSearch', 'FetchURL', 'ExitPlanMode', 'GetGoal', 'select_tools', 'NotifyUser', 'mcp__cutex__agent_list'];
 export const READ_ONLY_HOOK = ['[[hooks]]', 'event = "PreToolUse"', `matcher = ${JSON.stringify(`^(?!(${READ_ONLY_TOOLS.join('|')})$)`)}`,
   'command = "echo cutex: this agent is read-only and may not change files or run commands 1>&2 & exit 2"', 'timeout = 10', ''].join('\n');
 

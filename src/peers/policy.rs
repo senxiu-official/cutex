@@ -155,10 +155,24 @@ pub struct Inbound {
     /// Cross-host `agent_tell` with `wake:true` may start a turn of an agent
     /// this peer can reach (default off; older configs read as off).
     pub tell_wake: bool,
-    /// Wakes from this peer per hour (counted from tell receipts); beyond
+    /// Wakes per authenticated peer and sender per hour. Beyond
     /// it a wake is delivered as a note (`wakeDowngraded`, `rate_limited`).
     pub tell_wakes_per_hour: usize,
 }
+const MAX_HOURLY: usize = 100_000;
+
+impl Inbound {
+    // Only persisted policy gets legacy normalization. A newly submitted
+    // out-of-range value must still fail the entire PATCH.
+    pub(super) fn normalize_legacy_limits(&mut self) {
+        for value in [&mut self.asks_per_hour, &mut self.tell_wakes_per_hour] {
+            if !(1..=MAX_HOURLY).contains(&*value) {
+                *value = MAX_HOURLY;
+            }
+        }
+    }
+}
+
 impl Default for Inbound {
     fn default() -> Self {
         Self {
@@ -247,6 +261,16 @@ impl Policy {
                 return Err(Error::new("invalid_request", 400));
             }
             for (field, v) in fields {
+                let upper = match field.as_str() {
+                    "maxOpenAsks" => Some(10_000),
+                    "asksPerHour" | "tellWakesPerHour" => Some(MAX_HOURLY as u64),
+                    _ => None,
+                };
+                if let Some(max) = upper {
+                    if !v.as_u64().is_some_and(|n| (1..=max).contains(&n)) {
+                        return Err(Error::new("invalid_request", 400));
+                    }
+                }
                 if key == "inbound" && field == "exports" {
                     let exports = v
                         .as_array()
@@ -268,16 +292,8 @@ impl Policy {
                 value[key][field] = v.clone();
             }
         }
-        let next: Self = serde_json::from_value(value)?;
-        if next.inbound.max_open_asks == 0
-            || next.inbound.max_open_asks > 10000
-            || next.inbound.asks_per_hour == 0
-            || next.inbound.asks_per_hour > 100000
-            || next.inbound.tell_wakes_per_hour == 0
-            || next.inbound.tell_wakes_per_hour > 100000
-        {
-            return Err(Error::new("invalid_request", 400));
-        }
+        let mut next: Self = serde_json::from_value(value)?;
+        next.inbound.normalize_legacy_limits();
         Ok(next)
     }
 }
@@ -380,16 +396,22 @@ pub fn own_host_allowed() -> bool {
 }
 
 /// Apply the preset to an owner-bound peer. Returns the updated peer.
-pub fn apply_own_host(store: &super::store::Store, id: &str) -> Result<super::store::Peer> {
+pub fn apply_own_host(store: &super::store::Store, id: &str, require_confirmation: bool) -> Result<super::store::Peer> {
     store.with(|s| {
+        let enabled = s.settings.enabled;
         let peer = s.peers.get_mut(id).ok_or_else(|| Error::new("peer_not_found", 404))?;
         if peer.user_id != super::store::OWNER_USER_ID {
             let mut error = Error::new("peer_not_owner_bound", 409);
             error.details = serde_json::json!({ "userId": peer.user_id });
             return Err(error);
         }
-        peer.policy = peer.policy.own_host();
-        peer.policy_revision += 1;
+        if require_confirmation && (!enabled || !peer.enabled || peer.pending_until.is_some()
+            || matches!(peer.status.as_str(), "removedByPeer" | "identityChanged" | "versionMismatch")
+            || !peer.owner_pair_confirmed || peer.owner_pair_epoch.is_none())
+        {
+            return Err(Error::new("owner_pair_mismatch", 409));
+        }
+        super::own_host_undo::apply(peer)?;
         Ok(peer.clone())
     })
 }

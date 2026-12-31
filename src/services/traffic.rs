@@ -1,4 +1,5 @@
-//! Process-local proxy traffic. The supervisor remains the sole state.json writer.
+//! Active proxy connections and use belong to a single service registration.
+use super::store::ServiceRecord;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -8,41 +9,58 @@ pub struct TrafficSnapshot {
     pub active_connections: usize,
     pub last_traffic_at: Option<String>,
 }
+
 #[derive(Default)]
 struct Entry {
     snapshot: TrafficSnapshot,
     persisted: Option<Instant>,
+    dirty: bool,
+    connection_used: bool,
+    final_close: bool,
 }
-static TRAFFIC: OnceLock<Mutex<BTreeMap<String, Entry>>> = OnceLock::new();
+
+type Key = (String, String);
+static TRAFFIC: OnceLock<Mutex<BTreeMap<Key, Entry>>> = OnceLock::new();
 static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(super) fn revision() -> u64 {
     REVISION.load(std::sync::atomic::Ordering::SeqCst)
 }
+
 fn changed() {
     REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
-fn entries() -> &'static Mutex<BTreeMap<String, Entry>> {
+
+fn entries() -> &'static Mutex<BTreeMap<Key, Entry>> {
     TRAFFIC.get_or_init(Mutex::default)
 }
 
+fn key(record: &ServiceRecord) -> Key {
+    (record.slug.clone(), record.created_at.clone())
+}
+
+#[cfg(test)]
 pub fn snapshot(slug: &str) -> TrafficSnapshot {
-    entries()
-        .lock()
-        .unwrap()
-        .get(slug)
-        .map(|e| e.snapshot.clone())
+    entries().lock().unwrap().iter().filter(|((name, _), _)| name == slug)
+        .map(|(_, entry)| entry.snapshot.clone()).max_by_key(|snapshot| snapshot.last_traffic_at.clone())
         .unwrap_or_default()
 }
-/// The traffic of this record: the slug's counters, with a last-traffic
-/// time from before the record was created dropped (it belonged to an
-/// earlier service of the same slug that was unregistered or reclaimed).
-pub fn snapshot_for(record: &super::store::ServiceRecord) -> TrafficSnapshot {
-    let mut snapshot = snapshot(&record.slug);
-    snapshot.last_traffic_at = current_traffic(record, snapshot.last_traffic_at);
-    snapshot
+
+pub fn snapshot_for(record: &ServiceRecord) -> TrafficSnapshot {
+    let entries = entries().lock().unwrap();
+    if let Some(entry) = entries.get(&key(record)) {
+        return entry.snapshot.clone();
+    }
+    #[cfg(test)]
+    if let Some(entry) = entries.get(&(record.slug.clone(), String::new())) {
+        let mut snapshot = entry.snapshot.clone();
+        snapshot.last_traffic_at = current_traffic(record, snapshot.last_traffic_at);
+        return snapshot;
+    }
+    TrafficSnapshot::default()
 }
-/// `at`, unless it predates `record` (an earlier record of the same slug).
-pub fn current_traffic(record: &super::store::ServiceRecord, at: Option<String>) -> Option<String> {
+
+pub fn current_traffic(record: &ServiceRecord, at: Option<String>) -> Option<String> {
     let at = at?;
     let created = super::lifecycle::parse_time(&record.created_at);
     let seen = super::lifecycle::parse_time(&at);
@@ -51,57 +69,122 @@ pub fn current_traffic(record: &super::store::ServiceRecord, at: Option<String>)
         _ => Some(at),
     }
 }
-/// Drop a slug's counters (its record is gone or was replaced by a new
-/// record of the same slug). A guard still open on the old record only
-/// decrements (saturating) when it closes.
 pub fn forget(slug: &str) {
-    entries().lock().unwrap().remove(slug);
+    entries().lock().unwrap().retain(|(name, _), _| name != slug);
     changed();
 }
-pub fn touch(slug: &str) {
-    entries()
-        .lock()
-        .unwrap()
-        .entry(slug.into())
-        .or_default()
-        .snapshot
-        .last_traffic_at = Some(super::store::now_rfc3339());
+
+pub(super) fn forget_record(record: &ServiceRecord) {
+    entries().lock().unwrap().remove(&key(record));
     changed();
 }
-pub struct ConnectionGuard(String);
-pub fn begin(slug: &str) -> ConnectionGuard {
+
+fn note(entry: &mut Entry) {
+    entry.snapshot.last_traffic_at = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
+    entry.dirty = true;
+    changed();
+}
+
+pub fn touch_for(record: &ServiceRecord) {
     let mut entries = entries().lock().unwrap();
-    let entry = entries.entry(slug.into()).or_default();
-    entry.snapshot.active_connections += 1;
-    entry.snapshot.last_traffic_at = Some(super::store::now_rfc3339());
-    changed();
-    ConnectionGuard(slug.into())
+    let entry = entries.entry(key(record)).or_default();
+    entry.connection_used |= entry.snapshot.active_connections > 0;
+    note(entry);
 }
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        if let Some(entry) = entries().lock().unwrap().get_mut(&self.0) {
-            entry.snapshot.active_connections = entry.snapshot.active_connections.saturating_sub(1);
-            changed();
+
+#[cfg(test)]
+pub fn touch(slug: &str) {
+    note(entries().lock().unwrap().entry((slug.into(), String::new())).or_default());
+}
+
+pub struct ConnectionGuard {
+    key: Key,
+}
+
+pub fn begin_for(record: &ServiceRecord) -> ConnectionGuard {
+    ConnectionGuard::new(key(record))
+}
+
+#[cfg(test)]
+pub fn begin(slug: &str) -> ConnectionGuard {
+    let guard = ConnectionGuard::new((slug.into(), String::new()));
+    guard.mark_used();
+    guard
+}
+
+impl ConnectionGuard {
+    fn new(key: Key) -> Self {
+        let mut entries = entries().lock().unwrap();
+        entries.entry(key.clone()).or_default().snapshot.active_connections += 1;
+        changed();
+        Self { key }
+    }
+
+    pub fn matches(&self, record: &ServiceRecord) -> bool {
+        self.key == key(record)
+    }
+
+    pub fn mark_used(&self) {
+        if let Some(entry) = entries().lock().unwrap().get_mut(&self.key) {
+            note(entry);
+            entry.connection_used = true;
         }
     }
 }
-/// Publish a changed timestamp at most once per minute (even if health causes
-/// more frequent state writes). Returns None when there is nothing due.
-pub fn take_persisted_timestamp(slug: &str) -> Option<String> {
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(entry) = entries().lock().unwrap().get_mut(&self.key) {
+            entry.snapshot.active_connections = entry.snapshot.active_connections.saturating_sub(1);
+            if entry.snapshot.active_connections == 0 && entry.connection_used {
+                entry.connection_used = false;
+                entry.final_close = true;
+                note(entry);
+            } else {
+                changed();
+            }
+        }
+    }
+}
+
+/// Publish changed activity at most once a minute per registration.
+fn take_timestamp(key: Key, force: bool) -> Option<String> {
     let mut entries = entries().lock().unwrap();
-    let entry = entries.get_mut(slug)?;
-    if entry
-        .persisted
-        .is_some_and(|last| last.elapsed() < Duration::from_secs(60))
-    {
+    let entry = entries.get_mut(&key)?;
+    let interval = Duration::from_secs(if entry.final_close { 1 } else { 60 });
+    if !entry.dirty || (!force && entry.persisted.is_some_and(|last| last.elapsed() < interval)) {
         return None;
     }
     let value = entry.snapshot.last_traffic_at.clone()?;
     entry.persisted = Some(Instant::now());
+    entry.dirty = false;
+    entry.final_close = false;
     Some(value)
+}
+
+pub fn take_persisted_timestamp_for(record: &ServiceRecord, force: bool) -> Option<String> {
+    let at = take_timestamp(key(record), force);
+    #[cfg(test)]
+    if at.is_none() {
+        return take_persisted_timestamp(&record.slug);
+    }
+    at
+}
+
+pub(super) fn retry_persist(record: &ServiceRecord) {
+    if let Some(entry) = entries().lock().unwrap().get_mut(&key(record)) {
+        entry.dirty = true;
+        entry.persisted = None;
+    }
+}
+
+#[cfg(test)]
+pub fn take_persisted_timestamp(slug: &str) -> Option<String> {
+    take_timestamp((slug.into(), String::new()), false)
 }
 #[cfg(test)]
 mod tests {
+    use super::{ServiceRecord, begin_for, forget, snapshot_for};
     #[test]
     fn guard_and_persistence() {
         let slug = format!("traffic-{}", uuid::Uuid::new_v4());
@@ -114,6 +197,28 @@ mod tests {
         assert_eq!(super::snapshot(&slug).active_connections, 0);
         super::forget(&slug);
         assert!(super::snapshot(&slug).last_traffic_at.is_none());
+    }
+
+    #[test]
+    fn closing_an_old_connection_leaves_replacement_counters_alone() {
+        let slug = format!("replace-{}", uuid::Uuid::new_v4().simple());
+        let old: ServiceRecord = serde_json::from_value(serde_json::json!({
+            "slug":slug, "displayName":"old", "host":"fixture", "port":34433,
+            "runtime":"external", "createdAt":"2026-11-04T00:00:00Z", "updatedAt":"2026-11-04T00:00:00Z"
+        })).unwrap();
+        let mut new = old.clone();
+        new.created_at = "2026-11-05T00:00:00Z".into();
+        let first = begin_for(&old);
+        first.mark_used();
+        let second = begin_for(&new);
+        drop(first);
+        assert_eq!(snapshot_for(&new).active_connections, 1);
+        assert!(snapshot_for(&new).last_traffic_at.is_none());
+        second.mark_used();
+        drop(second);
+        assert_eq!(snapshot_for(&new).active_connections, 0);
+        assert!(snapshot_for(&new).last_traffic_at.is_some());
+        forget(&slug);
     }
 
     #[test]

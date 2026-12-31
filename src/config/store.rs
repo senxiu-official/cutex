@@ -120,13 +120,36 @@ impl ConfigUpdate {
         Ok(result)
     }
 
+    /// Complete a dependent publication while other config writers remain fenced.
+    pub(crate) fn commit_then<T, U>(mut self,
+        change: impl FnOnce(&mut CodezConfig) -> anyhow::Result<T>,
+        after: impl FnOnce(T) -> anyhow::Result<U>,
+    ) -> anyhow::Result<U> {
+        let result = self.persist(change)?;
+        let outcome = after(result);
+        drop(self.guard);
+        crate::management::v2::host_files::refresh_secret_path_cache();
+        outcome
+    }
+
     fn commit_inner<T>(mut self, change: impl FnOnce(&mut CodezConfig) -> anyhow::Result<T>) -> anyhow::Result<(CodezConfig, T)> {
+        let result = self.persist(change)?;
+        drop(self.guard);
+        Ok((self.config, result))
+    }
+
+    fn persist<T>(&mut self, change: impl FnOnce(&mut CodezConfig) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let previous_default = self.config.default_profile.clone();
+        let previous_quick = self.config.quick_chat_default_profile.clone();
         let result = change(&mut self.config)?;
+        let added = [(&previous_default, &self.config.default_profile), (&previous_quick, &self.config.quick_chat_default_profile)]
+            .into_iter().filter_map(|(before, after)| (before != after).then_some(after.as_deref()).flatten())
+            .filter_map(crate::profiles::identity::id_for_reference);
+        let _account_admission = crate::profiles::cleanup_admission::admit(added)?;
         if serde_json::to_vec(&self.config)? != self.before {
             save_codez_config_to_path(&self.path, &self.config)?;
         }
-        drop(self.guard);
-        Ok((self.config, result))
+        Ok(result)
     }
 }
 
@@ -201,9 +224,9 @@ mod tests {
     #[test]
     #[ignore = "owned subprocess fixture for config writer contention"]
     fn private_config_mutator() {
-        let path = std::path::PathBuf::from(std::env::var_os("CUTEX_CONFIG_MUTATOR_FIXTURE").unwrap());
+        let path = std::path::PathBuf::from(crate::config::env::var_os("CUTEX_CONFIG_MUTATOR_FIXTURE").unwrap());
         assert!(path.parent().unwrap().canonicalize().unwrap().starts_with(std::env::temp_dir().canonicalize().unwrap()));
-        let slot = std::env::var("CUTEX_CONFIG_MUTATOR_SLOT").unwrap();
+        let slot = crate::config::env::var("CUTEX_CONFIG_MUTATOR_SLOT").unwrap();
         fs::write(path.with_extension(format!("ready-{slot}")), []).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !path.with_extension("go").exists() {
@@ -228,7 +251,9 @@ mod tests {
         for slot in 0..2 {
             children.push(std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "config::store::tests::private_config_mutator", "--ignored", "--test-threads=1"])
+                .env_remove("TETHYS_UNE_CONFIG_MUTATOR_FIXTURE")
                 .env("CUTEX_CONFIG_MUTATOR_FIXTURE", &path)
+                .env_remove("TETHYS_UNE_CONFIG_MUTATOR_SLOT")
                 .env("CUTEX_CONFIG_MUTATOR_SLOT", slot.to_string())
                 .stdout(std::process::Stdio::null())
                 .spawn().unwrap());

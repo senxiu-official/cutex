@@ -9,6 +9,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
+use sha2::{Digest, Sha256};
+
+pub(crate) mod account_files;
 
 #[derive(Debug, Clone)]
 pub struct CopiedForkHistory {
@@ -101,6 +104,513 @@ pub fn locate_fork_transcript(home: &Path, native_id: &str) -> anyhow::Result<Op
     Ok(found)
 }
 
+/// One native entry a session deletion moves aside, relative to its account home.
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    relative: PathBuf,
+    kind: Kind,
+}
+
+/// A session's native Claude data inside one account home, for every native id the session
+/// used (reverts and account switches replace the id and leave the older copies in place):
+/// transcripts and sidecars, `tasks/<id>` and `file-history/<id>`, and the account-switch
+/// copies Cutex retained (or prepared) for it. Files shared by several sessions, such as
+/// `history.jsonl`, stay in place.
+#[derive(Debug)]
+pub struct SessionDeleteHistory {
+    home: PathBuf,
+    #[cfg(windows)]
+    _native_pin: Option<NativeAccountPin>,
+    /// The current native id's transcript in this account, if it has one.
+    pub transcript: Option<PathBuf>,
+    entries: Vec<HistoryEntry>,
+}
+
+impl SessionDeleteHistory {
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Entries relative to `home()`, in move order.
+    pub fn relative_paths(&self) -> impl Iterator<Item = &Path> {
+        self.entries.iter().map(|entry| entry.relative.as_path())
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.entries.iter().map(|entry| self.home.join(&entry.relative))
+    }
+
+    pub fn move_aside(&self, destination: &Path) -> anyhow::Result<()> {
+        move_history_aside(std::slice::from_ref(self), destination).map(drop)
+    }
+
+    /// Each moved entry's original path and its path below the recovery directory.
+    pub fn recovery_map(&self) -> Vec<(PathBuf, PathBuf)> {
+        let key = PathBuf::from(self.account_key());
+        self.entries
+            .iter()
+            .map(|entry| (self.home.join(&entry.relative), key.join(&entry.relative)))
+            .collect()
+    }
+
+    pub fn recovery_transcript(&self) -> anyhow::Result<Option<PathBuf>> {
+        self.transcript
+            .as_ref()
+            .map(|transcript| Ok(PathBuf::from(self.account_key()).join(transcript.strip_prefix(&self.home)?)))
+            .transpose()
+    }
+
+    /// Recovery moves are renames. Refuse an account directory on another volume than
+    /// `recovery_root` (or its nearest existing ancestor) before anything moves.
+    pub fn ensure_same_volume(&self, recovery_root: &Path) -> anyhow::Result<()> {
+        let mut existing = recovery_root;
+        while !existing.try_exists()? {
+            existing = existing.parent().context("recovery directory has no existing ancestor")?;
+        }
+        let recovery = volume(&Dir::absolute(existing)?.file)?;
+        let root = Dir::absolute(&self.home)?;
+        for entry in &self.entries {
+            let (source, _) = pin_parent(&root, &entry.relative)?;
+            ensure!(volume(&source.file)? == recovery, cross_volume(&self.home.join(&entry.relative), recovery_root));
+        }
+        Ok(())
+    }
+
+    fn account_key(&self) -> String {
+        format!("{:x}", Sha256::digest(self.home.as_os_str().as_encoded_bytes()))
+    }
+}
+
+fn cross_volume(path: &Path, recovery: &Path) -> String {
+    format!(
+        "Claude history {} is on a different volume from the recovery directory {}; deleting it \
+         would need a copy across volumes, which is not supported, so nothing was moved. Keep \
+         the Claude account directory on the same volume as the cutex directory to delete this session",
+        path.display(),
+        recovery.display()
+    )
+}
+
+fn volume(file: &File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.dev())
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::private_fs::identity(file).map(|identity| identity.volume).map_err(io::Error::other)
+    }
+}
+
+/// Keep both spellings fixed from inventory through the handle-relative moves.
+#[cfg(windows)]
+#[derive(Debug)]
+struct NativeAccountPin {
+    _profile: crate::config::paths::windows::ManagedRoot,
+    _account: File,
+}
+
+/// Only the exact native default below the independently selected user profile
+/// can use a profile junction. A deployment can also name an arbitrary external
+/// home, so its "default" status alone cannot authorize following links.
+#[cfg(windows)]
+fn external_delete_home(
+    requested: &Path,
+    profile: Option<&Path>,
+) -> anyhow::Result<Option<(PathBuf, Option<NativeAccountPin>)>> {
+    use crate::config::paths::windows::{spelling, ManagedRoot};
+    use crate::platform::private_fs::{
+        hold_direct_directory, hold_owned_directory, hold_owned_junction, identity, PrivateFsError,
+    };
+    let home = spelling(requested)?;
+    let strict = || -> anyhow::Result<_> {
+        match Dir::absolute(&home) {
+            Ok(_) => Ok(Some((home.clone(), None))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let Some(profile) = profile else { return strict() };
+    let profile = spelling(profile)?;
+    if home != profile.join(".claude") {
+        return strict();
+    }
+
+    // Inspect each ancestor without following it. Authorize junctions only,
+    // and retain the handles while ManagedRoot binds the two directory IDs.
+    let mut held = Vec::new();
+    let mut redirected = false;
+    for component in profile.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if component.file_name().is_none() {
+            continue;
+        }
+        held.push(match hold_direct_directory(component) {
+            Ok(file) => file,
+            Err(PrivateFsError::ReparsePoint) => {
+                redirected = true;
+                hold_owned_junction(component)?
+            }
+            Err(e) => return Err(e.into()),
+        });
+    }
+    if !redirected {
+        return strict();
+    }
+    let profile = ManagedRoot::open(&profile)?;
+    let owner = hold_owned_directory(profile.path())?;
+    ensure!(identity(&owner)? == identity(&profile.duplicate()?)?, "Claude profile changed");
+    let physical = profile.path().join(".claude");
+    let account = match hold_owned_directory(&physical) {
+        Ok(file) => file,
+        Err(e) if e.io_kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let recorded = hold_owned_directory(&home)?;
+    ensure!(identity(&recorded)? == identity(&account)?, "Claude account directory changed");
+    Ok(Some((physical, Some(NativeAccountPin { _profile: profile, _account: account }))))
+}
+
+pub fn session_delete_history(record: &crate::session::model::CutexSessionRecord) -> anyhow::Result<Vec<SessionDeleteHistory>> {
+    use crate::runtime::claude_accounts::same_path;
+    let Some(session) = &record.claude_session else { return Ok(Vec::new()) };
+    let state = &session.state_dir;
+    #[cfg(windows)]
+    let root = crate::config::paths::windows::ManagedRoot::open(&crate::config::paths::config_dir()?)?;
+    #[cfg(windows)]
+    let state = &root.resolve(state)?;
+    let refusal = || format!(
+        "cannot read the Claude account switch receipts in {}; deletion is refused so the copies they list are not left behind",
+        state.display()
+    );
+    let binding = super::account_switch_history::LineageReceipt::open(state).with_context(refusal)?;
+    let switched = super::account_switch_history::session_switch_copies(state).with_context(refusal)?;
+    let mut ids = std::collections::BTreeSet::new();
+    ids.extend(session.native_session_id.clone());
+    ids.extend(binding.as_ref().map(|binding| binding.native_id.clone()));
+    ids.extend(switched.native_ids.iter().cloned());
+    ids.extend(adapter_revert_ids(state, &session.thread_id)?);
+    for id in &ids {
+        validate_id(id).with_context(|| format!("Claude session {} recorded native id {id:?}", record.cutex_session_id))?;
+    }
+    let mut homes = vec![session.deployment.claude_home.clone()];
+    let lineage = binding.map(|binding| binding.homes).unwrap_or_default();
+    for home in lineage.into_iter().chain(switched.homes.iter().cloned()) {
+        if !homes.iter().any(|previous| same_path(previous, &home)) {
+            homes.push(home);
+        }
+    }
+    let ids: Vec<_> = ids.into_iter().collect();
+    let mut history = Vec::new();
+    for home in homes {
+        crate::config::instance::require_inside_home(&home, "Claude history account home")?;
+        let copies: Vec<_> = switched.copies.iter().filter(|copy| same_path(&copy.home, &home)).collect();
+        #[cfg(windows)]
+        let (home, pin) = if let Some(managed) = root.resolve_member(&home)? {
+            if !managed.try_exists()? {
+                continue;
+            }
+            (managed, None)
+        } else {
+            let profile = if crate::config::instance::is_isolated() {
+                None
+            } else {
+                crate::config::paths::home_dir()
+            };
+            let Some(verified) = external_delete_home(&home, profile.as_deref())? else {
+                continue;
+            };
+            verified
+        };
+        #[cfg(not(windows))]
+        if !home.try_exists()? {
+            continue;
+        }
+        if let Some(found) = session_home_history(home, session.native_session_id.as_deref(), &ids, &copies)? {
+            #[cfg(windows)]
+            let found = SessionDeleteHistory { _native_pin: pin, ..found };
+            history.push(found);
+        }
+    }
+    if !history.is_empty() {
+        for id in &ids {
+            check_session_history_owner(record, id)?;
+        }
+    }
+    Ok(history)
+}
+
+/// Native ids an adapter revert replaced (the backups it keeps) or created for `thread`.
+fn adapter_revert_ids(state_dir: &Path, thread: &str) -> anyhow::Result<Vec<String>> {
+    use rusqlite::{Connection, OpenFlags};
+    let path = state_dir.join("state.sqlite3");
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let read = || -> anyhow::Result<Vec<String>> {
+        let database = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        database.busy_timeout(std::time::Duration::from_secs(5))?;
+        let present: bool = database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_operations')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !present {
+            return Ok(Vec::new());
+        }
+        let mut statement = database.prepare("SELECT data FROM session_operations WHERE thread_id=?1 AND kind='revert'")?;
+        let rows = statement.query_map([thread], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let data: serde_json::Value = serde_json::from_str(&row?)?;
+            for key in ["sourceSessionId", "nativeSessionId"] {
+                if let Some(id) = data.get(key).and_then(serde_json::Value::as_str) {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+        Ok(ids)
+    };
+    read().with_context(|| format!("read Claude revert records in {}", path.display()))
+}
+
+pub(super) fn session_home_history(
+    home: PathBuf,
+    current: Option<&str>,
+    ids: &[String],
+    copies: &[&super::account_switch_history::SwitchCopy],
+) -> anyhow::Result<Option<SessionDeleteHistory>> {
+    let root = Dir::absolute(&home)?;
+    let mut entries = Vec::new();
+    let mut current_transcript = None;
+    for native_id in ids {
+        validate_id(native_id)?;
+        let transcript = match locate_fork_transcript(&home, native_id)? {
+            Some(transcript) => Some(transcript),
+            None => locate_transcriptless_history(&home, native_id)?.map(|(path, _)| path),
+        };
+        if let Some(transcript) = &transcript {
+            let (project, slug, filename) = source_project(&home, native_id, transcript)?;
+            let relative = Path::new("projects").join(slug);
+            add_history_entry(&mut entries, &project, &relative, &filename.to_string_lossy(), Kind::File)?;
+            add_history_entry(&mut entries, &project, &relative, native_id, Kind::Directory)?;
+            if Some(native_id.as_str()) == current && project.exists(&filename)? {
+                current_transcript = Some(transcript.clone());
+            }
+        }
+    }
+    for copy in copies {
+        let Some(transcript) = &copy.transcript else { continue };
+        let file = format!("{}.jsonl", copy.native_id);
+        // The receipt built this path from its own home key, so strip that exact prefix.
+        let slug = match transcript.strip_prefix(&copy.home).map(|relative| relative.components().collect::<Vec<_>>()) {
+            Ok(parts) if parts.len() == 3
+                && parts[0] == Component::Normal(OsStr::new("projects"))
+                && parts[2] == Component::Normal(OsStr::new(&file)) => parts[1].as_os_str().to_owned(),
+            _ => anyhow::bail!("Claude account switch copy {} is not projects/<slug>/{file}", transcript.display()),
+        };
+        let Some(project) = optional_child(&root, OsStr::new("projects"))?
+            .map(|projects| optional_child(&projects, &slug))
+            .transpose()?
+            .flatten()
+        else {
+            continue;
+        };
+        let relative = Path::new("projects").join(&slug);
+        let operation = copy.operation;
+        let (transcript_name, tree_name) = if copy.prepared {
+            (format!(".cutex-account-switch-{operation}.prepared-transcript"), format!(".cutex-account-switch-{operation}.prepared-history"))
+        } else {
+            (format!(".cutex-account-switch-{operation}.transcript"), format!(".cutex-account-switch-{operation}.history"))
+        };
+        add_history_entry(&mut entries, &project, &relative, &transcript_name, Kind::File)?;
+        add_history_entry(&mut entries, &project, &relative, &tree_name, Kind::Directory)?;
+    }
+    for directory in account_files::SessionDirectory::ALL {
+        let Some(parent) = optional_child(&root, directory.name())? else { continue };
+        let relative = Path::new(directory.name());
+        for native_id in ids {
+            add_history_entry(&mut entries, &parent, relative, native_id, Kind::Directory)?;
+        }
+        for copy in copies {
+            let operation = copy.operation;
+            let name = if copy.prepared {
+                format!(".cutex-account-switch-{operation}.prepared")
+            } else {
+                format!(".cutex-account-switch-{operation}.retained")
+            };
+            add_history_entry(&mut entries, &parent, relative, &name, Kind::Directory)?;
+        }
+    }
+    Ok((!entries.is_empty()).then_some(SessionDeleteHistory {
+        home,
+        #[cfg(windows)]
+        _native_pin: None,
+        transcript: current_transcript,
+        entries,
+    }))
+}
+
+fn optional_child(parent: &Arc<Dir>, name: &OsStr) -> anyhow::Result<Option<Arc<Dir>>> {
+    match parent.directory(name) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Record `parent/name` when it exists with the expected type; links and other types refuse.
+fn add_history_entry(entries: &mut Vec<HistoryEntry>, parent: &Dir, relative_parent: &Path, name: &str, expected: Kind) -> anyhow::Result<()> {
+    match parent.kind(OsStr::new(name)) {
+        Ok(kind) if kind == expected => {}
+        Ok(_) => anyhow::bail!("Claude history entry {} has an unexpected type", parent.path.join(name).display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let relative = relative_parent.join(name);
+    if !entries.iter().any(|entry: &HistoryEntry| entry.relative == relative) {
+        entries.push(HistoryEntry { relative, kind: expected });
+    }
+    Ok(())
+}
+
+fn check_session_history_owner(record: &crate::session::model::CutexSessionRecord, native_id: &str) -> anyhow::Result<()> {
+    let shared = crate::session::store::with_cutex_session_store(|store| {
+        store.sessions.values().any(|other| other.cutex_session_id != record.cutex_session_id
+            && other.claude_session.as_ref().and_then(|session| session.native_session_id.as_deref()) == Some(native_id))
+    })?;
+    ensure!(!shared, "another Cutex session still references Claude native history {native_id}");
+    Ok(())
+}
+
+/// Open the no-follow parent directory of `relative` below `root`.
+fn pin_parent(root: &Arc<Dir>, relative: &Path) -> anyhow::Result<(Arc<Dir>, OsString)> {
+    let name = relative.file_name().context("Claude history entry has no name")?.to_owned();
+    let mut parent = root.clone();
+    for component in relative.parent().unwrap_or(Path::new("")).components() {
+        let Component::Normal(component) = component else {
+            anyhow::bail!("unsafe Claude history entry {}", relative.display());
+        };
+        parent = parent.directory(component)?;
+    }
+    Ok((parent, name))
+}
+
+struct PlannedMove {
+    source: Arc<Dir>,
+    target: Arc<Dir>,
+    name: OsString,
+    identity: (u64, u64),
+    kind: Kind,
+}
+
+/// History already moved into the recovery directory. A caller whose later step fails
+/// puts it back with [`MovedHistory::restore`].
+#[must_use]
+pub struct MovedHistory {
+    moved: Vec<PlannedMove>,
+}
+
+impl MovedHistory {
+    pub fn restore(self) -> anyhow::Result<()> {
+        restore_moves(&self.moved)
+    }
+}
+
+fn restore_moves(moved: &[PlannedMove]) -> anyhow::Result<()> {
+    let mut retained = Vec::new();
+    for planned in moved.iter().rev() {
+        if let Err(error) = planned.target.rename_entry_to(&planned.name, &planned.source, &planned.name, planned.identity, planned.kind) {
+            retained.push(format!("{} ({error})", planned.target.path.join(&planned.name).display()));
+        }
+    }
+    ensure!(retained.is_empty(), "restore failed, history retained at {}", retained.join(", "));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fail the move with this index, to exercise restoring the earlier ones.
+    static FAIL_MOVE_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Move every account's entries below `destination/<account key>/`. All sources are pinned,
+/// all destinations checked free and on the same volume before anything moves; a failed move
+/// puts back everything moved before it, in every account.
+pub fn move_history_aside(copies: &[SessionDeleteHistory], destination: &Path) -> anyhow::Result<MovedHistory> {
+    let mut planned = Vec::new();
+    for copy in copies {
+        let root = Dir::absolute(&copy.home)?;
+        let destination = destination.join(copy.account_key());
+        for entry in &copy.entries {
+            let (source, name) = pin_parent(&root, &entry.relative)?;
+            let identity = match entry.kind {
+                Kind::Directory => file_identity(&source.directory(&name)?.file)?,
+                _ => file_identity(&source.read_file(&name)?)?,
+            };
+            let target_parent = destination.join(entry.relative.parent().unwrap_or(Path::new("")));
+            std::fs::create_dir_all(&target_parent)?;
+            let target = Dir::absolute(&target_parent)?;
+            ensure!(!target.exists(&name)?, "Claude recovery destination already contains {}", target_parent.join(&name).display());
+            ensure!(volume(&source.file)? == volume(&target.file)?, cross_volume(&copy.home.join(&entry.relative), &target_parent));
+            planned.push(PlannedMove { source, target, name, identity, kind: entry.kind });
+        }
+    }
+    for (index, step) in planned.iter().enumerate() {
+        #[cfg(test)]
+        let injected = FAIL_MOVE_AT.with(|at| at.get()) == Some(index);
+        #[cfg(not(test))]
+        let injected = false;
+        let result = if injected {
+            Err(io::Error::other("injected move failure"))
+        } else {
+            step.source.rename_entry_to(&step.name, &step.target, &step.name, step.identity, step.kind)
+        };
+        let Err(error) = result else { continue };
+        let error = anyhow::Error::new(error).context(format!("move Claude history {}", step.source.path.join(&step.name).display()));
+        return match restore_moves(&planned[..index]) {
+            Ok(()) => Err(error),
+            Err(restore) => Err(anyhow::anyhow!("{error:#}; {restore:#}")),
+        };
+    }
+    Ok(MovedHistory { moved: planned })
+}
+
+/// The adapter can leave native project state before it creates a transcript.
+/// Return its corresponding transcript path so retention uses the same names.
+pub(crate) fn locate_transcriptless_history(home: &Path, native_id: &str) -> anyhow::Result<Option<(PathBuf, String)>> {
+    validate_id(native_id)?;
+    let projects = match Dir::absolute(home)?.directory(OsStr::new("projects")) {
+        Ok(projects) => projects,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let tree = OsStr::new(native_id);
+    let mut found = None;
+    for name in projects.entries()? {
+        let project = match projects.kind(&name)? {
+            Kind::Directory => projects.directory(&name)?,
+            Kind::Link => anyhow::bail!("linked Claude project directories are not allowed"),
+            _ => continue,
+        };
+        if project.exists(tree)? {
+            ensure!(found.is_none(), "native Claude history is ambiguous between project directories");
+            found = Some((project.path.join(format!("{native_id}.jsonl")), project_tree_fingerprint(&project, tree)?));
+        }
+    }
+    Ok(found)
+}
+
+fn project_tree_fingerprint(project: &Arc<Dir>, name: &OsStr) -> anyhow::Result<String> {
+    let tree = project.directory(name)?;
+    let (mut files, mut directories) = (Vec::new(), Vec::new());
+    collect(&tree, Path::new(""), 0, &mut files, &mut directories, None)?;
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(b"cutex-claude-account-project-directory/v1\0");
+    fingerprint_tree(&mut fingerprint, files, directories)?;
+    Ok(format!("{:x}", fingerprint.finalize()))
+}
+
 pub fn copy_fork_history(
     source_home: &Path,
     target_home: &Path,
@@ -117,6 +627,20 @@ pub fn copy_fork_history(
     )
 }
 
+/// A crashed cross-account transfer may have atomically published its final
+/// file before the session row committed. Never overwrite a different copy.
+pub fn confirmed_fork_copy(
+    source_home: &Path, target_home: &Path, native_id: &str, source: &Path,
+) -> anyhow::Result<Option<u64>> {
+    let Some(target) = locate_fork_transcript(target_home, native_id)? else {
+        return Ok(None);
+    };
+    ensure!(history_fingerprint(source_home, native_id, source)?
+        == history_fingerprint(target_home, native_id, &target)?,
+        "an existing destination transcript differs from the completed Claude fork");
+    measure_fork_history(target_home, native_id, &target).map(Some)
+}
+
 /// Measure the same selected history for a same-account fork, without modifying either account.
 pub fn measure_fork_history(
     home: &Path,
@@ -128,7 +652,7 @@ pub fn measure_fork_history(
     let mut planned = Vec::new();
     let mut directories = Vec::new();
     match source.directory(OsStr::new(native_id)) {
-        Ok(dir) => collect(&dir, Path::new(""), 0, &mut planned, &mut directories)?,
+        Ok(dir) => collect(&dir, Path::new(""), 0, &mut planned, &mut directories, None)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -138,6 +662,201 @@ pub fn measure_fork_history(
             .context("native history byte count overflow")?;
     }
     Ok(bytes)
+}
+
+/// Fingerprint the transcript and its native session directory, using the same
+/// no-follow reads and exclusions as the transfer. Each account switch can
+/// compare the destination to its last recorded copy before replacing it.
+pub(crate) fn history_fingerprint(
+    home: &Path,
+    native_id: &str,
+    transcript: &Path,
+) -> anyhow::Result<String> {
+    let (source, _, filename) = source_project(home, native_id, transcript)?;
+    history_fingerprint_at(&source, &filename, OsStr::new(native_id))
+}
+
+fn history_fingerprint_at(source: &Arc<Dir>, filename: &OsStr, tree: &OsStr) -> anyhow::Result<String> {
+    let mut files = Vec::new();
+    let mut directories = Vec::new();
+    match source.directory(tree) {
+        Ok(dir) => collect(&dir, Path::new(""), 0, &mut files, &mut directories, None)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"cutex-claude-account-history/v1\0");
+    digest.update(fingerprint_file(source.read_file(filename)?)?);
+    fingerprint_tree(&mut digest, files, directories)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn fingerprint_tree(digest: &mut Sha256, mut files: Vec<PlannedFile>, mut directories: Vec<PathBuf>) -> anyhow::Result<()> {
+    directories.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for path in directories {
+        digest.update(b"directory\0");
+        digest.update(path.as_os_str().as_encoded_bytes());
+        digest.update(b"\0");
+    }
+    for (path, parent, name) in files {
+        digest.update(b"file\0");
+        digest.update(path.as_os_str().as_encoded_bytes());
+        digest.update(b"\0");
+        digest.update(fingerprint_file(parent.read_file(&name)?)?);
+    }
+    Ok(())
+}
+
+/// Make room for a returning session while keeping the old, verified copy.
+/// The caller persists `operation` and `expected` before the first rename.
+/// Replaying that receipt after interruption completes any outstanding rename.
+pub(crate) fn retain_previous_history(
+    home: &Path,
+    native_id: &str,
+    transcript: &Path,
+    expected: &str,
+    operation: uuid::Uuid,
+) -> anyhow::Result<()> {
+    let (project, _, filename) = source_project(home, native_id, transcript)?;
+    let tree = OsStr::new(native_id);
+    let retained_file = OsString::from(format!(".cutex-account-switch-{operation}.transcript"));
+    let retained_tree = OsString::from(format!(".cutex-account-switch-{operation}.history"));
+    let file_location = retained_entry(&project, &filename, &retained_file)?;
+    let tree_location = retained_entry(&project, tree, &retained_tree)?;
+    ensure!(
+        history_fingerprint_at(&project, file_location, tree_location)? == expected,
+        "destination Claude history differs from the last verified copy"
+    );
+    if file_location == filename.as_os_str() {
+        let identity = file_identity(&project.read_file(&filename)?)?;
+        project.publish_file(&filename, &retained_file, identity)?;
+        project.sync()?;
+    }
+    if tree_location == tree && project.exists(tree)? {
+        let identity = file_identity(&project.directory(tree)?.file)?;
+        project.rename_entry(tree, &retained_tree, identity, Kind::Directory)?;
+        project.sync()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_retained_history(
+    home: &Path,
+    native_id: &str,
+    transcript: &Path,
+    operation: uuid::Uuid,
+) -> anyhow::Result<()> {
+    let (project, _, _) = source_project(home, native_id, transcript)?;
+    remove_retained_entry(&project, &format!(".cutex-account-switch-{operation}.transcript"), Kind::File)?;
+    remove_retained_entry(&project, &format!(".cutex-account-switch-{operation}.history"), Kind::Directory)
+}
+
+pub(crate) fn retain_transcriptless_history(home: &Path, native_id: &str, transcript: &Path, expected: &str, operation: uuid::Uuid) -> anyhow::Result<()> {
+    let (project, _, filename) = source_project(home, native_id, transcript)?;
+    ensure!(!project.exists(&filename)?, "Claude transcript appeared before retention");
+    let tree = OsStr::new(native_id);
+    let retained = OsString::from(format!(".cutex-account-switch-{operation}.history"));
+    let previous = retained_entry(&project, tree, &retained)?;
+    ensure!(project_tree_fingerprint(&project, previous)? == expected,
+        "target Claude project history changed before retention");
+    if previous == tree {
+        let identity = file_identity(&project.directory(tree)?.file)?;
+        project.rename_entry(tree, &retained, identity, Kind::Directory)?;
+        project.sync()?;
+    }
+    Ok(())
+}
+
+fn remove_retained_entry(parent: &Dir, name: &str, expected: Kind) -> anyhow::Result<()> {
+    let path = parent.path.join(name);
+    match parent.kind(OsStr::new(name)) {
+        Ok(kind) => ensure!(kind == expected, "unexpected Claude retained copy type"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    match expected {
+        Kind::File => fs::remove_file(path)?,
+        Kind::Directory => fs::remove_dir_all(path)?,
+        _ => unreachable!(),
+    }
+    parent.sync()?;
+    Ok(())
+}
+
+fn retained_entry<'a>(project: &Dir, current: &'a OsStr, retained: &'a OsStr) -> anyhow::Result<&'a OsStr> {
+    if project.exists(retained)? {
+        ensure!(!project.exists(current)?, "both current and retained Claude history exist");
+        Ok(retained)
+    } else {
+        Ok(current)
+    }
+}
+
+fn prepared_names(operation: uuid::Uuid) -> (OsString, OsString) {
+    (
+        format!(".cutex-account-switch-{operation}.prepared-transcript").into(),
+        format!(".cutex-account-switch-{operation}.prepared-history").into(),
+    )
+}
+
+pub(crate) fn prepare_account_history(
+    source_home: &Path,
+    target_home: &Path,
+    native_id: &str,
+    transcript: &Path,
+    operation: uuid::Uuid,
+    receipt_home: &Path,
+) -> anyhow::Result<(PathBuf, String)> {
+    let (_, slug, filename) = source_project(source_home, native_id, transcript)?;
+    let source = history_fingerprint(source_home, native_id, transcript)?;
+    let names = prepared_names(operation);
+    copy_to(source_home, target_home, native_id, transcript, receipt_home, Some(&names), || Ok(()))?;
+    let project = Dir::absolute(target_home)?.directory(OsStr::new("projects"))?.directory(&slug)?;
+    ensure!(history_fingerprint_at(&project, &names.0, &names.1)? == source,
+        "prepared Claude history differs from the source session");
+    Ok((project.path.join(filename), source))
+}
+
+/// The previous copy has already been retained. Publish the prepared tree
+/// first, making the session visible to Claude Code only with the final rename.
+pub(crate) fn publish_account_history(
+    home: &Path,
+    native_id: &str,
+    transcript: &Path,
+    operation: uuid::Uuid,
+    expected: &str,
+) -> anyhow::Result<()> {
+    let (project, _, filename) = source_project(home, native_id, transcript)?;
+    let tree = OsStr::new(native_id);
+    let (prepared_file, prepared_tree) = prepared_names(operation);
+    let actual_file = retained_entry(&project, &filename, &prepared_file)?;
+    let actual_tree = retained_entry(&project, tree, &prepared_tree)?;
+    ensure!(history_fingerprint_at(&project, actual_file, actual_tree)? == expected,
+        "prepared Claude history changed before publication");
+    if actual_tree == prepared_tree.as_os_str() {
+        let identity = file_identity(&project.directory(actual_tree)?.file)?;
+        project.rename_entry(actual_tree, tree, identity, Kind::Directory)?;
+        project.sync()?;
+    }
+    if actual_file == prepared_file.as_os_str() {
+        let identity = file_identity(&project.read_file(actual_file)?)?;
+        project.publish_file(actual_file, &filename, identity)?;
+        project.sync()?;
+    }
+    Ok(())
+}
+
+fn fingerprint_file(mut file: File) -> anyhow::Result<[u8; 32]> {
+    let before = file.metadata()?;
+    let mut content = Sha256::new();
+    let bytes = io::copy(&mut (&mut file).take(before.len()), &mut content)?;
+    let after = file.metadata()?;
+    ensure!(
+        bytes == before.len() && after.len() == before.len() && before.modified()? == after.modified()?,
+        "native Claude history changed during verification"
+    );
+    Ok(content.finalize().into())
 }
 
 fn source_project(
@@ -174,14 +893,30 @@ fn copy_with(
     receipt_home: &Path,
     before_publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<CopiedForkHistory> {
+    copy_to(source_home, target_home, native_id, source_transcript, receipt_home, None, before_publish)
+}
+
+fn copy_to(
+    source_home: &Path,
+    target_home: &Path,
+    native_id: &str,
+    source_transcript: &Path,
+    receipt_home: &Path,
+    prepared: Option<&(OsString, OsString)>,
+    before_publish: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<CopiedForkHistory> {
     let (source, slug, filename) = source_project(source_home, native_id, source_transcript)?;
+    let (target_file_name, target_tree_name) = prepared.map_or(
+        (filename.as_os_str(), OsStr::new(native_id)),
+        |(file, tree)| (file.as_os_str(), tree.as_os_str()),
+    );
     let mut main = source.read_file(&filename)?;
     // Preflight all optional history files before creating anything in the target account.
     let mut planned = Vec::new();
     let mut directories = Vec::new();
     let source_tree = match source.directory(OsStr::new(native_id)) {
         Ok(dir) => {
-            collect(&dir, Path::new(""), 0, &mut planned, &mut directories)?;
+            collect(&dir, Path::new(""), 0, &mut planned, &mut directories, None)?;
             Some(dir)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -191,14 +926,14 @@ fn copy_with(
         .directory_or_create(OsStr::new("projects"))?
         .directory_or_create(&slug)?;
     ensure!(
-        !target.exists(&filename)?,
+        !target.exists(target_file_name)?,
         "target Claude transcript already exists; refusing to overwrite it"
     );
     // An exclusive UUID directory also reserves this transfer against another cooperating writer.
     // On failure it is retained for inspection; we never recursively delete partial user data.
     let staging_name = OsString::from(format!(".cutex-fork-{}.partial", uuid::Uuid::new_v4()));
     let staging_path = target.path.join(&staging_name);
-    let target_path = target.path.join(&filename);
+    let target_path = target.path.join(target_file_name);
     // Persist visibility before creating any residue, including on process death.
     // This is an inspection receipt, never authority to delete external account paths.
     let receipt_path = receipt_home.join("runtime/claude/fork-copy-leftovers")
@@ -207,52 +942,32 @@ fn copy_with(
         "version": 1, "kind": "claude-fork-copy", "state": "prepared",
         "nativeId": native_id, "createdAt": chrono::Utc::now().to_rfc3339(),
         "sourceBackup": source_transcript,
-        "targetDirectory": target.path.join(native_id),
+        "targetDirectory": target.path.join(target_tree_name),
         "stagedTranscript": staging_path, "publishedTranscript": target_path,
         "cleanup": "manual-required"
     });
     crate::config::atomic::write_private_pretty_json_atomic(&receipt_path, &receipt, "Claude fork copy inspection receipt")?;
     let target_tree = target
-        .new_directory(OsStr::new(native_id))
+        .new_directory(target_tree_name)
         .with_context(|| format!("target Claude history directory already exists or cannot be reserved; inspection receipt {}", receipt_path.display()))?;
     let transfer = (|| -> anyhow::Result<CopiedForkHistory> {
         let mut staged = target
             .create_file(&staging_name)
             .context("create staged native transcript")?;
-        let mut total_bytes = copy_bytes(&mut main, &mut staged)
+        let transcript_bytes = copy_bytes(&mut main, &mut staged)
             .context("copy and flush staged native transcript")?;
-        let mut files = 1u64;
-        for relative in &directories {
-            let mut destination = target_tree.clone();
-            for component in relative.components() {
-                destination = destination.directory_or_create(component.as_os_str())?;
-            }
-        }
-        for (relative, parent, name) in &planned {
-            let mut destination = target_tree.clone();
-            if let Some(parent_path) = relative.parent() {
-                for component in parent_path.components() {
-                    destination = destination.directory_or_create(component.as_os_str())?;
-                }
-            }
-            let mut input = parent.read_file(name)?;
-            let mut output = destination.create_file(name)?;
-            total_bytes = total_bytes
-                .checked_add(copy_bytes(&mut input, &mut output)?)
-                .context("native history byte count overflow")?;
-            destination.sync()?;
-            files += 1;
-        }
+        let (history_bytes, history_files) = copy_tree(&target_tree, &planned, &directories)?;
+        let total_bytes = transcript_bytes.checked_add(history_bytes).context("native history byte count overflow")?;
         before_publish()?;
         // Publish a complete transcript last by an atomic rename that cannot replace an existing
         // name. Drop the staged handle first so Windows can rename it, then check the file identity.
         let staged_identity = file_identity(&staged)?;
         drop(staged);
         target
-            .publish_file(&staging_name, &filename, staged_identity)
+            .publish_file(&staging_name, target_file_name, staged_identity)
             .context("publish staged native transcript without replacement")?;
         let published = target
-            .read_file(&filename)
+            .read_file(target_file_name)
             .context("open published native transcript for identity verification")?;
         ensure!(
             file_identity(&published)? == staged_identity,
@@ -265,7 +980,7 @@ fn copy_with(
             source_transcript: source_transcript.into(),
             target_transcript: target_path.clone(),
             total_bytes,
-            files,
+            files: history_files + 1,
         })
     })();
     if transfer.is_ok() {
@@ -277,16 +992,46 @@ fn copy_with(
 }
 
 type PlannedFile = (PathBuf, Arc<Dir>, OsString);
+
+fn copy_tree(target: &Arc<Dir>, planned: &[PlannedFile], directories: &[PathBuf]) -> anyhow::Result<(u64, u64)> {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    for relative in directories {
+        let mut destination = target.clone();
+        for component in relative.components() {
+            destination = destination.directory_or_create(component.as_os_str())?;
+        }
+    }
+    for (relative, source, name) in planned {
+        let mut destination = target.clone();
+        if let Some(parent_path) = relative.parent() {
+            for component in parent_path.components() {
+                destination = destination.directory_or_create(component.as_os_str())?;
+            }
+        }
+        let mut input = source.read_file(name)?;
+        let mut output = destination.create_file(name)?;
+        bytes = bytes.checked_add(copy_bytes(&mut input, &mut output)?).context("native history byte count overflow")?;
+        destination.sync()?;
+        files += 1;
+    }
+    Ok((bytes, files))
+}
+
 fn collect(
     dir: &Arc<Dir>,
     relative: &Path,
     depth: usize,
     files: &mut Vec<PlannedFile>,
     directories: &mut Vec<PathBuf>,
+    ignored_root_leaf: Option<&OsStr>,
 ) -> anyhow::Result<()> {
     ensure!(depth <= 64, "native history directory nesting is too deep");
     for name in dir.entries()? {
         leaf(&name)?;
+        if depth == 0 && ignored_root_leaf == Some(name.as_os_str()) {
+            continue;
+        }
         ensure!(
             !credential_name(&name),
             "credential-like files are not allowed in native session history"
@@ -301,6 +1046,7 @@ fn collect(
                     depth + 1,
                     files,
                     directories,
+                    ignored_root_leaf,
                 )?;
             }
             Kind::File => files.push((child, dir.clone(), name)),
@@ -340,7 +1086,7 @@ fn file_identity(file: &File) -> io::Result<(u64, u64)> {
         .map_err(io::Error::other)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Directory,
     File,
@@ -357,6 +1103,10 @@ struct Dir {
 }
 
 impl Dir {
+    fn publish_file(&self, from: &OsStr, to: &OsStr, expected: (u64, u64)) -> io::Result<()> {
+        self.rename_entry(from, to, expected, Kind::File)
+    }
+
     fn absolute(path: &Path) -> io::Result<Arc<Self>> {
         if !path.is_absolute() {
             return Err(io::Error::other("Claude account home must be absolute"));
@@ -576,14 +1326,33 @@ mod unix {
             names.sort();
             Ok(names)
         }
-        pub(super) fn publish_file(
+        pub(super) fn rename_entry(
             &self,
             from: &OsStr,
             to: &OsStr,
-            _expected: (u64, u64),
+            expected: (u64, u64),
+            expected_kind: Kind,
+        ) -> io::Result<()> {
+            self.rename_entry_to(from, self, to, expected, expected_kind)
+        }
+        pub(super) fn rename_entry_to(
+            &self,
+            from: &OsStr,
+            target: &Self,
+            to: &OsStr,
+            expected: (u64, u64),
+            expected_kind: Kind,
         ) -> io::Result<()> {
             leaf(from)?;
             leaf(to)?;
+            let source = if expected_kind == Kind::Directory {
+                open_directory(self, from)?
+            } else {
+                self.read_file(from)?
+            };
+            if file_identity(&source)? != expected {
+                return Err(io::Error::other("native history entry changed before rename"));
+            }
             #[cfg(target_os = "linux")]
             let result = unsafe {
                 // The syscall also works with libc implementations lacking a renameat2 wrapper.
@@ -591,7 +1360,7 @@ mod unix {
                     libc::SYS_renameat2,
                     self.file.as_raw_fd(),
                     name(from)?.as_ptr(),
-                    self.file.as_raw_fd(),
+                    target.file.as_raw_fd(),
                     name(to)?.as_ptr(),
                     libc::RENAME_NOREPLACE,
                 )
@@ -601,7 +1370,7 @@ mod unix {
                 libc::renameatx_np(
                     self.file.as_raw_fd(),
                     name(from)?.as_ptr(),
-                    self.file.as_raw_fd(),
+                    target.file.as_raw_fd(),
                     name(to)?.as_ptr(),
                     libc::RENAME_EXCL,
                 )
@@ -1023,19 +1792,30 @@ mod windows {
             names.sort();
             Ok(names)
         }
-        pub(super) fn publish_file(
+        pub(super) fn rename_entry(
             &self,
             from: &OsStr,
             to: &OsStr,
             expected: (u64, u64),
+            expected_kind: Kind,
+        ) -> io::Result<()> {
+            self.rename_entry_to(from, self, to, expected, expected_kind)
+        }
+        pub(super) fn rename_entry_to(
+            &self,
+            from: &OsStr,
+            target: &Self,
+            to: &OsStr,
+            expected: (u64, u64),
+            expected_kind: Kind,
         ) -> io::Result<()> {
             leaf(from)?;
             leaf(to)?;
             // Open relative to the pinned directory, then publish relative to this source handle.
-            let source = child_handle(self, from, DELETE | FILE_READ_ATTRIBUTES, 1, 0x40, false)?;
-            if !matches!(kind(&source.metadata()?), Kind::File)
-                || file_identity(&source)? != expected
-            {
+            let directory = expected_kind == Kind::Directory;
+            let options = if directory { 1 } else { 0x40 };
+            let source = child_handle(self, from, DELETE | FILE_READ_ATTRIBUTES, 1, options, directory)?;
+            if kind(&source.metadata()?) != expected_kind || file_identity(&source)? != expected {
                 return Err(io::Error::other(
                     "staged native history changed before publication",
                 ));
@@ -1043,6 +1823,9 @@ mod windows {
             // FILE_RENAME_INFO has the native FILE_RENAME_INFORMATION layout (the initial union
             // is zero, meaning ReplaceIfExists=false). Keep a trailing WCHAR, excluded from the
             // length, and the full struct's padding when extending its flexible filename array.
+            // Cross-directory moves name the leaf relative to the pinned target handle. The
+            // native call accepts NT paths only (a Win32 drive path fails with 0xC0000033), and
+            // the handle avoids resolving the destination's ancestors again.
             let filename: Vec<u16> = to.encode_wide().chain(Some(0)).collect();
             let name_bytes = (filename.len() - 1)
                 .checked_mul(2)
@@ -1058,10 +1841,11 @@ mod windows {
             let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
             unsafe {
                 (*info).Anonymous.ReplaceIfExists = false;
-                // Native same-directory rename: a NULL root and a simple leaf
-                // name resolve relative to the verified source file's parent.
-                // No destination-parent pathname is resolved, even if an ancestor changes.
-                (*info).RootDirectory = std::ptr::null_mut();
+                (*info).RootDirectory = if std::ptr::eq(self, target) {
+                    std::ptr::null_mut()
+                } else {
+                    target.file.as_raw_handle() as _
+                };
                 (*info).FileNameLength = name_bytes as u32;
                 std::ptr::copy_nonoverlapping(
                     filename.as_ptr(),
@@ -1156,6 +1940,278 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    fn files_below(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(files_below(&path));
+            } else {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    /// Seed `id`'s transcript, sidecar, tasks and file-history in `home`; returns the paths.
+    fn seed_session(home: &Path, id: &str) -> Vec<PathBuf> {
+        let project = home.join("projects/D--Work-native-cwd");
+        let paths = vec![
+            project.join(format!("{id}.jsonl")),
+            project.join(id),
+            home.join("tasks").join(id),
+            home.join("file-history").join(id),
+        ];
+        fs::create_dir_all(paths[1].join("subagents")).unwrap();
+        fs::write(&paths[0], id).unwrap();
+        fs::write(paths[1].join("subagents/agent.jsonl"), id).unwrap();
+        for directory in &paths[2..] {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("1.json"), id).unwrap();
+        }
+        paths
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_default_history_accepts_only_the_owned_profile_junction() -> anyhow::Result<()> {
+        use crate::platform::shared_assets::link_directory;
+        let fixture = Fixture::new();
+        let base = fixture.root.canonicalize()?;
+        let user = base.join("user");
+        let profile = base.join("profile");
+        let other = base.join("other-alias");
+        let native = user.join(".claude");
+        let original = seed_session(&native, ID);
+        link_directory(&user, &profile)?;
+        link_directory(&user, &other)?;
+        let requested = profile.join(".claude");
+        let arbitrary = profile.join("account");
+        fs::create_dir(&arbitrary)?;
+        let direct = external_delete_home(&user.join("account"), Some(&profile))?.unwrap();
+        assert!(direct.1.is_none());
+        assert!(external_delete_home(&arbitrary, Some(&profile)).is_err());
+        assert!(external_delete_home(&other.join(".claude"), Some(&profile)).is_err());
+        assert!(external_delete_home(&requested, None).is_err());
+        let (physical, pin) = external_delete_home(&requested, Some(&profile))?.unwrap();
+        assert!(pin.is_some());
+        assert_eq!(physical.canonicalize()?, native.canonicalize()?);
+        assert!(fs::rename(&profile, base.join("changed")).is_err());
+        assert!(fs::rename(&native, user.join("changed")).is_err());
+        let mut copy = session_home_history(physical, Some(ID), &[ID.to_owned()], &[])?.unwrap();
+        copy._native_pin = pin;
+        let recovery = base.join("recovery");
+        fs::create_dir(&recovery)?;
+        copy.ensure_same_volume(&recovery)?;
+        let moved = move_history_aside(std::slice::from_ref(&copy), &recovery)?;
+        assert!(!original[0].exists());
+        moved.restore()?;
+        assert!(original[0].is_file());
+        drop(copy);
+
+        // Neither the account directory nor an entry inside it inherits
+        // permission to follow a junction from the user profile.
+        let real = user.join("real-account");
+        fs::rename(&native, &real)?;
+        link_directory(&real, &native)?;
+        assert!(external_delete_home(&requested, Some(&profile)).is_err());
+        fs::remove_dir(&native)?;
+        fs::rename(&real, &native)?;
+        let projects = native.join("projects");
+        let elsewhere = native.join("elsewhere");
+        fs::rename(&projects, &elsewhere)?;
+        link_directory(&elsewhere, &projects)?;
+        let (physical, _pin) = external_delete_home(&requested, Some(&profile))?.unwrap();
+        assert!(session_home_history(physical, Some(ID), &[ID.to_owned()], &[]).is_err());
+        assert!(original[0].is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_move_in_a_later_account_restores_every_account() {
+        let fixture = Fixture::new();
+        let ids = [ID.to_owned()];
+        let mut seeded = seed_session(&fixture.target, ID);
+        seeded.push(fixture.transcript.clone());
+        let first = session_home_history(fixture.source.clone(), Some(ID), &ids, &[]).unwrap().unwrap();
+        let second = session_home_history(fixture.target.clone(), Some(ID), &ids, &[]).unwrap().unwrap();
+        let recovery = fixture.root.join("recovery");
+        let failing = first.relative_paths().count() + 2;
+        FAIL_MOVE_AT.with(|at| at.set(Some(failing)));
+        let error = move_history_aside(&[first, second], &recovery).err().unwrap();
+        FAIL_MOVE_AT.with(|at| at.set(None));
+        assert!(format!("{error:#}").contains("injected move failure"), "{error:#}");
+        for path in &seeded {
+            assert!(path.exists(), "{} was not put back", path.display());
+        }
+        let left = files_below(&recovery);
+        assert!(left.is_empty(), "{left:?}");
+
+        // A later step of the caller failing puts everything back too.
+        let first = session_home_history(fixture.source.clone(), Some(ID), &ids, &[]).unwrap().unwrap();
+        let second = session_home_history(fixture.target.clone(), Some(ID), &ids, &[]).unwrap().unwrap();
+        let moved = move_history_aside(&[first, second], &fixture.root.join("recovery-2")).unwrap();
+        assert!(seeded.iter().all(|path| !path.exists()));
+        moved.restore().unwrap();
+        assert!(seeded.iter().all(|path| path.exists()));
+    }
+
+    #[test]
+    fn revert_records_name_the_ids_a_revert_replaced() {
+        let fixture = Fixture::new();
+        let state = fixture.root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        assert!(adapter_revert_ids(&state, "thread-a").unwrap().is_empty());
+        let database = rusqlite::Connection::open(state.join("state.sqlite3")).unwrap();
+        assert!(adapter_revert_ids(&state, "thread-a").unwrap().is_empty(), "a store without the table has no reverts");
+        database.execute_batch("CREATE TABLE session_operations(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL)").unwrap();
+        for (row, thread, kind, data) in [
+            ("1", "thread-a", "revert", format!(r#"{{"sourceSessionId":"{ID}","nativeSessionId":"{OTHER}"}}"#)),
+            ("2", "thread-a", "revert", r#"{"sourceSessionId":"770e8400-e29b-41d4-a716-446655440009"}"#.to_owned()),
+            ("3", "thread-b", "revert", r#"{"sourceSessionId":"880e8400-e29b-41d4-a716-446655440009"}"#.to_owned()),
+            ("4", "thread-a", "fork", r#"{"sourceSessionId":"990e8400-e29b-41d4-a716-446655440009"}"#.to_owned()),
+        ] {
+            database.execute("INSERT INTO session_operations VALUES(?1,?2,?3,'committed',?4,0)", rusqlite::params![row, thread, kind, data]).unwrap();
+        }
+        drop(database);
+        let mut ids = adapter_revert_ids(&state, "thread-a").unwrap();
+        ids.sort();
+        assert_eq!(ids, [ID, OTHER, "770e8400-e29b-41d4-a716-446655440009"]);
+    }
+
+    #[test]
+    fn deletion_recovery_moves_only_the_selected_transcript_and_sidecar() {
+        let fixture = Fixture::new();
+        fixture.children();
+        let bytes = measure_fork_history(&fixture.source, ID, &fixture.transcript).unwrap();
+        let recovery = fixture.root.join("recovery");
+        assert!(bytes > HISTORY.len() as u64);
+        for directory in ["tasks", "file-history"] {
+            for id in [ID, OTHER] {
+                let path = fixture.source.join(directory).join(id);
+                fs::create_dir_all(&path).unwrap();
+                fs::write(path.join("1.json"), id).unwrap();
+            }
+        }
+        let history = session_home_history(fixture.source.clone(), Some(ID), &[ID.to_owned()], &[]).unwrap().unwrap();
+        assert_eq!(history.transcript.as_deref(), Some(fixture.transcript.as_path()));
+        assert_eq!(history.relative_paths().count(), 4);
+
+        // A taken destination refuses before anything moves.
+        let key = recovery.join(history.account_key());
+        fs::create_dir_all(key.join("file-history").join(ID)).unwrap();
+        assert!(history.move_aside(&recovery).is_err());
+        assert!(fixture.transcript.is_file());
+        assert!(fixture.source.join("tasks").join(ID).is_dir());
+        fs::remove_dir_all(&recovery).unwrap();
+
+        history.move_aside(&recovery).unwrap();
+        assert!(!fixture.transcript.exists());
+        assert!(!fixture.project.join(ID).exists());
+        assert!(fixture.project.join(format!("{OTHER}.jsonl")).is_file());
+        for directory in ["tasks", "file-history"] {
+            assert!(!fixture.source.join(directory).join(ID).exists());
+            assert!(fixture.source.join(directory).join(OTHER).join("1.json").is_file());
+            assert_eq!(fs::read(key.join(directory).join(ID).join("1.json")).unwrap(), ID.as_bytes());
+        }
+        assert!(session_home_history(fixture.source.clone(), Some(ID), &[ID.to_owned()], &[]).unwrap().is_none());
+        let saved = key.join(fixture.project.strip_prefix(&fixture.source).unwrap());
+        assert_eq!(fs::read(saved.join(format!("{ID}.jsonl"))).unwrap(), HISTORY);
+        assert_eq!(fs::read(saved.join(ID).join("subagents/workflows/run-1/agent-child.jsonl")).unwrap(), b"child-history\n");
+        assert!(locate_fork_transcript(&fixture.source, ID).unwrap().is_none());
+    }
+
+    #[test]
+    fn fingerprint_includes_child_transcripts_and_ignores_other_sessions() {
+        let f = Fixture::new();
+        f.children();
+        let copied = f.copy().unwrap();
+        let source = || history_fingerprint(&f.source, ID, &f.transcript).unwrap();
+        let target = || history_fingerprint(&f.target, ID, &copied.target_transcript).unwrap();
+        let original = source();
+        assert_eq!(original, target());
+        fs::write(f.project.join(format!("{OTHER}.jsonl")), b"unrelated").unwrap();
+        assert_eq!(original, source());
+        fs::write(
+            f.target_project().join(ID).join("subagents/workflows/run-1/agent-child.jsonl"),
+            b"changed child\n",
+        )
+        .unwrap();
+        assert_ne!(original, target());
+    }
+
+    #[test]
+    fn retaining_a_previous_history_is_verified_and_replayable() {
+        let f = Fixture::new();
+        f.children();
+        let copied = f.copy().unwrap();
+        let operation = uuid::Uuid::new_v4();
+        let retain = |expected| retain_previous_history(&f.target, ID, &copied.target_transcript, expected, operation);
+        let expected = history_fingerprint(&f.target, ID, &copied.target_transcript).unwrap();
+        assert!(retain("foreign digest").is_err());
+        assert!(copied.target_transcript.is_file());
+
+        // Simulate termination after the transcript rename and before the directory rename.
+        let retained = f.target_project().join(format!(".cutex-account-switch-{operation}.transcript"));
+        fs::rename(&copied.target_transcript, &retained).unwrap();
+        retain(&expected).unwrap();
+        retain(&expected).unwrap();
+        assert_eq!(fs::read(retained).unwrap(), HISTORY);
+        assert!(!f.target_project().join(ID).exists());
+        assert!(f.target_project().join(format!(".cutex-account-switch-{operation}.history"))
+            .join("subagents/workflows/run-1/agent-child.jsonl").is_file());
+    }
+
+    #[test]
+    fn prepared_switch_transcript_is_unlisted_until_publish_and_can_switch_back() {
+        let f = Fixture::new();
+        f.children();
+        let forward = uuid::Uuid::new_v4();
+        let source_hash = history_fingerprint(&f.source, ID, &f.transcript).unwrap();
+        let (destination, hash) = prepare_account_history(&f.source, &f.target, ID, &f.transcript, forward, &f.root).unwrap();
+        assert_eq!(hash, source_hash);
+        assert!(locate_fork_transcript(&f.target, ID).unwrap().is_none());
+        publish_account_history(&f.target, ID, &destination, forward, &hash).unwrap();
+        publish_account_history(&f.target, ID, &destination, forward, &hash).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), HISTORY);
+        let updated = [HISTORY, b"{\"type\":\"user\",\"message\":\"new turn\"}\n"].concat();
+        fs::write(&destination, &updated).unwrap();
+
+        let reverse = uuid::Uuid::new_v4();
+        let (return_path, updated_hash) = prepare_account_history(&f.target, &f.source, ID, &destination, reverse, &f.root).unwrap();
+        assert_eq!(return_path, f.transcript);
+        retain_previous_history(&f.source, ID, &return_path, &source_hash, reverse).unwrap();
+        publish_account_history(&f.source, ID, &return_path, reverse, &updated_hash).unwrap();
+        assert_eq!(fs::read(&return_path).unwrap(), updated);
+        assert_eq!(fs::read(&destination).unwrap(), updated);
+    }
+
+    #[test]
+    fn account_switch_carries_native_tasks_without_copying_the_task_lock() {
+        use account_files::SessionDirectory::Tasks;
+        let f = Fixture::new();
+        let source_tasks = f.source.join("tasks").join(ID);
+        let target_tasks = f.target.join("tasks").join(ID);
+        fs::create_dir_all(&source_tasks).unwrap();
+        fs::write(source_tasks.join("1.json"), b"{\"status\":\"pending\"}").unwrap();
+        fs::write(source_tasks.join(".lock"), b"source occurrence only").unwrap();
+        let forward = uuid::Uuid::new_v4();
+        let first = Tasks.prepare(&f.source, &f.target, ID, forward).unwrap();
+        assert!(!target_tasks.exists());
+        Tasks.publish(&f.target, ID, forward, first.as_deref()).unwrap();
+        assert!(!target_tasks.join(".lock").exists());
+        assert_eq!(fs::read(target_tasks.join("1.json")).unwrap(), b"{\"status\":\"pending\"}");
+        let updated = b"{\"status\":\"completed\"}";
+        fs::write(target_tasks.join("1.json"), updated).unwrap();
+        let reverse = uuid::Uuid::new_v4();
+        let second = Tasks.prepare(&f.target, &f.source, ID, reverse).unwrap();
+        Tasks.retain(&f.source, ID, reverse, first.as_deref()).unwrap();
+        Tasks.retain(&f.source, ID, reverse, first.as_deref()).unwrap();
+        Tasks.publish(&f.source, ID, reverse, second.as_deref()).unwrap();
+        assert_eq!(fs::read(source_tasks.join("1.json")).unwrap(), updated);
+        assert!(!source_tasks.join(".lock").exists());
     }
 
     #[cfg(windows)]
@@ -1286,6 +2342,17 @@ mod tests {
             fs::read(f.project.join(format!("{OTHER}.jsonl"))).unwrap(),
             b"original-session-backup"
         );
+    }
+
+    #[test]
+    fn claude_fork_recovery_accepts_only_an_identical_published_copy() {
+        let f = Fixture::new();
+        let copied = f.copy().unwrap();
+        let verify = || confirmed_fork_copy(&f.source, &f.target, ID, &f.transcript);
+        assert_eq!(verify().unwrap(), Some(copied.total_bytes));
+        fs::write(&copied.target_transcript, b"newer history").unwrap();
+        assert!(verify().is_err());
+        assert_eq!(fs::read(&copied.target_transcript).unwrap(), b"newer history");
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub(crate) fn apply(tx: &Transaction<'_>, action: &LocalAction<'_>) -> Result<Va
         action.source().session_id() == action.actor_session(),
         "owner_source_unverified",
     )?;
+    let _notice_actor = crate::agent_bus::operation_notices::ActorScope::enter(
+        crate::agent_bus::operation_notices::Actor::PersonalAssistant { session: action.actor_session().into() });
     match action.operation() {
         Operation::MemoryWrite {
             key,
@@ -351,6 +353,9 @@ pub(super) fn scope_selection_in(
     row.track_scope_change(&prior);
     Store::save(tx, &row)?;
     project_scope::save_state(tx, &format!("effective:{}", row.id), &projection)?;
+    if let Some(actor) = crate::agent_bus::operation_notices::Actor::current() {
+        super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &prior, &row, actor)?;
+    }
     let effective: Vec<_> = projection.projects.iter().take(100).collect();
     let cursor = (projection.projects.len() > 100)
         .then(|| effective.last().map(|r| r.project_id.as_str()))
@@ -383,6 +388,9 @@ pub(super) fn scope_roles_in(
     row.revision = next_revision(row.revision)?;
     row.track_scope_change(&prior);
     Store::save(tx, &row)?;
+    if let Some(actor) = crate::agent_bus::operation_notices::Actor::current() {
+        super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &prior, &row, actor)?;
+    }
     Ok(phase1::scope_view(&row))
 }
 
@@ -608,10 +616,10 @@ mod tests {
     fn owner_message_confirms_only_the_frozen_request_and_commits_notice_atomically() {
         const CASE: &str = "personal_assistants::self_local::tests::owner_message_confirms_only_the_frozen_request_and_commits_notice_atomically";
         const CHILD: &str = "CUTEX_PA_OWNER_CONFIRM_CHILD";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::config::env::var_os(CHILD).is_none() {
             let _lock = crate::config::paths::test_home_env_lock();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", CASE, "--test-threads=1"]).env(CHILD, "1").output().unwrap();
+                .args(["--exact", CASE, "--test-threads=1"]).env_remove(crate::config::env::current_name(CHILD).as_ref()).env(CHILD, "1").output().unwrap();
             assert!(child.status.success(), "{}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
             return;
         }
@@ -711,10 +719,11 @@ mod tests {
     fn local_effects_share_the_self_action_transaction() {
         const CASE: &str = "personal_assistants::self_local::tests::local_effects_share_the_self_action_transaction";
         const CHILD: &str = "CUTEX_PA_SELF_LOCAL_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::config::env::var_os(CHILD).is_none() {
             let _lock = crate::config::paths::test_home_env_lock();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", CASE, "--test-threads=1"])
+                .env_remove(crate::config::env::current_name(CHILD).as_ref())
                 .env(CHILD, "1")
                 .output()
                 .unwrap();

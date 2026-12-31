@@ -1,4 +1,5 @@
 //! Remote Human operations stay on the owning host and never import its store.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context};
 use cutex::management::{
     connections::{Connection, Hosts},
@@ -93,7 +94,7 @@ fn command(platform: &str, exe: &str, id: &str) -> anyhow::Result<String> {
         "Invalid remote executable"
     );
     cutex::role_revision::CutexSessionId::new(id.to_owned())
-        .map_err(|_| anyhow::anyhow!("Exact Cutex session ID required"))?;
+        .map_err(|_| anyhow::anyhow!("Exact TethysUNE Core session ID required"))?;
     if platform == "windows" {
         use base64::Engine;
         let script = format!(
@@ -119,7 +120,7 @@ fn command(platform: &str, exe: &str, id: &str) -> anyhow::Result<String> {
 /// A display-only handoff; TUI navigation never starts SSH or a remote runtime.
 pub(super) fn ssh_hint(c: &Connection) -> String {
     let target = if cfg!(windows) { ps(&c.ssh_target) } else { posix(&c.ssh_target) };
-    format!("Connect: ssh -- {target}\nThen run cutex on {} to start or enter this session.", c.name)
+    format!("Connect: ssh -- {target}\nThen run {} (cutex on older hosts) on {} to start or enter this session.", cutex::cli::CORE_COMMAND, c.name)
 }
 
 pub(super) fn foreground(c: &Connection, id: &str) -> anyhow::Result<std::process::ExitStatus> {
@@ -144,14 +145,14 @@ pub(super) fn foreground(c: &Connection, id: &str) -> anyhow::Result<std::proces
     let cmd = command(
         host["platform"]
             .as_str()
-            .context("Upgrade remote Cutex: platform missing")?,
+            .context("Upgrade remote TethysUNE Core: platform missing")?,
         host["executable"]
             .as_str()
             .context("Remote executable unavailable")?,
         id,
     )?;
     // SSH is the frontend transport only; Cutex on the peer owns lifecycle/cwd/profile.
-    let status = std::process::Command::new("ssh")
+    let status = checked_operation!(ProcessStart, std::process::Command::new("ssh")
         .args([
             "-tt",
             "-o",
@@ -162,7 +163,7 @@ pub(super) fn foreground(c: &Connection, id: &str) -> anyhow::Result<std::proces
             &c.ssh_target,
             &cmd,
         ])
-        .status()?;
+        .status())?;
     ensure!(
         status.success(),
         "Remote foreground returned {status}; running work remains on {}",

@@ -423,6 +423,45 @@ fn hidden_and_purged_sources_leave_the_report() {
 }
 
 #[test]
+fn purge_during_scan_cannot_restore_ledger_or_checkpoints() {
+    let _config = crate::profiles::lifecycle::tests::TestHome::new();
+    let temp = TempDir::new();
+    let root = temp.path().join("mv2");
+    let home = temp.path().join("claude-home");
+    let transcript = home.join("projects/p/s.jsonl");
+    let add = || add_source(NewSource {
+        id: Some("cc".into()),
+        kind: "claude-code".into(),
+        path: home.to_string_lossy().into_owned(),
+        ..Default::default()
+    }).unwrap();
+    append(&transcript, &[assistant("msg_1", "2026-10-14T10:00:01Z", 5)]);
+    let source = add();
+    assert_eq!(scan_source_at(&root, &source, "h", now()).unwrap().rows, 1);
+    append(&transcript, &[assistant("msg_2", "2026-10-14T10:00:02Z", 9)]);
+
+    let purge_root = root.clone();
+    store::BEFORE_EXTERNAL_APPEND.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            assert!(remove_source(&purge_root, "cc", true).unwrap());
+        })));
+    });
+    let cancelled = scan_source_at(&root, &source, "h", now());
+    let ledger = load(&root);
+    assert!(samples(&ledger).is_empty(), "stale scan restored indexed usage after purge");
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 10, 14).unwrap();
+    let request = query::UsageQuery { from: day, to: day, group_by: vec![query::UsageGroupKey::Source] };
+    let stats = query::aggregate_usage(&ledger, &request, &query::UsageLabels::default(), None, &|at| at.date_naive());
+    assert!(stats.rows.is_empty());
+    assert!(!source_dir(&root, "cc").exists());
+    assert!(checkpoints::status(&root, "cc").unwrap().is_none());
+    assert_eq!(cancelled.unwrap().rows, 0);
+    assert_eq!(scan_configured_source(&root, "cc", "h", true).unwrap().rows, 0);
+    assert!(!source_dir(&root, "cc").exists());
+    assert_eq!(scan_source_at(&root, &add(), "h", now()).unwrap().rows, 2);
+}
+
+#[test]
 fn source_group_and_labels() {
     let temp = TempDir::new();
     let root = temp.path().join("mv2");
@@ -614,6 +653,27 @@ fn zcode_row(
             ],
         )
         .unwrap();
+}
+
+#[test]
+fn purge_during_zcode_scan_cannot_restore_ledger_or_legacy_state() {
+    let temp = TempDir::new();
+    let root = temp.path().join("mv2");
+    let home = temp.path().join("zcode-home");
+    let writer = zcode_db(&home);
+    zcode_row(&writer, "first", "completed", Some("2026-10-14T10:00:01Z"), "model", 5, 2, 0, 0);
+    let source = spec("zcode", SourceKind::Zcode, &home);
+    let purge_root = root.clone();
+    store::BEFORE_EXTERNAL_APPEND.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            assert!(!store::purge_external_source(&purge_root, "zcode").unwrap());
+        })));
+    });
+
+    assert_eq!(scan_source_at(&root, &source, "h", now()).unwrap().rows, 0);
+    assert!(!source_dir(&root, "zcode").exists());
+    assert!(samples(&load(&root)).is_empty());
+    assert_eq!(scan_source_at(&root, &source, "h", now()).unwrap().rows, 1);
 }
 
 #[test]

@@ -26,7 +26,7 @@ def merged(**kwargs):
 def test_reference_fixed_ids_efforts_and_aliases_are_separate():
     reference = reference_catalog()
     rows = {row["id"]: row for row in reference["models"]}
-    expected = {"claude-opus-5-5": "2.1.280", "claude-sonnet-5-5": "2.1.284",
+    expected = {"claude-opus-5-6": "2.1.354", "claude-opus-5-5": "2.1.280", "claude-sonnet-5-5": "2.1.284",
                 "claude-fable-5-1": "2.1.257", "claude-haiku-5-5": "2.1.293"}
     for model, minimum in expected.items():
         assert rows[model]["kind"] == "pinned"

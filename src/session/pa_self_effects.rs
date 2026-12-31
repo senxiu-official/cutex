@@ -26,7 +26,9 @@ pub struct PaSelfEffectReceipt {
 impl PaSelfEffectReceipt {
     fn replay(&self, intent: &EffectIntent) -> Result<Value> {
         ensure!(&self.intent == intent, Fault("action_conflict"));
-        Ok(self.result.clone())
+        let mut result = self.result.clone();
+        if let Some(object) = result.as_object_mut() { object.remove("note"); }
+        Ok(result)
     }
 }
 
@@ -73,7 +75,6 @@ impl SessionEffect {
                     "cutexSessionId": record.cutex_session_id,
                     "displayName": super::metadata::cutex_session_presented_name(record),
                     "displayNameOverride": record.display_name_override,
-                    "note": record.note,
                     "avatar": record.avatar,
                     "avatarPicture": crate::session::model::session_avatar_picture(record),
                     "avatarMode": record.avatar_mode,

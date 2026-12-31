@@ -178,7 +178,7 @@ impl KeyedStore for SessionRepository {
                 }
                 page.oversize_first|=page.rows.is_empty() && json.len()>budget.max_bytes;used+=json.len();
                 let key:String=row.get(0)?;let revision=as_rev(row.get(1)?)?;
-                let value=decode(self.db.path(),&instance,key.clone(),revision,json)?;last=key.clone();
+                let value=decode_scan(self.db.path(),&instance,key.clone(),revision,json)?;last=key.clone();
                 page.rows.push(Versioned {key,revision,seq:as_rev(row.get(3)?)?,value});
             }
             note(STORE,OpCounts {sql_statements:1,..Default::default()});
@@ -242,7 +242,7 @@ impl KeyedStore for SessionRepository {
         let lock = super::super::super::open_store_lock(
             &parent.join(super::super::super::CUTEX_SESSIONS_LOCK_FILE),
         )?;
-        FileExt::lock_exclusive(&lock).map_err(anyhow::Error::from)?;
+        let lock = FileGuard::acquire(lock, Lock::SessionStore).map_err(anyhow::Error::from)?;
         let (commit,wakes,written)=self.db.write(|tx| {
             let current=read_revision(tx.sql())?;
             let next=current.checked_add(1).context("session revision overflow")?;

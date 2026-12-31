@@ -8,7 +8,7 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(test)]
 const MAX_ROWS: usize = 100_000;
 
-pub(super) fn apply_delta(
+pub(in crate::asks) fn apply_delta(
     state: &mut AskState,
     changes: &[(crate::management::v2::hot_store::RowKey, Option<Vec<u8>>)],
 ) -> anyhow::Result<()> {

@@ -8,7 +8,7 @@ use cutex::cli::args::StorageCommand;
 pub(super) fn run(command: StorageCommand) -> anyhow::Result<()> {
     match command {
         StorageCommand::NotificationStore {rollback,daemon_stopped} => {
-            anyhow::ensure!(daemon_stopped,"stop every cutex writer, then repeat with --daemon-stopped");
+            anyhow::ensure!(daemon_stopped,"stop every TethysUNE Core writer, then repeat with --daemon-stopped");
             let store=cutex::owner_notify::store::OwnerNotifyStore::open_default()?;
             if rollback {store.prepare_rollback()?;}
             let mut report=store.migrate()?;report["rollbackPrepared"]=serde_json::json!(rollback);
@@ -16,7 +16,7 @@ pub(super) fn run(command: StorageCommand) -> anyhow::Result<()> {
             Ok(())
         },
         StorageCommand::ApprovalStore {rollback,daemon_stopped} => {
-            anyhow::ensure!(daemon_stopped,"stop every cutex writer, then repeat with --daemon-stopped");
+            anyhow::ensure!(daemon_stopped,"stop every TethysUNE Core writer, then repeat with --daemon-stopped");
             let store=cutex::approvals::ApprovalStore::open_default()?;
             if rollback {store.prepare_rollback()?;}
             let mut report=store.migrate()?;report["rollbackPrepared"]=serde_json::json!(rollback);
@@ -24,14 +24,14 @@ pub(super) fn run(command: StorageCommand) -> anyhow::Result<()> {
             Ok(())
         },
         StorageCommand::SessionRowsImport {store,daemon_stopped} => {
-            anyhow::ensure!(daemon_stopped,"stop every cutex writer, then repeat with --daemon-stopped");
+            anyhow::ensure!(daemon_stopped,"stop every TethysUNE Core writer, then repeat with --daemon-stopped");
             let started=std::time::Instant::now();
             cutex::management::v2::activity::import_session_rows(&store)?;
             println!("{}",serde_json::json!({"store":store,"ready":true,"elapsedMs":started.elapsed().as_millis()}));
             Ok(())
         },
         StorageCommand::AsksArchive {before,daemon_stopped} => {
-            anyhow::ensure!(daemon_stopped,"stop every cutex writer, then repeat with --daemon-stopped");
+            anyhow::ensure!(daemon_stopped,"stop every TethysUNE Core writer, then repeat with --daemon-stopped");
             let now=chrono::Utc::now();
             let requested=before.as_deref().map(|value|cutex::asks::archive::activation_cutoff(now,Some(value))).transpose()?;
             let store=cutex::asks::store::AskStore::open_default()?;
@@ -41,7 +41,7 @@ pub(super) fn run(command: StorageCommand) -> anyhow::Result<()> {
             Ok(())
         },
         StorageCommand::AsksArchiveRestore {target,daemon_stopped} => {
-            anyhow::ensure!(daemon_stopped,"stop every cutex writer, then repeat with --daemon-stopped");
+            anyhow::ensure!(daemon_stopped,"stop every TethysUNE Core writer, then repeat with --daemon-stopped");
             anyhow::ensure!(matches!(target.as_str(),"r259"|"r260"|"r261"),"asks archive restore supports only the preceding kit target r259/r260/r261");
             if target=="r259" {
                 cutex::upgrade::older_stores::preflight_asks_archive_restore(&cutex::config::paths::config_dir()?,&target)?;
@@ -50,6 +50,18 @@ pub(super) fn run(command: StorageCommand) -> anyhow::Result<()> {
             println!("{}",serde_json::to_string_pretty(&serde_json::json!({"target":target,"restored":report,"daemonStopped":true}))?);
             Ok(())
         },
+        StorageCommand::ArtifactNoticeRollback { daemon_stopped } => {
+            anyhow::ensure!(daemon_stopped, "stop every TethysUNE Core writer and runtime observer, then repeat with --daemon-stopped");
+            // app's offline command guard already owns Management's instance lock.
+            let _bus_guard = super::agent_bus_server::acquire_agent_bus_host_lock(
+                &cutex::agent_bus::service_identity::service_root()?,
+            ).context("stop the independent Agent Bus before cleaning up artifact notices")?;
+            let root = cutex::config::paths::runtime_dir()?.join("management-v2");
+            let bus = cutex::management::v2::agent_bus_state::AgentBusMessageRepository::open(root)?;
+            let removed = bus.cleanup_artifact_notices_for_rollback()?;
+            println!("{}", serde_json::json!({"removedUndelivered": removed}));
+            Ok(())
+        }
         StorageCommand::RollbackExport {
             target,
             daemon_stopped,
@@ -61,26 +73,26 @@ pub(super) fn run(command: StorageCommand) -> anyhow::Result<()> {
             Ok(())
         }
         StorageCommand::RosterImport { daemon_stopped } => {
-            anyhow::ensure!(daemon_stopped, "stop every cutex writer, then repeat with --daemon-stopped");
+            anyhow::ensure!(daemon_stopped, "stop every TethysUNE Core writer, then repeat with --daemon-stopped");
             let store = cutex::agent_management::AgentManagementStore::open(roster_root()?)?;
             println!("{}", serde_json::to_string_pretty(&store.import_now()?)?);
             Ok(())
         }
         StorageCommand::OwnerInputImport { daemon_stopped } => {
-            anyhow::ensure!(daemon_stopped, "stop every cutex writer, then repeat with --daemon-stopped");
+            anyhow::ensure!(daemon_stopped, "stop every TethysUNE Core writer, then repeat with --daemon-stopped");
             let root = cutex::config::paths::runtime_dir()?.join("management-v2");
             let repository = cutex::management::v2::user_input::UserInputRepository::open(root)?;
             println!("{}", serde_json::to_string_pretty(&repository.migration_report()?)?);
             Ok(())
         }
         StorageCommand::RewriteTemplatesImport { daemon_stopped } => {
-            anyhow::ensure!(daemon_stopped, "stop every cutex writer, then repeat with --daemon-stopped");
+            anyhow::ensure!(daemon_stopped, "stop every TethysUNE Core writer, then repeat with --daemon-stopped");
             let migrated = cutex::management::v2::text_rewrite::import_r297_templates()?;
             println!("{}", serde_json::json!({"migrated":migrated}));
             Ok(())
         }
         StorageCommand::RosterExport { daemon_stopped } => {
-            anyhow::ensure!(daemon_stopped, "stop every cutex writer, then repeat with --daemon-stopped");
+            anyhow::ensure!(daemon_stopped, "stop every TethysUNE Core writer, then repeat with --daemon-stopped");
             let store = cutex::agent_management::AgentManagementStore::open(roster_root()?)?;
             println!("{}", serde_json::to_string_pretty(&store.export_previous_now()?)?);
             Ok(())
@@ -119,7 +131,7 @@ fn roster_root() -> anyhow::Result<std::path::PathBuf> {
 }
 
 fn rollback_export(target: &str, daemon_stopped: bool) -> anyhow::Result<()> {
-    anyhow::ensure!(daemon_stopped, "stop cutex services, then repeat with --daemon-stopped");
+    anyhow::ensure!(daemon_stopped, "stop TethysUNE Core services, then repeat with --daemon-stopped");
     let home = cutex::config::paths::config_dir()?;
     let result = rollback_export_at(&home, target, daemon_stopped)?;
     println!("{}", serde_json::to_string_pretty(&result)?);
@@ -129,7 +141,7 @@ fn rollback_export(target: &str, daemon_stopped: bool) -> anyhow::Result<()> {
 fn rollback_export_at(home: &Path, target: &str, daemon_stopped: bool) -> anyhow::Result<serde_json::Value> {
     anyhow::ensure!(
         daemon_stopped,
-        "stop cutex services, then repeat with --daemon-stopped"
+        "stop TethysUNE Core services, then repeat with --daemon-stopped"
     );
     // Refuse known blockers before creating the rollback tree or backup.
     // The stopped-writer prepare/export path repeats this read-only pass.

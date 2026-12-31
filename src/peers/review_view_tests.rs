@@ -89,6 +89,8 @@ fn pending_outbox_uses_stable_timestamp_and_observes_real_changes_without_writes
 
 #[test]
 fn peer_changed_never_creates_or_mutates_ask_store_notices() {
+    // Do not nest this fixture in another parallel test's transient HOME.
+    let _home_lock = crate::config::paths::test_home_env_lock();
     use crate::config::instance::{self, Selection};
     struct Restore(Selection, std::path::PathBuf);
     impl Drop for Restore {
@@ -234,6 +236,7 @@ fn inbound(
         },
     };
     ask.peer_inbound = Some(model::Inbound {
+        hourly_exempt: false,
         request,
         peer_deliveries: queued_at.map(|_| vec![event.clone()]).unwrap_or_default(),
         queued_at: queued_at.map(str::to_string),
@@ -360,6 +363,21 @@ fn batched_peer_views_keep_each_peers_inbound_outbound_and_dead_letters_separate
         );
         assert_eq!(view["outboxOldestAt"], view["outbox"]["oldestAt"]);
     }
+    // The compact SQLite fields must preserve closed outboxes, dead letters
+    // and the tagged requester's snake_case peer_id on both sides of backfill.
+    let db_store = AskStore::at(root.join("sqlite"));
+    std::fs::create_dir_all(db_store.dir()).unwrap();
+    use crate::management::v2::hot_store;
+    let changes=crate::asks::store::ask_state_rows(&state).unwrap().into_iter()
+        .map(|((collection,key),value)|hot_store::RowChange::Put{collection,key,value}).collect();
+    hot_store::commit_asks(&db_store.dir().join(hot_store::DATABASE_FILE),0,changes).unwrap();
+    for prepared in [false,true] {
+        if prepared {db_store.prepare_project_history_indexes().unwrap();}
+        let projected=routes::peer_views(&peers,&db_store).unwrap();
+        for (key, expected) in &views {
+            assert_eq!(routes::peer_change_key(&projected[key]),routes::peer_change_key(expected));
+        }
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -380,5 +398,43 @@ fn inspect_observes_external_sqlite_commit_after_cache_was_populated() {
         (9182, revision)
     );
     assert_eq!(asks.inspect(|state| state.next_seq).unwrap(), 9182);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn inflight_keeps_peer_scope_and_global_target_positions_without_state_copy() {
+    let (asks, root) = crate::asks::store::tests::temp_store("peer-inflight");
+    let (mut state, base, first) = tests::remote_record();
+    let second = tests::peer();
+    for (id, peer, seq, target, closed) in [
+        ("later", &first, 7, "one", false),
+        ("tie", &first, 7, "one", false),
+        ("other", &second, 2, "one", false),
+        ("earlier", &first, 4, "one", false),
+        ("other-target", &first, 1, "two", false),
+        ("closed", &first, 9, "one", true),
+    ] {
+        let mut a = inbound(&base, id, peer, None, 0, closed);
+        a.seq = seq;
+        a.target_cutex_session_id = target.into();
+        a.execution = crate::asks::model::ExecutionState::Queued;
+        state.asks.insert(a.ask_id.clone(), a.into());
+    }
+    asks.with_state(|s| *s = state).unwrap();
+    let snapshot = asks.shared().unwrap();
+    let copies = crate::asks::store::whole_state_copies_on_this_thread;
+    for id in [first.peer_id.as_str(), second.peer_id.as_str(), "missing"] {
+        let expected = snapshot.asks.values().filter(|a| {
+            a.is_open() && (a.remote.as_ref().is_some_and(|r| r.peer_id == id)
+                || matches!(&a.requester, Requester::Peer { peer_id, .. } if peer_id == id))
+        }).map(|a| crate::asks::view::owner_view(&snapshot, a)).collect::<Vec<_>>();
+        let before = copies();
+        let result = routes::inflight_view(&asks, id).unwrap();
+        assert_eq!(copies(), before);
+        assert_eq!(result, json!({"asks": expected}));
+        if id == first.peer_id {
+            assert_eq!(expected.len(), 5);
+        }
+    }
     std::fs::remove_dir_all(root).unwrap();
 }

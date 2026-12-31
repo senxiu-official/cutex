@@ -2,10 +2,15 @@
 //! with the same cutex input lock and durable roster as Codex operations.
 use anyhow::{ensure, Context};
 use cutex::management::control_plane::HumanManagementPrincipal;
+use cutex::management::v2::managed_worktrees;
+use cutex::management::v2::session_coordination::{OperationLane, OperationReservation};
 use cutex::management::v2::session_fork::{default_fork_name, SessionForkRequest};
 use cutex::management::v2::user_input::UserInputExecutionError;
 use cutex::session::model::CutexSessionRecord;
 use serde_json::{json, Value};
+
+#[path = "claude_fork_receipt.rs"]
+mod fork_receipt;
 
 fn failure(code: &str, error: anyhow::Error) -> UserInputExecutionError {
     use cutex::app_server::client::AppServerClientError;
@@ -48,16 +53,21 @@ pub(super) fn revert(
     before: &str,
     rewind_files: bool,
 ) -> Result<Value, UserInputExecutionError> {
-    let run = || -> anyhow::Result<Value> {
+    let mut mutation_sent = false;
+    let mut run = || -> anyhow::Result<Value> {
         let id = &record.cutex_session_id;
         let input_lock = super::app_server_user_input::session_input_lock(id)?;
         let guard = input_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("session input lock poisoned"))?;
-        let result = cutex::runtime::claude::structure::request(
+        let result = cutex::runtime::claude::structure::request_before_mutation(
             id,
             "claude/thread/revert",
             revert_params(before, rewind_files),
+            |_| {
+                mutation_sent = true;
+                Ok(())
+            },
         )?;
         drop(guard);
         // Bootstrap's latestTokenUsage / latestPlan must not describe a removed turn.
@@ -79,7 +89,33 @@ pub(super) fn revert(
             .runtime_generation;
         Ok(revert_response(record, before, generation, result))
     };
-    run().map_err(|e| failure("history_revert_failed", e))
+    let result = run();
+    result.map_err(|error| {
+        let reviewing = cutex::management::v2::history_revert::current_review_id().is_some();
+        if (!mutation_sent && error.root_cause().to_string()=="memory_rewind_overlap") || matches!(
+            error.downcast_ref::<cutex::app_server::client::AppServerClientError>(),
+            Some(cutex::app_server::client::AppServerClientError::Rpc(rpc))
+                if rpc.code == -32009 && rpc.message=="memory_rewind_overlap"
+        ) {
+            return failure("memory_rewind_overlap", error);
+        }
+        let adapter_refused_before_revert = matches!(
+            error.downcast_ref::<cutex::app_server::client::AppServerClientError>(),
+            Some(cutex::app_server::client::AppServerClientError::Rpc(rpc)) if rpc.code == -32009
+                && matches!(rpc.message.as_str(),
+                    "finish or explicitly clear queued inputs and notes before changing session history"
+                    | "interrupt the active turn before changing session history")
+        );
+        if reviewing && (!mutation_sent || adapter_refused_before_revert) {
+            let mut refusal = failure("history_revert_refused", error);
+            // A timeout in adapter preparation did not send a revert.
+            refusal.outcome_unknown = false;
+            refusal.retryable = adapter_refused_before_revert;
+            refusal
+        } else {
+            failure("history_revert_failed", error)
+        }
+    })
 }
 
 /// `claude/thread/revert` params: `rewindFiles` (the adapter restores the
@@ -96,7 +132,16 @@ fn revert_params(before: &str, rewind_files: bool) -> Value {
 /// `cutex/session/history/revert` result (`sessionHistoryRevertResult`,
 /// Claude branch) around the adapter's `claude/thread/revert` receipt.
 fn revert_response(record: &CutexSessionRecord, before: &str, generation: u64, result: Value) -> Value {
-    let (restarted, warnings) = restart_report(&result["runtime"]);
+    let (restarted, mut warnings) = restart_report(&result["runtime"]);
+    if result["memoryProtection"]["externalWritesGuaranteed"]==false{
+        warnings.push(json!({"code":"memory_rewind_external_writes","message":"External writes during the file rewind window cannot be guaranteed."}));
+        if result["memoryProtection"]["status"]=="pending"{
+            warnings.push(json!({"code":"memory_rewind_pending","message":"Check uncertain files and their snapshots in project memory history."}));
+        }
+    }
+    if result["rewindFilesBlockedReason"].is_string(){
+        warnings.push(json!({"code":"memory_rewind_unavailable","message":"File rewind was skipped because project memory protection was unavailable."}));
+    }
     json!({
         "cutexSessionId": record.cutex_session_id, "threadId": record.app_server_thread_id(),
         "revertedBeforeTurnId": before, "removedTurnIds": result["removedTurnIds"],
@@ -180,7 +225,13 @@ fn fork_history_facts(
         };
     let inspect = || -> anyhow::Result<u64> {
         match cutex::runtime::claude::fork_history::locate_fork_transcript(source_home, native)? {
-            Some(transcript) if account_changes => Ok(cutex::runtime::claude::fork_history::copy_fork_history(source_home, target_home, native, &transcript)?.total_bytes),
+            Some(transcript) if account_changes => {
+                use cutex::runtime::claude::fork_history::{confirmed_fork_copy,copy_fork_history};
+                if let Some(size)=confirmed_fork_copy(source_home,target_home,native,&transcript)? {
+                    return Ok(size);
+                }
+                Ok(copy_fork_history(source_home,target_home,native,&transcript)?.total_bytes)
+            }
             Some(transcript) => cutex::runtime::claude::fork_history::measure_fork_history(source_home, native, &transcript),
             None if empty => Ok(0),
             None => anyhow::bail!("forked transcript is missing"),
@@ -191,71 +242,284 @@ fn fork_history_facts(
     Ok((bytes, false, warning))
 }
 
-pub(super) fn fork(
+pub(super) fn fork<'lane>(
     principal: &HumanManagementPrincipal,
+    scope: &str,
     source: &CutexSessionRecord,
     request: &SessionForkRequest,
     target_profile: Option<&cutex::profiles::model::StoredAccount>,
+    source_reservation: (&'lane OperationLane, OperationReservation<'lane>),
 ) -> Result<Value, UserInputExecutionError> {
+    if request.worktree.is_some()
+        && !source.claude_session.as_ref().is_some_and(|binding| {
+            cutex::runtime::claude::adapter_features(&binding.deployment.adapter_source)["forkWorktreeCwd"]
+                == true
+        })
+    {
+        return Err(managed_worktrees::error(
+            "worktree_runtime_unsupported",
+            "the source Claude runtime does not support a worktree cwd for forks",
+            false,
+        ));
+    }
     let run = || -> anyhow::Result<Value> {
-        ensure!(
-            !source.is_retired(),
-            "restore the archived agent before forking"
-        );
-        let template = fork_template(source, target_profile)?;
+        ensure!(!source.is_retired(), "restore the archived agent before forking");
+        use cutex::management::v2::request_idempotency::{
+            claude_fork_jobs::Intent, request_idempotency_repository,
+        };
+        let repo = request_idempotency_repository()?;
+        let previous = repo.claude_fork_job(&source.cutex_session_id)?;
+        let automatic = request.resume_target.as_deref();
+        let legacy = request.recover_claude_receipt.as_deref();
+        let recovering = automatic.is_some() || legacy.is_some();
+        let saved = if let Some(target) = automatic {
+            let job = previous.as_ref().context("fork reservation not found")?;
+            ensure!(
+                job.intent.target == target
+                    && job.intent.request.request_id == request.request_id
+                    && job.intent.matches(request),
+                "fork reservation changed"
+            );
+            Some(&job.intent)
+        } else {
+            None
+        };
+        let root = cutex::config::paths::runtime_dir()?.join("claude/sessions");
+        if let Some(job) = &previous {
+            if let Some(result) = &job.result {
+                if job.intent.matches(request) && (automatic.is_some() || legacy.is_some() || job.recent()) {
+                    let child = cutex::session::store::shared_session_row(&job.intent.target)?;
+                    if child.as_ref().is_some_and(|row| {
+                        !row.is_retired() && row.app_server_thread_id() == Some(job.intent.thread.as_str())
+                    }) {
+                        return Ok(result.clone());
+                    }
+                    ensure!(!recovering, "the previous fork is no longer active");
+                }
+            } else {
+                ensure!(
+                    automatic.is_some(),
+                    "A Claude fork is still being registered for this source. Do not submit it again."
+                );
+            }
+        }
+        let original = source.claude_session.as_ref().context("Claude source missing")?;
+        let roster = cutex::memory::load_agent_management_directory()?;
+        let project = cutex::memory::project_for_session(&roster, &source.cutex_session_id)
+            .map(|p| p.as_str().to_string());
+        if let Some(saved) = saved {
+            ensure!(
+                saved.project == project,
+                "source project changed while the fork was pending"
+            );
+        }
+        let recovered = if recovering {
+            // Check process identity before scanning. Once the adapter exits
+            // no receipt from that process can arrive after this scan.
+            let exited = saved
+                .and_then(|job| job.adapter.as_ref())
+                .is_some_and(|a| a.exited());
+            let receipt = fork_receipt::find(&original.state_dir, legacy, automatic);
+            if exited && !receipt.as_ref().is_ok_and(|v| v["state"] == "completed") {
+                repo.discard_claude_fork(&source.cutex_session_id, automatic.unwrap())?;
+                anyhow::bail!("Claude adapter exited without a completed fork receipt");
+            }
+            let facts = receipt?;
+            if let Some(saved) = saved {
+                if facts["state"] == "failed"
+                    && facts["sourceThreadId"] == saved.source_thread
+                    && facts["targetThreadId"] == saved.thread
+                {
+                    repo.discard_claude_fork(&saved.source, &saved.target)?;
+                    anyhow::bail!("Claude reported fork failure")
+                }
+            }
+            Some(facts)
+        } else {
+            None
+        };
+        let mut template = fork_template(source, target_profile)?;
+        let binding = template
+            .claude_session
+            .as_mut()
+            .context("Claude source missing")?;
+        let selected = if recovering {
+            None
+        } else {
+            super::session_fork::resolve_fork_overrides(
+                request,
+                target_profile,
+                source.profile.as_deref(),
+                Some(&binding.model),
+                binding.effort.map(|effort| effort.as_str()),
+            )?
+        };
+        let explicit = selected.is_some();
+        if let Some((model, effort)) = selected {
+            binding.model = model;
+            binding.effort = effort
+                .as_deref()
+                .map(cutex::profiles::appearance::ClaudeEffort::parse)
+                .transpose()
+                .map_err(|error| failure("fork_reasoning_unavailable", error))?
+                .flatten();
+            template.model_defaults = Some(binding.model.clone());
+            template.reasoning_defaults = binding.effort.map(|effort| effort.as_str().into());
+        }
+        let (id, thread) = match recovered.as_ref() {
+            Some(facts) => fork_receipt::validate(source, &mut template, &root, facts, saved)?,
+            None => (
+                format!("cutex.{}", uuid::Uuid::new_v4()),
+                uuid::Uuid::new_v4().to_string(),
+            ),
+        };
+        let target = root.join(&id);
         let path = cutex::session::store::cutex_sessions_path()?;
         let store = cutex::session::store::load_cutex_session_store()?;
+        if let Some(facts) = &recovered {
+            let native = facts["nativeSessionId"].as_str().unwrap();
+            let in_roster = roster.agents.keys().any(|key| key.as_str() == id);
+            ensure!(
+                !in_roster
+                    || (automatic.is_some()
+                        && store
+                            .sessions
+                            .values()
+                            .any(|record| fork_receipt::same_child(record, &id, &thread, native, &target))),
+                "Claude fork identity is already present in the roster"
+            );
+            for row in store
+                .sessions
+                .values()
+                .filter(|row| fork_receipt::overlaps(row, &id, &thread, native, &target))
+            {
+                ensure!(
+                    automatic.is_some()
+                        && fork_receipt::same_child(row, &id, &thread, native, &target)
+                        && cutex::session::fork::load(&id)
+                            .is_some_and(|p| p.source_session_id == source.cutex_session_id),
+                    "Claude receipt target is already registered"
+                );
+            }
+            if automatic.is_none() {
+                ensure!(
+                    cutex::session::fork::load(&id).is_none(),
+                    "Claude receipt has already been used"
+                );
+            }
+        }
         let taken = |name: &str| {
-            store.sessions.values().any(|r| {
-                r.formal_agent_name.as_deref() == Some(name)
-                    || cutex::session::metadata::cutex_session_presented_name(r) == name
-            })
+            store
+                .sessions
+                .values()
+                .filter(|r| r.cutex_session_id != id)
+                .any(|r| {
+                    r.formal_agent_name.as_deref() == Some(name)
+                        || cutex::session::metadata::cutex_session_presented_name(r) == name
+                })
         };
-        let name = request.name.clone().unwrap_or_else(|| {
-            default_fork_name(
-                &cutex::session::metadata::cutex_session_presented_name(source),
-                taken,
-            )
-        });
+        let name = saved
+            .map(|v| v.name.clone())
+            .or_else(|| request.name.clone())
+            .unwrap_or_else(|| {
+                default_fork_name(
+                    &cutex::session::metadata::cutex_session_presented_name(source),
+                    taken,
+                )
+            });
         ensure!(!taken(&name), "an agent named {name} already exists");
-        let id = format!("cutex.{}", uuid::Uuid::new_v4());
-        let thread = uuid::Uuid::new_v4().to_string();
-        let target = cutex::config::paths::runtime_dir()?
-            .join("claude/sessions")
-            .join(&id);
-        let input_lock =
-            super::app_server_user_input::session_input_lock(&source.cutex_session_id)?;
+        let (mut worktree, source_operation) = if recovering {
+            (None, source_reservation.1)
+        } else {
+            super::session_fork::prepare_fork_worktree(scope, source, request, &name, source_reservation)?
+        };
+        let input_lock = super::app_server_user_input::session_input_lock(&source.cutex_session_id)?;
         let guard = input_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("session input lock poisoned"))?;
         let mut params = json!({"lastTurnId": request.after_turn_id, "targetThreadId": thread, "targetStateDir": target, "name": name});
-        if target_profile.is_some() {
+        if let Some(worktree) = &mut worktree {
+            template.cwd = worktree.cwd().to_string_lossy().into_owned();
+            params["targetCwd"] = json!(&template.cwd);
+        }
+        if target_profile.is_some() || explicit {
             let session = template.claude_session.as_ref().unwrap();
             params["launchDefaults"] =
                 json!({"model":session.model,"effort":session.effort.map(|e|e.as_str())});
         }
-        let facts = cutex::runtime::claude::structure::request(
-            &source.cutex_session_id,
-            "claude/thread/fork",
-            params,
-        )?;
+        let dest = template.claude_session.as_ref().unwrap();
+        let mut intent = Intent {
+            source: source.cutex_session_id.clone(),
+            source_cwd: Some(source.cwd.clone()),
+            adapter: None,
+            source_thread: original.thread_id.clone(),
+            source_profile: source.profile.clone(),
+            source_home: original.deployment.claude_home.clone(),
+            target: id.clone(),
+            thread: thread.clone(),
+            target_home: dest.deployment.claude_home.clone(),
+            cwd: template.cwd.clone(),
+            name: name.clone(),
+            model: dest.model.clone(),
+            effort: dest.effort.map(|e| e.as_str().to_owned()),
+            project,
+            request: request.clone(),
+        };
+        let facts = if let Some(facts) = recovered {
+            if automatic.is_none() {
+                repo.reserve_claude_fork(&intent)?;
+            }
+            facts
+        } else {
+            let mut reserved = false;
+            let response = cutex::runtime::claude::structure::request_before_mutation(
+                &source.cutex_session_id,
+                "claude/thread/fork",
+                params,
+                |pid| {
+                    intent.adapter = Some(cutex::management::v2::request_idempotency::claude_fork_jobs::AdapterIdentity::capture(pid));
+                    if let Some(worktree) = &mut worktree {
+                        managed_worktrees::mark_native_started(worktree)?;
+                    }
+                    repo.reserve_claude_fork(&intent)?;
+                    reserved = true;
+                    Ok(())
+                },
+            );
+            match response {
+                Ok(value) => value,
+                Err(error) => {
+                    let error = failure("session_fork_failed", error);
+                    if reserved && !error.outcome_unknown && !target.exists() {
+                        repo.discard_claude_fork(&source.cutex_session_id, &id)?;
+                    }
+                    return Err(error.into());
+                }
+            }
+        };
+        ensure!(
+            facts["threadId"] == thread && facts["sourceThreadId"] == original.thread_id,
+            "Claude fork returned a different binding"
+        );
+        if worktree.is_some() {
+            ensure!(
+                facts["cwd"].as_str() == Some(&template.cwd),
+                "Claude did not persist the requested worktree cwd"
+            );
+        }
         drop(guard);
-        refresh_observer(source, &facts["sourceRuntime"])?;
+        if !recovering {
+            refresh_observer(source, &facts["sourceRuntime"])?;
+        }
         let record = cutex::runtime::claude::structure::fork_record_with_creator(
-            &template, &id, &name, &facts, Some(cutex::session::model::SessionCreatedBy::Owner),
+            &template,
+            &id,
+            &name,
+            &facts,
+            Some(cutex::session::model::SessionCreatedBy::Owner),
         )?;
-        let source_home = &source
-            .claude_session
-            .as_ref()
-            .unwrap()
-            .deployment
-            .claude_home;
-        let target_home = &record
-            .claude_session
-            .as_ref()
-            .unwrap()
-            .deployment
-            .claude_home;
+        let source_home = &source.claude_session.as_ref().unwrap().deployment.claude_home;
+        let target_home = &record.claude_session.as_ref().unwrap().deployment.claude_home;
         let native = facts["nativeSessionId"]
             .as_str()
             .context("fork omitted native session id")?;
@@ -268,8 +532,28 @@ pub(super) fn fork(
             history_bytes: copied.unwrap_or(0),
             cold_cache,
         };
-        cutex::session::fork::save(&id, &origin)?;
+        if let Some(existing) = cutex::session::fork::load(&id) {
+            ensure!(
+                automatic.is_some() && existing.source_session_id == origin.source_session_id,
+                "fork provenance already exists"
+            );
+        } else {
+            cutex::session::fork::save_with_reminder(&id, &origin, request.reminder_policy)?;
+        }
         cutex::session::store::with_locked_session_rows(&path, |rows| {
+            let mut installed = false;
+            for (_, row) in rows.sessions() {
+                if fork_receipt::overlaps(row, &id, &thread, native, &target) {
+                    ensure!(
+                        automatic.is_some() && fork_receipt::same_child(row, &id, &thread, native, &target),
+                        "Claude fork identity is already owned"
+                    );
+                    installed = true;
+                }
+            }
+            if installed {
+                return Ok(());
+            }
             ensure!(
                 !rows
                     .sessions()
@@ -286,6 +570,9 @@ pub(super) fn fork(
             )
         })?;
 
+        // The child projection and durable identity exist. Import takes the
+        // host authority fence, so it must run outside the source lane.
+        drop(source_operation);
         if source.agent_enabled {
             import_and_assign(principal, source, &id, &name).with_context(|| {
                 format!("fork {id} exists; roster import or project assignment incomplete")
@@ -302,14 +589,20 @@ pub(super) fn fork(
         result["sourceProfile"] = json!(source.profile);
         result["historyBytes"] = json!(copied);
         if let Some(warning) = size_warning {
-            let warnings=result["warnings"].as_array_mut().expect("fork facts include warnings");
+            let warnings = result["warnings"]
+                .as_array_mut()
+                .expect("fork facts include warnings");
             warnings.push(warning);
         }
         result["coldCache"] = json!(origin.cold_cache);
         result["forkBoundaryNote"] = json!(origin.boundary_note());
+        repo.finish_claude_fork(&source.cutex_session_id, &id, &result)?;
         Ok(result)
     };
-    run().map_err(|e| failure("session_fork_failed", e))
+    run().map_err(|error| match error.downcast::<UserInputExecutionError>() {
+        Ok(error) => error,
+        Err(error) => failure("session_fork_failed", error),
+    })
 }
 
 #[cfg(test)]
@@ -453,7 +746,7 @@ mod tests {
 
 fn refresh_observer(source: &CutexSessionRecord, runtime: &Value) -> anyhow::Result<()> {
     if source.runtime_pid.is_some() && runtime["connectionId"].as_str().is_some() {
-        super::claude_runtime::manager().disconnect(&source.cutex_session_id)?;
+        super::claude_runtime::disconnect_observer(&source.cutex_session_id)?;
         super::claude_runtime::observe(&source.cutex_session_id)
             .context("history operation committed; reconnecting the management observer failed")?;
     }
@@ -510,8 +803,14 @@ pub(super) fn import_and_assign(
         HumanManagementProjectMutationKind, HumanManagementProjectMutationRequest,
         HumanManagementProjectMutationSchema,
     };
-    import_claude_agent(principal, id, name, "claude-fork-import")?;
     let provider = super::management_context::management_agent_provider()?;
+    let child=cutex::role_revision::CutexSessionId::new(id)
+        .map_err(|_| anyhow::anyhow!("invalid fork session ID"))?;
+    if let Some(entry)=provider.store().snapshot()?.agents.get(&child) {
+        ensure!(entry.retired_at.is_none() && entry.spec.name==name,"fork roster entry has changed");
+    } else {
+        import_claude_agent(principal, id, name, "claude-fork-import")?;
+    }
     let snapshot = provider.store().snapshot()?;
     let source_id = cutex::role_revision::CutexSessionId::new(source.cutex_session_id.clone())
         .map_err(|_| anyhow::anyhow!("invalid source session ID"))?;
@@ -520,6 +819,11 @@ pub(super) fn import_and_assign(
         .get(&source_id)
         .and_then(|agent| cutex::agent_management::current_project_id(&snapshot, agent));
     if let Some(project) = project {
+        if let Some(existing)=snapshot.agents.get(&child)
+            .and_then(|agent|cutex::agent_management::current_project_id(&snapshot,agent)) {
+            ensure!(existing==project,"fork belongs to another project");
+            return Ok(());
+        }
         let summary = super::management_context::list_management_projects(principal)?
             .projects
             .into_iter()

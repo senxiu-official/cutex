@@ -92,7 +92,40 @@ pub(crate) fn managed_skill_roots_with(record: &CutexSessionRecord, user: Option
     Ok(roots)
 }
 
-pub fn request(id: &str, method: &str, mut params: Value) -> anyhow::Result<Value> {
+pub fn request(id: &str, method: &str, params: Value) -> anyhow::Result<Value> {
+    request_before_mutation(id, method, params, |_| Ok(()))
+}
+
+/// Read a bounded SQLite snapshot of the stopped adapter's projection into
+/// the private directory of a temporary account verification adapter.
+pub(super) fn snapshot_adapter_database(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    let source = rusqlite::Connection::open_with_flags(
+        source.join("state.sqlite3"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut target = rusqlite::Connection::open(destination.join("state.sqlite3"))?;
+    rusqlite::backup::Backup::new(&source, &mut target)?.run_to_completion(64, Duration::from_millis(5), None)?;
+    Ok(())
+}
+
+/// Allow a transcript-less transfer only with positive proof that this
+/// UUID is reserved but has never carried a turn.
+pub(super) fn unused_native_session(session: &ClaudeSession, native_id: &str) -> anyhow::Result<bool> {
+    let database = rusqlite::Connection::open_with_flags(
+        session.state_dir.join("state.sqlite3"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    Ok(database.query_row(
+        "SELECT attempted=0 AND NOT EXISTS(SELECT 1 FROM turns WHERE thread_id=?1)
+         FROM sdk_sessions WHERE thread_id=?1 AND session_id=?2",
+        rusqlite::params![session.thread_id, native_id], |row| row.get(0),
+    )?)
+}
+
+pub fn request_before_mutation(
+    id: &str,
+    method: &str,
+    mut params: Value,
+    before_mutation: impl FnOnce(u32) -> anyhow::Result<()>,
+) -> anyhow::Result<Value> {
     let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
     let lane = crate::management::v2::user_input::session_input_lock(id)?;
     let _operation = lane.reserve()?;
@@ -137,7 +170,7 @@ pub fn request(id: &str, method: &str, mut params: Value) -> anyhow::Result<Valu
     }
     params["threadId"] = json!(session.thread_id);
     let temporary = connect(session).is_err();
-    let (client, ready) = ensure_server(&record)?;
+    let (client, ready) = ensure_server_for_operation(&record, method=="claude/thread/revert" && params["rewindFiles"]==true)?;
     let mut owner = temporary.then(|| temporary_owner(id, session, &ready, method));
     if let Some(owner) = &owner {
         if let Err(error) = save_temporary_owner(session, owner) {
@@ -166,8 +199,68 @@ pub fn request(id: &str, method: &str, mut params: Value) -> anyhow::Result<Valu
             owner["state"] = json!("request_pending");
             save_temporary_owner(session, owner)?;
         }
+        let mut window=None;
+        let mut skipped=false;
+        if method=="claude/thread/revert" && params["rewindFiles"]==true {
+            let guarded=client.initialize_response()["memoryRewindGuardV1"]==true;
+            let preflight=(||->anyhow::Result<Value>{
+                let directory=crate::memory::load_agent_management_directory()?;
+                let Some(scope)=crate::memory::memory_scope_for_session(&directory,id)? else{return Ok(Value::Null)};
+                ensure!(guarded,"memory_rewind_overlap");
+                let facts=client.handle().request("claude/thread/memoryRewindPreview",
+                    json!({"threadId":session.thread_id,"beforeTurnId":params["beforeTurnId"],"directory":scope.dir}))?;
+                if facts["status"]=="clear" {
+                    return Ok(json!({"directory":scope.dir,"protection":"clear","actionId":uuid::Uuid::new_v4().simple().to_string()}))
+                }
+                ensure!(matches!(facts["status"].as_str(),Some("overlap"|"unknown")),"memory_rewind_unavailable");
+                for path in facts["paths"].as_array().context("memory_rewind_unavailable")? {
+                    let path=std::path::Path::new(path.as_str().context("memory_rewind_unavailable")?);
+                    ensure!((path.parent()==Some(scope.dir.as_path()) || path.components().count()==1) && path.file_name().and_then(|n|n.to_str())
+                        .is_some_and(|n|matches!(crate::memory::MemoryFileName::parse(n),Ok(crate::memory::MemoryFileName::Entry(_)))),"memory_rewind_unavailable");
+                }
+                let snapshot=crate::memory::store::history::rewind::Window::start_for_process(id,&scope.dir, ready.pid)?;
+                let authorization=json!({"directory":scope.dir,"protection":"snapshot","actionId":snapshot.action});
+                window=Some(snapshot);
+                Ok(authorization)
+            })();
+            match preflight {
+                Ok(value) if guarded=>params["cutexMemoryRewindV1"]=value,
+                Ok(_)=>{},
+                Err(_)=>{
+                    params.as_object_mut().context("invalid revert parameters")?.remove("rewindFiles");
+                    skipped=true;
+                }
+            }
+        }
+        if let Err(error)=before_mutation(ready.pid){
+            if let Some(snapshot)=window.as_ref(){let _=snapshot.cancel();}
+            return Err(error)
+        }
         mutation_sent = true;
-        Ok(client.handle().request_with_timeout(method, params, Duration::from_secs(120))?)
+        let timeout = structural_timeout(method, &session.state_dir);
+        let mut outcome=client.handle().request_with_timeout(method, params, timeout);
+        if let Some(snapshot)=window {
+            match &mut outcome {
+                Ok(value)=>{
+                    let proof=value.as_object_mut().and_then(|o|o.remove("memoryRewindAfter")).unwrap_or(Value::Null);
+                    value["memoryProtection"]=snapshot.finish(&proof)
+                        .unwrap_or_else(|_|json!({"status":"pending","actionId":snapshot.action,"externalWritesGuaranteed":false}));
+                },
+                Err(crate::app_server::client::AppServerClientError::Rpc(rpc))=>{
+                    if rpc.data.as_ref().is_some_and(|v|v["outcomeUnknown"]==true) {
+                        // No proof of SDK completion. Keep the durable fence.
+                    } else if let Some(proof)=rpc.data.as_mut().and_then(Value::as_object_mut).and_then(|o|o.remove("memoryRewindAfter")){
+                        let _=snapshot.finish(&proof);
+                    }else if rpc.code == -32009 && rpc.data.as_ref().is_some_and(|v|v["outcomeUnknown"]==false){
+                        let _=snapshot.cancel();
+                    }
+                }
+                Err(_)=>{} // Transport loss retains the window and the owner's references.
+            }
+        }
+        let mut result=outcome?;
+        if skipped {result["rewindFilesBlockedReason"]=json!("memory_rewind_unavailable");}
+        Ok(result)
     })();
     if let Some(owner) = &mut owner {
         let uncertain = mutation_sent && result.as_ref().err()
@@ -253,6 +346,105 @@ fn apply_binding(
     current.runtime_generation = generation;
     current.updated_at = Utc::now().to_rfc3339();
     Ok(())
+}
+
+/// Verify both sides of an adapter fork without opening any message or
+/// instruction columns. The target projection is authoritative for defaults
+/// that may have changed in the source after the fork.
+pub fn verified_fork_settings(
+    session: &ClaudeSession,
+    action: &str,
+    target: &Path,
+    thread: &str,
+    native: &str,
+    cwd: &str,
+    through: Option<&str>,
+) -> anyhow::Result<(String, Option<String>)> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let read = |dir: &Path| -> anyhow::Result<Connection> {
+        let file = dir.join("state.sqlite3");
+        ensure!(
+            file.is_file() && !file.is_symlink() && !dir.is_symlink(),
+            "invalid fork database"
+        );
+        let conn = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.pragma_update(None, "trusted_schema", false)?;
+        Ok(conn)
+    };
+    let source = read(&session.state_dir)?;
+    let confirmed: bool = source.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_operations WHERE id=?1 AND thread_id=?2
+         AND kind='fork' AND state='completed' AND json_extract(data,'$.threadId')=?3
+         AND json_extract(data,'$.nativeSessionId')=?4 AND json_extract(data,'$.stateDir')=?5
+         AND json_extract(data,'$.forkedThroughTurnId') IS ?6
+         AND json_extract(data,'$.sourceThreadId')=?2 AND json_extract(data,'$.cwd')=?7)",
+        rusqlite::params![
+            action,
+            session.thread_id,
+            thread,
+            native,
+            target.to_str().context("invalid fork path")?,
+            through,
+            cwd
+        ],
+        |r| r.get(0),
+    )?;
+    ensure!(confirmed, "Claude operation journal does not confirm this fork");
+    let target = read(target)?;
+    let model: String = target.query_row(
+        "SELECT t.model FROM threads t WHERE t.id=?1 AND t.cwd=?2
+         AND EXISTS (SELECT 1 FROM sdk_sessions s WHERE s.thread_id=t.id AND s.session_id=?3)
+         AND EXISTS (SELECT 1 FROM thread_properties p WHERE p.thread_id=t.id
+            AND json_extract(p.data,'$.forkedFromId')=?4)",
+        rusqlite::params![thread, cwd, native, session.thread_id],
+        |r| r.get(0),
+    )?;
+    let has = |table: &str| {
+        target.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    let model = if has("thread_launch_models")? {
+        target
+            .query_row(
+                "SELECT model FROM thread_launch_models WHERE thread_id=?1",
+                [thread],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(model)
+    } else {
+        model
+    };
+    let effort = if has("thread_efforts")? {
+        target
+            .query_row(
+                "SELECT effort FROM thread_efforts WHERE thread_id=?1",
+                [thread],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+    } else {
+        None
+    };
+    ensure!(!model.is_empty(), "fork has no model");
+    Ok((model, effort))
+}
+
+fn structural_timeout(method: &str, state_dir: &Path) -> Duration {
+    if method != "claude/thread/fork" {
+        return Duration::from_secs(120);
+    }
+    // Large projections spend most of their time copying the adapter database.
+    // Allow one extra second per MiB, including uncheckpointed pages.
+    let bytes = ["state.sqlite3", "state.sqlite3-wal"]
+        .into_iter()
+        .filter_map(|file| std::fs::metadata(state_dir.join(file)).ok())
+        .fold(0u64, |n, file| n.saturating_add(file.len()));
+    Duration::from_secs(120 + (bytes / (1024 * 1024)).min(1680))
 }
 
 /// Construct a new, offline agent without inheriting any runtime ownership,

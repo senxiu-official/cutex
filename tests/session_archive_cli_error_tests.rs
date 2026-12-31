@@ -6,6 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cutex::agent_bus::model::AgentRegistrationClass;
+use cutex::config::identity;
 use cutex::session::model::{CutexSessionRecord, CutexSessionStore};
 use cutex::session::store::save_cutex_session_store;
 
@@ -26,7 +27,9 @@ impl DisposableHome {
             "cutex-session-archive-cli-{}-{unique}",
             std::process::id()
         ));
-        fs::create_dir_all(&path).expect("disposable home should be created");
+        fs::create_dir(&path).expect("disposable home should be new");
+        cutex::management::client_tokens::ensure_private_dir(&path)
+            .expect("fixture home must be private regardless of umask");
         fs::write(path.join(PRIVATE_HOME_MARKER), b"")
             .expect("private test home marker should be written");
         Self(path)
@@ -41,13 +44,13 @@ impl Drop for DisposableHome {
 
 fn archive_command(home: &Path, command: &str, id: &str, json: bool) -> Command {
     let mut process = Command::new(env!("CARGO_BIN_EXE_cutex"));
+    cutex::config::env::set_child_env(&mut process, "CUTEX_TEST_PRIVATE_HOME", home);
+    for key in ["CUTEX_HOME", "CUTEX_INSTALL_BASE", "CUTEX_MANAGEMENT_URL", "CUTEX_AGENT_ID"] {
+        cutex::config::env::remove_child_env(&mut process, key);
+    }
     process
         .args(["session", command, id])
-        .env("CUTEX_TEST_PRIVATE_HOME", home)
         .env("HOME", home)
-        .env_remove("CUTEX_HOME")
-        .env_remove("CUTEX_MANAGEMENT_URL")
-        .env_remove("CUTEX_AGENT_ID")
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_STATE_HOME", home.join("state"))
@@ -76,12 +79,23 @@ fn closed_management_port() -> u16 {
 fn provision_management_credential(home: &Path) -> u16 {
     let port = closed_management_port();
     with_fixture_home(home, || {
+        let data = cutex::config::paths::config_dir().expect("fixture data root");
+        assert_eq!(data.parent(), Some(home));
+        assert_eq!(data, home.join(identity::DATA_NAME));
         let mut config = cutex::config::store::load_codez_config();
         config.management_api_token = Some(cutex::profiles::model::ManagementApiToken::new(
             format!("archive-cli-fixture-{}", uuid::Uuid::new_v4().simple()),
         ));
         config.management_port = Some(port);
         cutex::config::store::save_codez_config(&config).expect("fixture config should save");
+        fs::write(data.join("instance-id"), b"ci-archive-fixture-1234\n")
+            .expect("provision existing Management fixture identity");
+        // This fixture seeds an existing default instance, so first-use admission
+        // will not create the compatibility link for old writers.
+        let legacy = home.join(identity::LEGACY_DATA_NAME);
+        cutex::platform::shared_assets::link_directory(&data, &legacy)
+            .expect("map the legacy path to the fixture data root");
+        assert!(identity::same_root(&legacy, &data).expect("verify fixture directory identity"));
     });
     port
 }

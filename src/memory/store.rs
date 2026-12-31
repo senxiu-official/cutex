@@ -20,6 +20,10 @@ use crate::agent_management::ProjectId;
 
 #[path = "index.rs"]
 mod index;
+#[path = "project_delete.rs"]
+pub(crate) mod project_delete;
+#[path = "history.rs"]
+pub(crate) mod history;
 pub use index::{MemoryIndexView, MemoryProblem};
 pub(crate) use index::is_index_companion;
 
@@ -94,7 +98,8 @@ impl MemoryFileName {
         if value == MEMORY_INDEX_FILE {
             return Ok(Self::Index);
         }
-        let valid = value.len() <= MAX_MEMORY_FILE_NAME_CHARS
+        let valid = !value.eq_ignore_ascii_case(MEMORY_INDEX_FILE)
+            && value.len() <= MAX_MEMORY_FILE_NAME_CHARS
             && value.len() > ".md".len()
             && value.ends_with(".md")
             && value
@@ -228,6 +233,7 @@ impl From<anyhow::Error> for MemoryError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryWriteOutcome {
+    pub created_version_id: Option<String>,
     pub change: MemoryChange,
     pub document: MemoryDocument,
     pub index_updated: bool,
@@ -235,6 +241,7 @@ pub struct MemoryWriteOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryDeleteOutcome {
+    pub created_version_id: Option<String>,
     pub index_updated: bool,
 }
 
@@ -442,15 +449,29 @@ impl MemoryStore {
     /// Serialises cooperating API writers across daemon/CLI processes, including the revision
     /// check, topic mutation and generated index. Direct agent file writes do not participate in this advisory lock.
     fn write_lock(&self) -> anyhow::Result<fs::File> {
+        let lock = self.lock_before_recovery()?;
+        history::History::recover(self)?;
+        Ok(lock)
+    }
+
+    // Only receipt lookup may precede recovery. Hold the same directory
+    // lock from lookup through recovery and any subsequent mutation.
+    fn lock_before_recovery(&self) -> anyhow::Result<fs::File> {
         self.ensure_dir()?;
+        history::History::location(self)?;
         let mut options = fs::OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)] {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let lock = options.open(self.dir.join(".memory.lock"))?;
+        anyhow::ensure!(is_regular(&lock.metadata()?), "unsafe_memory_link");
         fs2::FileExt::lock_exclusive(&lock).context("lock memory mutations")?;
         Ok(lock)
     }
@@ -566,10 +587,13 @@ impl MemoryStore {
         let _guard = self.write_lock()?;
         let current = self.entry_revision(file)?;
         Self::check_expected(current.as_deref(), expected)?;
+        let journal = history::History::begin_management(self, file)?;
         crate::config::atomic::write_private_bytes_atomic(&self.path(file), content.as_bytes())?;
+        let created_version_id = journal.map(|h| h.management(self, file, Some(content.as_bytes()))).transpose()?.flatten();
         let index_updated = self.reconcile_after_mutation();
         let document = self.read(file)?;
         Ok(MemoryWriteOutcome {
+            created_version_id,
             change: if current.is_some() {
                 MemoryChange::Updated
             } else {
@@ -592,9 +616,11 @@ impl MemoryStore {
         let _guard = self.write_lock()?;
         let current = self.entry_revision(file)?.ok_or(MemoryError::NotFound)?;
         Self::check_expected(Some(&current), expected)?;
+        let journal = history::History::begin_management(self, file)?;
         let path = self.path(file);
         fs::remove_file(&path).with_context(|| format!("failed to delete {}", path.display()))?;
-        Ok(MemoryDeleteOutcome { index_updated: self.reconcile_after_mutation() })
+        let created_version_id = journal.map(|h| h.management(self, file, None)).transpose()?.flatten();
+        Ok(MemoryDeleteOutcome { created_version_id, index_updated: self.reconcile_after_mutation() })
     }
 
     fn entry_revision(&self, file: &MemoryFileName) -> Result<Option<String>, MemoryError> {
@@ -678,9 +704,9 @@ mod tests {
 
     #[test]
     fn memory_store_process_mutation() {
-        let Some(dir) = std::env::var_os("CUTEX_MEMORY_LOCK_TEST_DIR") else { return };
+        let Some(dir) = crate::config::env::var_os("CUTEX_MEMORY_LOCK_TEST_DIR") else { return };
         let store = MemoryStore::new(PathBuf::from(dir));
-        let mode = std::env::var("CUTEX_MEMORY_LOCK_TEST_MODE").unwrap();
+        let mode = crate::config::env::var("CUTEX_MEMORY_LOCK_TEST_MODE").unwrap();
         fs::write(store.dir.join(format!("ready-{mode}")), b"").unwrap();
         if mode == "write" || mode == "delete" {
             let file = MemoryFileName::parse("shared.md").unwrap();
@@ -702,7 +728,9 @@ mod tests {
     fn mutation_child(store: &MemoryStore, mode: &str) -> std::process::Child {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "memory::store::tests::memory_store_process_mutation", "--nocapture"])
+            .env_remove("TETHYS_UNE_MEMORY_LOCK_TEST_DIR")
             .env("CUTEX_MEMORY_LOCK_TEST_DIR", &store.dir)
+            .env_remove("TETHYS_UNE_MEMORY_LOCK_TEST_MODE")
             .env("CUTEX_MEMORY_LOCK_TEST_MODE", mode)
             .spawn().unwrap()
     }
@@ -717,6 +745,12 @@ mod tests {
 
     #[test]
     fn cross_process_writes_and_deletes_check_revision_under_the_directory_lock() {
+        // The parent and both workers resolve the default projects root for history.
+        if crate::test_support::test_runs_in_private_home(
+            "memory::store::tests::cross_process_writes_and_deletes_check_revision_under_the_directory_lock",
+        ) {
+            return;
+        }
         let store = temp_store();
         let file = MemoryFileName::parse("shared.md").unwrap();
         store.write(&file, FEEDBACK, &ExpectedRevision::Absent, true).unwrap();
@@ -735,6 +769,12 @@ mod tests {
 
     #[test]
     fn cross_process_entry_writes_preserve_every_index_line() {
+        // Workers must not inherit a sibling fixture's transient HOME.
+        if crate::test_support::test_runs_in_private_home(
+            "memory::store::tests::cross_process_entry_writes_preserve_every_index_line",
+        ) {
+            return;
+        }
         let store = temp_store();
         let lock = store.write_lock().unwrap();
         let mut children = [mutation_child(&store, "a"), mutation_child(&store, "b")];
@@ -821,6 +861,12 @@ mod tests {
 
     #[test]
     fn store_round_trip_with_revisions_and_index_maintenance() {
+        // Each revision check resolves the projects root during history recovery.
+        if crate::test_support::test_runs_in_private_home(
+            "memory::store::tests::store_round_trip_with_revisions_and_index_maintenance",
+        ) {
+            return;
+        }
         let store = temp_store();
         assert!(store.list().unwrap().is_empty());
         assert!(store.read_index().unwrap().is_none());

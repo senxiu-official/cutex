@@ -1,5 +1,6 @@
 //! Long-lived app-server client ownership for the host management process.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::thread;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::Utc;
@@ -39,74 +40,84 @@ const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct AppServerControlSubmitter {
     endpoint: AppServerEndpoint,
-    connection: Mutex<Option<AppServerControlConnection>>,
+    connection: Mutex<ControlSlot>,
+}
+
+// Each vacancy also has an identity. A slow handshake cannot fill the slot
+// after another connection was installed and retired in the meantime.
+#[derive(Default)]
+struct ControlSlot {
+    generation: Arc<()>,
+    current: Option<Arc<AppServerControlConnection>>,
 }
 
 impl AppServerControlSubmitter {
     fn new(endpoint: AppServerEndpoint) -> Self {
         Self {
             endpoint,
-            connection: Mutex::new(None),
+            connection: Mutex::default(),
         }
+    }
+
+    fn slot(&self) -> anyhow::Result<std::sync::MutexGuard<'_, ControlSlot>> {
+        self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("app-server control connection lock was poisoned"))
+    }
+
+    fn acquire(&self) -> anyhow::Result<Arc<AppServerControlConnection>> {
+        let generation = {
+            let slot = self.slot()?;
+            if let Some(current) = &slot.current {
+                return Ok(current.clone());
+            }
+            slot.generation.clone()
+        };
+        let candidate = Arc::new(AppServerControlConnection::connect(self.endpoint.clone())?);
+        // A racing caller may already have installed a connection. Only the
+        // winner receives requests. Drop any unused worker outside the lock.
+        let selected = {
+            let mut slot = self.slot()?;
+            anyhow::ensure!(
+                Arc::ptr_eq(&generation, &slot.generation),
+                "app-server control connection superseded during connect"
+            );
+            slot.current.get_or_insert_with(|| candidate.clone()).clone()
+        };
+        Ok(selected)
+    }
+
+    fn request<T>(&self, send: impl FnOnce(&AppServerCommands) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let connection = self.acquire()?;
+        // A submit can have taken effect even on error. Never replay it.
+        let result = send(&connection.commands);
+        if result.is_err() {
+            let mut slot = self.slot()?;
+            if slot.current.as_ref().is_some_and(|current| Arc::ptr_eq(current, &connection)) {
+                // Our local Arc keeps shutdown and worker.join outside this lock.
+                *slot = ControlSlot::default();
+            }
+        }
+        result
     }
 }
 
 impl InterAgentMessageSubmitter for AppServerControlSubmitter {
     fn thread_busy(&self, thread_id: &str) -> anyhow::Result<bool> {
-        let mut connection = self.connection.lock()
-            .map_err(|_| anyhow::anyhow!("app-server control connection lock was poisoned"))?;
-        if connection.is_none() {
-            *connection = Some(AppServerControlConnection::connect(self.endpoint.clone())?);
-        }
-        let result = connection.as_ref().expect("control connection was initialized")
-            .commands.thread_busy(thread_id);
-        if result.is_err() { connection.take(); }
-        result
+        self.request(|commands| commands.thread_busy(thread_id))
     }
 
     fn submit_inter_agent_message(
         &self,
         params: &super::commands::ThreadInterAgentMessageParams,
     ) -> anyhow::Result<String> {
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|_| anyhow::anyhow!("app-server control connection lock was poisoned"))?;
-        if connection.is_none() {
-            *connection = Some(AppServerControlConnection::connect(self.endpoint.clone())?);
-        }
-        let result = connection
-            .as_ref()
-            .expect("control connection was initialized")
-            .commands
-            .submit_inter_agent_message(params);
-        if result.is_err() {
-            connection.take();
-        }
-        result
+        self.request(|commands| commands.submit_inter_agent_message(params))
     }
 
     fn inter_agent_message_status(
         &self,
         params: &super::commands::ThreadInterAgentMessageStatusParams,
     ) -> anyhow::Result<super::commands::ThreadInterAgentMessageStatusResponse> {
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|_| anyhow::anyhow!("app-server control connection lock was poisoned"))?;
-        if connection.is_none() {
-            *connection = Some(AppServerControlConnection::connect(self.endpoint.clone())?);
-        }
-        let result = connection
-            .as_ref()
-            .expect("control connection was initialized")
-            .commands
-            .thread_inter_agent_message_status(params)
-            .map_err(Into::into);
-        if result.is_err() {
-            connection.take();
-        }
-        result
+        self.request(|commands| commands.inter_agent_message_status(params))
     }
 }
 
@@ -139,7 +150,7 @@ impl Drop for AppServerControlConnection {
         let _ = self.handle.shutdown();
         let _ = self.stop_tx.try_send(());
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = checked_operation!(ThreadWait, worker.join());
         }
     }
 }
@@ -258,6 +269,8 @@ pub struct AppServerRuntimeEventContext {
     pub thread_id: String,
     pub runtime_generation: u64,
     pub runtime_backend: String,
+    /// Account bound to the authenticated Claude observer at connect time.
+    pub claude_account_id: Option<String>,
     /// Exact native initialize capability; absent/false/other JSON types keep
     /// the complete legacy durable-delta and takeover behavior.
     pub full_text_item_terminal: bool,
@@ -299,19 +312,54 @@ pub struct AppServerManagedRuntimeStatus {
     pub runtime_workspace_roots: Option<Value>,
     pub instruction_sources: Option<Value>,
     pub resume_snapshot_observed_at: Option<String>,
+    pub work: super::work_state::WorkEvidence,
     pub event_method_counts: HashMap<String, u64>,
+    /// Exact same-service context capability negotiated by this launch.
+    pub same_service_context_v1: bool,
     pub initialized_user_agent: Option<String>,
     pub last_event_at: Option<String>,
     pub last_error: Option<String>,
 }
 
+pub struct TurnReplyFence {
+    status: Arc<Mutex<AppServerManagedRuntimeStatus>>,
+    revision: u64,
+}
+
+impl TurnReplyFence {
+    pub fn note(self, turn: &str) {
+        let Ok(mut status) = self.status.lock() else { return };
+        if !status.connected || turn.is_empty() || status.work.revision != self.revision
+            || status.work.ended(turn) || status.active_turn_id.is_some() {
+            return;
+        }
+        status.work.begin(false);
+        status.active_turn_id = Some(turn.into());
+        status.active_turn_observed_at = Some(Utc::now().to_rfc3339());
+    }
+}
+
 impl AppServerManagedRuntimeStatus {
+    /// The model in a start or resume response is usable before the runtime
+    /// sends a complete thread settings notification.
+    pub fn image_model_for_occurrence(&self, thread_id: &str, generation: u64) -> Option<&str> {
+        if !self.connected || self.thread_id != thread_id || self.runtime_generation != generation {
+            return None;
+        }
+        self.thread_settings
+            .as_ref()?
+            .get("model")?
+            .as_str()
+            .filter(|model| !model.trim().is_empty())
+    }
+
     /// A lost observation connection cannot prove either running or idle.
     /// Reconnect replaces this with a fresh thread/resume (rollout) snapshot.
     pub fn mask_disconnected_turn(&mut self) {
         if !self.connected {
             self.claude_diagnostics = None;
             self.background_work = Default::default();
+            self.work = Default::default();
             self.active_turn_id = None;
             self.active_turn_observed_at = None;
             self.thread_status = Some(serde_json::json!({"type":"unknown"}));
@@ -519,6 +567,20 @@ impl AppServerRuntimeManager {
         runtime_generation: u64,
         runtime_backend: &str,
     ) -> anyhow::Result<AppServerRuntimeConnectResult> {
+        self.connect_binding_with_startup_deadline(
+            cutex_session_id, binding, resume, runtime_generation, runtime_backend, None,
+        )
+    }
+
+    pub fn connect_binding_with_startup_deadline(
+        &self,
+        cutex_session_id: &str,
+        binding: &CutexAppServerRuntimeBinding,
+        resume: ThreadResumeParams,
+        runtime_generation: u64,
+        runtime_backend: &str,
+        startup_deadline: Option<Instant>,
+    ) -> anyhow::Result<AppServerRuntimeConnectResult> {
         let endpoint = endpoint_from_runtime_binding(binding)?;
         self.connect_endpoint_with_profile(
             cutex_session_id,
@@ -535,6 +597,8 @@ impl AppServerRuntimeManager {
             // r217 binding (name only): the profile that held the name at
             // launch (rename history), not whoever holds it now.
             binding.current_launched_profile_ref().id,
+            startup_deadline,
+            None,
         )
         .map(|result| AppServerRuntimeConnectResult {
             initialize_response: result.initialize_response,
@@ -545,7 +609,11 @@ impl AppServerRuntimeManager {
     /// A non-Codex adapter supplies its own authenticated endpoint and schema.
     /// It still uses the common bounded reader, diagnostics and state projection.
     pub fn connect_adapter(&self, observation: crate::runtime::claude::ClaudeObservation) -> anyhow::Result<AppServerRuntimeConnectResult> {
-        self.connect_endpoint(
+        use crate::runtime::claude_accounts;
+        let claude_account_id = claude_accounts::session_account_id(
+            &claude_accounts::load_cached(), &observation.record,
+        ).filter(|id| id != "removed:unresolved");
+        self.connect_endpoint_with_profile(
             &observation.record.cutex_session_id,
             observation.endpoint,
             observation.diagnostic_path.to_string_lossy().into_owned(),
@@ -555,6 +623,9 @@ impl AppServerRuntimeManager {
             "claude_subscription",
             // Usage rows carry the session's profile (Claude API-account quota).
             observation.record.profile.clone(),
+            None,
+            None,
+            claude_account_id,
         ).map(|result| AppServerRuntimeConnectResult {
             initialize_response: result.initialize_response,
             resume_response: result.thread_response,
@@ -588,6 +659,8 @@ impl AppServerRuntimeManager {
             // r217 binding (name only): the profile that held the name at
             // launch (rename history), not whoever holds it now.
             binding.current_launched_profile_ref().id,
+            None,
+            None,
         )
         .map(|result| AppServerRuntimeStartResult {
             initialize_response: result.initialize_response,
@@ -718,6 +791,21 @@ impl AppServerRuntimeManager {
         status.connected && status.runtime_generation == generation && runtime.supports_owner_carry_return
     }
 
+    /// Best-effort initial placement of an owner receipt only. Never use this
+    /// for admission or turn targeting. Do not wait for the runtime manager,
+    /// inspect the transport, or clone a complete runtime status on intake.
+    /// None means no confirmed connection, Some(false) means connected idle.
+    pub fn turn_running_hint(&self, session: &str) -> Option<bool> {
+        let status = {
+            let runtimes = self.runtimes.try_lock().ok()?;
+            let runtime = runtimes.get(session)?;
+            if !runtime.runtime_alive.load(Ordering::Acquire) { return None }
+            runtime.status.clone()
+        };
+        let snapshot = status.try_lock().ok()?;
+        snapshot.connected.then_some(snapshot.active_turn_id.is_some())
+    }
+
     pub fn status(
         &self,
         cutex_session_id: &str,
@@ -773,6 +861,23 @@ impl AppServerRuntimeManager {
         Ok(runtime.developer_instructions.clone())
     }
 
+    /// Pin the exact observer, without keeping any lock across the native RPC.
+    /// A replacement connection has a different status cell, even at the same generation.
+    pub fn turn_reply_fence(&self, session: &str, thread: &str, handle: &AppServerHandle) -> Option<TurnReplyFence> {
+        let status = {
+            let runtimes = self.runtimes.lock().ok()?;
+            let runtime = runtimes.get(session)?;
+            if runtime.handle.connection_identity() != handle.connection_identity() { return None; }
+            runtime.status.clone()
+        };
+        let revision = {
+            let current = status.lock().ok()?;
+            if !current.connected || current.thread_id != thread { return None; }
+            current.work.revision
+        };
+        Some(TurnReplyFence { status, revision })
+    }
+
     pub fn note_active_turn(
         &self,
         cutex_session_id: &str,
@@ -793,6 +898,13 @@ impl AppServerRuntimeManager {
         let mut status = status
             .lock()
             .map_err(|_| anyhow::anyhow!("app-server runtime status lock was poisoned"))?;
+        if let Some(turn) = active_turn_id.as_deref() {
+            if status.work.ended(turn) { return Ok(()); }
+            if status.active_turn_id.as_deref() != Some(turn) { status.work.begin(false); }
+        } else {
+            let prior = status.active_turn_id.clone();
+            status.work.finish(prior.as_deref(), false);
+        }
         status.active_turn_id = active_turn_id;
         status.active_turn_observed_at = Some(Utc::now().to_rfc3339());
         status.mask_disconnected_turn();
@@ -1047,6 +1159,7 @@ impl AppServerRuntimeManager {
         Ok(())
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn connect_endpoint(
         &self,
@@ -1069,6 +1182,8 @@ impl AppServerRuntimeManager {
             runtime_backend,
             launched_profile,
             None,
+            None,
+            None,
         )
     }
 
@@ -1086,6 +1201,8 @@ impl AppServerRuntimeManager {
         runtime_backend: &str,
         launched_profile: Option<String>,
         launched_profile_id: Option<String>,
+        startup_deadline: Option<Instant>,
+        claude_account_id: Option<String>,
     ) -> anyhow::Result<AppServerRuntimeBootstrapResult> {
         let launched_profile_id = launched_profile_id
             .filter(|id| !id.trim().is_empty())
@@ -1128,6 +1245,12 @@ impl AppServerRuntimeManager {
         }
 
         let mut options = AppServerClientOptions::new(endpoint.clone());
+        options.startup_deadline = startup_deadline;
+        let memory_directory=crate::memory::store::history::adapter::owned_scope_dir(
+            super::single_writer::owner_role(), cutex_session_id);
+        if let Some(dir)=&memory_directory {
+            options.extra_capabilities.insert("cutexMemoryWriteV1".into(), serde_json::json!({"directory":dir,"pauseOnRewind":true}));
+        }
         // The ACP adapters (DSH, Kimi Code) relay asks to Management clients.
         if matches!(runtime_backend, "dsh" | "kimi" | "antigravity") {
             options.extra_capabilities.insert("dshInteractiveApprovals".to_string(), Value::Bool(true));
@@ -1147,8 +1270,16 @@ impl AppServerRuntimeManager {
             .event_sink
             .event_ledger()
             .map(|ledger| ledger.open(cutex_session_id, runtime_generation));
+        let debug_startup = startup_deadline.is_some()
+            && crate::config::env::var_os("CUTEX_DEBUG_CREATE_TIMING").is_some_and(|value| value == "1");
+        let phase_start = Instant::now();
         let client = AppServerClient::connect(options)?;
+        if debug_startup {
+            eprintln!("[native-startup] connect+initialize: {}ms", phase_start.elapsed().as_millis());
+        }
         let initialize_response = client.initialize_response().clone();
+        let memory_peer=crate::memory::store::history::rewind::Peer::register(
+            memory_directory.as_deref(),initialize_response["memoryWriteBarrierV1"]==true)?;
         let full_text_item_terminal = initialize_response.get("fullTextItemTerminal") == Some(&Value::Bool(true));
         if let Some(ownership) = ownership.as_mut() {
             ownership.set_full_text_item_terminal(full_text_item_terminal);
@@ -1158,17 +1289,60 @@ impl AppServerRuntimeManager {
             &initialize_response,
         )?;
         let handle = client.handle();
-        let commands = AppServerCommands::new(handle.clone());
+        let startup_handle = handle.clone().with_startup_deadline(startup_deadline);
+        let commands = AppServerCommands::new(startup_handle.clone());
         let (memory_snapshot, historical_resume) = match &bootstrap {
             ThreadBootstrap::Resume(p) => (p.launch_augmentation.as_ref().and_then(|a| a.memory.as_ref()).and_then(|m| m.index_snapshot.clone()), true),
             ThreadBootstrap::Start(p) => (p.launch_augmentation.as_ref().and_then(|a| a.memory.as_ref()).and_then(|m| m.index_snapshot.clone()), false),
         };
-        let bootstrap = resolve_bootstrap_launch_augmentation(&handle, bootstrap);
+        let mut bootstrap = resolve_bootstrap_launch_augmentation(&startup_handle, bootstrap);
+        // Native can restore the model on resume but drops the service tier.
+        // Recheck the account policy when attaching to the owned thread too.
+        let ultrafast_policy = if launched_profile_id.is_some() {
+            crate::agent_management::profile_scope::session_ultrafast(cutex_session_id, launched_profile_id.as_deref())?
+                .filter(|policy| policy.policy == crate::agent_management::profile_scope::UltrafastPolicy::Always)
+        } else {
+            None
+        };
+        use super::ultrafast::Availability;
+        use crate::agent_management::profile_scope::UltrafastFailure;
+        let native_tiers = matches!(runtime_backend, "host" | "host_foreground" | "docker");
+        let mut ultrafast_availability = Availability::Unknown;
+        let mut tier_model = None;
+        let mut preferred_tier = None;
+        if ultrafast_policy.is_some() && native_tiers {
+            let record = crate::session::store::shared_session_row(cutex_session_id)?;
+            let live = match &bootstrap {
+                ThreadBootstrap::Resume(params) => super::live_settings::runtime_selection(
+                    cutex_session_id, &params.thread_id, runtime_generation,
+                ),
+                ThreadBootstrap::Start(_) => None,
+            };
+            let (model, tier) = match &mut bootstrap {
+                ThreadBootstrap::Resume(params) => (params.model.as_deref(), &mut params.service_tier),
+                ThreadBootstrap::Start(params) => (params.model.as_deref(), &mut params.service_tier),
+            };
+            let model = model.or_else(|| live.as_ref()?.get("model")?.as_str())
+                .or_else(|| record.as_ref()?.model_defaults.as_deref());
+            tier_model = model.map(str::to_owned);
+            preferred_tier = tier.as_ref().and_then(|tier| tier.as_deref())
+                .or_else(|| live.as_ref()?.get("serviceTier")?.as_str())
+                .or_else(|| record.as_ref()?.service_tier.as_deref())
+                .map(str::to_owned);
+            if tier.is_none() && preferred_tier.is_some() {
+                *tier = Some(preferred_tier.clone());
+            }
+            ultrafast_availability = model.map_or(Availability::Unknown, |model| {
+                super::ultrafast::supports(&startup_handle, model, None)
+            });
+            super::ultrafast::apply_tier(tier, ultrafast_availability);
+        }
         let developer_instructions = match &bootstrap {
             ThreadBootstrap::Resume(params) => params.developer_instructions.clone(),
             ThreadBootstrap::Start(params) => params.developer_instructions.clone(),
         };
-        let (thread_response, expected_thread_id, settings_source) = match bootstrap {
+        let phase_start = Instant::now();
+        let (mut thread_response, expected_thread_id, settings_source) = match bootstrap {
             ThreadBootstrap::Resume(resume) => {
                 let expected = resume.thread_id.clone();
                 (
@@ -1179,6 +1353,9 @@ impl AppServerRuntimeManager {
             }
             ThreadBootstrap::Start(start) => (commands.thread_start(&start)?, None, "thread/start"),
         };
+        if debug_startup {
+            eprintln!("[native-startup] {settings_source}: {}ms", phase_start.elapsed().as_millis());
+        }
         let response_thread_id = thread_response
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -1191,9 +1368,45 @@ impl AppServerRuntimeManager {
                 );
             }
         }
+        if let Some(policy) = ultrafast_policy {
+            let failure = if !native_tiers {
+                Some(UltrafastFailure::Unavailable)
+            } else if ultrafast_availability == Availability::Supported
+                && thread_response["serviceTier"] == "ultrafast"
+                && thread_response["model"].as_str() == tier_model.as_deref()
+            {
+                None
+            } else {
+                let availability = thread_response["model"].as_str().map_or(Availability::Unknown, |actual| {
+                    super::ultrafast::supports(&startup_handle, actual, Some(&response_thread_id))
+                });
+                let current_tier = thread_response["serviceTier"].as_str();
+                let changes_tier = matches!((availability, current_tier),
+                    (Availability::Supported, _) | (Availability::Unsupported, Some("ultrafast")));
+                let current = if changes_tier {
+                    crate::session::store::shared_session_row(cutex_session_id)?
+                } else {
+                    None
+                };
+                if !changes_tier || current.as_ref().is_some_and(|record| {
+                    record.runtime_generation == runtime_generation
+                        && record.app_server_thread_id() == Some(response_thread_id.as_str())
+                }) {
+                    super::ultrafast::reconcile(
+                        &startup_handle, &mut thread_response, &response_thread_id,
+                        availability, preferred_tier.as_deref(),
+                    )
+                } else {
+                    Some(UltrafastFailure::UpdateUnconfirmed)
+                }
+            };
+            if let Some(outcome) = policy.outcome_with_failure(failure) {
+                crate::agent_management::profile_scope::observe_launch(cutex_session_id, runtime_generation, outcome);
+            }
+        }
         if runtime_backend=="host" {
             if let Some(record)=crate::session::store::shared_session_row(cutex_session_id)? {
-                crate::personal_assistants::write_check::verify_loaded_native_hook(&record,&response_thread_id,&handle)?;
+                crate::personal_assistants::write_check::verify_loaded_native_hook(&record,&response_thread_id,&startup_handle)?;
             }
         }
         if let Some(snapshot) = memory_snapshot.filter(|snapshot| developer_instructions.as_ref().is_some_and(|text| text.contains(&snapshot.path))) {
@@ -1206,7 +1419,8 @@ impl AppServerRuntimeManager {
         // running its turn. Recover that turn's identity here, before the
         // event worker starts, or the runtime status, admission, delivery and
         // the input ledger take the agent for idle until it ends.
-        let active_turn_id = recover_active_turn(&thread_response, &response_thread_id, &mut |method: &str, params: Value| {
+        let mut work = super::work_state::WorkEvidence::bootstrap(&thread_response);
+        let active_turn_id = recover_active_turn(&thread_response, &response_thread_id, &mut work, &mut |method: &str, params: Value| {
             handle.request_with_timeout(method, params, ACTIVE_TURN_READ_TIMEOUT).map_err(|error| error.to_string())
         });
         if let Some(turn) = active_turn_id.clone() {
@@ -1250,7 +1464,9 @@ impl AppServerRuntimeManager {
             runtime_workspace_roots: thread_response.get("runtimeWorkspaceRoots").cloned(),
             instruction_sources: thread_response.get("instructionSources").cloned(),
             resume_snapshot_observed_at: Some(bootstrap_observed_at),
+            work,
             event_method_counts: HashMap::new(),
+            same_service_context_v1: initialize_response["sameServiceContextVersion"].as_u64() == Some(1),
             initialized_user_agent: initialize_response
                 .get("userAgent")
                 .and_then(Value::as_str)
@@ -1263,6 +1479,7 @@ impl AppServerRuntimeManager {
             thread_id: response_thread_id.clone(),
             runtime_generation,
             runtime_backend: runtime_backend.to_string(),
+            claude_account_id,
             full_text_item_terminal,
             usage: crate::management::v2::usage::UsageRuntimeContext::capture(
                 cutex_session_id, &response_thread_id, runtime_generation,
@@ -1290,6 +1507,7 @@ impl AppServerRuntimeManager {
             ownership.activate();
         }
         let worker = thread::spawn(move || {
+            let _memory_peer=memory_peer;
             if let Err(error) = super::background_work::attach(client.handle(), worker_status.clone(), event_context.clone(), event_sink.clone()) {
                 mark_error(&worker_status, format!("background inventory observer: {error:#}"));
             }
@@ -1302,6 +1520,7 @@ impl AppServerRuntimeManager {
                 event_context,
                 worker_runtime_alive,
                 ownership,
+                memory_directory,
             )
         });
         let runtime = ManagedRuntime {
@@ -1372,8 +1591,8 @@ fn stop_managed_runtime(mut runtime: ManagedRuntime) -> anyhow::Result<()> {
     #[cfg(feature = "stock-launch-test-hook")]
     super::private_restart_phase("manager.event_join.begin");
     let worker_result = if let Some(worker) = runtime.worker.take() {
-        worker
-            .join()
+        checked_operation!(ThreadWait, worker
+            .join())
             .map_err(|_| anyhow::anyhow!("app-server event worker panicked"))
     } else {
         Ok(())
@@ -1396,6 +1615,7 @@ fn run_event_worker(
     // Dropped when the worker ends: releases this connection's lease or
     // writer registration.
     mut ownership: Option<super::single_writer::ConnectionOwnership>,
+    memory_directory: Option<std::path::PathBuf>,
 ) {
     let origin = client.handle();
     if event_context.full_text_item_terminal {
@@ -1409,6 +1629,7 @@ fn run_event_worker(
     let mut deferred_bytes: usize = 0;
     // A bound turn whose turn/completed was lost (r274 S18, turn_stall.rs).
     let mut stall = super::turn_stall::Watch::new(&event_context);
+    let mut memory_touched=false;
     loop {
         if stop_rx.try_recv().is_ok() {
             mark_disconnected(&status, "runtime manager disconnected the client");
@@ -1440,11 +1661,53 @@ fn run_event_worker(
         });
         let received = match carried.take() {
             Some(event) => Ok(Some(event)),
-            None => client.recv_event_timeout(EVENT_POLL_INTERVAL),
+            None => {
+                // Native events and actor shutdown wake the receiver directly.
+                // Keep the short cadence for handoffs, deferred journal work,
+                // active turns and outstanding stall probes.
+                let timeout = if deferred_diagnostics.is_empty()
+                    && ownership.as_ref().is_none_or(|owner| !owner.needs_handoff_poll())
+                    && runtime_alive.load(Ordering::Acquire)
+                {
+                    stall.receive_timeout(EVENT_POLL_INTERVAL, Instant::now())
+                } else {
+                    EVENT_POLL_INTERVAL
+                };
+                client.recv_event_timeout(timeout)
+            }
         };
         match received {
             Ok(Some(mut event)) => {
+                // Realtime signalling is connection-local, even for an unknown
+                // call. Never offer it to replay, journal, history or plugins.
+                if crate::management::v2::voice::consume(&event_context, &event) {
+                    if let AppServerEvent::ServerRequest(request) = &event {
+                        // Unknown future requests must settle without echoing
+                        // method names, SDP or any other signalling payload.
+                        if origin.respond_error(request.id.clone(), -32601, "Method not found", None).is_err() {
+                            mark_error(&status, "failed to reject unsupported realtime request".into());
+                        }
+                    }
+                    mark_event_received(&status);
+                    continue;
+                }
+                if matches!(&event, AppServerEvent::ServerRequest(_))
+                    && crate::memory::store::history::adapter::dispatch(&event, &event_context,
+                        status.lock().ok().and_then(|s|s.active_turn_id.clone()), &origin, memory_directory.as_deref()) {
+                    memory_touched=true;
+                    continue;
+                }
                 if let AppServerEvent::Notification(notification) = &event {
+                    if memory_touched && notification.method=="turn/completed" {
+                        if let (Some(dir),Some(p))=(memory_directory.as_deref(),notification.params.as_ref()) {
+                            if p["threadId"]==event_context.thread_id {
+                                if let Some(turn)=p["turn"]["id"].as_str() {
+                                    crate::memory::store::history::adapter::completed(dir,&event_context,turn);
+                                    memory_touched=false;
+                                }
+                            }
+                        }
+                    }
                     if notification.method == super::acp_retry::METHOD {
                         let Some(notice) = super::acp_retry::notification(
                             notification,
@@ -1684,25 +1947,22 @@ fn replay_taken_over_events(
     }
 }
 
+fn latest_bootstrap_turn(response: &Value) -> Option<&Value> {
+    // Resume pages use descending order, while full history is chronological.
+    response.pointer("/initialTurnsPage/data").and_then(Value::as_array)
+        .and_then(|page| page.first())
+        .or_else(|| response.pointer("/thread/turns")?.as_array()?.last())
+}
+
 fn active_turn_id_from_thread_response(response: &Value) -> Option<String> {
     if matches!(
-        response
-            .pointer("/thread/status/type")
-            .and_then(Value::as_str),
+        super::work_state::thread_kind(&response["thread"]["status"]),
         Some("idle" | "notLoaded" | "systemError")
     ) {
         return None;
     }
-    response
-        .pointer("/initialTurnsPage/data")
-        .or_else(|| response.pointer("/thread/turns"))
-        .and_then(Value::as_array)
-        .and_then(|turns| {
-            turns
-                .iter()
-                .rev()
-                .find(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
-        })
+    latest_bootstrap_turn(response)
+        .filter(|turn| turn["status"] == "inProgress")
         .and_then(|turn| turn.get("id"))
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -1728,12 +1988,28 @@ const ACTIVE_TURN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_
 fn recover_active_turn(
     response: &Value,
     thread_id: &str,
+    work: &mut super::work_state::WorkEvidence,
     call: &mut dyn FnMut(&str, Value) -> Result<Value, String>,
 ) -> Option<String> {
+    let kind = super::work_state::thread_kind(&response["thread"]["status"]);
+    let bound = response["thread"]["id"] == thread_id;
     if let Some(turn) = active_turn_id_from_thread_response(response) {
+        if bound && kind == Some("active") && !turn.is_empty() {
+            work.confirm_recovery();
+        }
         return Some(turn);
     }
-    if response.pointer("/thread/status/type").and_then(Value::as_str) != Some("active") {
+    if kind == Some("systemError") && bound {
+        // A thread error alone says nothing about execution. Use only the
+        // latest terminal row actually supplied on this connection.
+        if let Some(ended) = latest_bootstrap_turn(response)
+            .filter(|t| matches!(t["status"].as_str(), Some("completed" | "failed" | "interrupted")))
+            .and_then(|t| t["id"].as_str()).filter(|id| !id.is_empty())
+        {
+            work.finish(Some(ended), true);
+        }
+    }
+    if kind != Some("active") {
         return None;
     }
     let page = match call(
@@ -1747,9 +2023,14 @@ fn recover_active_turn(
         }
     };
     let newest = page.get("data").and_then(Value::as_array).and_then(|turns| turns.first())?;
-    (newest.get("status").and_then(Value::as_str) == Some("inProgress"))
-        .then(|| newest.get("id").and_then(Value::as_str).map(str::to_string))
-        .flatten()
+    let id = newest["id"].as_str().filter(|id| !id.is_empty())?;
+    if matches!(newest["status"].as_str(), Some("completed" | "failed" | "interrupted")) {
+        work.finish(Some(id), true);
+    }
+    if bound && newest["status"] == "inProgress" {
+        work.confirm_recovery();
+    }
+    (newest["status"] == "inProgress").then(|| id.to_owned())
 }
 
 fn thread_settings_from_resume_response(response: &Value) -> Value {
@@ -1802,6 +2083,17 @@ fn consume_claude_diagnostics(
     true
 }
 
+#[cfg(test)]
+pub(crate) fn observe_test_notification(
+    status: &Arc<Mutex<AppServerManagedRuntimeStatus>>, method: &str, params: Value,
+) {
+    update_runtime_status_from_event(status, &AppServerEvent::Notification(
+        crate::app_server::protocol::RpcNotification {
+            method: method.into(), params: Some(params), raw: Value::Null,
+        },
+    ));
+}
+
 fn update_runtime_status_from_event(
     status: &Arc<Mutex<AppServerManagedRuntimeStatus>>,
     event: &AppServerEvent,
@@ -1830,43 +2122,56 @@ fn update_runtime_status_from_event(
         if notification_thread_id.is_some_and(|thread_id| thread_id != status.thread_id) {
             return;
         }
+        let params = notification.params.as_ref().unwrap_or(&Value::Null);
+        let bound = notification_thread_id == Some(status.thread_id.as_str())
+            && params["agentId"].is_null();
         match notification.method.as_str() {
-            "turn/started" => {
+            "turn/started" if bound => {
+                let Some(turn) = turn_id.filter(|t| !t.is_empty()) else { status.work.changed(); return };
+                if status.work.ended(turn) { return; }
+                if status.active_turn_id.as_deref() != Some(turn) {
+                    status.work.begin(true);
+                } else {
+                    status.work.confirm_start();
+                }
                 crate::management::v2::admission::turn_started(&status.cutex_session_id);
-                status.active_turn_id = turn_id.map(str::to_string);
+                status.active_turn_id = Some(turn.into());
                 status.active_turn_observed_at = Some(observed_at);
             }
-            "turn/completed" => {
-                if turn_id.is_none() || status.active_turn_id.as_deref() == turn_id {
+            "turn/completed" if bound => {
+                let Some(turn) = turn_id.filter(|t| !t.is_empty()) else { return };
+                if status.active_turn_id.as_deref().is_none_or(|current| current == turn) {
                     crate::management::v2::admission::turn_completed(&status.cutex_session_id);
+                    status.work.finish(Some(turn), true);
                     status.active_turn_id = None;
                     status.active_turn_observed_at = Some(observed_at);
                 }
             }
-            "thread/status/changed" => {
-                status.thread_status = notification
-                    .params
-                    .as_ref()
-                    .and_then(|params| params.get("status"))
-                    .cloned();
+            "thread/status/changed" if bound => {
+                status.thread_status = params.get("status").cloned();
                 status.thread_status_observed_at = Some(observed_at.clone());
-                let thread_status = notification
-                    .params
-                    .as_ref()
-                    .and_then(|params| params.pointer("/status/type"))
-                    .and_then(Value::as_str);
-                if matches!(thread_status, Some("idle" | "notLoaded" | "systemError")) {
+                let kind = super::work_state::thread_kind(&params["status"]);
+                if matches!(kind, Some("idle" | "notLoaded" | "systemError")) {
                     crate::management::v2::admission::turn_completed(&status.cutex_session_id);
-                    status.active_turn_id = None;
+                    let prior = status.active_turn_id.take();
+                    status.work.finish(prior.as_deref(), kind != Some("systemError"));
                     status.active_turn_observed_at = Some(observed_at);
+                } else if status.active_turn_id.is_none() {
+                    status.work.changed();
                 }
             }
-            // Native thread/revert interrupts any running turn and reloads the
-            // thread in place; no turn survives the revert.
-            "thread/reverted" => {
+            "thread/reverted" if bound => {
                 crate::management::v2::admission::turn_completed(&status.cutex_session_id);
-                status.active_turn_id = None;
+                let prior = status.active_turn_id.take();
+                status.work.finish(prior.as_deref(), true);
                 status.active_turn_observed_at = Some(observed_at);
+            }
+            method if bound && (method.starts_with("item/") ||
+                matches!(method, "thread/toolGate/changed" | "claude/toolGate/changed")) => {
+                let AppServerManagedRuntimeStatus { thread_id, active_turn_id, work, .. } = &mut *status;
+                if let Some(turn) = active_turn_id {
+                    work.observe(thread_id, turn, method, params);
+                }
             }
             "thread/settings/updated" => {
                 if let Some(thread_settings) = notification
@@ -1968,6 +2273,8 @@ pub const CLAUDE_OBSERVER_OPT_OUTS: &[&str] = &[
 ];
 
 fn claude_observer_notifications(options: &mut AppServerClientOptions) {
+    // Only the authenticated Management observer drives delegation cancellation.
+    options.extra_capabilities.insert("claudeJobControl".to_string(), Value::Bool(true));
     options
         .extra_capabilities
         .insert("claudeExtensions".to_string(), Value::Bool(true));
@@ -2087,6 +2394,7 @@ mod tests {
         use super::*;
         let context=AppServerRuntimeEventContext {
             cutex_session_id:format!("cutex.{}",uuid::Uuid::new_v4()),thread_id:"thread-1".into(),
+            claude_account_id: None,
             runtime_generation:1,runtime_backend:"test".into(),full_text_item_terminal:false,launched_profile:None,launched_profile_id:None,
             usage:Default::default(),schema:Default::default(),
         };
@@ -2137,12 +2445,7 @@ mod tests {
     use crate::app_server::commands::ThreadReadParams;
 
     #[cfg(unix)]
-    fn short_socket_test_directory() -> std::path::PathBuf {
-        let directory =
-            std::path::PathBuf::from("/tmp").join(format!("cx-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&directory).expect("create test directory");
-        directory
-    }
+    use crate::test_support::short_socket_test_directory;
 
     fn connected_saturated_manager() -> (AppServerRuntimeManager, Arc<AtomicBool>) {
         let (client, send_attempted_rx) = saturated_event_client_for_test();
@@ -2174,7 +2477,9 @@ mod tests {
             runtime_workspace_roots: None,
             instruction_sources: None,
             resume_snapshot_observed_at: None,
+            work: Default::default(),
             event_method_counts: HashMap::new(),
+            same_service_context_v1: false,
             initialized_user_agent: None,
             last_event_at: None,
             last_error: None,
@@ -2318,6 +2623,20 @@ mod tests {
     }
 
     #[test]
+    fn b3_regression_latest_completion_beats_an_older_in_progress_row() {
+        let response = json!({"thread":{"id":"t","status":"active","turns":[
+            {"id":"old","status":"inProgress"},{"id":"latest","status":"completed"}]}});
+        assert_eq!(active_turn_id_from_thread_response(&response), None);
+    }
+
+    #[test]
+    fn b3_regression_string_idle_is_terminal_on_reconnect() {
+        let response = json!({"thread":{"id":"t","status":"idle",
+            "turns":[{"id":"abandoned","status":"inProgress"}]}});
+        assert_eq!(active_turn_id_from_thread_response(&response), None);
+    }
+
+    #[test]
     fn bounded_resume_preserves_live_turn_without_historical_payloads() {
         let mut response = json!({"thread":{"id":"thread-1","status":{"type":"active"},"turns":[]},
             "initialTurnsPage":{"data":[{"id":"live-turn","status":"inProgress","items":[]}],"nextCursor":"older"}});
@@ -2361,26 +2680,26 @@ mod tests {
             }
         };
         let mut running = page(json!([{"id": "live", "status": "inProgress", "items": []}]));
-        assert_eq!(recover_active_turn(&active, "t", &mut running).as_deref(), Some("live"));
+        assert_eq!(recover_active_turn(&active, "t", &mut Default::default(), &mut running).as_deref(), Some("live"));
         let mut ended = page(json!([{"id": "done", "status": "completed", "items": []}]));
-        assert_eq!(recover_active_turn(&active, "t", &mut ended), None, "the newest turn already ended");
+        assert_eq!(recover_active_turn(&active, "t", &mut Default::default(), &mut ended), None, "the newest turn already ended");
         let mut empty = page(json!([]));
-        assert_eq!(recover_active_turn(&active, "t", &mut empty), None);
+        assert_eq!(recover_active_turn(&active, "t", &mut Default::default(), &mut empty), None);
         let mut unreadable = |_: &str, _: Value| -> Result<Value, String> { Err("unreadable".into()) };
-        assert_eq!(recover_active_turn(&active, "t", &mut unreadable), None);
+        assert_eq!(recover_active_turn(&active, "t", &mut Default::default(), &mut unreadable), None);
         let mut record = |method: &str, _: Value| -> Result<Value, String> {
             calls.push(method.to_string());
             Err("must not be called".into())
         };
         let named = json!({"thread": {"id": "t", "status": {"type": "active"},
             "turns": [{"id": "named", "status": "inProgress", "items": []}]}});
-        assert_eq!(recover_active_turn(&named, "t", &mut record).as_deref(), Some("named"));
+        assert_eq!(recover_active_turn(&named, "t", &mut Default::default(), &mut record).as_deref(), Some("named"));
         for status in ["idle", "notLoaded", "systemError", "unknown"] {
             let response = json!({"thread": {"id": "t", "status": {"type": status}, "turns": []}});
-            assert_eq!(recover_active_turn(&response, "t", &mut record), None, "{status}");
+            assert_eq!(recover_active_turn(&response, "t", &mut Default::default(), &mut record), None, "{status}");
         }
         let missing = json!({"thread": {"id": "t", "turns": []}});
-        assert_eq!(recover_active_turn(&missing, "t", &mut record), None);
+        assert_eq!(recover_active_turn(&missing, "t", &mut Default::default(), &mut record), None);
         assert!(calls.is_empty(), "{calls:?}");
     }
 
@@ -2492,6 +2811,198 @@ mod tests {
     }
 
     #[cfg(unix)]
+    mod mailbox_control {
+        use super::*;
+        use crate::app_server::commands::ThreadInterAgentMessageStatusParams;
+        use std::os::unix::net::UnixStream;
+
+        struct Peer {
+            submitter: Arc<AppServerControlSubmitter>,
+            listener: UnixListener,
+            directory: std::path::PathBuf,
+        }
+
+        impl Peer {
+            fn new() -> Self {
+                let directory = short_socket_test_directory();
+                let socket_path = directory.join("control.sock");
+                let listener = UnixListener::bind(&socket_path).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let endpoint = AppServerEndpoint::UnixSocket { socket_path };
+                let submitter = Arc::new(AppServerControlSubmitter::new(endpoint));
+                Self { submitter, listener, directory }
+            }
+
+            fn accept(&self) -> WebSocket<UnixStream> {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let stream = loop {
+                    match self.listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(e) => panic!("expected a control connection: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tungstenite::accept(stream).unwrap()
+            }
+
+            fn busy(&self, id: &'static str) -> JoinHandle<anyhow::Result<bool>> {
+                let submitter = self.submitter.clone();
+                thread::spawn(move || submitter.thread_busy(id))
+            }
+
+            fn submit(&self) -> JoinHandle<anyhow::Result<String>> {
+                let submitter = self.submitter.clone();
+                thread::spawn(move || {
+                    submitter.submit_inter_agent_message(&ThreadInterAgentMessageParams {
+                        thread_id: "thread-a".into(),
+                        message_id: "once".into(),
+                        author: "/root/sender".into(),
+                        author_metadata: None,
+                        recipient: "/root/receiver".into(),
+                        recipient_metadata: None,
+                        other_recipients: vec![],
+                        content: "hello".into(),
+                        delivery_mode: AgentDeliveryMode::Soon,
+                    })
+                })
+            }
+
+            fn assert_unlocked(&self) {
+                assert!(self.submitter.connection.try_lock().is_ok());
+            }
+        }
+
+        impl Drop for Peer {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.directory);
+            }
+        }
+
+        fn respond_busy(socket: &mut WebSocket<UnixStream>, id: &str) {
+            let req = read_json(socket);
+            assert_eq!(req["method"], "thread/read");
+            assert_eq!(req["params"]["threadId"], id);
+            write_json(socket, json!({"id":req["id"],"result":{"thread":{"status":{"type":"active"}}}}));
+        }
+
+        fn reject(socket: &mut WebSocket<UnixStream>, req: &Value) {
+            write_json(socket, json!({"id":req["id"],"error":{"code":-32000,"message":"injected failure"}}));
+        }
+
+        #[test]
+        fn cold_race_uses_only_the_winner_and_rejects_retired_generations() {
+            for retire in [false, true] {
+                let peer = Peer::new();
+                let first = peer.busy("slow");
+                let mut slow = peer.accept();
+                // Hold initialize until a competing caller finishes an RPC.
+                peer.assert_unlocked();
+                let second = peer.busy("winner");
+                let mut winner = peer.accept();
+                initialize_test_connection(&mut winner);
+                if retire {
+                    let req = read_json(&mut winner);
+                    assert_eq!(req["params"]["threadId"], "winner");
+                    reject(&mut winner, &req);
+                    assert!(second.join().unwrap().is_err());
+                } else {
+                    respond_busy(&mut winner, "winner");
+                    assert!(second.join().unwrap().unwrap());
+                }
+                initialize_test_connection(&mut slow);
+                if retire {
+                    let err = first.join().unwrap().unwrap_err();
+                    assert!(err.to_string().contains("superseded"));
+                    assert!(peer.submitter.slot().unwrap().current.is_none());
+                } else {
+                    respond_busy(&mut winner, "slow");
+                    assert!(first.join().unwrap().unwrap());
+                }
+                assert!(!matches!(slow.read(), Ok(Message::Text(_))), "loser sent an RPC");
+            }
+        }
+
+        #[test]
+        fn late_submit_error_cannot_replay_or_retire_replacement_after_status_failure() {
+            let peer = Peer::new();
+            let pending = peer.submit();
+            let mut old = peer.accept();
+            initialize_test_connection(&mut old);
+            let submit = read_json(&mut old);
+            assert_eq!(submit["method"], "thread/inter_agent_message");
+            assert_eq!(submit["params"]["messageId"], "once");
+            assert_eq!(submit["params"]["threadId"], "thread-a");
+            peer.assert_unlocked();
+
+            let submitter = peer.submitter.clone();
+            let status = thread::spawn(move || submitter.inter_agent_message_status(
+                &ThreadInterAgentMessageStatusParams { thread_id: "thread-a".into(), messages: vec![] }
+            ));
+            let query = read_json(&mut old);
+            assert_eq!(query["method"], "thread/inter_agent_message/status");
+            assert_ne!(query["id"], submit["id"]);
+            peer.assert_unlocked();
+            reject(&mut old, &query);
+            assert!(status.join().unwrap().is_err());
+
+            let next = peer.busy("next");
+            let mut replacement = peer.accept();
+            initialize_test_connection(&mut replacement);
+            respond_busy(&mut replacement, "next");
+            assert!(next.join().unwrap().unwrap());
+            // The old worker must still deliver its pending response.
+            reject(&mut old, &submit);
+            let error = pending.join().unwrap().unwrap_err();
+            assert!(format!("{error:#}").contains("injected failure"));
+            let last = peer.busy("last");
+            respond_busy(&mut replacement, "last");
+            assert!(last.join().unwrap().unwrap());
+            assert_eq!(peer.listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+
+        #[test]
+        fn disconnect_after_submit_leaves_the_outcome_unknown_without_resending() {
+            let peer = Peer::new();
+            let pending = peer.submit();
+            let mut old = peer.accept();
+            initialize_test_connection(&mut old);
+            let submit = read_json(&mut old);
+            assert_eq!(submit["method"], "thread/inter_agent_message");
+            assert_eq!(submit["params"]["messageId"], "once");
+            drop(old);
+            assert!(pending.join().unwrap().is_err());
+            assert_eq!(peer.listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+
+            let next = peer.busy("after-disconnect");
+            let mut replacement = peer.accept();
+            initialize_test_connection(&mut replacement);
+            respond_busy(&mut replacement, "after-disconnect");
+            assert!(next.join().unwrap().unwrap());
+        }
+
+        #[test]
+        fn failed_initialize_does_not_poison_next_call() {
+            let peer = Peer::new();
+            let first = peer.busy("first");
+            let mut broken = peer.accept();
+            let init = read_json(&mut broken);
+            assert_eq!(init["method"], "initialize");
+            peer.assert_unlocked();
+            reject(&mut broken, &init);
+            assert!(first.join().unwrap().is_err());
+            let retry = peer.busy("retry");
+            let mut next = peer.accept();
+            initialize_test_connection(&mut next);
+            respond_busy(&mut next, "retry");
+            assert!(retry.join().unwrap().unwrap());
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn mailbox_control_connection_progresses_while_primary_events_are_backpressured() {
         let directory = short_socket_test_directory();
@@ -2569,11 +3080,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn manager_resumes_thread_forwards_events_and_exposes_commands() {
-        let directory = std::env::temp_dir().join(format!(
-            "cutex-app-server-manager-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&directory).expect("create test directory");
+        // The runtime normalizes bound events through the default media store.
+        if crate::test_support::test_runs_in_private_home(
+            "app_server::manager::tests::manager_resumes_thread_forwards_events_and_exposes_commands",
+        ) {
+            return;
+        }
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let server = thread::spawn(move || {
@@ -2598,6 +3111,17 @@ mod tests {
                     }
                 }),
             );
+            for method in ["thread/realtime/sdp", "thread/realtime/error", "thread/realtime/unknown"] {
+                write_json(&mut socket, json!({"method":method,"params":{
+                    "threadId":"thread-1","sdp":"a=ice-pwd:voice-canary","message":"voice-canary"
+                }}));
+            }
+            write_json(&mut socket, json!({"method":"thread/realtime/future","id":"realtime-request",
+                "params":{"threadId":"thread-1","sdp":"a=ice-pwd:voice-canary"}}));
+            let rejection = read_json(&mut socket);
+            assert_eq!(rejection["id"], "realtime-request");
+            assert_eq!(rejection["error"]["code"], -32601);
+            assert!(!rejection.to_string().contains("voice-canary"));
             write_json(
                 &mut socket,
                 json!({ "method": "future/native/event", "params": { "threadId": "thread-1" } }),
@@ -2780,6 +3304,7 @@ mod tests {
         server.join().expect("server thread");
         let journal = fs::read_to_string(&journal_path).expect("read diagnostic journal");
         assert!(journal.contains("future/native/event"));
+        assert!(!journal.contains("voice-canary") && !journal.contains("thread/realtime/"));
         let _ = fs::remove_file(socket_path);
         fs::remove_dir_all(directory).expect("remove test directory");
     }
@@ -2787,11 +3312,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn manager_appends_launch_augmentation_to_effective_native_config() {
-        let directory = std::env::temp_dir().join(format!(
-            "cutex-app-server-augment-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&directory).expect("create test directory");
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let server = thread::spawn(move || {
@@ -2860,6 +3381,7 @@ mod tests {
                         native_subagent: None,
                         harness: None,
                         memory: Some(crate::memory::LaunchMemoryContext {
+                            enabled: true,
                             index_snapshot: None,
                             instructions: crate::memory::render_memory_instructions(&scope, None),
                             scope,
@@ -2882,11 +3404,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn manager_starts_one_new_thread_without_resume() {
-        let directory = std::env::temp_dir().join(format!(
-            "cutex-app-server-start-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&directory).expect("create test directory");
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let server = thread::spawn(move || {
@@ -2985,11 +3503,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn durable_event_sink_failure_disconnects_runtime_and_stops_consumption() {
-        let directory = std::env::temp_dir().join(format!(
-            "cutex-as-sink-failure-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        ));
-        fs::create_dir(&directory).expect("create test directory");
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let server = thread::spawn(move || {
@@ -3110,11 +3624,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn manager_replaces_a_disconnected_runtime() {
-        let directory = std::env::temp_dir().join(format!(
-            "cutex-app-server-reconnect-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&directory).expect("create test directory");
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let (close_first_tx, close_first_rx) = mpsc::channel();
@@ -3253,8 +3763,7 @@ mod tests {
     #[test]
     fn a_dead_older_generation_entry_does_not_block_late_adoption_of_a_relaunch() {
         use crate::app_server::late_adoption::{local_connection_covers, LateAdoptionPlanner, RuntimeOccurrence, SETTLE};
-        let directory = std::env::temp_dir().join(format!("cx-o1-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
-        fs::create_dir(&directory).expect("create test directory");
+        let directory = short_socket_test_directory();
         let socket_path = directory.join("a.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let server = thread::spawn(move || {
@@ -3411,13 +3920,11 @@ mod tests {
         let _ = fs::remove_dir_all(directory);
     }
 
-    #[test]
-    fn native_turn_events_update_active_turn_status() {
-        let session = format!("admission-native-events-{}", uuid::Uuid::new_v4());
-        let status = Arc::new(Mutex::new(AppServerManagedRuntimeStatus {
+    fn foreground_status(session: &str) -> Arc<Mutex<AppServerManagedRuntimeStatus>> {
+        Arc::new(Mutex::new(AppServerManagedRuntimeStatus {
             claude_diagnostics: None,
             background_work: Default::default(),
-            cutex_session_id: session.clone(),
+            cutex_session_id: session.to_owned(),
             thread_id: "thread-1".to_string(),
             runtime_generation: 1,
             connected: true,
@@ -3425,18 +3932,246 @@ mod tests {
             active_turn_observed_at: None,
             thread_status: Some(json!({ "type": "idle" })),
             thread_status_observed_at: None,
-            thread_settings: None,
-            thread_settings_source: None,
+            thread_settings: Some(thread_settings_from_resume_response(
+                &json!({ "model": "gpt-6.2-astra" }),
+            )),
+            thread_settings_source: Some("thread/resume".to_string()),
             thread_settings_complete: false,
             thread_settings_observed_at: None,
             runtime_workspace_roots: None,
             instruction_sources: None,
             resume_snapshot_observed_at: None,
+            work: Default::default(),
             event_method_counts: HashMap::new(),
+            same_service_context_v1: false,
             initialized_user_agent: None,
             last_event_at: None,
             last_error: None,
-        }));
+        }))
+    }
+
+    fn work_event(status: &Arc<Mutex<AppServerManagedRuntimeStatus>>, method: &str, params: Value) {
+        observe_test_notification(status, method, params);
+    }
+
+    #[test]
+    fn foreground_evidence_excludes_child_threads_background_and_interrupted_generation() {
+        use super::super::work_state::WorkState::*;
+        let status = foreground_status("foreground-child");
+        let state = || status.lock().unwrap().work_state();
+        work_event(&status, "thread/status/changed", json!({"threadId":"thread-1","status":"idle"}));
+        status.lock().unwrap().background_work = Some(crate::app_server::background_work::BackgroundWork {
+            running: true, terminals: 1, subagents: 1, ..Default::default()
+        });
+        work_event(&status, "turn/started", json!({"threadId":"child","turn":{"id":"child-turn"}}));
+        assert_eq!(state(), Idle);
+        work_event(&status, "turn/started", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+        assert_eq!(state(), Unknown, "a turn identity is not generation");
+        for (thread, turn) in [("child","a"), ("thread-1","previous")] {
+            work_event(&status, "item/agentMessage/delta", json!({"threadId":thread,"turnId":turn,"delta":"x"}));
+        }
+        assert_eq!(state(), Unknown);
+        work_event(&status, "item/reasoning/textDelta", json!({"threadId":"thread-1","turnId":"a","delta":"x"}));
+        assert_eq!(state(), Generating);
+        for (method, payload) in [
+            ("turn/started", json!({"threadId":"thread-1","agentId":"child","turn":{"id":"other"}})),
+            ("turn/completed", json!({"threadId":"thread-1","agentId":"child","turn":{"id":"a"}})),
+            ("thread/status/changed", json!({"threadId":"thread-1","agentId":"child","status":"idle"})),
+        ] {
+            work_event(&status, method, payload);
+            assert_eq!(state(), Generating, "{method}");
+        }
+        work_event(&status, "turn/completed", json!({"threadId":"thread-1","turn":{"id":"previous"}}));
+        assert_eq!(state(), Generating);
+        work_event(&status, "thread/status/changed", json!({"threadId":"thread-1","status":"idle"}));
+        assert_eq!(state(), Idle, "idle status reconciles a lost completion");
+        assert!(status.lock().unwrap().active_turn_id.is_none());
+    }
+
+    #[test]
+    fn completed_turn_beats_stale_active_status_and_late_start_response() {
+        use super::super::work_state::WorkState::*;
+        let status = foreground_status("foreground-stale");
+        let fence = TurnReplyFence { status: status.clone(), revision: 0 };
+        work_event(&status, "thread/status/changed", json!({"threadId":"thread-1","status":{"type":"active"}}));
+        work_event(&status, "turn/started", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+        work_event(&status, "turn/completed", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+        fence.note("a");
+        work_event(&status, "turn/started", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+        let mut observed = status.lock().unwrap();
+        assert_eq!(observed.work_state(), Idle);
+        assert!(observed.active_turn_id.is_none());
+        observed.connected = false;
+        assert_eq!(observed.work_state(), Unknown);
+    }
+
+    #[test]
+    fn held_requires_live_matching_gate_and_does_not_hide_a_parallel_tool() {
+        use super::super::work_state::WorkState::*;
+        let status = foreground_status("foreground-gate");
+        let pause = json!({"phase":"paused","at":"toolBoundary","toolGate":true,
+            "held":[{"turnId":"a","callId":"wait"}]});
+        let state = || status.lock().unwrap().work_state_for_pause(&pause);
+        work_event(&status, "turn/started", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+        assert_eq!(state(), Unknown, "persisted pause from an earlier connection");
+        let gate = |id: &str| json!({"threadId":"thread-1","held":true,
+            "waiting":[{"turnId":"a","callId":id,"tool":"Read"}]});
+        work_event(&status, "thread/toolGate/changed", gate("different"));
+        assert_eq!(state(), Unknown);
+        let mut child = gate("wait");
+        child["waiting"][0]["agentId"] = json!("child");
+        work_event(&status, "claude/toolGate/changed", child);
+        assert_eq!(state(), Unknown);
+        let tool = |id: &str| json!({"threadId":"thread-1","turnId":"a",
+            "item":{"id":id,"type":"commandExecution","status":"inProgress","processId":"42"}});
+        work_event(&status, "item/started", tool("one"));
+        work_event(&status, "item/started", tool("two"));
+        work_event(&status, "thread/toolGate/changed", gate("wait"));
+        assert_eq!(state(), ToolExecuting);
+        work_event(&status, "item/completed", tool("one"));
+        assert_eq!(state(), ToolExecuting);
+        work_event(&status, "item/completed", tool("two"));
+        assert_eq!(state(), Held);
+        work_event(&status, "thread/toolGate/changed", json!({"threadId":"thread-1","held":false,"waiting":[]}));
+        assert_eq!(state(), Unknown);
+        work_event(&status, "turn/completed", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+        assert_eq!(state(), Idle);
+    }
+
+    #[test]
+    fn claude_input_wait_and_child_cards_are_not_executing_tools() {
+        use super::super::work_state::WorkState::*;
+        let status = foreground_status("foreground-claude");
+        let state = || status.lock().unwrap().work_state();
+        work_event(&status, "turn/started", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+        let tool = |name: &str| json!({"threadId":"thread-1","turnId":"a","item":{
+            "id":name,"type":"dynamicToolCall","namespace":"claude","tool":name,"status":"inProgress"}});
+        for name in ["AskUserQuestion", "Agent", "Task"] {
+            work_event(&status, "item/started", tool(name));
+            assert_eq!(state(), Unknown, "{name}");
+        }
+        work_event(&status, "item/started", tool("Read"));
+        assert_eq!(state(), ToolExecuting);
+        work_event(&status, "item/completed", tool("Read"));
+        assert_eq!(state(), Unknown);
+        work_event(&status, "turn/completed", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+        assert_eq!(state(), Idle);
+    }
+
+    #[test]
+    fn unlaunched_tool_and_unknown_observation_are_never_execution_proof() {
+        use super::super::work_state::WorkState::*;
+        let status = foreground_status("foreground-command");
+        let state = || status.lock().unwrap().work_state();
+        work_event(&status, "turn/started", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+        work_event(&status, "item/started", json!({"threadId":"thread-1","turnId":"a",
+            "item":{"type":"commandExecution","status":"inProgress","id":"cmd"}}));
+        assert_eq!(state(), Unknown);
+        work_event(&status, "thread/toolGate/changed", json!({"threadId":"thread-1","held":true,
+            "waiting":[{"turnId":"a","callId":"other","tool":"Read"}]}));
+        assert_eq!(state(), Unknown, "the pending command is not covered by the gate");
+        work_event(&status, "item/commandExecution/outputDelta",
+            json!({"threadId":"thread-1","turnId":"a","itemId":"cmd","delta":"output"}));
+        assert_eq!(state(), ToolExecuting);
+        work_event(&status, "item/agentMessage/delta", json!({"threadId":"thread-1","turnId":"a","delta":"x"}));
+        work_event(&status, "item/completed", json!({"threadId":"thread-1","turnId":"a",
+            "item":{"type":"commandExecution","status":"completed","id":"cmd"}}));
+        assert_eq!(state(), Generating);
+        work_event(&status, "thread/toolGate/changed", json!({"threadId":"thread-1","held":true,
+            "waiting":[{"turnId":"a","callId":"other","tool":"Read"}]}));
+        assert_eq!(state(), Generating, "a gate does not conceal concurrent generation");
+        work_event(&status, "turn/completed", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+    }
+
+    #[test]
+    fn recovered_turn_preserves_attention_without_proving_work_or_a_safe_gate() {
+        use super::super::work_state::WorkState::*;
+        for inline in [true, false] {
+            let row = json!({"id":"a","status":"inProgress"});
+            let mut thread = json!({"thread":{"id":"thread-1","status":"active"}});
+            if inline { thread["initialTurnsPage"] = json!({"data":[row]}); }
+            let mut work = super::super::work_state::WorkEvidence::bootstrap(&thread);
+            let active = recover_active_turn(&thread, "thread-1", &mut work, &mut |_, _| {
+                assert!(!inline);
+                Ok(json!({"data":[row]}))
+            });
+            let status = foreground_status("foreground-reconnect");
+            {
+                let mut s = status.lock().unwrap();
+                s.active_turn_id = active;
+                s.work = work;
+                assert!(s.observed_foreground_turn());
+                assert_eq!(s.work_state(), Unknown);
+                assert!(!s.short_work_gap(), "recovery alone is not work");
+            }
+            work_event(&status, "item/agentMessage/delta", json!({"threadId":"thread-1","turnId":"a","delta":"x"}));
+            assert_eq!(status.lock().unwrap().work_state(), Generating);
+            work_event(&status, "item/completed", json!({"threadId":"thread-1","turnId":"a",
+                "item":{"type":"agentMessage","id":"m"}}));
+            assert!(status.lock().unwrap().observed_foreground_turn());
+            assert!(status.lock().unwrap().short_work_gap());
+            work_event(&status, "thread/toolGate/changed", json!({"threadId":"thread-1","held":true,
+                "waiting":[{"turnId":"a","callId":"wait","tool":"Read"}]}));
+            assert_eq!(status.lock().unwrap().work_state(), Unknown, "no observation of turn start");
+            assert!(!status.lock().unwrap().short_work_gap());
+            work_event(&status, "turn/completed", json!({"threadId":"thread-1","turn":{"id":"a"}}));
+            assert!(!status.lock().unwrap().observed_foreground_turn());
+        }
+    }
+
+    #[test]
+    fn reconnect_system_error_needs_latest_terminal_evidence() {
+        use super::super::work_state::WorkState::*;
+        for (latest, expected) in [
+            (json!({"id":"new","status":"failed"}), Idle),
+            (json!({"id":"new","status":"inProgress"}), Unknown),
+            (json!({"status":"completed"}), Unknown),
+            (Value::Null, Unknown),
+        ] {
+            let thread = json!({"thread":{"id":"t","status":{"type":"systemError"}},
+                "initialTurnsPage":{"data":[latest,{"id":"old","status":"completed"}]}});
+            let mut work = super::super::work_state::WorkEvidence::bootstrap(&thread);
+            assert!(recover_active_turn(&thread, "t", &mut work, &mut |_, _| panic!("extra read")).is_none());
+            let mut s = foreground_status("foreground-system-error").lock().unwrap().clone();
+            s.work = work;
+            assert_eq!(s.work_state(), expected);
+        }
+    }
+
+    #[test]
+    fn recovery_ignores_historical_in_progress_and_rechecks_stale_thread_status() {
+        let thread = json!({"thread":{"status":"active","turns":[
+            {"id":"old","status":"inProgress"},{"id":"latest","status":"completed"}]}});
+        let mut work = super::super::work_state::WorkEvidence::bootstrap(&thread);
+        let turn = recover_active_turn(&thread, "t", &mut work, &mut |_, _| {
+            Ok(json!({"data":[{"id":"latest","status":"completed"}]}))
+        });
+        assert!(turn.is_none());
+        let mut s = foreground_status("foreground-history").lock().unwrap().clone();
+        s.work = work;
+        assert_eq!(s.work_state(), super::super::work_state::WorkState::Idle);
+        let page = json!({"thread":{"status":"active"},"initialTurnsPage":{"data":[
+            {"id":"new","status":"inProgress"},{"id":"old","status":"completed"}]}});
+        assert_eq!(active_turn_id_from_thread_response(&page).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn native_turn_events_update_active_turn_status() {
+        let session = format!("admission-native-events-{}", uuid::Uuid::new_v4());
+        let status = foreground_status(&session);
+        {
+            let startup = status.lock().expect("status lock");
+            assert!(!startup.thread_settings_complete);
+            assert_eq!(
+                startup.image_model_for_occurrence("thread-1", 1),
+                Some("gpt-6.2-astra")
+            );
+            assert_eq!(startup.image_model_for_occurrence("thread-1", 2), None);
+            assert_eq!(startup.image_model_for_occurrence("other-thread", 1), None);
+            let mut disconnected = startup.clone();
+            disconnected.connected = false;
+            assert_eq!(disconnected.image_model_for_occurrence("thread-1", 1), None);
+        }
         let started = AppServerEvent::Notification(crate::app_server::protocol::RpcNotification {
             method: "turn/started".to_string(),
             params: Some(json!({ "threadId": "thread-1", "turn": { "id": "turn-1" } })),
@@ -3549,6 +4284,7 @@ mod tests {
             Some("gpt-test")
         );
         let status = status.lock().expect("status lock");
+        assert_eq!(status.image_model_for_occurrence("thread-1", 1), Some("gpt-test"));
         assert_eq!(
             status.thread_settings_source.as_deref(),
             Some("thread/settings/updated")
@@ -3606,6 +4342,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn two_processes_on_one_runtime_journal_each_native_event_once() {
+        // Each worker opens the default media store while dispatching events.
+        // A sibling test replacing HOME can disconnect a live stream mid-burst.
+        if crate::test_support::test_runs_in_private_home(
+            "app_server::manager::tests::two_processes_on_one_runtime_journal_each_native_event_once",
+        ) {
+            return;
+        }
         use super::super::single_writer::{Ledger, ProcessIdentity, Role};
         let directory = short_socket_test_directory();
         let socket_path = directory.join("app-server.sock");
@@ -3640,11 +4383,26 @@ mod tests {
         let emitting = subscribers.clone();
         let started = Arc::new(AtomicBool::new(false));
         let start_emitting = started.clone();
+        // Anchor adoption to the stream, not the scheduler. Even a slow
+        // connection must leave traffic before AND after the handoff margin.
+        let (prefix_tx, prefix_rx) = std::sync::mpsc::channel();
+        let (connected_tx, connected_rx) = std::sync::mpsc::channel::<std::time::Instant>();
         let emitter = thread::spawn(move || {
             while !start_emitting.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(5));
             }
+            let mut connected = None;
             for index in 0..150 {
+                if index == 28 {
+                    prefix_tx.send(()).unwrap();
+                    connected = Some(connected_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+                }
+                if index == 140 {
+                    let margin = super::super::single_writer::HANDOFF_MARGIN_MS as u64;
+                    let remaining = Duration::from_millis(margin + 1)
+                        .saturating_sub(connected.unwrap().elapsed());
+                    thread::sleep(remaining);
+                }
                 let emitted_at = super::super::single_writer::now_ms();
                 let (method, params, token) = if index % 5 == 0 {
                     (
@@ -3714,8 +4472,9 @@ mod tests {
         };
         connect(&bus);
         started.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(400));
+        prefix_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         connect(&management);
+        connected_tx.send(std::time::Instant::now()).unwrap();
         acceptor.join().expect("acceptor");
         emitter.join().expect("emitter");
         // Let both workers drain.

@@ -23,25 +23,26 @@ fn detail_with(state: &str, wake: bool, original: String, capability: Capability
     if state != "busy" || !wake || capability != Capability::Soon { return original; }
     let Some(wait) = wait else { return original };
     let replacement = if wait.is_zero() {
-        "it reads your message at the next supported read point in the running turn, or starts a new turn if this turn ends first.".to_string()
+        "Delivery may occur at the next supported read point in the running turn.".to_string()
     } else {
-        format!("it waits up to {} s for the current turn to end; otherwise it reads your message at the next supported read point in the running turn. If the turn ends first, it starts a new turn.", wait.as_secs_f64())
+        format!("The delivery policy waits up to {} s for the turn to end before allowing delivery at the next supported read point in the running turn.", wait.as_secs_f64())
     };
-    original.replacen("it reads your message when its current turn ends, in a new turn.", &replacement, 1)
+    original.replacen("Delivery is pending until the current turn ends.", &replacement, 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
-    const OLD: &str = "Sent as a wake. Worker is busy: it reads your message when its current turn ends, in a new turn. It expects no answer.";
+    const OLD: &str = "Wake queued for Worker. The recipient is busy. Delivery is pending until the current turn ends. It expects no answer.";
     #[test]
     fn negotiated_wake_wait_is_conditional_and_keeps_tail() {
         let text = detail_with("busy", true, OLD.into(), Capability::Soon, Some(Duration::from_secs(120)));
         assert!(text.contains("waits up to 120 s"));
         assert!(text.contains("next supported read point in the running turn"));
         assert!(text.ends_with("It expects no answer."));
-        assert!(!text.contains("when its current turn ends, in a new turn"));
+        assert!(!text.contains("pending until the current turn ends"));
+        assert!(!text.contains("starts a new turn"));
     }
     #[test]
     fn zero_wait_says_next_read_point_and_fraction_is_preserved() {

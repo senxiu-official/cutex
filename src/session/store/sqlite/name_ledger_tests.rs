@@ -78,6 +78,37 @@ fn code(error: &anyhow::Error) -> &str {
 }
 
 #[test]
+fn profile_collision_preserves_stored_name_and_restore_but_refuses_new_rename() {
+    let _home = crate::profiles::lifecycle::tests::TestHome::new();
+    let fixture = Fixture::new();
+    let mut profiles = crate::profiles::model::AccountsStore::default();
+    for name in ["a", "Taken", "taken-2"] {
+        profiles.accounts.push(crate::profiles::lifecycle::base_account(
+            name, crate::profiles::model::CliKind::Dsh, "dsh",
+        ));
+    }
+    crate::profiles::store::save_store(&profiles).unwrap();
+    assert_eq!(fixture.record().formal_agent_name.as_deref(), Some("A"));
+    for archive_state in [
+        crate::session::model::CutexSessionArchiveState::Retired,
+        crate::session::model::CutexSessionArchiveState::Active,
+    ] {
+        store::with_locked_session_rows(&fixture.path, |rows| {
+            rows.session_mut(&fixture.id).unwrap().archive_state = archive_state;
+            rows.commit()?;
+            Ok(())
+        }).unwrap();
+    }
+    assert_eq!(fixture.record().formal_agent_name.as_deref(), Some("A"));
+    let error = fixture.rename(&fixture.request("TAKEN")).unwrap_err();
+    assert_eq!(code(&error), "name_is_profile");
+    assert_eq!(error.downcast_ref::<NameError>().unwrap().details["suggestion"], "TAKEN-3");
+    assert!(fixture.history().events.is_empty());
+    fixture.rename(&fixture.request("New name")).unwrap();
+    assert_eq!(fixture.record().formal_agent_name.as_deref(), Some("New name"));
+}
+
+#[test]
 fn archived_session_without_an_own_formal_name_has_empty_history() {
     let fixture=Fixture::new();
     let mut record=fixture.record();

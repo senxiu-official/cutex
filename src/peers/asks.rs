@@ -13,6 +13,8 @@ use crate::asks::{
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+pub(super) mod quota;
+
 pub fn ask_error(error: Error) -> AskError {
     if let Some(refusal) = super::receipt::RoutingRefusal::from_code(&error.code) {
         return refusal.ask_error().with(error.details);
@@ -21,6 +23,10 @@ pub fn ask_error(error: Error) -> AskError {
         "personal_assistant_request_required" => "personal_assistant_request_required",
         "grantRevoked" => "grantRevoked",
         "grantNotFound" => "grantNotFound",
+        "project_outside_scope" => "project_outside_scope",
+        "project_observe_only" => "project_observe_only",
+        "assistant_capability_disabled" => "assistant_capability_disabled",
+        "scope_changed" | "owner_pair_mismatch" | "grant_replaced" => "scope_changed",
         "peerPolicyDenied" => "peerPolicyDenied",
         "peerUnavailable" => "peer_unavailable",
         "persistenceUnavailable" => "persistence_unavailable",
@@ -42,12 +48,20 @@ pub fn ask_error(error: Error) -> AskError {
         "id_not_found" => "id_not_found",
         "idempotency_conflict" => "idempotency_conflict",
         "peer_rate_limited" => "peer_rate_limited",
+        "local_outbound_backlog" => "local_outbound_backlog",
+        "peer_sender_capacity" => "peer_sender_capacity",
         "wake_not_allowed" => "wake_not_allowed",
         _ => "peer_request_failed",
     };
-    let fallback = if code == crate::personal_assistants::boundaries::REQUEST_REQUIRED {
-        "Send an asynchronous Personal Assistant request instead."
-    } else { code };
+    let fallback = match code {
+        "local_outbound_backlog" => "This host has 200 delegations with pending operations for the destination. Retry with the same action ID once the local queue drains.",
+        crate::personal_assistants::boundaries::REQUEST_REQUIRED => "Send an asynchronous Personal Assistant request instead.",
+        "project_outside_scope" => "The project or member is outside the current Personal Assistant scope. Check project access and membership.",
+        "project_observe_only" => "The Personal Assistant has read-only access to this project. Messages, replies and delegations require Coordinate access.",
+        "assistant_capability_disabled" => crate::personal_assistants::error_message(code),
+        "scope_changed" => "The paired host or project authorization changed. Refresh the member directory and retry after scope synchronization.",
+        _ => code,
+    };
     let message = error.details["detail"].as_str().unwrap_or(fallback);
     AskError::new(code, message).with(error.details)
 }
@@ -56,7 +70,9 @@ fn from_ask(e: AskError) -> Error {
         return refusal.peer_error();
     }
     let status = match e.code {
+        "peer_rate_limited" => 429,
         "peer_unavailable" => 409,
+        "assistant_capability_disabled" => 403,
         "persistence_unavailable" => 503,
         _ => 400,
     };
@@ -74,9 +90,22 @@ mod error_tests {
     use super::*;
 
     #[test]
+    fn backlog_is_not_a_remote_hourly_quota() {
+        let local = ask_error(Error::new("local_outbound_backlog", 429)).to_json();
+        assert_eq!(local["code"], "local_outbound_backlog");
+        assert!(local.get("rateLimit").is_none());
+        assert!(local["detail"].as_str().unwrap().contains("local queue"));
+        assert_ne!(Error::remote_failure_code("local_outbound_backlog"), "local_outbound_backlog");
+        assert_eq!(Error::remote_failure_code("peer_cancellation_backlog"), "peer_cancellation_backlog");
+    }
+
+    #[test]
     fn internal_refusal_keeps_a_closed_code_after_crossing_the_ask_boundary() {
         let mapped = from_ask(ask_error(Error::new("fixture_internal_refusal", 400)));
         assert_eq!((mapped.code.as_str(), mapped.status), ("peer_request_failed", 400));
+        let disabled = from_ask(ask_error(Error::new("assistant_capability_disabled", 403)));
+        assert_eq!((disabled.code.as_str(), disabled.status), ("assistant_capability_disabled", 403));
+        assert_eq!(disabled.request_failure_code(), "assistant_capability_disabled");
         let unavailable = from_ask(ask_error(Error::new("peer_unavailable", 409)));
         assert_eq!((unavailable.code.as_str(), unavailable.status), ("peer_unavailable", 409));
     }
@@ -234,6 +263,10 @@ pub fn gate_inputs(
     // unknown handover is an error (the scheduler keeps the ask queued).
     let controller = ask.controller()?;
     let mut inputs = world.gate_inputs(controller.as_deref(), &ask.target_cutex_session_id)?;
+    if let Some(project) = ask.project_id.as_deref().filter(|_| ask.assistant_project_route
+        && ask.requester.session().is_some() && ask.requester.session() == controller.as_deref()) {
+        inputs.include_assistant_project(project);
+    }
     if let Requester::Peer {
         peer_id,
         cutex_session_id,
@@ -253,7 +286,10 @@ pub fn gate_inputs(
         if let Some(proof)=source.request.contact_proof(&ask.ask_id) {
             crate::mention_grants::peer_contact::inbound(&peer,&proof).map_err(|e|ask_error(crate::mention_grants::peer_contact::error(e)))?;
         }
-        let needs = peer.policy.needs_review(&Caps::from(&inputs.target.caps));
+        let target_caps = Caps::from(&inputs.target.caps);
+        let needs = peer.policy.needs_review(&target_caps)
+            || (source.request.assistant_member.is_some() && super::policy::needs_review(
+                &super::policy::Review::IfTargetWider, &source.request.requester.caps, &target_caps));
         // Keep incomparable host-local roots and reach equal. The peer policy determines the gate.
         let mut caps = inputs.target.caps.clone();
         if needs {
@@ -279,6 +315,12 @@ pub fn gate_inputs(
     Ok(inputs)
 }
 pub fn receive(store: &AskStore, peer: &Peer, id: &str, request: Create) -> Result<Value> {
+    receive_with_proof(store, peer, id, request, None)
+}
+
+pub(super) fn receive_with_proof(
+    store: &AskStore, peer: &Peer, id: &str, request: Create, proof: Option<&Value>,
+) -> Result<Value> {
     if !id
         .strip_prefix("ask-")
         .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -328,18 +370,27 @@ pub fn receive(store: &AskStore, peer: &Peer, id: &str, request: Create) -> Resu
         {
             return Err(Error::new("idempotency_conflict", 409));
         }
-        return Ok(serde_json::to_value(super::wire::WireSnapshotV1::from(
-            &wire_snapshot(store, snapshot(&state, ask), &super::pair::label())?,
-        ))?);
+        return super::stall::response(store, peer, &state, ask);
     }
     validate_inbound(peer, &request.target)?;
-    if request.hops > Store::open()?.snapshot()?.settings.max_hops {
+    if let Some(member) = &request.assistant_member {
+        if request.mention_grant_id.is_some() || member.target != request.target
+            || member.sender != request.requester.cutex_session_id {
+            return Err(Error::new("project_outside_scope", 403));
+        }
+        member.inbound(peer)?;
+    }
+    let peers = Store::open()?;
+    let peer_state = peers.snapshot()?;
+    if request.hops > peer_state.settings.max_hops {
         return Err(Error::new("peer_hops_exceeded", 400));
     }
+    let verified = quota::verified(&peers, &peer_state, peer, id, &request, proof);
     let now = Utc::now();
     let mut options = request.options.clone();
     options.questions = QuestionRoute::Owner;
     let mut new = NewAsk {
+        owner_project: None,
         ask_id: Some(id.into()),
         action_id: format!("peer:{}:{id}", peer.peer_id),
         requester: Requester::Peer {
@@ -364,8 +415,9 @@ pub fn receive(store: &AskStore, peer: &Peer, id: &str, request: Create) -> Resu
         .get(&request.target)
         .ok_or_else(|| Error::new("recipient_outside_boundary", 403))?;
     new.target_name = target.name.clone();
-    new.project_id = target.project.clone();
-    let inbound = Inbound {
+    new.project_id = request.assistant_member.as_ref().map(|proof| proof.project.clone()).or_else(|| target.project.clone());
+    let mut inbound = Inbound {
+        hourly_exempt: false,
         dead_letters: vec![],
         queued_at: None,
         result_undeliverable: false,
@@ -388,10 +440,18 @@ pub fn receive(store: &AskStore, peer: &Peer, id: &str, request: Create) -> Resu
     crate::asks::routing_policy::integration::with_authority(|authority| {
     // Resolution is not an admission token. Recheck the bound immutable SID
     // under the lifecycle fence immediately before its first durable enqueue.
-    let current_peer=Store::open().and_then(|s|s.get(&peer.peer_id)).map_err(ask_error)?;
+    let current_state = peers.snapshot().map_err(ask_error)?;
+    let current_peer = current_state.peers.get(&peer.peer_id).cloned()
+        .ok_or_else(|| ask_error(Error::new("peer_not_found",404)))?;
+    inbound.hourly_exempt = verified && current_peer.owner_pair_epoch == peer.owner_pair_epoch
+        && super::pa_scope::owner_pair_enabled(&current_state, &current_peer);
     validate_inbound(&current_peer, &new.target_cutex_session_id).map_err(ask_error)?;
     crate::personal_assistants::boundaries::delegation_handler(&new.target_cutex_session_id)?;
-    let controllers=crate::asks::routing_policy::integration::ControllerView::load(authority)?;
+    let mut controllers=crate::asks::routing_policy::integration::ControllerView::load(authority)?;
+    if let Some(proof) = &inbound.request.assistant_member {
+        proof.recheck(&current_peer).map_err(ask_error)?;
+        controllers.bind_peer_assistant_route(authority, proof, Some((&current_peer.peer_id, &current_peer.host_id)));
+    }
     let routing_host=crate::asks::routing_policy::integration::local_host_id();
     store.with_records(&[id],|state| -> Result<()> {
         if state.peer_cancellations.contains_key(id) {
@@ -408,25 +468,10 @@ pub fn receive(store: &AskStore, peer: &Peer, id: &str, request: Create) -> Resu
             }
             return Err(Error::new("idempotency_conflict", 409));
         }
-        let incoming: Vec<_> = state
-            .asks
-            .values()
-            .filter(|a| matches!(&a.requester,Requester::Peer{peer_id,..}if peer_id==&peer.peer_id))
-            .collect();
-        if incoming.iter().filter(|a| a.is_open()).count() >= peer.policy.inbound.max_open_asks
-            || incoming
-                .iter()
-                .filter(|a| {
-                    crate::asks::parse_time(&a.created_at)
-                        .is_some_and(|t| now - t < chrono::Duration::hours(1))
-                })
-                .count()
-                >= peer.policy.inbound.asks_per_hour
-        {
-            let mut e = Error::new("peer_rate_limited", 429);
-            e.details = json!({"retryAfterSecs":60});
-            return Err(e);
-        }
+        // Admission and the durable count share one serialized mutation.
+        // Replays above consume neither a second slot nor an hourly unit.
+        let now = Utc::now();
+        quota::check(state, &current_peer, &inbound.request.requester.cutex_session_id, inbound.hourly_exempt, now)?;
         if new.options.if_busy == IfBusy::Fail {
             if let Some(e) = crate::asks::tools::busy_refusal(state, target, "if_busy=queue") {
                 return Err(from_ask(e));
@@ -435,6 +480,7 @@ pub fn receive(store: &AskStore, peer: &Peer, id: &str, request: Create) -> Resu
         let mut next = state.clone();
         let (mut ask, _) = next.create_ask(new, now).map_err(from_ask)?;
         ask.hops = inbound.request.hops;
+        ask.assistant_project_route = inbound.request.assistant_member.is_some();
         ask.peer_inbound = Some(inbound);
         crate::asks::routing_policy::integration::register_created(&mut next, authority, &mut ask,
             &routing_host, Some(&peer.host_id), now,&controllers)
@@ -505,7 +551,27 @@ fn acknowledge_unchanged_snapshot(
     Ok(())
 }
 
-pub fn apply(store: &AskStore, peer: &Peer, mut snapshot: Snapshot) -> Result<()> {
+pub fn apply(store: &AskStore, peer: &Peer, snapshot: Snapshot) -> Result<()> {
+    apply_snapshot(store, peer, snapshot, None, chrono::Duration::zero()).map(|_| ())
+}
+
+pub(super) fn apply_wire(
+    store: &AskStore,
+    peer: &Peer,
+    mut wire: super::wire::WireSnapshotV1,
+    ttl: chrono::Duration,
+) -> Result<bool> {
+    let stall = wire.stall.take();
+    apply_snapshot(store, peer, wire.into(), stall, ttl)
+}
+
+fn apply_snapshot(
+    store: &AskStore,
+    peer: &Peer,
+    mut snapshot: Snapshot,
+    stall: Option<super::wire::WireStallV1>,
+    ttl: chrono::Duration,
+) -> Result<bool> {
     if snapshot.text.as_ref().is_some_and(|t| t.len() > 65536)
         || snapshot
             .answer
@@ -525,6 +591,10 @@ pub fn apply(store: &AskStore, peer: &Peer, mut snapshot: Snapshot) -> Result<()
             .as_deref()
             .map(super::model::sanitize_diagnostic);
     }
+    let replay = |state: &mut AskState| -> Result<bool> {
+        acknowledge_unchanged_snapshot(state, peer, &snapshot)?;
+        Ok(super::stall::accept(state, peer, &snapshot, stall.as_ref(), ttl, true, Utc::now()))
+    };
     let state = store.lookup_snapshot(&[&snapshot.ask_id])?;
     let ask = state
         .asks
@@ -532,7 +602,7 @@ pub fn apply(store: &AskStore, peer: &Peer, mut snapshot: Snapshot) -> Result<()
         .filter(|a| a.remote.as_ref().is_some_and(|r| r.peer_id == peer.peer_id))
         .ok_or_else(|| Error::new("ask_not_found", 404))?;
     if snapshot.revision <= ask.remote.as_ref().unwrap().sync.last_remote_revision {
-        return store.with_records(&[&snapshot.ask_id],|state| acknowledge_unchanged_snapshot(state, peer, &snapshot))?;
+        return store.with_records(&[&snapshot.ask_id], replay)?;
     }
     let readers: Vec<_> = ask
         .requester
@@ -552,7 +622,7 @@ pub fn apply(store: &AskStore, peer: &Peer, mut snapshot: Snapshot) -> Result<()
             )
         })
         .transpose()?;
-    store.with_records(&[&snapshot.ask_id],|state| -> Result<()> {
+    store.with_records(&[&snapshot.ask_id],|state| -> Result<bool> {
         let Some(ask) = state.asks.get(&snapshot.ask_id).cloned() else {
             return Err(Error::new("ask_not_found", 404));
         };
@@ -560,7 +630,7 @@ pub fn apply(store: &AskStore, peer: &Peer, mut snapshot: Snapshot) -> Result<()
             return Err(Error::new("ask_not_found", 404));
         };
         if snapshot.revision <= remote.sync.last_remote_revision {
-            return acknowledge_unchanged_snapshot(state, peer, &snapshot);
+            return replay(state);
         }
         let now = Utc::now();
         let wire = super::wire::WireSnapshotV1::from(&snapshot);
@@ -575,11 +645,13 @@ pub fn apply(store: &AskStore, peer: &Peer, mut snapshot: Snapshot) -> Result<()
             r.sync.last_remote_revision = snapshot.revision;
             r.sync.last_received_at = super::now();
             r.sync.accepted = true;
-            return Ok(());
+            crate::asks::continuation::stall::receive(state, &snapshot.ask_id, None, now);
+            return Ok(false);
         }
         if let Some(raw) = snapshot.unknown_state_message() {
             let hold = Hold::PeerUnknown { raw: raw.clone() };
-            let changed = ask.hold.as_ref() != Some(&hold);
+            let changed = ask.hold.as_ref() != Some(&hold)
+                && !matches!(&ask.hold, Some(Hold::PeerUnknown { raw }) if snapshot.matches_legacy_unknown_state(raw));
             state.update_ask(&snapshot.ask_id, now, |a| {
                 a.hold = Some(hold);
                 let r = a.remote.as_mut().unwrap();
@@ -594,7 +666,8 @@ pub fn apply(store: &AskStore, peer: &Peer, mut snapshot: Snapshot) -> Result<()
                 let a = state.asks[&snapshot.ask_id].clone();
                 crate::asks::delivery::record_state_delivery(state, &a, "remoteStateUnknown", now);
             }
-            return Ok(());
+            crate::asks::continuation::stall::receive(state, &snapshot.ask_id, None, now);
+            return Ok(false);
         }
         let mut answer_id = None;
         if let Some(mut answer) = snapshot.answer.clone() {
@@ -646,9 +719,8 @@ pub fn apply(store: &AskStore, peer: &Peer, mut snapshot: Snapshot) -> Result<()
         } else if snapshot.execution != ask.execution || snapshot.hold != ask.hold {
             crate::asks::delivery::record_state_delivery(state, &updated, "peerState", now);
         }
-        Ok(())
-    })??;
-    Ok(())
+        Ok(super::stall::accept(state, peer, &snapshot, stall.as_ref(), ttl, false, now))
+    })?
 }
 pub fn other_hosts() -> Value {
     let Ok(store) = Store::open() else {
@@ -679,6 +751,9 @@ pub(crate) fn resolve_action(target:&str,scope:Option<crate::agent_names::NameSc
     use crate::mention_grants::peer_contact::{self,Kind};
     let kind=match tool {"agent_tell"=>Some(Kind::Message),"agent_delegate"=>Some(Kind::Delegate),_=>None};
     if let Some((id,row))=super::name_bindings::lookup(&store,&key)? {
+        if tool == "agent_tell" && (row.get("assistantDirector").is_some() || row.get("assistantContact").is_some()) {
+            return Ok((store.get(&id)?, row));
+        }
         if row.get("mentionGrantId").is_some() {
             let peer=store.get(&id)?;
             let kind=kind.ok_or_else(||Error::new("peer_policy_denied",403))?;
@@ -687,19 +762,80 @@ pub(crate) fn resolve_action(target:&str,scope:Option<crate::agent_names::NameSc
         }
         return Ok((super::name_bindings::peer(&store,&id)?,row));
     }
-    let (peer,resolved)=match resolve_scoped(target,scope.clone()) {
+    let member = kind.is_some() && crate::personal_assistants::project_rules::MemberEvidence::is_bound(caller);
+    let reply = if !member && scope.is_none() && tool == "agent_tell" {
+        super::pa_members::reply_target(&store, target, caller)?
+    } else { None };
+    let lookup = if let Some(reply) = reply {
+        Ok(reply)
+    } else if member {
+        super::pa_members::resolve_member(target, scope.as_ref(), caller)
+    } else { resolve_scoped(target,scope.clone()) };
+    let (peer,resolved)=match lookup {
         Ok((peer,mut row))=>{
-            if let Some(object)=row.as_object_mut(){object.remove("mentionGrantId");}
+            if let Some(object)=row.as_object_mut(){
+                object.remove("mentionGrantId");
+                if !member { object.remove("assistantMember"); }
+            }
             (peer,row)
         }
-        Err(e)=>match kind.filter(|_|scope.is_none()) {
-            Some(kind)=>peer_contact::resolve(&store,target,caller,kind).map_err(|_|e)?,
-            None=>return Err(e),
+        Err(e) => {
+            if member && !matches!(e.code.as_str(), "id_not_found" | "peer_not_found" | "project_outside_scope") {
+                return Err(e);
+            }
+            if let Some(contact) = kind.filter(|_| scope.is_none())
+                .and_then(|kind| peer_contact::resolve(&store, target, caller, kind).ok())
+            {
+                contact
+            } else if tool == "agent_tell" && matches!(e.code.as_str(), "id_not_found" | "peer_not_found" | "project_outside_scope") {
+                use crate::personal_assistants::communications::peer;
+                let pa = if scope.is_none() { peer::resolve_assistant_tell(&store, target, caller).map(Some) } else { Ok(None) };
+                match pa {
+                    Ok(Some(contact)) => contact,
+                    Err(fallback) if fallback.code != "id_not_found" => return Err(fallback),
+                    _ => match peer::resolve_director_tell(&store, target, caller, scope.as_ref()) {
+                        Err(fallback) if fallback.code == "id_not_found" => return Err(e),
+                        fallback => fallback?,
+                    },
+                }
+            } else {
+                return Err(e);
+            }
         }
     };
     let (id,row)=super::name_bindings::bind(&store,&key,&peer,&resolved)?;
-    let bound=if row.get("mentionGrantId").is_some(){store.get(&id)?}else{super::name_bindings::peer(&store,&id)?};
+    let bound=if row.get("mentionGrantId").is_some() || row.get("assistantDirector").is_some() || row.get("assistantContact").is_some() {
+        store.get(&id)?
+    } else {super::name_bindings::peer(&store,&id)?};
     Ok((bound,row))
+}
+
+// Keep the sender's routing identity separate from receiver-side quota fields.
+// Capture only the visible or bound peer, never a host claimed in a reply.
+pub(super) struct Destination(String, String);
+
+impl Destination {
+    pub(super) fn new(peer: &Peer) -> Self {
+        Self(peer.peer_id.clone(), super::wire::sanitize_name(&peer.label))
+    }
+
+    fn insert(&self, details: &mut Value) {
+        if !details.is_object() {
+            *details = json!({});
+        }
+        details["peerId"] = json!(self.0);
+        details["host"] = json!(self.1);
+    }
+
+    pub(super) fn failure(&self, mut error: AskError) -> AskError {
+        self.insert(&mut error.extra);
+        error
+    }
+
+    pub(super) fn resolution_failure(&self, mut error: Error) -> Error {
+        self.insert(&mut error.details);
+        error
+    }
 }
 
 pub fn resolve_scoped(target: &str, scope: Option<crate::agent_names::NameScope>) -> Result<(Peer, Value)> {
@@ -714,18 +850,19 @@ pub fn resolve_scoped(target: &str, scope: Option<crate::agent_names::NameScope>
         .find(|p| p.label == label && p.policy.outbound.visibility == Visibility::All)
         .cloned()
         .ok_or_else(|| Error::new("peer_not_found", 404))?;
+    let destination = Destination::new(&peer);
     if !state.settings.enabled || !peer.enabled || peer.pending_until.is_some() {
-        return Err(Error::new("peer_unavailable", 409));
+        return Err(destination.resolution_failure(Error::new("peer_unavailable", 409)));
     }
     if matches!(
         peer.status.as_str(),
         "identityChanged" | "versionMismatch" | "removedByPeer"
     ) {
-        return Err(Error::new("peer_unsupported", 409));
+        return Err(destination.resolution_failure(Error::new("peer_unsupported", 409)));
     }
     super::names::resolve(&store, &peer, &crate::agent_names::NameResolutionRequest {
         target: who.to_owned(), scope,
-    })
+    }).map_err(|error| destination.resolution_failure(error))
 }
 pub fn delegate(
     ctx: &crate::asks::tools::ToolContext<'_>,
@@ -795,7 +932,12 @@ pub fn delegate_scoped_fenced(
     authority: Option<&crate::agent_management::AgentManagementSnapshot>,
 ) -> std::result::Result<Value, AskError> {
     let prepared=prepare_delegate_inner(ctx,target,text,&title,&options,action_id,scope.clone()).map_err(ask_error)?;
+    let destination = Destination::new(&prepared.0);
+    (|| {
     let Some(authority)=authority else {
+        if let Some(proof) = super::pa_members::pinned(&prepared.1, ctx.caller).map_err(ask_error)? {
+            proof.outbound(&Store::open().map_err(ask_error)?, &prepared.0).map_err(ask_error)?;
+        }
         return crate::asks::routing_policy::integration::try_with_authority_for_world(ctx.world,|snapshot|
             delegate_scoped_fenced(ctx,target,text,title,options,action_id,scope,Some(snapshot)))?
             .ok_or_else(||AskError::new("routing_authority_busy","Lifecycle transition in progress; no peer delegation was enqueued. Retry the same action ID."));
@@ -825,6 +967,7 @@ pub fn delegate_scoped_fenced(
             .to_string();
         let mut request = Create {
             mention_grant_id:target["mentionGrantId"].as_str().map(str::to_owned),
+            assistant_member:super::pa_members::pinned(&target, ctx.caller)?,
             requester: super::model::Requester {
                 cutex_session_id: ctx.caller.into(),
                 name: directory
@@ -841,8 +984,12 @@ pub fn delegate_scoped_fenced(
             request_sha256: String::new(),
         };
         request.request_sha256 = request.digest();
+        if let Some(member) = &request.assistant_member {
+            member.check_source_project(directory.get(ctx.caller).and_then(|agent| agent.project.as_deref()))?;
+        }
         let name = super::wire::sanitize_name(target["name"].as_str().unwrap_or(&target_id));
         let new = NewAsk {
+            owner_project: None,
             ask_id: None,
             action_id: action_id.into(),
             requester: Requester::Agent {
@@ -866,19 +1013,14 @@ pub fn delegate_scoped_fenced(
             parent_ask: parent,
             gate: None,
         };
+        let mut new=new;
+        if crate::project_agendas::selection::selected_creation() {
+            new.ask_id=Some(crate::asks::new_id("ask"));
+            crate::project_agendas::selection::capture_candidate(
+                &crate::platform::host::current_host_name(),&crate::asks::store::AskState::provisional(&new,ctx.now))
+                .map_err(|e|from_ask(crate::project_agendas::selection::error(e)))?;
+        }
         let (ask, created) = ctx.store.with_new_ask_state(&new,|s| -> Result<(AskRecord, bool)> {
-            if s.asks
-                .values()
-                .filter(|a| {
-                    a.remote.as_ref().is_some_and(|r| {
-                        r.peer_id == peer.peer_id && !r.sync.pending_ops.is_empty()
-                    })
-                })
-                .count()
-                >= 200
-            {
-                return Err(Error::new("peer_rate_limited", 429));
-            }
             if let Some(a) = s.find_by_action(&new.requester, action_id) {
                 if !a
                     .remote
@@ -889,11 +1031,26 @@ pub fn delegate_scoped_fenced(
                 }
                 return Ok((a.clone(), false));
             }
+            if s.asks
+                .values()
+                .filter(|a| {
+                    a.remote.as_ref().is_some_and(|r| {
+                        r.peer_id == peer.peer_id && !r.sync.pending_ops.is_empty()
+                    })
+                })
+                .count()
+                >= 200
+            {
+                return Err(Error::new("local_outbound_backlog", 429));
+            }
             crate::asks::routing_policy::integration::configure_test_world(s,ctx.world,ctx.now).map_err(from_ask)?;
             crate::asks::routing_policy::integration::check_peer_source(authority,s,&directory,ctx.caller,
-                &crate::asks::routing_policy::integration::local_host_id())
+                &crate::asks::routing_policy::integration::local_host_id(), request.assistant_member.as_ref())
                 .map_err(|_| super::receipt::RoutingRefusal::Source.peer_error())?;
+            let mut provisional=crate::asks::store::AskState::provisional(&new,ctx.now);
+            crate::asks::routing_policy::integration::stamp_requester_project(authority,&mut provisional,None).map_err(from_ask)?;
             let (mut a, created) = s.create_ask(new.clone(), ctx.now).map_err(from_ask)?;
+            a.requester_project_id=provisional.requester_project_id;
             a.hops = hops;
             a.hold = Some(Hold::PeerUnreachable);
             a.remote = Some(Remote {
@@ -921,6 +1078,7 @@ pub fn delegate_scoped_fenced(
                     failures: 0,
                     accepted: false,
                     admitted: false,
+                    rate_limit: None,
                 },
             });
             s.asks.insert(a.ask_id.clone(), a.clone().into());
@@ -955,6 +1113,7 @@ pub fn delegate_scoped_fenced(
         Ok(view)
     })();
     result.map_err(ask_error)
+    })().map_err(|error| destination.failure(error))
 }
 pub fn queue_op(
     state: &mut AskState,
@@ -1003,6 +1162,7 @@ pub fn queue_op(
             a.closed_at = Some(super::now());
         }
     });
+    crate::asks::continuation::stall::receive(state, id, None, now);
     super::worker::wake();
     Ok(
         json!({"ok":true,"ask_id":id,"stopping":outcome=="stop","detail":"Remote operation queued."}),
@@ -1042,7 +1202,7 @@ pub fn receive_op(store: &AskStore, peer: &Peer, id: &str, op: Op) -> Result<()>
                 .count()
                 >= 10000
             {
-                return Err(Error::new("peer_rate_limited", 429));
+                return Err(Error::new("peer_cancellation_backlog", 429));
             }
             s.peer_cancellations
                 .insert(id.into(), (peer.peer_id.clone(), op));

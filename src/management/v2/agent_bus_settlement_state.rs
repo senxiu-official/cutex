@@ -14,6 +14,20 @@ struct ObservationRow {
     record: SettlementRecord,
 }
 
+pub(super) fn decode_observation(bytes: &[u8]) -> anyhow::Result<SettlementRecord> {
+    let row: ObservationRow = serde_json::from_slice(bytes)?;
+    row.record.evidence()?.validate_shape()?;
+    anyhow::ensure!(
+        row.version == 1
+            && row.record.closure.is_none()
+            && row.record.request.is_none()
+            && row.record.audit.is_none()
+            && row.record.pending_sessions.is_empty(),
+        "invalid settlement observation"
+    );
+    Ok(row.record)
+}
+
 /// Attach only the requested evidence inside the caller's business-row snapshot.
 /// Observation failures stay non-authoritative, as with refresh_observations.
 pub(super) fn observe_selected(
@@ -30,18 +44,9 @@ pub(super) fn observe_selected(
             else {
                 continue;
             };
-            let row: ObservationRow = serde_json::from_slice(&bytes)?;
-            row.record.evidence()?.validate_shape()?;
-            anyhow::ensure!(
-                row.version == 1
-                    && row.record.closure.is_none()
-                    && row.record.request.is_none()
-                    && row.record.audit.is_none()
-                    && row.record.pending_sessions.is_empty(),
-                "invalid settlement observation"
-            );
-            if validate_settlement_record(stored, &row.record).is_ok() {
-                stored.observed_settlement = Some(row.record);
+            let record = decode_observation(&bytes)?;
+            if validate_settlement_record(stored, &record).is_ok() {
+                stored.observed_settlement = Some(record);
             }
         }
         Ok(())
@@ -205,7 +210,7 @@ fn claude_task(stored: &StoredAgentBusMessage) -> bool {
         // boundary. Canonical content/view still bind the original delivery.
         && matches!(envelope.message.delivery, Delivery::AfterTurn | Delivery::Soon)
         && envelope.message.text == text
-        && envelope.view.as_ref() == Some(&view)
+        && task::matches_frozen_view(envelope.view.as_ref(), view)
         && envelope.semantic_sha256 == envelope.digest()
 }
 
@@ -456,18 +461,18 @@ pub(super) fn validate_settlement_record(
         .context("settlement has no frozen native identity")?;
     evidence.validate_shape()?;
     if let Some(proof) = &evidence.stale_ack {
-        anyhow::ensure!(
-            stored.queued_at.as_deref().and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-                .is_some_and(|queued| queued.with_timezone(&Utc) == proof.queued_at)
-                && evidence_kind(stored, evidence)
-                // A legacy fallback is updated by close itself. Bind it before
-                // commit; historical closure/audit must survive that timestamp.
-                && (record.closure.is_some() || accepted_at(stored) == Some(proof.accepted_at))
-                && (evidence.processing_state != "none"
-                    || (envelope.message.delivery == crate::app_server::external_input::Delivery::Passive
-                        && evidence.attempt_id == unassigned_attempt_id(&evidence.thread_id))),
-            "stale acknowledgement durable identity changed"
-        );
+        anyhow::ensure!(stored.queued_at.as_deref().and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .is_some_and(|queued| queued.with_timezone(&Utc) == proof.queued_at),
+            "stale acknowledgement durable identity changed: queuedAt");
+        anyhow::ensure!(evidence_kind(stored, evidence),
+            "stale acknowledgement durable identity changed: sourceOrView");
+        // A legacy fallback is updated by close itself. Bind it before commit.
+        anyhow::ensure!(record.closure.is_some() || accepted_at(stored) == Some(proof.accepted_at),
+            "stale acknowledgement durable identity changed: acceptedAt");
+        anyhow::ensure!(evidence.processing_state != "none"
+            || (envelope.message.delivery == crate::app_server::external_input::Delivery::Passive
+                && evidence.attempt_id == unassigned_attempt_id(&evidence.thread_id)),
+            "stale acknowledgement durable identity changed: attempt");
     }
     anyhow::ensure!(
         evidence.schema_version == 1
@@ -644,7 +649,7 @@ impl AgentBusMessageRepository {
         message_id: &str,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Option<(AgentBusMessageSnapshot, StaleAckEvidence)>> {
-        self.read(|store| {
+        self.read_selected(Some(&[message_id.into()]), |store| {
             Ok(store.messages.get(message_id).and_then(|stored| {
                 stale_candidate(stored, now).map(|proof| (stored.snapshot.clone(), proof))
             }))
@@ -756,11 +761,12 @@ impl AgentBusMessageRepository {
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
         let changed = self.with_lock(|path| {
-            let mut cache = self
-                .cache
-                .lock()
-                .map_err(|_| anyhow::anyhow!("agent-bus cache lock poisoned"))?;
-            let (store, _) = fresh_store(&mut cache, path)?;
+            // Preserve the writer fence. Only the message being updated and
+            // its evidence sidecar participate in the observation decision.
+            self.prepare_keyed_store(path)?;
+            let Some(store) = self.selected_store(Some(&[message_id.into()]))? else {
+                return Ok(false);
+            };
             let Some(stored) = store.messages.get(message_id) else {
                 return Ok(false);
             };
@@ -823,12 +829,18 @@ impl AgentBusMessageRepository {
         if changed {
             // Rebuild the two-generation index and wake this process's admission
             // worker. Other processes detect the sidecar generation separately.
-            self.refresh_admission_if_changed()?;
+            // A failed global projection cannot undo this committed observation.
+            if self.refresh_admission_if_changed().is_err() {
+                log_isolated_bus_row(message_id, None, "projectionRefresh");
+                if let Some(message) = self.get(message_id)? {
+                    super::super::admission::changed(&message.snapshot.to_cutex_session_id);
+                }
+            }
             // Observation notifications contain no business side effects. A
             // failed publication is repaired by the next controlled refresh
             // or authoritative bootstrap/list read; close uses its durable
             // per-session outbox below.
-            let event = self.read(|store| Ok(store.messages.get(message_id).map(|stored| {
+            let event = self.read_selected(Some(&[message_id.into()]), |store| Ok(store.messages.get(message_id).map(|stored| {
                 let view = settlement_view(stored, Utc::now());
                 let notification_id = view.as_ref().and_then(|view| view.closure.as_ref().map(|closure| closure.request_id.clone()))
                     .or_else(|| view.as_ref().map(|view| view.evidence_token.clone())).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -1020,7 +1032,7 @@ impl AgentBusMessageRepository {
         message_id: &str,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Option<SettlementView>> {
-        self.read(|store| {
+        self.read_selected(Some(&[message_id.into()]), |store| {
             Ok(store
                 .messages
                 .get(message_id)
@@ -1034,24 +1046,14 @@ impl AgentBusMessageRepository {
         &self,
         publish: &dyn Fn(&str, &str, Value) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let pending = self.read_matching(super::super::hot_store::settlement_outbox_rows, |store| {
-            Ok(store
-                .messages
-                .values()
-                .filter_map(|stored| {
-                    let record = stored.settlement.as_ref()?;
-                    if record.pending_sessions.is_empty() {
-                        return None;
-                    }
-                    let closure = record.closure.as_ref()?;
-                    Some((
-                        stored.snapshot.message_id.clone(),
-                        closure.request_id.clone(),
-                        record.pending_sessions.clone(),
-                        record.view(false, Utc::now()),
-                    ))
-                })
-                .collect::<Vec<_>>())
+        let mut pending = Vec::new();
+        self.for_each_candidate(receipt_scan::Selection::Outbox, |stored| {
+            if let Some(record) = stored.settlement.as_ref() {
+                if let Some(closure) = record.closure.as_ref() {
+                    pending.push((stored.snapshot.message_id, closure.request_id.clone(),
+                        record.pending_sessions.clone(), record.view(false, Utc::now())));
+                }
+            }
         })?;
         let mut errors = Vec::new();
         for (message, request_id, sessions, view) in pending {
@@ -1062,7 +1064,7 @@ impl AgentBusMessageRepository {
                     errors.push(error.to_string());
                     continue;
                 }
-                self.update_message(&message, |store| {
+                if let Err(error) = self.update_message(&message, |store| {
                     let record = store
                         .messages
                         .get_mut(&message)
@@ -1080,7 +1082,9 @@ impl AgentBusMessageRepository {
                         .pending_sessions
                         .retain(|pending| pending != &session);
                     Ok(((), before != record.pending_sessions.len()))
-                })?;
+                }) {
+                    errors.push(error.to_string());
+                }
             }
         }
         anyhow::ensure!(
@@ -1788,6 +1792,72 @@ mod tests {
     }
 
     #[test]
+    fn new_damage_in_another_recipient_does_not_block_settlement_or_outbox() {
+        let f = Fixture::new();
+        let proof = f.seed("healthy", "failed", false);
+        let other = f.seed("broken", "failed", false);
+        let request = f.request("broken", "close-broken");
+        f.repo.close_settlement(&request, "owner", &other, f.now).unwrap().unwrap();
+        let database = f.root.join(hot_store::DATABASE_FILE);
+        let loaded = hot_store::verified_rows(&database, "agent_bus").unwrap().unwrap();
+        let key = ("message".to_owned(), "broken".to_owned());
+        let mut row: Value = serde_json::from_slice(&loaded.rows[&key]).unwrap();
+        row["ownerCutexSessionId"] = json!("cutex.other");
+        row["snapshot"]["toCutexSessionId"] = json!("cutex.other");
+        row["snapshot"]["externalInput"]["ownerId"] = json!("cutex.other");
+        row["snapshot"]["externalInput"]["version"] = json!(2);
+        let damaged = serde_json::to_vec(&row).unwrap();
+        hot_store::commit(&database, "agent_bus", loaded.generation, vec![
+            hot_store::RowChange::Put {
+                collection: key.0.clone(), key: key.1.clone(), value: damaged.clone(),
+            }
+        ]).unwrap();
+        assert!(f.repo.get("broken").is_err());
+        assert_eq!(f.repo.native_receipt_scan("cutex.other").unwrap().invalid_rows, 1);
+        assert_eq!(f.repo.native_receipt_scan(TO).unwrap().envelopes.len(), 1);
+        f.repo.observe_settlement("healthy", None, f.now).unwrap();
+        f.repo.observe_settlement("healthy", Some(proof.clone()), f.now).unwrap();
+        let request = f.request("healthy", "close-healthy");
+        assert!(f.repo.close_settlement(&request, "owner", &proof, f.now).unwrap().unwrap().changed);
+        let published = std::cell::Cell::new(0);
+        f.repo.drain_settlement_outbox(&|_, message, _| {
+            assert_eq!(message, "healthy");
+            published.set(published.get() + 1);
+            Ok(())
+        }).unwrap();
+        assert_eq!(published.get(), 2);
+        let after = hot_store::verified_rows(&database, "agent_bus").unwrap().unwrap();
+        assert_eq!(after.rows[&key], damaged);
+    }
+
+    #[test]
+    fn history_off_page_observation_failure_discards_the_whole_batch() {
+        let f = Fixture::new();
+        f.seed("a", "failed", false);
+        f.seed("m", "failed", false); // the lookahead
+        f.seed("z", "failed", false);
+        let window = history::Window::from_native(&json!({"result":{"thread":{"turns":[
+            {"items":[{"id":"z"}]}
+        ]}}}));
+        let project = || f.repo.bounded_bootstrap(TO, &window).unwrap();
+        let query = history::parse_query(TO, &crate::http::server::SimpleHttpRequest {
+            method: "GET".into(), path: format!("/v2/sessions/{TO}/bus-messages?direction=received&limit=1"),
+            headers: Default::default(), body: vec![],
+        }).unwrap();
+        let page = || f.repo.history_page(TO, &query).unwrap()["messages"][0].clone();
+        assert_eq!(page()["messageId"], "z");
+        assert_eq!(page()["settlement"]["state"], "outcome_unknown");
+        let database = f.root.join(hot_store::DATABASE_FILE);
+        let loaded = hot_store::verified_rows(&database, EVIDENCE_STORE).unwrap().unwrap();
+        hot_store::commit(&database, EVIDENCE_STORE, loaded.generation, vec![hot_store::RowChange::Put {
+            collection: "evidence".into(), key: "a".into(), value: b"{}".to_vec(),
+        }]).unwrap();
+        assert!(page().get("settlement").is_none());
+        assert!(project()["agentBusMessages"].as_array().unwrap().iter()
+            .all(|message| message.get("settlement").is_none()));
+    }
+
+    #[test]
     fn damaged_rebuildable_observation_does_not_block_original_receipts_and_can_be_invalidated() {
         let f = Fixture::new();
         f.seed("m", "failed", false);
@@ -1839,6 +1909,8 @@ mod tests {
         let f=Fixture::new();
         f.seed("m","failed",false);
         assert!(f.repo.snapshot(TO).unwrap()[0].get("settlement").is_some());
+        // Keyed observations no longer populate the history cache.
+        f.repo.read(|_| Ok(())).unwrap();
         let database=f.root.join(hot_store::DATABASE_FILE);
         let generation=hot_store::generation(&database,EVIDENCE_STORE).unwrap();
         {

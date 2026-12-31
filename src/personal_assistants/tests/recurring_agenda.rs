@@ -67,8 +67,15 @@ fn setup(
     schedules::Store,
     schedules::Schedule,
     DateTime<Utc>,
+    impl Drop,
 ) {
-    let f = isolated(label);
+    // Schedule edits and ticks consult the default PA lifecycle registry.
+    // Keep this thread on the same registry as the explicitly passed store.
+    let home = std::env::temp_dir().join(id(label));
+    let selection = crate::config::instance::scoped_test_selection(
+        crate::config::instance::Selection::Custom(home),
+    );
+    let f = isolated_at(Store::default_root().unwrap());
     let store = schedules::Store::open(f.root.join("schedules")).unwrap();
     let start = Utc.with_ymd_and_hms(2026, 11, 2, 0, 0, 0).unwrap();
     let template = Template {
@@ -94,7 +101,7 @@ fn setup(
             |_| Ok(()),
         )
         .unwrap();
-    (f, store, schedule, start)
+    (f, store, schedule, start, selection)
 }
 struct InboxRuntime<'a> {
     pa: &'a Store,
@@ -123,7 +130,7 @@ impl schedules::runtime::Runtime for InboxRuntime<'_> {
 
 #[test]
 fn concurrent_admission_returns_one_request_and_one_notification() {
-    let (f, store, _, start) = setup("race-occurrence");
+    let (f, store, _, start, _selection) = setup("race-occurrence");
     let run = store
         .claim(start + Duration::hours(1), &Utc, 1)
         .unwrap()
@@ -152,7 +159,7 @@ fn concurrent_admission_returns_one_request_and_one_notification() {
 #[test]
 fn rename_and_unrelated_projects_preserve_approval_but_regrant_and_seat_changes_notify_once() {
     use crate::owner_notify::store::{Level, NewNotification, OwnerNotifyStore, TemplateReview};
-    let (f, schedules, original, start) = setup("scope-notices");
+    let (f, schedules, original, start, _selection) = setup("scope-notices");
     let mut runtime = InboxRuntime {
         pa: &f.store,
         seat: director(4),
@@ -293,7 +300,7 @@ fn rename_and_unrelated_projects_preserve_approval_but_regrant_and_seat_changes_
 #[test]
 fn history_pruning_is_bounded_per_template_and_keeps_open_manual_and_latest_receipts() {
     use rusqlite::{params, Connection};
-    let (f, schedules, original, start) = setup("retention");
+    let (f, schedules, original, start, _selection) = setup("retention");
     let sample = f
         .store
         .prepare(
@@ -377,7 +384,7 @@ fn history_pruning_is_bounded_per_template_and_keeps_open_manual_and_latest_rece
 
 #[test]
 fn restart_and_cancel_after_admission_recover_the_same_occurrence_receipt() {
-    let (f, schedules, schedule, start) = setup("lost-occurrence-receipt");
+    let (f, schedules, schedule, start, _selection) = setup("lost-occurrence-receipt");
     let resumed = start + Duration::hours(4);
     let run = schedules.claim(resumed, &Utc, 1).unwrap().pop().unwrap();
     assert_eq!(run.scheduled_at, start + Duration::hours(1));
@@ -451,7 +458,7 @@ fn restart_and_cancel_after_admission_recover_the_same_occurrence_receipt() {
 
 #[test]
 fn stopped_target_holds_then_seat_change_and_revocation_refuse_without_admission() {
-    let (f, schedules, schedule, start) = setup("recurring-revoke");
+    let (f, schedules, schedule, start, _selection) = setup("recurring-revoke");
     let due = start + Duration::hours(1);
     let mut runtime = InboxRuntime {
         pa: &f.store,
@@ -494,7 +501,7 @@ fn stopped_target_holds_then_seat_change_and_revocation_refuse_without_admission
 
 #[test]
 fn ordinary_schedule_edits_cannot_change_a_confirmed_template() {
-    let (f, store, schedule, start) = setup("template-edit");
+    let (f, store, schedule, start, _selection) = setup("template-edit");
     let edit = schedules::UpdateArgs {
         action_id: "ordinary-edit".into(),
         expected_revision: 1,
@@ -523,7 +530,13 @@ fn ordinary_schedule_edits_cannot_change_a_confirmed_template() {
 #[test]
 fn cancelling_or_pausing_a_leased_template_prevents_a_new_request() {
     for cancel in [true, false] {
-        let (f, schedules, schedule, start) = setup("cancel-leased");
+        use crate::config::instance::{scoped_test_selection, Selection};
+        // Both stop and tick consult the default lifecycle store. Keep it local
+        // to this fixture even when another test temporarily replaces HOME.
+        let _instance = scoped_test_selection(Selection::Custom(
+            std::env::temp_dir().join(id("cancel-leased-instance")),
+        ));
+        let (f, schedules, schedule, start, _selection) = setup("cancel-leased");
         let due = start + Duration::hours(1);
         let run = schedules.claim(due, &Utc, 1).unwrap().pop().unwrap();
         schedules
@@ -566,7 +579,7 @@ fn cancelling_or_pausing_a_leased_template_prevents_a_new_request() {
 
 #[test]
 fn successive_occurrences_enqueue_in_order_and_the_director_can_decline() {
-    let (f, schedules, schedule, start) = setup("successive-slots");
+    let (f, schedules, schedule, start, _selection) = setup("successive-slots");
     let mut runtime = InboxRuntime {
         pa: &f.store,
         seat: director(4),
@@ -700,6 +713,9 @@ fn legacy_local_scope_gets_qualified_without_rewriting_historical_creation_recei
 #[test]
 fn agenda_pages_due_requests_and_overlapping_calendar_events_and_detects_replacement() {
     let f = isolated("merged-agenda");
+    let _instance = crate::config::instance::scoped_test_selection(
+        crate::config::instance::Selection::Custom(f.root.join("instance")),
+    );
     let midnight = Local
         .with_ymd_and_hms(2026, 11, 18, 0, 0, 0)
         .earliest()
@@ -782,8 +798,10 @@ fn agenda_pages_due_requests_and_overlapping_calendar_events_and_detects_replace
 
 #[test]
 fn owner_zone_uses_one_dst_day_for_reminders_schedules_due_requests_and_calendar() {
-    let _home = crate::profiles::lifecycle::tests::TestHome::new();
     let f = isolated("owner-zone");
+    let _instance = crate::config::instance::scoped_test_selection(
+        crate::config::instance::Selection::Custom(f.root.join("instance")),
+    );
     let start = DateTime::parse_from_rfc3339("2027-04-04T00:00:00+11:00").unwrap().to_utc();
     let end = DateTime::parse_from_rfc3339("2027-04-05T00:00:00+10:00").unwrap().to_utc();
     assert_eq!(end-start, Duration::hours(25));

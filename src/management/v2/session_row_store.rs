@@ -9,6 +9,7 @@ use serde::{
     Serialize,
 };
 use std::{
+    collections::HashMap,
     fs::File,
     io::{BufReader, Read},
     marker::PhantomData,
@@ -21,6 +22,20 @@ pub(super) struct Repository<R> {
     id: &'static str,
     validate: fn(&R) -> anyhow::Result<()>,
     _row: PhantomData<R>,
+}
+
+/// Only the previous visible selection, including known misses. Never hold
+/// a database handle or transaction between summary passes.
+pub(super) struct VisibleRows<R> {
+    instance: String,
+    head: store::StoreHead,
+    rows: HashMap<String, Option<R>>,
+}
+
+impl<R> VisibleRows<R> {
+    pub(super) fn get(&self, id: &str) -> Option<Option<&R>> {
+        self.rows.get(id).map(Option::as_ref)
+    }
 }
 
 // Keep the two live domain handles warm. Bounded by path, never by row count.
@@ -189,6 +204,99 @@ impl<R: Serialize + DeserializeOwned + Clone + PartialEq> Repository<R> {
                 .read(tx.sql(), id)?
                 .and_then(|(deleted, row)| if deleted { None } else { row }))
         })
+    }
+
+    /// Read the head, changes and selected rows in one WAL snapshot. Every
+    /// put and deletion records one change in the same writer transaction.
+    pub(super) fn visible_rows(
+        &self, ids: &[&str], previous: Option<VisibleRows<R>>,
+    ) -> anyhow::Result<VisibleRows<R>> {
+        let spec = store::spec(self.id);
+        self.db.read(|tx| {
+            let head = tx.head(spec)?;
+            let previous = previous.filter(|old| {
+                old.instance == self.db.instance_id()
+                    && head.schema_version == spec.schema_version
+                    && old.head.schema_version == head.schema_version
+                    && old.head.epoch == head.epoch
+                    && (head.low_water..=head.seq).contains(&old.head.seq)
+            });
+            let mut rows = HashMap::new();
+            if let Some(old) = previous {
+                if old.head.seq == head.seq {
+                    rows = old.rows;
+                } else {
+                    let changes = tx.changes(spec, &Scope::Host, old.head.seq, store::PageBudget::DELTA_DEFAULT)?;
+                    // A gap or a large backlog costs one fresh bounded load.
+                    if !changes.more && changes.rows.len() as u64 == head.seq - old.head.seq
+                        && changes.rows.iter().enumerate().all(|(i, c)| c.seq == old.head.seq + i as u64 + 1)
+                    {
+                        rows = old.rows;
+                        for change in changes.rows {
+                            rows.remove(&change.key);
+                        }
+                    }
+                }
+            }
+            let visible = ids.iter().copied().collect::<std::collections::HashSet<_>>();
+            rows.retain(|id, _| visible.contains(id.as_str()));
+            let missing = ids.iter().copied().filter(|id| !rows.contains_key(*id)).collect::<Vec<_>>();
+            for batch in missing.chunks(128) {
+                let slots = vec!["?"; batch.len()].join(",");
+                let mut stmt = tx.sql().prepare_cached(&format!(
+                    "SELECT id,data FROM session_rows WHERE deleted=0 AND id IN ({slots})"
+                ))?;
+                for &id in batch {
+                    rows.insert(id.to_owned(), None);
+                }
+                let mut found = stmt.query(rusqlite::params_from_iter(batch.iter()))?;
+                let mut visited = 0;
+                while let Some(row) = found.next()? {
+                    visited += 1;
+                    let id: String = row.get(0)?;
+                    let result = row.get::<_, Vec<u8>>(1).map_err(anyhow::Error::from)
+                        .and_then(|data| self.decode(&data));
+                    match result {
+                        Ok(value) => { rows.insert(id, Some(value)); }
+                        // Leave a malformed row uncached. Its caller uses the
+                        // existing per-row error accounting and retry path.
+                        Err(_) => { rows.remove(&id); }
+                    }
+                }
+                store::db::note_sql(spec, 1, visited);
+            }
+            Ok(VisibleRows { instance: self.db.instance_id().into(), head, rows })
+        })
+    }
+
+    /// Bounded projection preflight. Missing keys may be initialized by
+    /// update(), but a durable deletion fence must never look like absence.
+    pub(super) fn listing_entries(
+        &self,
+        ids: &[&str],
+    ) -> anyhow::Result<std::collections::HashMap<String, R>> {
+        if ids.is_empty() { return Ok(Default::default()); }
+        let keys = serde_json::to_string(ids)?;
+        let raw = self.db.read(|tx| {
+            let mut stmt = tx.sql().prepare_cached(
+                "SELECT id,deleted,data FROM session_rows WHERE id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let rows = stmt.query_map([keys], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<Vec<u8>>>(2)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        store::metrics::note(self.id, OpCounts {
+            sql_statements: 1, rows_visited: raw.len() as u64, ..Default::default()
+        });
+        let mut result = std::collections::HashMap::with_capacity(raw.len());
+        for (id, deleted, bytes) in raw {
+            anyhow::ensure!(!deleted, "deleted session projection");
+            if let Some(bytes) = bytes {
+                result.insert(id, self.decode(&bytes)?);
+            }
+        }
+        Ok(result)
     }
 
     fn put(&self, tx: &mut WriteTx<'_>, id: &str, row: Option<&R>) -> anyhow::Result<()> {

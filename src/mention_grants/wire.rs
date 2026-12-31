@@ -9,7 +9,7 @@ pub(crate) struct Agent {
     pub session_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -25,6 +25,13 @@ pub(crate) enum Resource {
         artifact_id: String,
         version: i64,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BatchItem {
+    pub recipient: Agent,
+    pub resource: Resource,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -74,16 +81,20 @@ pub(crate) struct Intent {
     pub duration: Duration,
 }
 
+pub(crate) fn right_mask(rights: &BTreeSet<Right>) -> i64 {
+    rights.iter().fold(0, |mask, right| {
+        mask | match right {
+            Right::See => 1,
+            Right::Message => 2,
+            Right::Delegate => 4,
+            Right::Read => 8,
+        }
+    })
+}
+
 impl Intent {
     pub fn right_mask(&self) -> i64 {
-        self.rights.iter().fold(0, |mask, right| {
-            mask | match right {
-                Right::See => 1,
-                Right::Message => 2,
-                Right::Delegate => 4,
-                Right::Read => 8,
-            }
-        })
+        right_mask(&self.rights)
     }
 
     pub fn validate_for(&self, recipient: &Agent) -> Result<()> {

@@ -34,22 +34,33 @@ UPDATED_EVENT = 'thread/safetyCheck/updated'
 STATES = {'blocked', 'granted', 'used', 'dismissed', 'expired'}
 # Presentation-only fields of a tool input; a retry may word them differently.
 COSMETIC_KEYS = {'description'}
+SHELL_TOOLS = {'Bash', 'PowerShell'}
+SHELL_RETRY_KEYS = COSMETIC_KEYS | {'timeout', 'run_in_background'}
 MAX_INPUT_BYTES = 65536
+HARD_STALE = ('superseded', 'sameCommandSucceeded')
 
 
 def significant_input(name: str, arguments: dict) -> dict:
-    """The part of a tool input a grant binds to. ``Bash``: the command
-    only (its description, timeout and background flag do not change what
-    the safety check judged). Other tools: the whole input minus
-    presentation fields."""
-    if name == 'Bash':
-        return {'command': arguments.get('command')}
-    return {k: v for k, v in arguments.items() if k not in COSMETIC_KEYS}
+    ignored = SHELL_RETRY_KEYS if name in SHELL_TOOLS else COSMETIC_KEYS
+    result = {k: v for k, v in arguments.items() if k not in ignored}
+    if name in SHELL_TOOLS and result.get('dangerouslyDisableSandbox') is False:
+        del result['dangerouslyDisableSandbox']
+    return result
 
 
-def grant_key(name: str, arguments: dict) -> str:
-    raw = dump({'tool': name, 'input': significant_input(name, arguments)})
+def shell_cwd(name: str, cwd: object) -> str | None:
+    return cwd if name in SHELL_TOOLS and isinstance(cwd, str) and cwd else None
+
+
+def grant_key(name: str, arguments: dict, *, cwd: str | None = None, legacy: bool = False) -> str:
+    raw = dump({'tool': name, 'input': significant_input(name, arguments),
+                **({'shellCwd': shell_cwd(name, cwd), 'legacyCwd': legacy} if name in SHELL_TOOLS else {})})
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def completed_result(result, *, shell):
+    return not (shell and isinstance(result, dict) and any(result.get(key) for key in (
+        'interrupted', 'backgroundTaskId', 'task_id', 'background_task_id')))
 
 
 def iso(seconds: float | None) -> str | None:
@@ -69,9 +80,18 @@ class SafetyGrants:
             state TEXT NOT NULL, created REAL NOT NULL,
             decided REAL, decided_by TEXT, expires REAL, used REAL, used_call_id TEXT)''')
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(safety_blocks)')}
-        for name, kind in [('notice_input_id', 'TEXT'), ('notice_read', 'REAL'), ('hard_expires', 'REAL')]:
+        for name, kind in [('notice_input_id', 'TEXT'), ('notice_read', 'REAL'), ('hard_expires', 'REAL'),
+                           ('stale_at', 'REAL'), ('stale_reason', 'TEXT')]:
             if name not in columns:
                 self.db.execute(f'ALTER TABLE safety_blocks ADD COLUMN {name} {kind}')
+        if 'hook_cwd' not in columns:
+            with self.server.store.transaction():
+                self.db.execute('ALTER TABLE safety_blocks ADD COLUMN hook_cwd TEXT')
+                rows = self.db.execute("SELECT id,tool_name,tool_input FROM safety_blocks "
+                                       "WHERE tool_name IN ('Bash','PowerShell')").fetchall()
+                self.db.executemany('UPDATE safety_blocks SET grant_key=? WHERE id=?',
+                                    ((grant_key(row['tool_name'], json.loads(row['tool_input']), legacy=True), row['id'])
+                                     for row in rows))
         self.db.execute('CREATE INDEX IF NOT EXISTS safety_blocks_notices ON safety_blocks(thread_id,notice_input_id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS safety_blocks_grants ON safety_blocks(thread_id, grant_key, state)')
 
@@ -90,7 +110,10 @@ class SafetyGrants:
                 'decidedBy': json.loads(row['decided_by']) if row['decided_by'] else None,
                 'expiresAt': iso(row['expires']), 'usedAt': iso(row['used']),
                 'grantSeconds': GRANT_SECONDS, 'noticeInputId': row['notice_input_id'],
-                'noticeReadAt': iso(row['notice_read']), 'hardExpiresAt': iso(row['hard_expires'])}
+                'noticeReadAt': iso(row['notice_read']), 'hardExpiresAt': iso(row['hard_expires']),
+                **({'hookCwd': row['hook_cwd']} if row['hook_cwd'] is not None else {}),
+                **({'staleAt': iso(row['stale_at']), 'staleReason': row['stale_reason']}
+                   if row['stale_reason'] else {})}
 
     def row(self, tid: str, block_id: str):
         row = self.db.execute('SELECT * FROM safety_blocks WHERE id=? AND thread_id=?', (block_id, tid)).fetchone()
@@ -100,23 +123,75 @@ class SafetyGrants:
 
     # ------------------------------------------------------------ runtime
 
-    def record(self, tid: str, turn_id: str | None, item_id: str | None, name: str, arguments: dict,
-               command: str, reason: str) -> dict:
+    async def record(self, tid: str, turn_id: str | None, item_id: str | None, name: str, arguments: dict,
+                     command: str, reason: str, *, cwd: str | None = None) -> dict:
         """A declined safety check: store it and return its wire form."""
         block_id = 'sb-' + identifier()
         source = self.server.store.turn_source(turn_id) if turn_id else None
-        self.db.execute('INSERT INTO safety_blocks(id,thread_id,turn_id,item_id,tool_name,tool_input,grant_key,command,'
-                        'reason,source,state,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                        (block_id, tid, turn_id, item_id, name, dump(arguments), grant_key(name, arguments),
-                         command, reason, dump(source) if source else None, 'blocked', time.time()))
+        with self.server.store.transaction():
+            now = time.time()
+            cwd = shell_cwd(name, cwd)
+            key = grant_key(name, arguments, cwd=cwd)
+            changed = self._retire_matching(tid, key, 'superseded', now)
+            self.db.execute('INSERT INTO safety_blocks(id,thread_id,turn_id,item_id,tool_name,tool_input,grant_key,command,'
+                            'reason,source,state,created,hook_cwd) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                            (block_id, tid, turn_id, item_id, name, dump(arguments), key,
+                             command, reason, dump(source) if source else None, 'blocked', now, cwd))
+        await self.publish_stale(tid, changed)
         return self.wire(self.row(tid, block_id))
 
-    def consume(self, tid: str, name: str, arguments: dict, call_id: str | None) -> dict | None:
-        """Use up a live grant for exactly this call; the used block or None."""
-        key, now = grant_key(name, arguments), time.time()
+    def _retire_matching(self, tid, key, reason, now):
+        return self.db.execute("""UPDATE safety_blocks SET stale_at=?, stale_reason=?
+            WHERE thread_id=? AND grant_key=? AND state='blocked'
+            AND (stale_reason IS NULL OR stale_reason='turnMovedOn') RETURNING id""",
+            (now, reason, tid, key)).fetchall()
+
+    async def tool_succeeded(self, tid, key):
+        if not self.db.execute("SELECT 1 FROM safety_blocks WHERE thread_id=? AND grant_key=? AND state='blocked' LIMIT 1",
+                               (tid, key)).fetchone():
+            return
+        rows = self._retire_matching(tid, key, 'sameCommandSucceeded', time.time())
+        await self.publish_stale(tid, rows)
+
+    def reconcile_stale(self, tid):
+        """Backfill durable evidence visible to this adapter, including after a restart."""
+        if not self.db.execute("SELECT 1 FROM safety_blocks WHERE thread_id=? AND state='blocked' AND stale_reason IS NULL LIMIT 1",
+                               (tid,)).fetchone():
+            return []
+        now = time.time()
         with self.server.store.transaction():
-            row = self.db.execute("SELECT * FROM safety_blocks WHERE thread_id=? AND grant_key=? AND state='granted' "
-                                  'AND expires>? ORDER BY decided LIMIT 1', (tid, key, now)).fetchone()
+            duplicates = self.db.execute("""UPDATE safety_blocks AS older SET stale_at=?, stale_reason='superseded'
+                WHERE older.thread_id=? AND older.state='blocked'
+                AND (older.stale_reason IS NULL OR older.stale_reason='turnMovedOn')
+                AND EXISTS (SELECT 1 FROM safety_blocks newer WHERE newer.thread_id=older.thread_id
+                    AND newer.grant_key=older.grant_key AND newer.rowid>older.rowid) RETURNING id""", (now, tid)).fetchall()
+            moved = self.db.execute("""UPDATE safety_blocks AS block SET stale_at=?, stale_reason='turnMovedOn'
+                WHERE block.thread_id=? AND block.state='blocked' AND block.stale_reason IS NULL
+                AND EXISTS (SELECT 1 FROM turns original JOIN turns later ON later.thread_id=original.thread_id
+                    WHERE original.id=block.turn_id AND original.thread_id=block.thread_id
+                    AND original.completed IS NOT NULL AND later.rowid>original.rowid
+                    AND later.state='completed' AND later.completed IS NOT NULL AND later.reverted=0)
+                RETURNING id""", (now, tid)).fetchall()
+        return duplicates + moved
+
+    async def publish_stale(self, tid, rows):
+        for row in rows:
+            block = self.wire(self.row(tid, row['id']))
+            await self.server.engine.emit(tid, UPDATED_EVENT, {'threadId': tid, 'block': block})
+
+    def consume(self, tid: str, name: str, arguments: dict, call_id: str | None, *,
+                cwd: str | None = None) -> dict | None:
+        """Use up a live grant for exactly this call; the used block or None."""
+        cwd = shell_cwd(name, cwd)
+        if name in SHELL_TOOLS and cwd is None:
+            return None
+        key, now = grant_key(name, arguments, cwd=cwd), time.time()
+        legacy_key = grant_key(name, arguments, legacy=True) if name in SHELL_TOOLS else None
+        with self.server.store.transaction():
+            row = self.db.execute("SELECT * FROM safety_blocks WHERE thread_id=? AND state='granted' AND expires>? "
+                                  'AND grant_key IN (?,?) '
+                                  'ORDER BY (grant_key=?) DESC, decided LIMIT 1',
+                                  (tid, now, key, legacy_key, key)).fetchone()
             if row is None:
                 return None
             self.db.execute("UPDATE safety_blocks SET state='used',used=?,used_call_id=? WHERE id=? AND state='granted'",
@@ -148,6 +223,7 @@ class SafetyGrants:
             require(set(params) <= {'threadId', 'state'}, 'only threadId and state are accepted')
             state = params.get('state')
             require(state is None or state in STATES, 'unknown state')
+            self.reconcile_stale(tid)
             rows = self.db.execute('SELECT * FROM safety_blocks WHERE thread_id=? ORDER BY created DESC LIMIT 200', (tid,)).fetchall()
             blocks = [self.wire(r) for r in rows]
             return {'data': [b for b in blocks if state is None or b['state'] == state]}
@@ -170,6 +246,18 @@ class SafetyGrants:
                                {'code': 'safety_block_closed', 'block': self.wire(row)})
             now = time.time()
             if method == 'thread/safetyCheck/grant':
+                if row['stale_reason'] in HARD_STALE:
+                    raise RpcError(-32009, 'a later attempt made this safety block stale',
+                                   {'code': 'safety_block_stale', 'block': self.wire(row)})
+                # A block from a previously loaded adapter may predate the
+                # additive stale columns. Check newer occurrences atomically.
+                if self.db.execute('''SELECT 1 FROM safety_blocks newer JOIN safety_blocks older ON older.id=?
+                    WHERE newer.thread_id=older.thread_id AND newer.grant_key=older.grant_key
+                    AND newer.rowid>older.rowid LIMIT 1''', (block_id,)).fetchone():
+                    block = self.wire(row)
+                    block.update(staleReason='superseded', staleAt=iso(now))
+                    raise RpcError(-32009, 'a later attempt made this safety block stale',
+                                   {'code': 'safety_block_stale', 'block': block})
                 cap = now + GRANT_HARD_CAP_SECONDS if notice else None
                 self.db.execute("UPDATE safety_blocks SET state='granted',decided=?,decided_by=?,expires=?,notice_input_id=?,hard_expires=? WHERE id=?",
                                 (now, dump(decided_by), cap or now + GRANT_SECONDS, notice, cap, block_id))

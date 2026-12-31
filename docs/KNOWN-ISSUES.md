@@ -1,40 +1,29 @@
-# Known issues — cutex 0.2.7
+# TethysUNE known issues
 
-The public batch provides Windows x64 and Linux x64 host packages with Native 0.172.0-r74.
-On macOS, Cutex Desktop connects to a compatible remote host running cutex. The local macOS backend and Native runtime will be available after the fix.
+Applies to **TethysUNE 0.3.0** and the TethysUNE Core backend and Native runtime released with it.
+Update the desktop and each host separately. The [backend upgrade guide](backend-upgrade.md)
+covers backend upgrades and backups.
 
-macOS 目前仅提供 Cutex Desktop，用于连接运行 cutex 的兼容远端主机。macOS 本地后端和 Native 运行时将在修复后提供。
+These entries also appear in TethysUNE under **Settings → About & known issues**.
+They cover problems in released features; platform support is described in the README.
 
-## One-way upgrade from 0.2.6
+## Codex sandbox on Linux needs bubblewrap installed
 
-Upgrading cutex 0.2.6 to 0.2.7 crosses a one-way data migration. Older backends cannot read
-staged images, attachment records, appearance fields, or personal assistant roles written by 0.2.7.
-The managed updater blocks rollback across this boundary. Keep a complete, consistent offline
-backup from before the upgrade and retain the upgrade backup. To return to 0.2.6, restore the
-pre-upgrade data together with the matching 0.2.6 binaries. See the [backend upgrade guide](backend-upgrade.md).
+Native 0.177.3-r86 for Linux does not include bubblewrap, so Codex agents on a Linux host use the system bwrap. If bwrap is not installed, or the host policy (for example AppArmor) does not let it create user namespaces, commands that run in the sandbox cannot start. Transparent TCP proxy mode also needs network namespaces, IPv6, read/write access to /dev/net/tun, and Linux 5.3 or newer (pidfd_open).
 
-cutex 从 0.2.6 升至 0.2.7 会跨过单向数据迁移。旧版无法读取 0.2.7 写入的图片暂存、附件记录、外观字段或个人助理角色。托管更新器会阻止跨越这条边界的回退。升级前请保留完整且一致的离线备份，并保留升级备份。如需退回 0.2.6，请一并恢复升级前的数据和对应的 0.2.6 程序。详见[后端升级指南](backend-upgrade.md)。
+- Workaround: Install bubblewrap (for example `sudo apt install bubblewrap`) and make sure the host lets it create user namespaces. Explicit proxy mode working on a host does not mean transparent TCP mode will.
+- Fix schedule: not scheduled.
 
-## Linux Native sandbox requirements
+## Telemetry of third-party runtimes could not be verified
 
-The Linux Native 0.172.0-r74 package requires system bubblewrap (`bwrap`), `pidfd_open`
-(Linux 5.3 or newer), and a host policy that permits sandbox startup. AppArmor rules that block
-user namespaces can prevent transparent TCP proxy mode from starting.
+TethysUNE cannot verify the telemetry behaviour of third-party runtimes such as Claude Code, Kimi Code and Google Antigravity, so it does not report their telemetry as off.
 
-## Job Service and NCI remote jobs require Linux
+- Workaround: Review each vendor's documentation for its telemetry settings.
+- Fix schedule: not scheduled.
 
-Job Service remains Linux-only. Job Service 0.1.2 cannot read records written by 0.1.3 that
-contain unconfirmed jobs. Keep a backup and avoid downgrading that store.
+## Some remote Claude Code features are affected in managed processes
 
-## Phone pairing and push notifications unavailable
+Claude Code processes started by TethysUNE turn off telemetry, error reporting and non-essential background requests. Features that depend on remote feature flags are affected, including remote control, channels, file transfer in some connectors, and automatic skill and plugin sync. MCP tasks are unavailable in non-interactive sessions and subagents, and the advisor tool depends on the provider and version. A fast mode you have chosen is kept unless your organization disables it. Your global Claude settings are not changed.
 
-Phone pairing and mobile push require a publicly available mobile app.
-
-<details>
-<summary>Older versions</summary>
-
-The upgrade from cutex 0.2.5 to 0.2.6 was also one-way. The 0.2.5 managed backup excluded
-personal assistant and schedule stores. See the [0.2.6 changelog](../CHANGELOG.md#026-beautiful-world)
-for that boundary.
-
-</details>
+- Workaround: Run Claude Code on its own, outside TethysUNE, when you need these features.
+- Fix schedule: not scheduled.

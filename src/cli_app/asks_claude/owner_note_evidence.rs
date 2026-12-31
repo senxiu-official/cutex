@@ -119,7 +119,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let submission = super::super::Submission {
-                message_id: "cutex-ask-owner-proof".into(), source_agent: None,
+                delegation_source_v1: false, message_id: "cutex-ask-owner-proof".into(), source_agent: None,
                 event_type: "ANSWER", text: "original answer\n第二个结果".into(),
                 asks: vec!["delegation-one".into(), "delegation-two".into()], attempt: None,
                 view: Some(json!({"schema":"cutex.delegation-results.v1","data":{"items":[]}})),

@@ -17,22 +17,12 @@
 //!   a larger completed request returns `409 request_result_not_retained`
 //!   (the request did complete; the client must resync instead of replaying).
 //!   The response status and SHA-256 are always kept.
-//! - Completed rows expire after 24 h; forwarded / outcome-unknown rows after
-//!   7 days.
-//! - At most `max_records` rows are kept. Capacity is made by evicting
-//!   completed rows only, oldest first: an in-flight (`forwarded`) or
-//!   `outcome_unknown` row is what stops a replayed `requestId` from being
-//!   forwarded twice, so the cap never drops one. A new request is admitted in
-//!   the same transaction that makes room for it. Only if the store is full of
-//!   unresolved rows does admission fall back to evicting outcome-unknown rows
-//!   (and rows a dead process left `forwarded`) older than
-//!   [`RetentionPolicy::unresolved_min_retention`] (default 1 h; clients retry
-//!   within seconds, not hours), oldest first, with a warning. Anything else
-//!   (this process's own in-flight requests, younger unresolved rows) is kept
-//!   and the new request is refused with a retryable
-//!   `503 idempotency_capacity_exceeded`. So a burst of unresolved requests
-//!   can refuse new ones for at most that grace period, never for the 7-day
-//!   unresolved TTL.
+//! - Completed rows expire after 24 h. Unknown or abandoned writes retain
+//!   seven days of replay protection. Live writes do not expire.
+//! - Owner inputs and other writes each have a separate max_records budget.
+//!   Browser writes have independent session and global quotas. Under pressure
+//!   only completed rows may leave early (LRU for the browser). If none can
+//!   be freed, refuse with a retryable 503 before forwarding.
 //! - On first open, recent records of the legacy JSON file are imported and
 //!   the file is renamed to `request-idempotency.json.bak` (never deleted).
 
@@ -51,7 +41,6 @@ use chrono::Utc;
 use rusqlite::params;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
-use rusqlite::TransactionBehavior;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
@@ -65,9 +54,17 @@ use crate::config::paths::runtime_dir;
 
 use super::native_requests::canonical_request_sha256;
 
+mod capacity;
+mod browser_capacity;
+
 #[path = "request_unknown_diagnostic.rs"]
 pub mod unknown_diagnostic;
 pub use unknown_diagnostic::UnknownDiagnostic;
+
+#[path = "claude_fork_jobs.rs"]
+pub mod claude_fork_jobs;
+#[path = "idempotency_diagnostics.rs"]
+pub(super) mod diagnostics;
 
 pub const IDEMPOTENCY_DB_FILE: &str = "request-idempotency.sqlite3";
 const LEGACY_JSON_FILE: &str = "request-idempotency.json";
@@ -75,14 +72,18 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_POOLED_CONNECTIONS: usize = 8;
 /// Browser writes have a separate budget; they never reserve or evict a row
 /// from the Management message/turn domains. Reads/claim polling are ephemeral.
-/// At pressure only completed browser rows aged >=10 min can leave early;
-/// unknown/in-flight rows retain their full seven-day browser TTL.
+/// Only completed receipts can be evicted to make room.
 const MAX_BROWSER_RECORDS: usize = 2_000;
 const MAX_BROWSER_SESSION_RECORDS: usize = 256;
-// Reserve unknown capacity before dispatch as any in-flight write may become
-// unknown. Eight disconnected sessions must not consume the global budget.
+// Historical uncertainty protects a retry, but is no longer an active slot.
+// Reserve one history slot for every live write before dispatch.
 const MAX_BROWSER_SESSION_UNRESOLVED: usize = 16;
-const BROWSER_COMPLETED_GRACE_MS: i64 = 10 * 60 * 1000;
+const MAX_BROWSER_HISTORY: usize = 20_000;
+const MAX_BROWSER_SCRIPT_RECORDS: usize = 128;
+const MAX_BROWSER_SCRIPT_SESSION_RECORDS: usize = 16;
+const MAX_BROWSER_SCRIPT_IN_FLIGHT: usize = 4;
+const MAX_BROWSER_SCRIPT_HISTORY: usize = 4_096;
+const MAX_BROWSER_RELEASE_RECORDS: usize = 2_048;
 const BROWSER_UNRESOLVED_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 static IDEMPOTENCY_REPOSITORY: super::process_repository::ProcessRepository<
@@ -128,10 +129,6 @@ pub struct RetentionPolicy {
     pub completed_ttl: Duration,
     pub pending_ttl: Duration,
     pub max_records: usize,
-    /// Under capacity pressure only: how long an outcome-unknown row (or one
-    /// a dead process left `forwarded`) is kept before admission may evict it
-    /// for a new request. In-flight rows of this process are never evicted.
-    pub unresolved_min_retention: Duration,
     pub max_retained_body_bytes: usize,
     pub prune_interval: Duration,
 }
@@ -142,7 +139,6 @@ impl Default for RetentionPolicy {
             completed_ttl: Duration::from_secs(24 * 60 * 60),
             pending_ttl: Duration::from_secs(7 * 24 * 60 * 60),
             max_records: 20_000,
-            unresolved_min_retention: Duration::from_secs(60 * 60),
             max_retained_body_bytes: 64 * 1024,
             prune_interval: Duration::from_secs(10 * 60),
         }
@@ -169,10 +165,10 @@ pub struct CapacityExceeded {
     pub unresolved_records: u64,
     /// In-flight rows of this process.
     pub in_flight_records: u64,
-    /// Ordinary domains: when the oldest non-in-flight unresolved row becomes
-    /// evictable (or a short in-flight retry). Browser: earliest eligible
-    /// completed grace/unknown TTL, never an assumed near-term completion.
+    /// Earliest pending expiry, or a retry hint while all writes are live.
     pub retry_after_ms: u64,
+    pub quota_scope: &'static str,
+    pub recovery: &'static str,
 }
 
 impl CapacityExceeded {
@@ -180,12 +176,17 @@ impl CapacityExceeded {
     pub const MESSAGE: &'static str = "the request store is full of requests whose outcome is still pending or unknown; nothing was forwarded, retry later";
 
     pub fn details(&self) -> Value {
-        json!({
+        let mut details = json!({
             "maxRecords": self.max_records,
             "unresolvedRecords": self.unresolved_records,
             "inFlightRecords": self.in_flight_records,
-            "retryAfterMs": self.retry_after_ms,
-        })
+            "quotaScope": self.quota_scope,
+            "recovery": self.recovery,
+        });
+        if self.retry_after_ms > 0 {
+            details["retryAfterMs"] = json!(self.retry_after_ms);
+        }
+        details
     }
 }
 
@@ -265,10 +266,16 @@ pub struct RequestIdempotencyRepository {
     last_prune_ms: AtomicI64,
 }
 
+// The diagnostics reader must identify live claims without opening the writer.
+fn current_process_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| Uuid::new_v4().to_string())
+}
+
 pub fn request_idempotency_repository() -> anyhow::Result<&'static RequestIdempotencyRepository> {
     IDEMPOTENCY_REPOSITORY.get_or_open(
         || Ok(runtime_dir()?.join("management-v2")),
-        |dir| RequestIdempotencyRepository::open(dir, Uuid::new_v4().to_string()),
+        |dir| RequestIdempotencyRepository::open(dir, current_process_id().to_owned()),
     )
 }
 
@@ -278,21 +285,21 @@ impl RequestIdempotencyRepository {
     pub fn clear_browser_records(&self, cutex_session_id: Option<&str>) -> anyhow::Result<BrowserClearCounts> {
         let session_group = cutex_session_id.map(|session| {
             let scope = format!("browser:{}:session:{:x}:owner", "0".repeat(64), Sha256::digest(session.as_bytes()));
-            browser_session_group(&scope).expect("constructed browser session group").to_string()
+            capacity::browser_session_group(&scope).expect("constructed browser session group").to_string()
         });
         self.with_connection(|connection| {
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let transaction = crate::platform::lock_accounting::runtime::Immediate::begin(connection, "idempotency_maintenance")?;
             let (outcome_unknown, abandoned_forwarded): (i64, i64) = transaction.query_row(
                 "SELECT COALESCE(SUM(state='outcome_unknown'),0), COALESCE(SUM(state='forwarded' AND process_instance_id<>?2),0)
                  FROM requests WHERE substr(cutex_session_id,1,8)='browser:'
-                 AND (?1 IS NULL OR substr(cutex_session_id,74,73)=?1)
+                 AND (?1 IS NULL OR browser_session=?1)
                  AND state<>'completed' AND NOT (state='forwarded' AND process_instance_id=?2)",
                 params![session_group, self.process_instance_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             transaction.execute(
                 "DELETE FROM requests WHERE substr(cutex_session_id,1,8)='browser:'
-                 AND (?1 IS NULL OR substr(cutex_session_id,74,73)=?1)
+                 AND (?1 IS NULL OR browser_session=?1)
                  AND state<>'completed' AND NOT (state='forwarded' AND process_instance_id=?2)",
                 params![session_group, self.process_instance_id],
             )?;
@@ -317,10 +324,30 @@ impl RequestIdempotencyRepository {
         );
         self.maybe_prune();
         self.with_connection(|connection| {
-            let mut statement=connection.prepare("SELECT cutex_session_id,body_sha256,state,response_body FROM requests WHERE cutex_session_id LIKE ?1 AND request_id=?2 ORDER BY created_at ASC LIMIT 2")?;
-            let rows=statement.query_map(params![format!("{prefix}%"),request_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?)))?;
-            let mut records=Vec::new();
-            for row in rows {let (scope,body_sha256,state,body)=row?;records.push(BrowserRecord{scope,body_sha256,state,metadata:body.map(|body|serde_json::from_str(&body)).transpose()?});}
+            let mut statement = connection.prepare(
+                "SELECT cutex_session_id,body_sha256,state,response_body FROM requests WHERE request_id=?1
+                   AND cutex_session_id>=?2 AND cutex_session_id<?3
+                 ORDER BY created_at ASC LIMIT 2",
+            )?;
+            // The validated ASCII prefix ends in ':'. Its successor is ';'.
+            let upper = format!("{};", &prefix[..72]);
+            let rows = statement.query_map(params![request_id, prefix, upper], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))
+            })?;
+            let mut records = Vec::new();
+            for row in rows {
+                let (scope, body_sha256, state, body) = row?;
+                records.push(BrowserRecord {
+                    scope, body_sha256, state,
+                    metadata: body.map(|body| serde_json::from_str(&body)).transpose()?,
+                });
+            }
+            if let [record] = records.as_slice() {
+                if record.state == STATE_COMPLETED {
+                    capacity::touch(connection, &record.scope, request_id, &record.body_sha256)?;
+                }
+            }
             Ok(records)
         })
     }
@@ -355,7 +382,7 @@ impl RequestIdempotencyRepository {
     pub fn owner_settle_none(&self, cutex_session_id: &str, request_id: &str) -> anyhow::Result<OwnerRequestLookup> {
         anyhow::ensure!(!cutex_session_id.starts_with("browser:"), "browser rows have their own recovery");
         self.with_connection(|connection| {
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let transaction = crate::platform::lock_accounting::runtime::Immediate::begin(connection, "idempotency_settle")?;
             let body = json!({"contractVersion": 2, "requestId": request_id, "error": {"source": "cutex",
                 "code": "request_fenced", "message": "a late original is blocked; its past outcome could not be confirmed",
                 "retryable": false, "details": {"cutexSessionId": cutex_session_id}}});
@@ -363,8 +390,8 @@ impl RequestIdempotencyRepository {
             let now = now_ms();
             transaction.execute(
                 "INSERT OR IGNORE INTO requests (cutex_session_id, request_id, body_sha256, state, process_instance_id,
-                        created_at, updated_at, response_status, response_reason, response_body, response_sha256)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 409, 'Conflict', ?7, ?8)",
+                        created_at, updated_at, response_status, response_reason, response_body, response_sha256, capacity_class)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 409, 'Conflict', ?7, ?8, 'other')",
                 params![cutex_session_id, request_id, SETTLED_NONE_BODY, STATE_COMPLETED, self.process_instance_id,
                     now, text, sha256_hex(text.as_bytes())],
             )?;
@@ -394,10 +421,9 @@ impl RequestIdempotencyRepository {
         let mut connection = open_connection(&db_path)?;
         secure_sqlite_files(&db_path)?;
         let now = now_ms();
-        if let Err(error) = migrate_legacy_json(&mut connection, &root, &policy, now) {
-            eprintln!("management v2 idempotency: legacy import failed: {error:#}");
-        }
-        prune(&connection, &policy, now)?;
+        // Do not admit retries against an incompletely imported request set.
+        migrate_legacy_json(&mut connection, &root, &policy, now)?;
+        prune(&connection, &policy, now, &process_instance_id)?;
         Ok(Self {
             db_path,
             process_instance_id,
@@ -417,7 +443,7 @@ impl RequestIdempotencyRepository {
         canonical_body: &Value,
     ) -> anyhow::Result<BeginRequest> {
         if method_needs_idempotency(method) {
-            return self.begin(cutex_session_id, request_id, canonical_body);
+            return self.begin_classified(cutex_session_id, request_id, canonical_body, false, method, None);
         }
         Ok(BeginRequest::Forward(RequestClaim {
             cutex_session_id: cutex_session_id.to_string(),
@@ -435,11 +461,50 @@ impl RequestIdempotencyRepository {
         request_id: &str,
         canonical_body: &Value,
     ) -> anyhow::Result<BeginRequest> {
+        self.begin_recoverable(cutex_session_id, request_id, canonical_body, false)
+    }
+
+    pub(super) fn begin_recoverable(
+        &self,
+        cutex_session_id: &str,
+        request_id: &str,
+        canonical_body: &Value,
+        recover_before_native: bool,
+    ) -> anyhow::Result<BeginRequest> {
+        let method = canonical_body.get("method").and_then(Value::as_str).unwrap_or_default();
+        self.begin_classified(cutex_session_id, request_id, canonical_body, recover_before_native, method, None)
+    }
+
+    /// Keep the exact r354 outer script key, including credential isolation.
+    /// The session digest only affects fairness, never replay identity.
+    pub fn begin_browser_script(
+        &self,
+        scope: &str,
+        request_id: &str,
+        canonical: &Value,
+        session: &str,
+    ) -> anyhow::Result<BeginRequest> {
+        let group = format!("session:{:x}:", Sha256::digest(session.as_bytes()));
+        self.begin_classified(scope, request_id, canonical, false, "browser/script", Some(&group))
+    }
+
+    fn begin_classified(
+        &self,
+        cutex_session_id: &str,
+        request_id: &str,
+        canonical_body: &Value,
+        recover_before_native: bool,
+        method: &str,
+        script_group: Option<&str>,
+    ) -> anyhow::Result<BeginRequest> {
+        let domain = capacity::class(cutex_session_id, method);
+        let lane = browser_capacity::lane(cutex_session_id, method);
+        let group = script_group.or_else(|| capacity::browser_session_group(cutex_session_id));
         let body_sha256 = canonical_request_sha256(canonical_body)?;
         self.maybe_prune();
         self.with_connection(|connection| {
             let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                crate::platform::lock_accounting::runtime::Immediate::begin(connection, "request_idempotency")?;
             let existing = transaction
                 .query_row(
                     "SELECT body_sha256, state, process_instance_id, response_status,
@@ -463,7 +528,11 @@ impl RequestIdempotencyRepository {
             let outcome = match existing {
                 Some(row) if row.body_sha256 != body_sha256 => BeginRequest::Conflict,
                 Some(row) if row.state == STATE_COMPLETED => {
-                    BeginRequest::Completed(replayed_response(request_id, row)?)
+                    let response = replayed_response(request_id, row)?;
+                    if domain == "browser" {
+                        capacity::touch(&transaction, cutex_session_id, request_id, &body_sha256)?;
+                    }
+                    BeginRequest::Completed(response)
                 }
                 Some(row)
                     if row.state == STATE_FORWARDED
@@ -471,9 +540,27 @@ impl RequestIdempotencyRepository {
                 {
                     BeginRequest::InProgress
                 }
+                Some(_) if recover_before_native => {
+                    transaction.execute(
+                        "UPDATE requests SET state = ?3, process_instance_id = ?4, updated_at = ?5,
+                                response_status = NULL, response_reason = NULL, response_body = NULL,
+                                response_sha256 = NULL
+                         WHERE cutex_session_id = ?1 AND request_id = ?2",
+                        params![cutex_session_id, request_id, STATE_FORWARDED, self.process_instance_id, now],
+                    )?;
+                    BeginRequest::Forward(RequestClaim {
+                        cutex_session_id: cutex_session_id.to_owned(),
+                        request_id: request_id.to_owned(),
+                        body_sha256: body_sha256.clone(),
+                        process_instance_id: self.process_instance_id.clone(),
+                        durable: true,
+                        browser_settled: Arc::new(OnceLock::new()),
+                    })
+                }
                 Some(row) if row.state == STATE_FORWARDED => {
                     transaction.execute(
-                        "UPDATE requests SET state = ?3, updated_at = ?4,
+                        "UPDATE requests SET state = ?3,
+                                updated_at = CASE WHEN capacity_class='browser' THEN updated_at ELSE ?4 END,
                                 response_status = NULL, response_reason = NULL,
                                 response_body = NULL, response_sha256 = NULL
                          WHERE cutex_session_id = ?1 AND request_id = ?2",
@@ -485,26 +572,31 @@ impl RequestIdempotencyRepository {
                 // Room is made (or refused) in this same write transaction,
                 // so concurrent admissions cannot overshoot the cap. A
                 // refusal still commits the completed rows evicted on the way.
-                None => match reserve_capacity(
+                None => match capacity::reserve(
                     &transaction,
                     &self.policy,
                     &self.process_instance_id,
                     now,
-                    cutex_session_id,
+                    domain,
+                    lane,
+                    group,
                 )? {
                     Some(full) => BeginRequest::CapacityExceeded(full),
                     None => {
                         transaction.execute(
                             "INSERT INTO requests (cutex_session_id, request_id, body_sha256,
-                                    state, process_instance_id, created_at, updated_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                                    state, process_instance_id, created_at, updated_at, capacity_class, browser_lane, browser_session)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
                             params![
                                 cutex_session_id,
                                 request_id,
                                 body_sha256,
                                 STATE_FORWARDED,
                                 self.process_instance_id,
-                                now
+                                now,
+                                domain,
+                                lane,
+                                group
                             ],
                         )?;
                         BeginRequest::Forward(RequestClaim {
@@ -530,6 +622,11 @@ impl RequestIdempotencyRepository {
         reason: &str,
         body: Value,
     ) -> anyhow::Result<()> {
+        self.complete_with_notice(claim, status, reason, body, None)
+    }
+
+    pub(super) fn complete_with_notice(&self, claim: &RequestClaim, status: u16, reason: &str, body: Value,
+        notice: Option<&crate::agent_bus::operation_notices::Fact>) -> anyhow::Result<()> {
         if !claim.durable {
             return Ok(());
         }
@@ -561,6 +658,13 @@ impl RequestIdempotencyRepository {
             }) {
                 metadata["approvalId"] = json!(id);
             }
+            if metadata["status"] == "failed" {
+                if let Some(details) = metadata["error"]["code"].as_str().and_then(|code| {
+                    crate::browser_relay::click_dialog::input_refusal_details(code, &body["details"])
+                }) {
+                    metadata["details"] = details;
+                }
+            }
             metadata
         } else {
             body
@@ -571,7 +675,7 @@ impl RequestIdempotencyRepository {
         if !settle_browser_claim(claim) {
             return Ok(());
         }
-        self.update_claim(claim, |connection| {
+        let update = |connection: &Connection| -> anyhow::Result<usize> {
             Ok(connection.execute(
                 "UPDATE requests SET state = ?5, updated_at = ?6, response_status = ?7,
                         response_reason = ?8, response_body = ?9, response_sha256 = ?10
@@ -590,11 +694,31 @@ impl RequestIdempotencyRepository {
                     sha
                 ],
             )?)
-        })
+        };
+        if let Some(notice) = notice {
+            self.with_connection(|connection| {
+                let tx = crate::platform::lock_accounting::runtime::Immediate::begin(connection, "idempotency_notice")?;
+                anyhow::ensure!(update(&tx)? == 1, "idempotency claim no longer exists or its ownership changed");
+                crate::agent_bus::operation_notices::append(&tx, notice)?;
+                tx.commit()?;
+                Ok(())
+            })
+        } else {
+            self.update_claim(claim, update)
+        }
     }
 
     pub fn mark_outcome_unknown(&self, claim: &RequestClaim) -> anyhow::Result<()> {
         self.mark_unknown_with_metadata(claim, None)
+    }
+
+    pub(super) fn record_operation_notice(&self, fact: &crate::agent_bus::operation_notices::Fact) -> anyhow::Result<()> {
+        self.with_connection(|connection| {
+            let tx = crate::platform::lock_accounting::runtime::Immediate::begin(connection, "idempotency_notice")?;
+            crate::agent_bus::operation_notices::append(&tx, fact)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Diagnostic metadata is not a replayable response. The state, CAS,
@@ -678,7 +802,7 @@ impl RequestIdempotencyRepository {
     pub fn prune_now(&self) -> anyhow::Result<()> {
         let now = now_ms();
         self.last_prune_ms.store(now, Ordering::Relaxed);
-        self.with_connection(|connection| prune(connection, &self.policy, now))
+        self.with_connection(|connection| prune(connection, &self.policy, now, &self.process_instance_id))
     }
 
     #[cfg(test)]
@@ -716,7 +840,7 @@ impl RequestIdempotencyRepository {
         {
             return;
         }
-        if let Err(error) = self.with_connection(|connection| prune(connection, &self.policy, now))
+        if let Err(error) = self.with_connection(|connection| prune(connection, &self.policy, now, &self.process_instance_id))
         {
             eprintln!("management v2 idempotency: prune failed: {error:#}");
         }
@@ -795,7 +919,7 @@ fn replayed_response(request_id: &str, row: ExistingRow) -> anyhow::Result<Store
 }
 
 fn open_connection(path: &Path) -> anyhow::Result<Connection> {
-    let connection = Connection::open(path).with_context(|| {
+    let mut connection = Connection::open(path).with_context(|| {
         format!(
             "failed to open management v2 idempotency database: {}",
             path.display()
@@ -821,14 +945,23 @@ fn open_connection(path: &Path) -> anyhow::Result<Connection> {
             response_sha256 TEXT,
             PRIMARY KEY (cutex_session_id, request_id)
         );
-        CREATE INDEX IF NOT EXISTS requests_updated_at ON requests (updated_at);",
+        CREATE INDEX IF NOT EXISTS requests_updated_at ON requests (updated_at);
+        CREATE TABLE IF NOT EXISTS claude_fork_jobs (
+            source TEXT PRIMARY KEY, target TEXT NOT NULL UNIQUE, request_id TEXT NOT NULL,
+            body_sha256 TEXT NOT NULL, intent TEXT NOT NULL, result TEXT, updated_at INTEGER NOT NULL,
+            next_check INTEGER NOT NULL DEFAULT 0
+        );",
     )?;
+    capacity::migrate(&mut connection)?;
+    browser_capacity::migrate(&mut connection)?;
     Ok(connection)
 }
 
-fn prune(connection: &Connection, policy: &RetentionPolicy, now: i64) -> anyhow::Result<()> {
+fn prune(connection: &Connection, policy: &RetentionPolicy, now: i64, process: &str) -> anyhow::Result<()> {
     connection.execute(
         "DELETE FROM requests WHERE state = 'completed' AND
+         (response_status = 200 OR NOT EXISTS (SELECT 1 FROM claude_fork_jobs j
+            WHERE j.source=requests.cutex_session_id AND j.request_id=requests.request_id)) AND
          ((substr(cutex_session_id,1,8) <> 'browser:' AND updated_at < ?1)
           OR (substr(cutex_session_id,1,8) = 'browser:' AND updated_at < ?2))",
         params![
@@ -838,201 +971,25 @@ fn prune(connection: &Connection, policy: &RetentionPolicy, now: i64) -> anyhow:
     )?;
     connection.execute(
         "DELETE FROM requests WHERE state <> 'completed' AND
+         (state <> 'forwarded' OR process_instance_id <> ?3) AND
+         NOT EXISTS (SELECT 1 FROM claude_fork_jobs j
+            WHERE j.source=requests.cutex_session_id AND j.request_id=requests.request_id) AND
          ((substr(cutex_session_id,1,8) <> 'browser:' AND updated_at < ?1)
           OR (substr(cutex_session_id,1,8) = 'browser:' AND updated_at < ?2))",
         params![
             now - policy.pending_ttl.as_millis() as i64,
-            now - 7 * 24 * 60 * 60 * 1000
+            now - BROWSER_UNRESOLVED_TTL_MS,
+            process
         ],
     )?;
-    // The cap only ever drops completed rows; unresolved rows leave by their
-    // TTL (or, under admission pressure, see `reserve_capacity`).
-    let excess = ordinary_record_count(connection)? - policy.max_records as i64;
-    if excess > 0 {
-        evict_oldest_completed(connection, excess, now)?;
+    connection.execute("DELETE FROM claude_fork_jobs WHERE result IS NOT NULL AND updated_at < ?1
+        AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.cutex_session_id=claude_fork_jobs.source
+        AND r.request_id=claude_fork_jobs.request_id AND r.body_sha256=claude_fork_jobs.body_sha256)",
+        [now-60_000])?;
+    for domain in ["owner", "other"] {
+        capacity::trim(connection, domain, policy.max_records as i64)?;
     }
     Ok(())
-}
-
-fn ordinary_record_count(connection: &Connection) -> anyhow::Result<i64> {
-    Ok(connection.query_row(
-        "SELECT COUNT(*) FROM requests WHERE substr(cutex_session_id,1,8) <> 'browser:'",
-        [],
-        |row| row.get(0),
-    )?)
-}
-
-fn evict_oldest_completed(connection: &Connection, limit: i64, _now: i64) -> anyhow::Result<i64> {
-    Ok(connection.execute(
-        "DELETE FROM requests WHERE rowid IN
-            (SELECT rowid FROM requests WHERE state = 'completed'
-             AND substr(cutex_session_id,1,8) <> 'browser:'
-             ORDER BY updated_at ASC LIMIT ?1)",
-        params![limit],
-    )? as i64)
-}
-
-/// Rows a capacity-pressed admission may evict after the completed ones:
-/// outcome-unknown rows and rows another (by now dead) process left
-/// `forwarded`, once older than `unresolved_min_retention`.
-const STALE_UNRESOLVED: &str =
-    "(state = 'outcome_unknown' OR (state = 'forwarded' AND process_instance_id <> ?1))";
-
-// New scopes retain the original credential/session lookup prefix (73 bytes)
-// and append session:<SHA256(session)>:<device>. This adds cross-credential,
-// cross-device fairness without altering the SQLite schema or old replay keys.
-// Legacy rows remain protected and count against the global browser budget.
-fn browser_session_group(scope: &str) -> Option<&str> {
-    let suffix = scope.get(73..)?;
-    let digest = suffix.strip_prefix("session:")?.get(..64)?;
-    (digest.bytes().all(|b| b.is_ascii_hexdigit()) && suffix.as_bytes().get(72) == Some(&b':'))
-        .then(|| &suffix[..73])
-}
-
-fn reserve_browser_capacity(
-    connection: &Connection,
-    policy: &RetentionPolicy,
-    process_instance_id: &str,
-    now: i64,
-    scope: &str,
-) -> anyhow::Result<Option<CapacityExceeded>> {
-    // Admission applies browser TTL immediately, not up to one prune interval
-    // after the retry time returned below. No unresolved row leaves early.
-    connection.execute(
-        "DELETE FROM requests WHERE substr(cutex_session_id,1,8) = 'browser:'
-         AND state <> 'completed' AND updated_at <= ?1",
-        params![now - BROWSER_UNRESOLVED_TTL_MS],
-    )?;
-    let global_cap = MAX_BROWSER_RECORDS.min(policy.max_records.max(1));
-    if let Some(group) = browser_session_group(scope) {
-        let cap = MAX_BROWSER_SESSION_UNRESOLVED.min(global_cap);
-        let (unresolved, in_flight, eligible_at): (i64, i64, Option<i64>) = connection.query_row(
-            "SELECT COUNT(*),
-             COALESCE(SUM(state = 'forwarded' AND process_instance_id = ?2),0),
-             MIN(updated_at + ?3)
-             FROM requests WHERE substr(cutex_session_id,1,8) = 'browser:'
-             AND substr(cutex_session_id,74,73) = ?1 AND state <> 'completed'",
-            params![group, process_instance_id, BROWSER_UNRESOLVED_TTL_MS],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        if unresolved >= cap as i64 {
-            return Ok(Some(CapacityExceeded {
-                max_records: cap,
-                unresolved_records: unresolved as u64,
-                in_flight_records: in_flight as u64,
-                retry_after_ms: eligible_at.unwrap_or(now).saturating_sub(now).max(1) as u64,
-            }));
-        }
-    }
-    let groups = browser_session_group(scope)
-        .map(|group| (Some(group), MAX_BROWSER_SESSION_RECORDS.min(global_cap)))
-        .into_iter()
-        .chain(std::iter::once((None, global_cap)));
-    for (group, cap) in groups {
-        let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM requests WHERE substr(cutex_session_id,1,8) = 'browser:'
-             AND (?1 IS NULL OR substr(cutex_session_id,74,73) = ?1)",
-            params![group], |row| row.get(0),
-        )?;
-        let excess = count - cap as i64 + 1;
-        if excess <= 0 { continue; }
-        let evicted = connection.execute(
-            "DELETE FROM requests WHERE rowid IN (
-             SELECT rowid FROM requests WHERE substr(cutex_session_id,1,8) = 'browser:'
-             AND (?1 IS NULL OR substr(cutex_session_id,74,73) = ?1)
-             AND state = 'completed' AND updated_at <= ?2
-             ORDER BY updated_at ASC LIMIT ?3)",
-            params![group, now - BROWSER_COMPLETED_GRACE_MS, excess],
-        )?;
-        if evicted as i64 >= excess { continue; }
-        let (unresolved, in_flight, eligible_at): (i64, i64, i64) = connection.query_row(
-            "SELECT COALESCE(SUM(state <> 'completed'),0),
-             COALESCE(SUM(state = 'forwarded' AND process_instance_id = ?2),0),
-             MIN(updated_at + CASE WHEN state = 'completed' THEN ?3 ELSE ?4 END)
-             FROM requests WHERE substr(cutex_session_id,1,8) = 'browser:'
-             AND (?1 IS NULL OR substr(cutex_session_id,74,73) = ?1)",
-            params![group, process_instance_id, BROWSER_COMPLETED_GRACE_MS, BROWSER_UNRESOLVED_TTL_MS],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        return Ok(Some(CapacityExceeded {
-            max_records: cap,
-            unresolved_records: unresolved as u64,
-            in_flight_records: in_flight as u64,
-            // Based on the current store, not a promise an in-flight request
-            // will finish soon. A completion may permit an earlier retry.
-            retry_after_ms: eligible_at.saturating_sub(now).max(1) as u64,
-        }));
-    }
-    Ok(None)
-}
-
-/// Makes room for one new row inside the caller's write transaction:
-/// completed rows first (oldest first), then stale unresolved rows past
-/// their minimum retention. `Some` (nothing to admit) when only rows that
-/// still protect a retry remain.
-fn reserve_capacity(
-    connection: &Connection,
-    policy: &RetentionPolicy,
-    process_instance_id: &str,
-    now: i64,
-    scope: &str,
-) -> anyhow::Result<Option<CapacityExceeded>> {
-    if scope.starts_with("browser:") {
-        return reserve_browser_capacity(connection, policy, process_instance_id, now, scope);
-    }
-    let max_records = policy.max_records.max(1) as i64;
-    let mut excess = ordinary_record_count(connection)? - max_records + 1;
-    if excess <= 0 {
-        return Ok(None);
-    }
-    excess -= evict_oldest_completed(connection, excess, now)?;
-    if excess <= 0 {
-        return Ok(None);
-    }
-    let cutoff = now - policy.unresolved_min_retention.as_millis() as i64;
-    let evicted = connection.execute(
-        &format!(
-            "DELETE FROM requests WHERE rowid IN
-                (SELECT rowid FROM requests WHERE {STALE_UNRESOLVED} AND updated_at < ?2
-                 AND substr(cutex_session_id,1,8) <> 'browser:'
-                 ORDER BY updated_at ASC LIMIT ?3)"
-        ),
-        params![process_instance_id, cutoff, excess],
-    )? as i64;
-    if evicted > 0 {
-        eprintln!(
-            "management v2 idempotency: store full of unresolved requests; evicted {evicted} outcome-unknown record(s) older than {}s (a replay of those requestIds is no longer deduplicated)",
-            policy.unresolved_min_retention.as_secs()
-        );
-    }
-    excess -= evicted;
-    if excess <= 0 {
-        return Ok(None);
-    }
-    let (unresolved, in_flight): (i64, i64) = connection.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(state = 'forwarded' AND process_instance_id = ?1), 0)
-         FROM requests WHERE state <> 'completed' AND substr(cutex_session_id,1,8) <> 'browser:'",
-        params![process_instance_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let oldest_stale: Option<i64> = connection.query_row(
-        &format!("SELECT MIN(updated_at) FROM requests WHERE {STALE_UNRESOLVED} AND substr(cutex_session_id,1,8) <> 'browser:'"),
-        params![process_instance_id],
-        |row| row.get(0),
-    )?;
-    let retention = policy.unresolved_min_retention.as_millis() as i64;
-    let retry_after_ms = oldest_stale
-        .map(|oldest| (oldest + retention - now).clamp(1_000, retention.max(1_000)))
-        .unwrap_or(1_000);
-    eprintln!(
-        "management v2 idempotency: refusing a new request, {unresolved} unresolved record(s) ({in_flight} in flight) fill the {max_records}-record store"
-    );
-    Ok(Some(CapacityExceeded {
-        max_records: max_records as usize,
-        unresolved_records: unresolved as u64,
-        in_flight_records: in_flight as u64,
-        retry_after_ms: retry_after_ms as u64,
-    }))
 }
 
 #[derive(Deserialize)]
@@ -1064,112 +1021,191 @@ struct LegacyResponse<'a> {
     body: &'a RawValue,
 }
 
-/// Imports still-relevant rows of the legacy JSON store, then renames it to
-/// `.bak`. Bodies stay borrowed from the file bytes (no `Value` tree), so a
-/// 200 MB file costs ~its size in memory once.
+/// Borrow retained bodies from the input buffer. JSON decoding, time parsing,
+/// filtering and hashing (including oversized replies) must precede BEGIN.
+struct LegacyRow<'a> {
+    entry: LegacyEntry<'a>,
+    created: i64,
+    updated: i64,
+    response_sha: Option<String>,
+    body: Option<&'a str>,
+}
+
+fn prepare_legacy<'a>(
+    bytes: &'a [u8],
+    policy: &RetentionPolicy,
+    now: i64,
+) -> serde_json::Result<Vec<LegacyRow<'a>>> {
+    let store = serde_json::from_slice::<LegacyStore<'a>>(bytes)?;
+    let completed_cutoff = now - policy.completed_ttl.as_millis() as i64;
+    let pending_cutoff = now - policy.pending_ttl.as_millis() as i64;
+    Ok(store.entries.into_values().filter_map(|mut entry| {
+        let created = parse_ms(&entry.created_at)?;
+        let updated = parse_ms(&entry.updated_at)?;
+        let (response_sha, body) = match entry.state.as_str() {
+            STATE_COMPLETED if updated >= completed_cutoff => {
+                let raw = entry.response.as_ref()?.body.get();
+                (Some(sha256_hex(raw.as_bytes())),
+                 (raw.len() <= policy.max_retained_body_bytes).then_some(raw))
+            }
+            STATE_FORWARDED | STATE_OUTCOME_UNKNOWN if updated >= pending_cutoff => {
+                entry.response = None;
+                (None, None)
+            }
+            _ => return None,
+        };
+        Some(LegacyRow { entry, created, updated, response_sha, body })
+    }).collect())
+}
+
+fn legacy_head(db: &Connection) -> anyhow::Result<(i64, Option<String>)> {
+    Ok(db.query_row(
+        "SELECT generation, source FROM legacy_json_import WHERE singleton=1",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+enum LegacyAttempt {
+    Busy,
+    Stale,
+    Committed(usize),
+}
+
+/// No filesystem calls here. Only a failed BEGIN may take the busy retry path.
+/// The receipt and imported rows either both commit or both roll back.
+fn commit_legacy(
+    db: &mut Connection, generation: i64, source: &str, rows: &[LegacyRow<'_>],
+) -> anyhow::Result<LegacyAttempt> {
+    let tx = match crate::platform::lock_accounting::runtime::Immediate::begin(
+        db, "idempotency_maintenance",
+    ) {
+        Ok(tx) => tx,
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            return Ok(LegacyAttempt::Busy),
+        Err(e) => return Err(e.into()),
+    };
+    let (current, committed) = legacy_head(&tx)?;
+    if current != generation {
+        return Ok(LegacyAttempt::Stale);
+    }
+    if committed.as_deref() == Some(source) {
+        // A previous process committed but died before the backup rename.
+        return Ok(LegacyAttempt::Committed(0));
+    }
+    let mut imported = 0;
+    {
+        let mut insert = tx.prepare(
+            "INSERT OR IGNORE INTO requests (cutex_session_id, request_id, body_sha256,
+                state, process_instance_id, created_at, updated_at, response_status,
+                response_reason, response_body, response_sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        for row in rows {
+            let entry = &row.entry;
+            let response = entry.response.as_ref();
+            imported += insert.execute(params![
+                entry.cutex_session_id, entry.request_id, entry.body_sha256, entry.state,
+                entry.process_instance_id, row.created, row.updated,
+                response.map(|r| r.status), response.map(|r| r.reason.as_str()),
+                row.body, row.response_sha,
+            ])?;
+        }
+    }
+    tx.execute(
+        "UPDATE legacy_json_import SET generation=?1, source=?2 WHERE singleton=1",
+        params![current.checked_add(1).context("legacy generation overflow")?, source],
+    )?;
+    tx.commit()?;
+    Ok(LegacyAttempt::Committed(imported))
+}
+
+#[cfg(test)]
+thread_local! {
+    static LEGACY_PREPARED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static LEGACY_COMMITTED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 fn migrate_legacy_json(
     connection: &mut Connection,
     root: &Path,
     policy: &RetentionPolicy,
     now: i64,
 ) -> anyhow::Result<()> {
-    let legacy = root.join(LEGACY_JSON_FILE);
-    if !legacy.exists() {
+    use super::storage_cleanup_fs as files;
+    use std::io::Read;
+    let legacy = Path::new(LEGACY_JSON_FILE);
+    if !root.join(legacy).try_exists()? {
         return Ok(());
     }
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Another process may have imported and renamed it meanwhile.
-    let bytes = match fs::read(&legacy) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut imported = 0usize;
-    let mut skipped = 0usize;
-    match serde_json::from_slice::<LegacyStore<'_>>(&bytes) {
-        Ok(store) => {
-            let completed_cutoff = now - policy.completed_ttl.as_millis() as i64;
-            let pending_cutoff = now - policy.pending_ttl.as_millis() as i64;
-            let mut statement = transaction.prepare(
-                "INSERT OR IGNORE INTO requests (cutex_session_id, request_id, body_sha256,
-                        state, process_instance_id, created_at, updated_at, response_status,
-                        response_reason, response_body, response_sha256)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
-            for entry in store.entries.into_values() {
-                let (Some(created_at), Some(updated_at)) =
-                    (parse_ms(&entry.created_at), parse_ms(&entry.updated_at))
-                else {
-                    skipped += 1;
-                    continue;
-                };
-                let state = match entry.state.as_str() {
-                    STATE_COMPLETED if updated_at >= completed_cutoff => STATE_COMPLETED,
-                    STATE_FORWARDED if updated_at >= pending_cutoff => STATE_FORWARDED,
-                    STATE_OUTCOME_UNKNOWN if updated_at >= pending_cutoff => STATE_OUTCOME_UNKNOWN,
-                    _ => {
-                        skipped += 1;
-                        continue;
-                    }
-                };
-                let response = entry.response.filter(|_| state == STATE_COMPLETED);
-                if state == STATE_COMPLETED && response.is_none() {
-                    skipped += 1;
-                    continue;
-                }
-                let (status, reason, body, sha) = match &response {
-                    Some(response) => {
-                        let raw = response.body.get();
-                        (
-                            Some(response.status),
-                            Some(response.reason.as_str()),
-                            (raw.len() <= policy.max_retained_body_bytes).then_some(raw),
-                            Some(sha256_hex(raw.as_bytes())),
-                        )
-                    }
-                    None => (None, None, None, None),
-                };
-                statement.execute(params![
-                    entry.cutex_session_id,
-                    entry.request_id,
-                    entry.body_sha256,
-                    state,
-                    entry.process_instance_id,
-                    created_at,
-                    updated_at,
-                    status,
-                    reason,
-                    body,
-                    sha
-                ])?;
-                imported += 1;
+    // Additive only. Older SQLite readers still see exactly the requests
+    // table they expect. Leave the original JSON in place until COMMIT.
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS legacy_json_import (
+             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+             generation INTEGER NOT NULL, source TEXT
+         );
+         INSERT OR IGNORE INTO legacy_json_import VALUES(1,0,NULL);"
+    )?;
+    let mut remaining = BUSY_TIMEOUT;
+    'reload: for _ in 0..16 {
+        let (generation, _) = legacy_head(connection)?;
+        let Some(before) = files::archive_entry(root, legacy)? else { return Ok(()) };
+        let mut bytes = Vec::new();
+        let Some(mut file) = files::open_archive_rollout_if_exists(root, legacy)? else {
+            continue;
+        };
+        file.read_to_end(&mut bytes)?;
+        drop(file);
+        let source = format!("{}:{}", serde_json::to_string(&before)?, sha256_hex(&bytes));
+        let rows = match prepare_legacy(&bytes, policy, now) {
+            Ok(rows) => rows,
+            Err(error) => {
+                eprintln!("management v2 idempotency: invalid legacy JSON ({error}); keeping it as .bak");
+                Vec::new()
             }
+        };
+        #[cfg(test)]
+        if let Some(hook) = LEGACY_PREPARED.take() { hook(); }
+        let imported = loop {
+            // Never queue for a writer with a stale file observation. The
+            // same-directory identity includes file ID, length and mtime.
+            if files::archive_entry(root, legacy)?.as_ref() != Some(&before) {
+                continue 'reload;
+            }
+            connection.busy_timeout(Duration::ZERO)?;
+            let attempt = commit_legacy(connection, generation, &source, &rows);
+            connection.busy_timeout(BUSY_TIMEOUT)?;
+            match attempt? {
+                LegacyAttempt::Committed(n) => break n,
+                LegacyAttempt::Stale => continue 'reload,
+                LegacyAttempt::Busy => {
+                    anyhow::ensure!(!remaining.is_zero(), "legacy import writer remained busy");
+                    let start = std::time::Instant::now();
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                    remaining = remaining.saturating_sub(start.elapsed());
+                }
+            }
+        };
+        drop(rows);
+        drop(bytes);
+        #[cfg(test)]
+        if let Some(hook) = LEGACY_COMMITTED.take() { hook(); }
+        let mut backup = PathBuf::from(format!("{LEGACY_JSON_FILE}.bak"));
+        if root.join(&backup).try_exists()? {
+            backup = PathBuf::from(format!("{LEGACY_JSON_FILE}.{now}.{}.bak", Uuid::new_v4()));
         }
-        Err(error) => {
-            eprintln!(
-                "management v2 idempotency: legacy store {} is unreadable ({error}); keeping it as .bak",
-                legacy.display()
-            );
+        // Identity-checked, no-replace rename. Never move another generation
+        // into this backup or overwrite an existing rollback copy.
+        if let Err(error) = files::publish_archive_file(root, legacy, &backup, &before) {
+            if files::archive_entry(root, legacy)?.as_ref() != Some(&before) {
+                continue;
+            }
+            return Err(error.context("archive committed legacy idempotency store"));
         }
+        eprintln!("management v2 idempotency: imported {imported} records; kept {}", backup.display());
+        return Ok(());
     }
-    transaction.commit()?;
-    drop(bytes);
-    let mut backup = root.join(format!("{LEGACY_JSON_FILE}.bak"));
-    if backup.exists() {
-        backup = root.join(format!("{LEGACY_JSON_FILE}.{now}.bak"));
-    }
-    fs::rename(&legacy, &backup).with_context(|| {
-        format!(
-            "failed to rename legacy idempotency store to {}",
-            backup.display()
-        )
-    })?;
-    eprintln!(
-        "management v2 idempotency: imported {imported} recent records from {} ({skipped} expired/skipped); kept as {}",
-        legacy.display(),
-        backup.display()
-    );
-    Ok(())
+    anyhow::bail!("legacy idempotency source kept changing")
 }
 
 fn parse_ms(value: &str) -> Option<i64> {
@@ -1212,17 +1248,20 @@ fn secure_file(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Creates `path` with mode 0600 when missing (an existing file is left as is;
-/// [`secure_sqlite_files`] tightens it).
+/// Publish the private file before SQLite opens it. Opening and closing an
+/// existing inode would drop locks held by a concurrent first initializer.
+#[cfg(unix)]
 fn create_private_file(path: &Path) -> anyhow::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
+    crate::platform::sqlite_file::secure(path, true)
+        .with_context(|| format!("failed to prepare {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> anyhow::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
         .open(path)
         .with_context(|| format!("failed to create {}", path.display()))?;
     Ok(())
@@ -1245,7 +1284,101 @@ fn secure_sqlite_files(db_path: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod legacy;
+    mod capacity;
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_idempotency_first_open_preserves_existing_locks() {
+        let home = PathBuf::from(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
+        assert!(home.join(".cutex-test-private-home").is_file());
+        let path = home.join(format!("{}.sqlite3", Uuid::new_v4()));
+        create_private_file(&path).unwrap();
+        crate::platform::sqlite_lock_tests::assert_write_lock(&path, || {
+            create_private_file(&path).unwrap()
+        });
+    }
+
+    // Only the isolated child initializes the process-wide trace and injects latency.
+    #[test]
+    fn request_transaction_over_50ms_reaches_runtime_gate() {
+        const CHILD: &str = "CUTEX_TEST_C3_IDEMPOTENCY_CHILD";
+        if crate::config::env::var_os(CHILD).is_some() {
+            crate::platform::lock_accounting::runtime::start().unwrap();
+            let root = PathBuf::from(crate::config::env::var_os("CUTEX_TEST_LOCK_TRACE_DIR").unwrap());
+            let repo = RequestIdempotencyRepository::open(root.join("db"), "child".into()).unwrap();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = hits.clone();
+            repo.with_connection(|db| {
+                db.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                    if table == "requests" {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(51));
+                    }
+                }))?;
+                Ok(())
+            }).unwrap();
+            let result = repo.begin_for_method("cutex/userInput/submit", "scope", "id", &json!({})).unwrap();
+            assert!(matches!(result, BeginRequest::Forward(_)));
+            assert_eq!(hits.load(Ordering::Relaxed), 1);
+            let pid = std::process::id();
+            fs::File::create_new(root.join(format!("stop-{pid}"))).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            let path = root.join(format!("{pid}.jsonl"));
+            loop {
+                let text = fs::read_to_string(&path).unwrap();
+                if text.ends_with('\n') && text.contains("\"event\":\"end\"") { break; }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return;
+        }
+
+        let root = temp_root("c3-idempotency");
+        fs::create_dir_all(&root).unwrap();
+        fs::File::create_new(root.join(crate::config::paths::PRIVATE_HOME_MARKER)).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "management::v2::request_idempotency::tests::request_transaction_over_50ms_reaches_runtime_gate"])
+            .env_remove(crate::config::env::current_name(CHILD).as_ref())
+            .env(CHILD, "1").env_remove("TETHYS_UNE_TEST_PRIVATE_HOME").env("CUTEX_TEST_PRIVATE_HOME", &root)
+            .env("HOME", &root).env_remove("TETHYS_UNE_TEST_LOCK_TRACE_DIR").env("CUTEX_TEST_LOCK_TRACE_DIR", &root)
+            .env_remove("TETHYS_UNE_TEST_LOCK_TRACE_PID").env_remove("CUTEX_TEST_LOCK_TRACE_PID").spawn().unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        let text = fs::read_to_string(root.join(format!("{pid}.jsonl"))).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let rows: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let event = rows.iter().find(|r| r["lock"] == "request_idempotency").expect("missing request transaction");
+        assert_eq!(event["mode"], "transaction");
+        assert!(event["holdNs"].as_u64().unwrap() > 50_000_000);
+        let tail = rows.last().unwrap();
+        assert_eq!(tail["dropped"], 0);
+        assert!(tail["over"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn managed_worktree_may_resume_only_the_original_body_before_native_creation() {
+        let root = temp_root("managed-worktree");
+        let original = json!({"worktree":{"baseSha":"a".repeat(40)}});
+        let changed = json!({"worktree":{"baseSha":"b".repeat(40)}});
+        let first = RequestIdempotencyRepository::open(&root, "first".into()).unwrap();
+        assert!(matches!(first.begin("scope", "fork", &original).unwrap(), BeginRequest::Forward(_)));
+        drop(first);
+        let restarted = RequestIdempotencyRepository::open(&root, "restarted".into()).unwrap();
+        assert!(matches!(restarted.begin_recoverable("scope", "fork", &changed, true).unwrap(), BeginRequest::Conflict));
+        let BeginRequest::Forward(claim) = restarted.begin_recoverable("scope", "fork", &original, true).unwrap()
+            else { panic!("the reserved checkout can resume") };
+        restarted.mark_outcome_unknown(&claim).unwrap();
+        assert!(matches!(restarted.begin_recoverable("scope", "fork", &original, false).unwrap(), BeginRequest::OutcomeUnknown));
+        let BeginRequest::Forward(claim) = restarted.begin_recoverable("scope", "fork", &original, true).unwrap()
+            else { panic!("the pre-native failure can retry") };
+        restarted.complete(&claim, 200, "OK", json!({"created":true})).unwrap();
+        assert!(matches!(restarted.begin_recoverable("scope", "fork", &original, true).unwrap(), BeginRequest::Completed(_)));
+        drop(restarted);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn browser_clear_is_namespace_and_session_scoped_and_allows_reexecution() {
         let root = temp_root("browser-clear");
@@ -1456,7 +1589,6 @@ mod tests {
                 max_records: 2,
                 completed_ttl: Duration::from_secs(1),
                 pending_ttl: Duration::from_secs(1),
-                unresolved_min_retention: Duration::from_secs(1),
                 ..Default::default()
             },
         )
@@ -1488,10 +1620,6 @@ mod tests {
             repo.begin("other-domain", "new", &json!({})).unwrap(),
             BeginRequest::Forward(_)
         ));
-        assert!(matches!(
-            repo.begin("browser:other", "new", &json!({})).unwrap(),
-            BeginRequest::CapacityExceeded(_)
-        ));
         let BeginRequest::Completed(response) = repo
             .begin("browser:scope", "done", &json!({"op":"screenshot"}))
             .unwrap()
@@ -1507,12 +1635,11 @@ mod tests {
                 .unwrap(),
             BeginRequest::OutcomeUnknown
         );
-        backdate(&repo, "done", 11 * 60);
         assert!(matches!(
             repo.begin("browser:other", "new", &json!({})).unwrap(),
             BeginRequest::Forward(_)
         ));
-        assert!(!rows(&repo).iter().any(|(id, _)| id == "done"));
+        assert!(rows(&repo).contains(&row("done", "completed")));
         assert!(rows(&repo).contains(&row("lost", "outcome_unknown")));
         assert!(matches!(
             repo.begin("other-domain", "another", &json!({})).unwrap(),
@@ -1547,7 +1674,7 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
     #[test]
-    fn browser_quota_is_per_session_across_devices_and_credentials_with_honest_retry() {
+    fn browser_quota_is_per_session_across_devices_and_credentials() {
         let root = temp_root("browser-session-cap");
         let repo = RequestIdempotencyRepository::open(&root, "p".into()).unwrap();
         let session = "c".repeat(64);
@@ -1567,25 +1694,12 @@ mod tests {
             Ok(())
         }).unwrap();
         backdate(&repo, "fixture-0", 6 * 24 * 60 * 60);
-        let BeginRequest::CapacityExceeded(full) = repo.begin(&rotated, "new", &json!({})).unwrap() else { panic!("session quota"); };
-        assert_eq!(full.max_records, 256);
-        assert_eq!(full.unresolved_records, 1);
-        assert_eq!(full.in_flight_records, 0);
-        assert!((9 * 60 * 1000..=10 * 60 * 1000).contains(&full.retry_after_ms));
         assert!(matches!(repo.begin(&other, "new", &json!({})).unwrap(), BeginRequest::Forward(_)));
         assert!(matches!(repo.begin("ordinary-domain", "new", &json!({})).unwrap(), BeginRequest::Forward(_)));
-        // A young completed result is protected for ten minutes. Only this
-        // session's old completed row can clear its own cap, not another's.
-        repo.with_connection(|connection| {
-            connection.execute("UPDATE requests SET state='completed' WHERE request_id='fixture-1'", [])?;
-            Ok(())
-        }).unwrap();
-        backdate(&repo, "fixture-1", 9 * 60);
-        let BeginRequest::CapacityExceeded(full) = repo.begin(&rotated, "new", &json!({})).unwrap() else { panic!("grace period"); };
-        assert_eq!(full.unresolved_records, 1);
-        assert_eq!(full.in_flight_records, 0);
-        assert!((55_000..=60_000).contains(&full.retry_after_ms));
-        backdate(&repo, "fixture-1", 11 * 60);
+        // An unknown receipt no longer occupies a hot slot.
+        assert!(matches!(repo.begin(&rotated, "first-free", &json!({})).unwrap(), BeginRequest::Forward(_)));
+        assert!(rows(&repo).contains(&row("fixture-1", "completed")));
+        // Only this session's least recently used completion can clear its own cap.
         assert!(matches!(repo.begin(&rotated, "new", &json!({})).unwrap(), BeginRequest::Forward(_)));
         assert!(rows(&repo).contains(&row("fixture-0", "outcome_unknown")));
         assert!(rows(&repo).contains(&row("fixture-2", "completed")));
@@ -1595,7 +1709,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_unresolved_budget_is_reserved_before_dispatch_and_recovers_on_completion() {
+    fn browser_active_budget_is_reserved_before_dispatch_and_recovers_on_settlement() {
         let root = temp_root("browser-unresolved-cap");
         let repo = Arc::new(RequestIdempotencyRepository::open(&root, "p".into()).unwrap());
         let scope = format!("browser:{}:session:{}:device-a", "a".repeat(64), "c".repeat(64));
@@ -1614,6 +1728,9 @@ mod tests {
                     assert_eq!(full.max_records, MAX_BROWSER_SESSION_UNRESOLVED);
                     assert_eq!(full.unresolved_records, 16);
                     assert_eq!(full.in_flight_records, 16);
+                    assert_eq!(full.quota_scope, "browser_session_in_flight");
+                    assert_eq!(full.recovery, "wait_for_settlement");
+                    assert!(full.details().get("retryAfterMs").is_none());
                     refused += 1;
                 }
                 other => panic!("unexpected admission: {other:?}"),
@@ -1627,10 +1744,7 @@ mod tests {
         let rotated = format!("browser:{}:session:{}:device-b", "b".repeat(64), "c".repeat(64));
         let BeginRequest::Forward(last) = repo.begin(&rotated, "replacement", &json!({})).unwrap() else { panic!("completed frees unresolved slot"); };
         repo.mark_outcome_unknown(&last).unwrap();
-        let BeginRequest::CapacityExceeded(full) = repo.begin(&rotated, "blocked", &json!({})).unwrap() else { panic!("unknown cap"); };
-        assert_eq!(full.unresolved_records, 16);
-        assert_eq!(full.in_flight_records, 0);
-        assert!((BROWSER_UNRESOLVED_TTL_MS as u64 - 60_000..=BROWSER_UNRESOLVED_TTL_MS as u64).contains(&full.retry_after_ms));
+        assert!(matches!(repo.begin(&rotated, "after-unknown", &json!({})).unwrap(), BeginRequest::Forward(_)));
         assert!(matches!(repo.begin(&scope, &claims[0].request_id, &json!({})).unwrap(), BeginRequest::OutcomeUnknown));
         backdate(&repo, &last.request_id, 8 * 24 * 60 * 60);
         assert!(matches!(repo.begin(&rotated, "blocked", &json!({})).unwrap(), BeginRequest::Forward(_)));
@@ -1655,11 +1769,8 @@ mod tests {
             transaction.commit()?;
             Ok(())
         }).unwrap();
-        let BeginRequest::CapacityExceeded(full) = repo.begin(&scope, "new", &json!({})).unwrap() else { panic!("existing unknown cap"); };
-        assert_eq!(full.max_records, MAX_BROWSER_SESSION_UNRESOLVED);
-        assert_eq!(full.unresolved_records, MAX_BROWSER_SESSION_RECORDS as u64);
-        assert_eq!(rows(&repo).len(), MAX_BROWSER_SESSION_RECORDS);
-        assert!(rows(&repo).iter().all(|(_, state)| state == STATE_OUTCOME_UNKNOWN));
+        assert!(matches!(repo.begin(&scope, "new", &json!({})).unwrap(), BeginRequest::Forward(_)));
+        assert_eq!(rows(&repo).iter().filter(|(_,state)| state == STATE_OUTCOME_UNKNOWN).count(), MAX_BROWSER_SESSION_RECORDS);
         drop(repo);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1674,11 +1785,11 @@ mod tests {
                 let BeginRequest::Forward(claim) = repo.begin(&scope, &format!("write-{n}"), &json!({})).unwrap() else { panic!("session slot"); };
                 repo.mark_outcome_unknown(&claim).unwrap();
             }
-            assert!(matches!(repo.begin(&scope, "blocked", &json!({})).unwrap(), BeginRequest::CapacityExceeded(_)));
+            assert!(matches!(repo.begin(&scope, "available", &json!({})).unwrap(), BeginRequest::Forward(_)));
         }
         let fresh = format!("browser:{}:session:{:064x}:device", "a".repeat(64), 8);
         assert!(matches!(repo.begin(&fresh, "new", &json!({})).unwrap(), BeginRequest::Forward(_)));
-        assert_eq!(rows(&repo).len(), 129);
+        assert_eq!(rows(&repo).len(), 137);
         drop(repo);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1783,6 +1894,10 @@ mod tests {
         );
         backdate(&repository, "pending", 700);
         repository.prune_now().unwrap();
+        assert_eq!(begin(&repository, "pending"), BeginRequest::InProgress);
+        drop(repository);
+        let repository = RequestIdempotencyRepository::open_with_policy(&root, "next".into(), policy)
+            .expect("reopen after the process exited");
         assert_eq!(repository.record_count(), 0);
 
         // Older in-flight rows than any completed one, then a lower cap (or an
@@ -1883,6 +1998,8 @@ mod tests {
                 unresolved_records: 3,
                 in_flight_records: 3,
                 retry_after_ms: 1_000,
+                quota_scope: "other",
+                recovery: "wait_for_settlement",
             }
         );
         assert_eq!(full.details()["retryAfterMs"], 1_000);
@@ -1913,11 +2030,11 @@ mod tests {
     }
 
     #[test]
-    fn stale_unresolved_records_yield_only_after_their_minimum_retention() {
+    fn stale_unresolved_records_yield_only_after_their_ttl() {
         let root = temp_root("stale");
         let policy = RetentionPolicy {
             max_records: 2,
-            unresolved_min_retention: Duration::from_secs(600),
+            pending_ttl: Duration::from_secs(600),
             ..RetentionPolicy::default()
         };
         // A process forwarded two requests and died before they finished.
@@ -1931,7 +2048,7 @@ mod tests {
 
         let repository = RequestIdempotencyRepository::open_with_policy(&root, "p".into(), policy)
             .expect("reopen");
-        // Past its minimum retention, the oldest unknown outcome makes room.
+        // Only the expired abandoned write made room at reopen.
         assert!(matches!(
             begin(&repository, "fresh-1"),
             BeginRequest::Forward(_)
@@ -1965,6 +2082,7 @@ mod tests {
         // Once it is old enough it yields too; this process's request never does.
         backdate(&repository, "lost-young", 700);
         backdate(&repository, "fresh-1", 7_000);
+        repository.prune_now().unwrap();
         assert!(matches!(
             begin(&repository, "fresh-2"),
             BeginRequest::Forward(_)

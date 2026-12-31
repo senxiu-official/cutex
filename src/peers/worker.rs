@@ -1,6 +1,6 @@
 //! Independent per-peer transport; expiry and diagnostics never wait for network I/O.
 use super::{
-    model::{DeadLetter, Op, Snapshot},
+    model::{DeadLetter, Op},
     store::{Peer, Store},
     Error, Result,
 };
@@ -123,12 +123,12 @@ pub fn retry_at(failures: u32) -> String {
     (Utc::now() + chrono::Duration::milliseconds((base as f64 * jitter * 1000.0) as i64))
         .to_rfc3339()
 }
-fn max_age(hours: u32) -> chrono::Duration {
+pub(super) fn max_age(hours: u32) -> chrono::Duration {
     #[cfg(debug_assertions)]
     if crate::config::instance::is_isolated()
-        && std::env::var_os("CUTEX_TEST_FORBID_REAL_HOME").is_some()
+        && crate::config::env::var_os("CUTEX_TEST_FORBID_REAL_HOME").is_some()
     {
-        if let Some(s) = std::env::var("CUTEX_PEER_TEST_MAX_AGE_SECS")
+        if let Some(s) = crate::config::env::var("CUTEX_PEER_TEST_MAX_AGE_SECS")
             .ok()
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|v| (1..=3600).contains(v))
@@ -170,6 +170,7 @@ fn fail_in_state(s: &mut AskState, id: &str, code: &str, unknown: bool) {
         let r = a.remote.as_mut().unwrap();
         r.sync.local_terminal = true;
         r.sync.last_error = Some(code.into());
+        r.sync.rate_limit = None;
         r.sync.interrupt_reason = unknown.then(|| interrupt(code));
         r.sync.state = code.into();
         r.sync.pending_ops.clear();
@@ -195,6 +196,7 @@ fn fail_in_state(s: &mut AskState, id: &str, code: &str, unknown: bool) {
             r.sync.next_attempt_at = None;
         }
     });
+    crate::asks::continuation::stall::receive(s, id, None, Utc::now());
     if let Some(a) = s.asks.get(id).cloned() {
         crate::asks::delivery::record_state_delivery(s, &a, code, Utc::now());
     }
@@ -390,18 +392,28 @@ fn prune_dead_letters(s: &mut AskState, peers: &BTreeSet<String>) {
     }
 }
 
-pub fn dead_letter(
+pub(super) fn dead_letter(
     store: &Store,
     asks: &AskStore,
     peer: &Peer,
     id: &str,
     code: &str,
+    sent: &[super::model::Event],
 ) -> Result<()> {
-    asks.with_state(|s| {
+    let rejected = asks.with_state(|s| {
+        // An old rejection cannot cancel a resume queued during the POST.
+        if !s.asks.get(id).and_then(|a| a.peer_inbound.as_ref())
+            .is_some_and(|i| i.peer_deliveries == sent)
+        {
+            return false;
+        }
         dead_letter_in_state(s, id, code);
         prune_dead_letters(s, &BTreeSet::from([peer.peer_id.clone()]));
+        true
     })?;
-    audit_dead_letter(store, peer, id, code);
+    if rejected {
+        audit_dead_letter(store, peer, id, code);
+    }
     Ok(())
 }
 
@@ -724,6 +736,52 @@ fn create_may_have_run(sync: &super::model::Sync) -> bool {
         || (sync.last_error.is_some() && sync.state != ROUTING_PENDING)
 }
 
+/// A locally closed delegation never sends its create again, so a create at the
+/// head would block the operations behind it. The close is still sent when no
+/// copy is known: the peer stops its copy or records the cancellation, which
+/// also refuses a delayed create. Returns whether the outbox changed.
+fn drop_blocked_create(ask: &mut AskRecord) -> bool {
+    if ask.is_open() || ask.follow_up_ended {
+        return false;
+    }
+    let Some(sync) = ask.remote.as_mut().map(|r| &mut r.sync).filter(|s| s.local_terminal) else {
+        return false;
+    };
+    if sync.pending_ops.first().is_none_or(|o| o.op != "create") {
+        return false;
+    }
+    if let Some(close) = sync.pending_ops.iter().position(|o| o.op == "close") {
+        // Close also stops the work, and an unknown copy refuses a bare stop.
+        sync.pending_ops.drain(..close);
+    } else if sync.accepted {
+        // A peer event already proved delivery and reported the final state.
+        sync.pending_ops.remove(0);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// `before` is the row from before this attempt. Preflight has since marked the
+/// stored row as uncertain, so that row cannot show what earlier attempts proved.
+pub(super) fn refused_limit(
+    before: &super::model::Remote,
+    op: &Op,
+    error: &Error,
+) -> Option<super::model::RateLimit> {
+    if op.op != "create" {
+        return None;
+    }
+    let sync = &before.sync;
+    let not_created = !create_may_have_run(sync)
+        || sync.rate_limit.as_ref().is_some_and(|limit| limit.not_created);
+    super::model::RateLimit::from_refusal(
+        error,
+        &before.request.requester.cutex_session_id,
+        not_created,
+    )
+}
+
 /// Under authority -> AskStore lock, recheck the current outbox head and exact
 /// persisted request. No native/network work is performed in this transaction.
 fn prepare_create(
@@ -782,6 +840,7 @@ fn prepare_create(
                 sync.state = ROUTING_PENDING.into();
             }
             sync.last_error = Some(format!("routing_source:{}", error.code));
+            sync.rate_limit = None;
             sync.next_attempt_at = Some((now + chrono::Duration::seconds(30)).to_rfc3339());
         });
         // An original uncertain outcome is reconciled by GET of the original
@@ -797,6 +856,7 @@ fn prepare_create(
         let sync = &mut a.remote.as_mut().unwrap().sync;
         sync.state = CREATE_OUTCOME_UNKNOWN.into();
         sync.last_error = None;
+        sync.rate_limit = None;
     });
     CreateDispatch::Send(request)
 }
@@ -874,6 +934,7 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
         if super::routes::refresh(store, peer).is_err() {
             return Ok(());
         }
+        let _ = super::owner_pair_upgrade::reconcile(store, peer);
         if peer.status != "online" {
             asks.with_state(|s| {
                 s.asks.for_each_value_mut(|_, a| {
@@ -892,13 +953,38 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
     }
     // Owner profiles (peer-owner-profile): first round, heartbeat or resync.
     super::profiles::maybe_sync(store, id, refresh);
-    let pending = asks.inspect(|s| {
+    let mut pending = asks.inspect(|s| {
         s.asks
             .values()
             .filter(|a| has_due_send(a, id))
             .cloned()
             .collect::<Vec<_>>()
     })?;
+    // Older versions can also have stored such rows. Only this worker sends
+    // the peer's outbox, so no create is in flight here.
+    let blocked: Vec<_> = pending
+        .iter()
+        .filter(|a| !a.is_open() && a.remote.as_ref().is_some_and(|r| r.sync.local_terminal) && drop_blocked_create(&mut (*a).clone()))
+        .map(|a| a.ask_id.clone())
+        .collect();
+    if !blocked.is_empty() {
+        let keys: Vec<_> = blocked.iter().map(String::as_str).collect();
+        let current = asks.with_records(&keys, |s| {
+            blocked
+                .iter()
+                .filter_map(|id| {
+                    let ask = s.asks.get_mut(id)?;
+                    drop_blocked_create(ask);
+                    Some(ask.clone())
+                })
+                .collect::<Vec<_>>()
+        })?;
+        for ask in current {
+            if let Some(row) = pending.iter_mut().find(|a| a.ask_id == ask.ask_id) {
+                *row = ask;
+            }
+        }
+    }
     for a in &pending {
         if let Some(r) = a.remote.as_ref().filter(|r| r.peer_id == id) {
             if !due(&r.sync.next_attempt_at) {
@@ -941,7 +1027,7 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
                         _=>unreachable!("create preflight must commit before PUT"),
                     };
                     let scoped;
-                    let request = if request.mention_grant_id.is_none() {
+                    let request = if request.mention_grant_id.is_none() && request.assistant_member.is_none() {
                         let legacy=crate::name_target_pins::pinned_delegate_grant(&request.requester.cutex_session_id,&a.action_id,&peer.peer_id,&request.target)
                             .map_err(|error|Error::new(error.code(),503))?;
                         if legacy.is_some() {
@@ -949,13 +1035,25 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
                             &scoped
                         } else {request}
                     } else {request};
-                    if let Some(proof)=request.contact_proof(&a.ask_id) {
+                    let attest = |body| super::asks::quota::outbound(
+                        store, &peer, &a.ask_id, a.requester.session(), request, body,
+                    );
+                    if let Some(member) = &request.assistant_member {
+                        if request.request_sha256 != request.digest() || request.mention_grant_id.is_some()
+                            || request.requester.cutex_session_id != member.sender || request.target != member.target {
+                            return Err(Error::new("scope_changed", 409));
+                        }
+                        member.check_source_project(a.project_id.as_deref())?;
+                        member.outbound(store, &peer)?;
+                        super::client::call(store, &peer, "PUT", &format!("{route}/member-create"),
+                            Some(&attest(serde_json::json!({"proof":member,"request":super::wire::WireCreateV1::from(request)}))))
+                    } else if let Some(proof)=request.contact_proof(&a.ask_id) {
                         crate::mention_grants::peer_contact::outbound(&peer,&proof)
                             .map_err(crate::mention_grants::peer_contact::error)
                             .and_then(|()|super::client::call(store,&peer,"PUT",&format!("{route}/grant-create"),
-                                Some(&serde_json::json!({"grantId":proof.grant_id,"request":super::wire::WireCreateV1::from(request)}))))
+                                Some(&attest(serde_json::json!({"grantId":proof.grant_id,"request":super::wire::WireCreateV1::from(request)})))))
                     }else{
-                        super::client::call(store,&peer,"PUT",&route,Some(&serde_json::to_value(request)?))
+                        super::client::call(store,&peer,"PUT",&route,Some(&attest(serde_json::to_value(request)?)))
                     }
                 })(),
                 Some(o) => super::client::call(
@@ -973,20 +1071,20 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
                 if snap.schema_version != 1 {
                     return Err(Error::new("peer_protocol_error", 502));
                 }
-                let snap: Snapshot = snap.into();
                 if snap.ask_id != a.ask_id {
                     return Err(Error::new("peer_protocol_error", 502));
                 }
-                super::asks::apply(asks, &peer, snap)
+                super::asks::apply_wire(asks, &peer, snap, max_age(state.settings.outbox_max_age_hours))
             });
             match result {
-                Ok(()) => {
+                Ok(_) => {
                     asks.with_state(|s| {
                         if let Some(r) = s.asks.get_mut(&a.ask_id).and_then(|a| a.remote.as_mut()) {
                             if let Some(op) = op {
                                 r.sync.pending_ops.retain(|o| o.op_id != op.op_id);
                             }
                             r.sync.failures = 0;
+                            r.sync.rate_limit = None;
                             r.sync.next_attempt_at = None;
                             r.sync.reconcile_at =
                                 Some((Utc::now() + chrono::Duration::minutes(10)).to_rfc3339());
@@ -1080,10 +1178,12 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
                     {
                         fail(asks, &a.ask_id, code, false)?;
                     } else {
+                        let rate_limit = op.and_then(|op| refused_limit(r, op, &e));
                         asks.with_state(|s| {
                             if let Some(r) =
                                 s.asks.get_mut(&a.ask_id).and_then(|a| a.remote.as_mut())
                             {
+                                r.sync.rate_limit = rate_limit;
                                 r.sync.failures = r.sync.failures.saturating_add(1);
                                 r.sync.next_attempt_at = Some(retry_at(r.sync.failures));
                                 r.sync.last_error = Some(code.into());
@@ -1112,7 +1212,12 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
             let Some(peer) = current_sender(store, id)? else {
                 break;
             };
-            let result=super::client::call(store,&peer,"POST","/peer/v1/events",Some(&json!({"fromInstanceId":super::instance_id(),"events":events.iter().map(super::wire::WireEventV1::from).collect::<Vec<_>>()}))).and_then(|v|{
+            let ttl = max_age(state.settings.outbox_max_age_hours);
+            let mut frames = events.iter().map(super::wire::WireEventV1::from).collect::<Vec<_>>();
+            if !super::stall::attach(asks, &peer, a, &mut frames, ttl)? {
+                continue;
+            }
+            let result=super::client::call(store,&peer,"POST","/peer/v1/events",Some(&json!({"fromInstanceId":super::instance_id(),"events":frames}))).and_then(|v|{
                 let acked=v["acked"].as_array().ok_or_else(||Error::new("peer_protocol_error",502))?;
                 if events.iter().any(|e| !acked.iter().any(|id| id==&e.event_id)) { return Err(Error::new("peer_protocol_error",502)); }
                 Ok(v)
@@ -1120,14 +1225,16 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
             match result {
                 Ok(v) => {
                     asks.with_state(|s| {
+                        super::stall::confirm(s, &peer, &a.ask_id, &frames, &v, ttl);
                         if let Some(i) = s
                             .asks
                             .get_mut(&a.ask_id)
                             .and_then(|a| a.peer_inbound.as_mut())
                         {
-                            let acked = v["acked"].as_array().unwrap();
-                            i.peer_deliveries
-                                .retain(|e| !acked.iter().any(|v| v == &e.event_id));
+                            // Only this POST's validated event IDs can leave the outbox.
+                            // A replacement (e.g. a resume) may already be queued.
+                            i.peer_deliveries.retain(|e| !events.iter().any(|sent|
+                                e.event_id == sent.event_id && e.revision == sent.revision));
                             if i.peer_deliveries.is_empty() {
                                 i.queued_at = None;
                             }
@@ -1145,13 +1252,14 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
                         && e.code != "identity_changed"
                         && e.status != 401
                     {
-                        dead_letter(store, asks, &peer, &a.ask_id, code)?;
+                        dead_letter(store, asks, &peer, &a.ask_id, code, &i.peer_deliveries)?;
                     } else {
                         asks.with_state(|s| {
                             if let Some(i) = s
                                 .asks
                                 .get_mut(&a.ask_id)
                                 .and_then(|a| a.peer_inbound.as_mut())
+                                .filter(|current| current.peer_deliveries == i.peer_deliveries)
                             {
                                 i.failures = i.failures.saturating_add(1);
                                 i.next_attempt_at = Some(retry_at(i.failures));
@@ -1180,7 +1288,7 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
 #[cfg(test)]
 pub(super) struct TransportRoutingFixture {
     home: std::path::PathBuf,
-    previous: [Option<std::ffi::OsString>; 2],
+    previous: [Option<std::ffi::OsString>; 3],
     _guard: std::sync::MutexGuard<'static, ()>,
     routing: crate::asks::routing_policy::RoutingState,
 }
@@ -1189,12 +1297,12 @@ impl TransportRoutingFixture {
     pub(super) fn new(template: &mut AskRecord) -> Self {
         use crate::asks::routing_policy::{self as routing, integration};
         let guard = crate::config::paths::test_home_env_lock();
-        let home = crate::config::paths::real_user_home().unwrap()
+        let home = crate::config::paths::home_dir().unwrap()
             .join(format!(".cutex-test-peer-routing-{}",uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join(crate::config::paths::PRIVATE_HOME_MARKER),b"test").unwrap();
-        let previous=[std::env::var_os("HOME"),std::env::var_os("CUTEX_TEST_PRIVATE_HOME")];
-        unsafe {std::env::set_var("HOME",&home);std::env::set_var("CUTEX_TEST_PRIVATE_HOME",&home);}
+        let previous=[std::env::var_os("HOME"),std::env::var_os("CUTEX_TEST_PRIVATE_HOME"), std::env::var_os("TETHYS_UNE_TEST_PRIVATE_HOME")];
+        unsafe {std::env::set_var("HOME",&home);std::env::remove_var("TETHYS_UNE_TEST_PRIVATE_HOME"); std::env::set_var("CUTEX_TEST_PRIVATE_HOME",&home);}
         // Build the restore guard before any fallible fixture setup, so even
         // an assertion unwind cannot strand another test on this HOME.
         let mut fixture=Self{home,previous,_guard:guard,routing:Default::default()};
@@ -1229,7 +1337,7 @@ impl TransportRoutingFixture {
 #[cfg(test)]
 impl Drop for TransportRoutingFixture {
     fn drop(&mut self) {
-        for (name,previous) in ["HOME","CUTEX_TEST_PRIVATE_HOME"].into_iter().zip(self.previous.iter()) {
+        for (name,previous) in ["HOME","CUTEX_TEST_PRIVATE_HOME","TETHYS_UNE_TEST_PRIVATE_HOME"].into_iter().zip(self.previous.iter()) {
             unsafe {match previous {Some(value)=>std::env::set_var(name,value),None=>std::env::remove_var(name)}}
         }
         let _=std::fs::remove_dir_all(&self.home);

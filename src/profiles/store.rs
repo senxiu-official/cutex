@@ -16,6 +16,67 @@ pub fn save_store(store: &AccountsStore) -> anyhow::Result<()> {
     write_pretty_json_atomic(&path, store, "accounts file")
 }
 
+/// Read profile names from any version that uses the accounts array. Profile
+/// options and credentials are not deserialized.
+pub(crate) fn read_profile_names() -> anyhow::Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Name {
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Names {
+        accounts: Vec<Name>,
+    }
+
+    let path = accounts_path()?;
+    let input = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("profile store could not be opened"),
+    };
+    let names: Names = serde_json::from_reader(std::io::BufReader::new(input))
+        .with_context(|| format!("Failed to parse accounts file: {}", path.display()))?;
+    Ok(names.accounts.into_iter().map(|account| account.name).collect())
+}
+
+/// Read the current selection and account IDs in store order without loading
+/// the profile options or credential references of unrelated accounts.
+#[derive(Default)]
+pub(crate) struct AccountSelection {
+    pub ids: Vec<String>,
+    pub active_id: Option<String>,
+}
+
+pub(crate) fn read_account_selection() -> anyhow::Result<AccountSelection> {
+    #[derive(serde::Deserialize)]
+    struct Id {
+        id: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Selection {
+        version: u32,
+        accounts: Vec<Id>,
+        active_account_id: Option<String>,
+    }
+
+    let path = accounts_path()?;
+    let input = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AccountSelection::default());
+        }
+        Err(error) => return Err(error).context("profile store could not be opened"),
+    };
+    let selection: Selection = serde_json::from_reader(std::io::BufReader::new(input))
+        .with_context(|| format!("Failed to parse accounts file: {}", path.display()))?;
+    anyhow::ensure!(selection.version >= STORE_VERSION,
+        "accounts file version {} must be migrated by the cutex CLI first", selection.version);
+    Ok(AccountSelection {
+        ids: selection.accounts.into_iter().map(|account| account.id).collect(),
+        active_id: selection.active_account_id,
+    })
+}
+
 pub fn canonicalize_store(
     mut store: AccountsStore,
     mut detect_source: impl FnMut(&StoredAccount) -> Option<String>,
@@ -60,16 +121,32 @@ pub fn backup_legacy_accounts_file(accounts_file_path: &Path) -> anyhow::Result<
 // the first matching row. The existing writer still loads its authoritative
 // store under the lifecycle lock before committing any changes.
 pub fn account_by_key(profile: &str) -> anyhow::Result<Option<StoredAccount>> {
-    crate::management::v2::feature_profiles::require_agent_id(profile)?;
+    read_matching_account(ProfileMatch { key: profile, exact_id: false })
+}
+
+/// A verified workflow id must never match the display name of another row.
+pub fn account_by_id(id: &str) -> anyhow::Result<Option<StoredAccount>> {
+    read_matching_account(ProfileMatch { key: id, exact_id: true })
+}
+
+fn read_matching_account(selection: ProfileMatch<'_>) -> anyhow::Result<Option<StoredAccount>> {
+    read_matching_account_at(&accounts_path()?, selection)
+}
+
+pub(crate) fn account_reference_exists_at(path: &Path, reference: &str, exact_id: bool) -> anyhow::Result<bool> {
+    Ok(read_matching_account_at(path, ProfileMatch { key: reference, exact_id })?.is_some())
+}
+
+fn read_matching_account_at(path: &Path, selection: ProfileMatch<'_>) -> anyhow::Result<Option<StoredAccount>> {
+    crate::management::v2::feature_profiles::require_agent_id(selection.key)?;
     use serde::de::DeserializeSeed;
-    let path = accounts_path()?;
-    let file = match fs::File::open(&path) {
+    let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("profile store could not be opened"),
     };
     let mut input = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
-    let (version, account) = ProfileMatch(profile)
+    let (version, account) = selection
         .deserialize(&mut input)
         .with_context(|| format!("Failed to parse accounts file: {}", path.display()))?;
     input.end().context("trailing data in accounts file")?;
@@ -81,8 +158,12 @@ pub fn account_by_key(profile: &str) -> anyhow::Result<Option<StoredAccount>> {
     Ok(account)
 }
 
-struct ProfileMatch<'a>(&'a str);
-struct AccountMatch<'a>(&'a str);
+#[derive(Clone, Copy)]
+struct ProfileMatch<'a> {
+    key: &'a str,
+    exact_id: bool,
+}
+struct AccountMatch<'a>(ProfileMatch<'a>);
 impl<'de> serde::de::DeserializeSeed<'de> for ProfileMatch<'_> {
     type Value = (u32, Option<StoredAccount>);
     fn deserialize<D: serde::Deserializer<'de>>(self, input: D) -> Result<Self::Value, D::Error> {
@@ -109,7 +190,7 @@ impl<'de> serde::de::Visitor<'de> for ProfileMatch<'_> {
                     if account.is_some() {
                         return Err(M::Error::duplicate_field("accounts"));
                     }
-                    account = Some(map.next_value_seed(AccountMatch(self.0))?);
+                    account = Some(map.next_value_seed(AccountMatch(self))?);
                 }
                 "active_account_id" => {
                     if active_seen {
@@ -143,7 +224,7 @@ impl<'de> serde::de::Visitor<'de> for AccountMatch<'_> {
     fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut rows: S) -> Result<Self::Value, S::Error> {
         let mut found = None;
         while let Some(account) = rows.next_element::<StoredAccount>()? {
-            if found.is_none() && (account.id == self.0 || account.name == self.0) {
+            if found.is_none() && (account.id == self.0.key || (!self.0.exact_id && account.name == self.0.key)) {
                 found = Some(account);
             }
         }
@@ -180,15 +261,25 @@ mod keyed_tests {
         assert_eq!(account_by_key("profile-0").unwrap().unwrap().id, "id-0");
         assert!(account_by_key("missing").unwrap().is_none());
         assert_eq!(fs::read(&path).unwrap(), before);
+        let mut reused = store.clone();
+        reused.accounts[0].name = "id-127".into();
+        save_store(&reused).unwrap();
+        assert_eq!(account_by_id("id-127").unwrap().unwrap().name, "profile-127");
+        reused.accounts.pop();
+        save_store(&reused).unwrap();
+        assert!(account_by_id("id-127").unwrap().is_none());
         store.version = STORE_VERSION - 1;
         save_store(&store).unwrap();
         assert!(account_by_key("id-0").is_err());
+        let collision = crate::agent_names::check_profile_collision("PROFILE-0", || Ok(Vec::new())).unwrap_err();
+        assert_eq!(collision.downcast_ref::<crate::agent_names::NameError>().unwrap().code, "name_is_profile");
         fs::write(
             &path,
             format!("{} trailing", String::from_utf8(before.clone()).unwrap()),
         )
         .unwrap();
         assert!(account_by_key("id-0").is_err());
+        assert!(crate::agent_names::check_profile_collision("profile-0", || Ok(Vec::new())).is_ok());
         // A malformed later row must not be hidden by an earlier match.
         fs::write(
             &path,

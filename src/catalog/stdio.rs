@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io;
@@ -180,7 +181,7 @@ impl OwnedStdioEndpoint {
             // The child must never inherit another session's selected home.
             .env("CODEX_HOME", &options.codex_home);
         configure_no_window(&mut command);
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = checked_operation!(ProcessStart, command.spawn()).map_err(|error| {
             CatalogError::Launch(format!(
                 "failed to start app-server program {}: {}",
                 PathBuf::from(&options.program).display(),
@@ -271,17 +272,17 @@ impl OwnedStdioEndpoint {
         })
     }
 
-    fn receive_response(&mut self, id: u64, method: &str) -> Result<Value, CatalogError> {
+    fn receive_response(&mut self, id: u64, method: &str, timeout: Duration) -> Result<Value, CatalogError> {
         let started = Instant::now();
         loop {
-            let Some(remaining) = self.request_timeout.checked_sub(started.elapsed()) else {
+            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
                 self.failed = true;
                 self.stop();
                 return Err(CatalogError::Timeout {
                     method: method.to_string(),
                 });
             };
-            let event = match self.inbound.recv_timeout(remaining) {
+            let event = match checked_operation!(ThreadWait, self.inbound.recv_timeout(remaining)) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     self.failed = true;
@@ -379,6 +380,9 @@ impl OwnedStdioEndpoint {
 
     fn stop(&mut self) {
         self.stdin.take();
+        // Stop delivering responses before waiting for the child. A reader
+        // still blocked in a pipe read may outlive the endpoint.
+        self.inbound = mpsc::channel().1;
         let started = Instant::now();
         let mut exited = false;
         while started.elapsed() < self.shutdown_timeout {
@@ -395,17 +399,24 @@ impl OwnedStdioEndpoint {
             let _ = self.child.kill();
         }
         let _ = self.child.wait();
-        if let Some(thread) = self.stdout_thread.take() {
-            let _ = thread.join();
-        }
-        if let Some(thread) = self.stderr_thread.take() {
-            let _ = thread.join();
+        // A descendant can retain either pipe after the direct child exits.
+        // Join readers that finish within the shared shutdown budget. Dropping
+        // an unfinished handle leaves that reader to exit when its pipe closes.
+        for thread in [self.stdout_thread.take(), self.stderr_thread.take()].into_iter().flatten() {
+            while !thread.is_finished() {
+                let remaining = self.shutdown_timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() { break; }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            if thread.is_finished() {
+                let _ = checked_operation!(ThreadWait, thread.join());
+            }
         }
     }
-}
 
-impl CatalogEndpoint for OwnedStdioEndpoint {
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, CatalogError> {
+    /// Set a response budget for just this call. Later calls retain the
+    /// endpoint's configured response timeout.
+    pub fn request_with_timeout(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, CatalogError> {
         if self.failed {
             return Err(CatalogError::Transport(
                 "app-server stdio transport cannot be reused after failure".to_string(),
@@ -432,7 +443,13 @@ impl CatalogEndpoint for OwnedStdioEndpoint {
             self.stop();
             return Err(error);
         }
-        self.receive_response(id, method)
+        self.receive_response(id, method, timeout)
+    }
+}
+
+impl CatalogEndpoint for OwnedStdioEndpoint {
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, CatalogError> {
+        self.request_with_timeout(method, params, self.request_timeout)
     }
 
     fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), CatalogError> {
@@ -478,7 +495,7 @@ impl CatalogEndpoint for OwnedStdioEndpoint {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let event = match self.inbound.recv_timeout(remaining.min(NOTIFICATION_POLL)) {
+            let event = match checked_operation!(ThreadWait, self.inbound.recv_timeout(remaining.min(NOTIFICATION_POLL))) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -566,8 +583,8 @@ fn validate_options(options: &StdioAppServerOptions) -> Result<(), CatalogError>
 }
 
 fn cleanup_incomplete_child(child: &mut Child, stream: &str) -> CatalogError {
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = checked_operation!(ProcessStop, child.kill());
+    let _ = checked_operation!(ProcessWait, child.wait());
     CatalogError::Launch(format!("app-server child {stream} was not piped"))
 }
 
@@ -651,6 +668,70 @@ fn read_stdout(
 enum BoundedLine {
     Data(Vec<u8>),
     TooLong,
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn initialize_timeout_does_not_wait_for_inherited_stdout_or_stderr() {
+        let python = crate::config::env::var_os("CUTEX_TEST_HISTORY_PYTHON");
+        if cfg!(windows) && python.is_none() {
+            eprintln!("skipped: set CUTEX_TEST_HISTORY_PYTHON to run the private Windows fixture");
+            return;
+        }
+        let python = python.unwrap_or_else(|| "python3".into());
+        let home = std::env::temp_dir().join(format!("cutex-history-pipes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&home).unwrap();
+        let hold_pipe = r#"
+from pathlib import Path
+import sys, time
+root = Path(sys.argv[1])
+(root / 'ready').touch()
+for _ in range(600):
+    if (root / 'release').exists():
+        break
+    time.sleep(0.05)
+(root / 'released').touch()
+"#;
+        let fixture = r#"
+import subprocess, sys, time
+flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
+subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]],
+                 stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr,
+                 creationflags=flags)
+sys.stdin.readline()
+time.sleep(30)
+"#;
+        let mut command = Command::new(&python);
+        command.args(["-c", fixture, hold_pipe]).arg(&home);
+        let options = StdioAppServerOptions::new(python, home.clone());
+        let mut endpoint = OwnedStdioEndpoint::spawn_command(options, command).unwrap();
+        let wait_for_file = |name| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !home.join(name).exists() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            home.join(name).exists()
+        };
+        assert!(wait_for_file("ready"), "descendant did not inherit the pipes");
+        let timeout = if cfg!(windows) { Duration::from_secs(8) } else { Duration::from_millis(120) };
+        let started = Instant::now();
+        let error = endpoint.request_with_timeout("initialize", serde_json::json!({}), timeout).unwrap_err();
+        let elapsed = started.elapsed();
+        let reaped = endpoint.child.try_wait().unwrap().is_some();
+        let holder_was_alive = !home.join("released").exists();
+        std::fs::write(home.join("release"), []).unwrap();
+        assert!(wait_for_file("released"), "fixture descendant did not exit");
+        drop(endpoint);
+        std::fs::remove_dir_all(home).unwrap();
+        eprintln!("initialize timeout elapsed={elapsed:?} child_reaped={reaped} descendant_held_pipes={holder_was_alive}");
+        assert!(matches!(error, CatalogError::Timeout { method } if method == "initialize"));
+        assert!(elapsed >= timeout && elapsed < timeout + Duration::from_secs(3), "{elapsed:?}");
+        assert!(reaped);
+        assert!(holder_was_alive);
+    }
 }
 
 fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<BoundedLine>> {
@@ -766,6 +847,28 @@ exit 9
             .request("again", json!({}))
             .expect_err("poisoned transport");
         assert!(error.to_string().contains("cannot be reused"));
+    }
+
+    #[test]
+    fn an_initialize_budget_does_not_shorten_a_later_history_read() {
+        let script = r#"
+read request
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+read request
+sleep .3
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{}}}'
+"#;
+        let mut options = shell_options(script);
+        options.request_timeout = Duration::from_secs(3);
+        let mut endpoint = OwnedStdioEndpoint::spawn(options).unwrap();
+        endpoint.request_with_timeout("initialize", json!({}), Duration::from_millis(200)).unwrap();
+        assert_eq!(endpoint.request("thread/read", json!({})).unwrap(), json!({"thread":{}}));
+
+        let mut endpoint = OwnedStdioEndpoint::spawn(shell_options("read request\nexec sleep 30\n")).unwrap();
+        let pid = endpoint.child_id();
+        let error = endpoint.request_with_timeout("initialize", json!({}), Duration::from_millis(30)).unwrap_err();
+        assert!(matches!(error, CatalogError::Timeout { method } if method == "initialize"));
+        assert!(!process_is_running(pid));
     }
 
     #[test]

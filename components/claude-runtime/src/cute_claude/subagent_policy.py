@@ -19,14 +19,17 @@ def readonly_tool(engine, name: str) -> bool:
     # The fixed allowlist is authority; annotations alone never expand it.
     return name in READ_ONLY_TOOLS and name in engine.tools.tools
 
-def agent_definitions(sdk, engine):
+def agent_definitions(sdk, engine, visible_cutextools=None):
     """Own the generic worker definition; do not replace specialized user roles.
 
     The hook enforces scope for every agent type, including roles that this SDK
     cannot filter without replacing their private/native system prompt.
     """
-    parent = getattr(engine.tools, 'parent_agent_name', None) or engine.settings.external_owner_id or 'the parent agent'
-    denied = [f'mcp__cutex__{name}' for name in engine.tools.tools if name not in READ_ONLY_TOOLS]
+    parent = 'the parent agent' if visible_cutextools is not None else (
+        getattr(engine.tools, 'parent_agent_name', None) or engine.settings.external_owner_id or 'the parent agent')
+    denied = [f'mcp__cutex__{name}' for name, tool in engine.tools.tools.items()
+              if name not in READ_ONLY_TOOLS and (visible_cutextools is None
+                  or tool.mcp_server != 'cutex' or name in visible_cutextools)]
     return {'general-purpose':sdk.AgentDefinition(
         description='General-purpose native worker for researching and completing the assigned subtask.',
         prompt=child_context(parent), disallowedTools=denied)}

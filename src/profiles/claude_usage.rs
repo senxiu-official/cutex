@@ -3,6 +3,7 @@
 //! shares that login (one `claude_home` per deployment), so this is one
 //! reading for all of them. Shared by the TUI Profiles workspace and the
 //! management quota service.
+use crate::platform::lock_accounting::checked_operation;
 use std::path::Path;
 use std::time::Duration;
 
@@ -42,6 +43,17 @@ pub enum UsageRead {
 /// Text for [`UsageRead::StaleCredentials`] where a plain error is needed.
 pub const STALE_CREDENTIALS_MESSAGE: &str =
     "login token expired; it refreshes the next time a Claude session for this account runs";
+
+#[derive(Debug)]
+pub(crate) struct MissingAccessToken;
+
+impl std::fmt::Display for MissingAccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Claude OAuth access token missing")
+    }
+}
+
+impl std::error::Error for MissingAccessToken {}
 
 /// Failure of the usage HTTP call (never carries the token).
 #[derive(Debug, Clone, PartialEq)]
@@ -115,7 +127,7 @@ pub(crate) fn access_token(claude_home: &Path, now_ms: i64) -> anyhow::Result<Ac
         .pointer("/claudeAiOauth/accessToken")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
-        .context("Claude OAuth access token missing")?;
+        .ok_or(MissingAccessToken)?;
     if let Some(expires_at_ms) = credentials.pointer("/claudeAiOauth/expiresAt").and_then(Value::as_i64) {
         if expires_at_ms.saturating_sub(now_ms) < EXPIRY_MARGIN_MS {
             return Ok(AccessToken::Stale { expires_at_ms });
@@ -158,13 +170,13 @@ pub(crate) fn read_body(mut response: ureq::http::Response<ureq::Body>) -> Resul
 
 /// GET `url` with the account's bearer token (usage endpoints).
 pub(crate) fn http_get_url(url: &str, access_token: &str) -> Result<Value, HttpFailure> {
-    let response = http_agent()?
+    let response = checked_operation!(Http, http_agent()?
         .get(url)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("Accept", "application/json")
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("User-Agent", "cutex")
-        .call()
+        .call())
         .map_err(http_failure)?;
     read_body(response)
 }
@@ -294,6 +306,14 @@ mod tests {
     }
 
     const NOW_MS: i64 = 1_791_435_600_000;
+
+    #[test]
+    fn absent_access_token_has_a_typed_error_before_calling_usage() {
+        let root = home_with(json!({"claudeAiOauth": {"expiresAt": NOW_MS + 3600_000}}));
+        let error = read_with(&root, NOW_MS, "ca-work1", |_| panic!("no request without an access token")).unwrap_err();
+        assert!(error.is::<MissingAccessToken>());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn expired_token_skips_the_request() {

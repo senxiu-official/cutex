@@ -71,6 +71,7 @@ fn admitted(
 fn start_before_bind_is_recovered_from_exact_native_input_without_resubmission() {
     let (world, world_dir) = world("start-before-bind");
     let (store, dir) = temp_store("start-before-bind");
+    let _instance = crate::asks::store::tests::private_authority(&dir);
     let now = Utc::now();
     let ask_id = store
         .with_state(|state| {
@@ -321,6 +322,32 @@ fn catchup_rechecks_lease_occurrence_stop_and_attempt_after_native_read() {
             "{changed}"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn tick_recovers_admission_then_skips_both_start_reads_while_running() {
+    let (world, world_dir) = world("tick-start-reads");
+    let (store, dir, runtime, lease, now) = admitted("tick-start-reads");
+    TEST_START_READS.set(0);
+    tick(&world, &runtime, &store, now).unwrap();
+    assert_eq!(TEST_START_READS.replace(0), 2);
+    let LeaseHolder::Ask { ask_id, .. } = &lease.holder else {
+        panic!()
+    };
+    let running = || store.inspect(|s| {
+        assert_eq!(s.leases.get(TARGET), Some(&lease));
+        assert_eq!(s.asks[ask_id].current_attempt().unwrap().state, AttemptState::Running);
+    }).unwrap();
+    running();
+    tick(&world, &runtime, &store, now + chrono::Duration::seconds(1)).unwrap();
+    running();
+    assert_eq!(TEST_START_READS.get(), 0);
+    assert!(runtime.submitted.borrow().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+    // A tick with no approval changes may never create the approvals directory.
+    if world_dir.try_exists().unwrap() {
+        std::fs::remove_dir_all(world_dir).unwrap();
     }
 }
 

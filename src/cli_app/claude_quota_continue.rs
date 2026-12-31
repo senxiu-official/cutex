@@ -2,6 +2,7 @@
 //! (`cutex::management::v2::quota_continue`, capability
 //! `claude-quota-auto-continue`): observes Claude turn ends, finds when the
 //! exhausted limit resets, and sends the due continuations.
+use cutex::platform::lock_accounting::checked_operation;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -36,12 +37,18 @@ pub(super) fn on_runtime_event(session: &str, thread_id: &str, generation: u64, 
         // Hold the agent now (estimated), before the asks observer sees this
         // turn end: a delegation it puts back in the queue must not be
         // redelivered before the reset lookup below has run.
-        let held_turn = turn_id.clone();
-        qc::update_default(&session, "scheduled", |state| state.hold(&session, held_turn, generation, Utc::now()));
+        let mut lookup = None;
+        if !qc::update_default(&session, "scheduled", |state| {
+            lookup = state.begin_lookup(&session, turn_id, generation, Utc::now());
+            lookup.is_some()
+        }) {
+            return;
+        }
+        let Some(lookup) = lookup else { return };
         // Reads the adapter (a request from the observer thread could wait on
         // itself) and possibly the account's usage endpoint.
         let _ = std::thread::Builder::new().name("cutex-quota-reset".into()).spawn(move || {
-            schedule_after_failure(&session, generation, turn_id);
+            schedule_after_failure(&session, generation, lookup);
         });
     } else if turn.get("status").and_then(Value::as_str) == Some("completed") {
         // The agent got a turn through after all: it is not stuck any more.
@@ -64,7 +71,7 @@ fn account_reset(account: &str, now: i64) -> Option<i64> {
     qc::exhausted_reset_from_windows(&snapshot.windows, now)
 }
 
-fn schedule_after_failure(session: &str, generation: u64, turn_id: Option<String>) {
+fn schedule_after_failure(session: &str, generation: u64, lookup: qc::ResetLookup) {
     let now = Utc::now();
     let account = super::asks_runtime::record(session).and_then(|record| {
         cutex::runtime::claude_accounts::session_account_id(&cutex::runtime::claude_accounts::load_cached(), &record)
@@ -74,29 +81,30 @@ fn schedule_after_failure(session: &str, generation: u64, turn_id: Option<String
     // Another agent on this account may already know when it resets (the
     // usage reading lags the first failures: host-a 2026-10-21).
     let shared = reset.is_none().then(|| account.as_deref().and_then(|account| known_account_reset(account, now.timestamp()))).flatten();
-    match reset.or(shared) {
-        Some(reset) => {
-            let source = if shared.is_some() { " (as another agent on its account)" } else { "" };
-            eprintln!("quota auto-continue: {session} hit its Claude usage limit; resets at {reset}{source}");
-            let mut adopted = Vec::new();
-            qc::update_default(session, "scheduled", |state| {
-                if let Some(account) = account.as_deref() {
-                    adopted = state.adopt_account_reset(session, account, reset, now);
-                }
-                state.schedule(session, reset, account.clone(), turn_id, generation, now) || !adopted.is_empty()
-            });
-            if !adopted.is_empty() {
-                if let Ok(state) = qc::Store::open_default().and_then(|store| store.snapshot()) {
-                    for other in adopted {
-                        eprintln!("quota auto-continue: {other}: estimated probe moved to the account's reset at {reset}");
-                        qc::publish(&state, &other, "scheduled");
-                    }
-                }
+    if !super::asks_runtime::record(session).is_some_and(|record| record.runtime_generation == generation) {
+        return;
+    }
+    let reset = reset.or(shared);
+    let mut adopted = Vec::new();
+    if !qc::update_default(session, "scheduled", |state| {
+        let Some(others) = state.finish_lookup(session, lookup, reset, account, now) else { return false };
+        adopted = others;
+        true
+    }) {
+        return;
+    }
+    let Some(reset) = reset else {
+        eprintln!("quota auto-continue: {session} hit its Claude usage limit; reset time unknown, estimated probe");
+        return;
+    };
+    let source = if shared.is_some() { " (as another agent on its account)" } else { "" };
+    eprintln!("quota auto-continue: {session} hit its Claude usage limit; resets at {reset}{source}");
+    if !adopted.is_empty() {
+        if let Ok(state) = qc::Store::open_default().and_then(|store| store.snapshot()) {
+            for other in adopted {
+                eprintln!("quota auto-continue: {other}: estimated probe moved to the account's reset at {reset}");
+                qc::publish(&state, &other, "scheduled");
             }
-        }
-        None => {
-            eprintln!("quota auto-continue: {session} hit its Claude usage limit; reset time unknown, estimated probe");
-            qc::update_default(session, "scheduled", |state| state.schedule_estimated(session, account, turn_id, generation, now));
         }
     }
 }
@@ -135,14 +143,55 @@ fn skip_reason(session: &str, pending: &qc::Pending) -> Option<&'static str> {
 }
 
 fn claim_due(store:&qc::Store,asks:&cutex::asks::store::AskStore,session:&str,expected:&qc::Pending,now:chrono::DateTime<Utc>)->anyhow::Result<Option<qc::Pending>> {
-    cutex::asks::pause_admission::unless_paused(asks,session,|_|
-        store.with_state(|state| {
-            if state.sessions.get(session).and_then(|s|s.pending.as_ref())!=Some(expected) {return None;}
-            state.take_due(session,now)
-        }))?.transpose().map(Option::flatten)
+    store.claim_due_unless_paused(asks, session, expected, now)
+}
+
+fn prepare_maintenance(
+    store: &qc::Store,
+    session: &str,
+    expected: &qc::Pending,
+    now: chrono::DateTime<Utc>,
+) -> anyhow::Result<qc::MaintenanceAction> {
+    use qc::MaintenanceAction;
+    if let Some((account, reset)) = estimated_account_reset(store, session, now) {
+        store.update_and_publish(session, "scheduled", |state| {
+            state.reschedule_estimated(session, &account, reset, now)
+        })?;
+        return Ok(MaintenanceAction::Defer);
+    }
+    let asks = cutex::asks::store::AskStore::open_default()?;
+    let workflow = open_workflow_asks(asks.peek()?.as_ref(), session, expected);
+    for (ask_id, must_stop) in &workflow {
+        if *must_stop {
+            cutex::asks::tools::close_ask_with(&asks, None, ask_id, "stop", false, now)
+                .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.detail))?;
+        }
+    }
+    let skip = skip_reason(session, expected);
+    if claim_due(store, &asks, session, expected, now)?.is_none() {
+        return Ok(MaintenanceAction::Defer);
+    }
+    Ok(if let Some(reason) = skip {
+        MaintenanceAction::Skip(reason)
+    } else if asks_requeued(session) {
+        cutex::asks::control::quota_reset_reopen_default(session);
+        MaintenanceAction::Skip("asksRedelivered")
+    } else if !workflow.is_empty() {
+        MaintenanceAction::Skip("workflowOwnsContinuation")
+    } else {
+        MaintenanceAction::Submit
+    })
 }
 
 fn fire(session: &str) {
+    let _dispatch = match cutex::maintenance::reserve_background_dispatch() {
+        Ok(Some(permit)) => permit,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("quota auto-continue: maintenance admission unavailable: {error:#}");
+            return;
+        }
+    };
     let now = Utc::now();
     let store = match qc::Store::open_default() {
         Ok(store) => store,
@@ -154,9 +203,8 @@ fn fire(session: &str) {
     // An estimated probe whose account meanwhile reports the exhausted
     // window's reset (another agent on it learned it): wait for that.
     if let Some((account, reset)) = estimated_account_reset(&store, session, now) {
-        if let Ok(Some(state)) = store.with_state(|state| state.reschedule_estimated(session, &account, reset, now).then(|| state.clone())) {
+        if let Ok(true) = store.update_and_publish(session, "scheduled", |state| state.reschedule_estimated(session, &account, reset, now)) {
             eprintln!("quota auto-continue: {session}: estimated probe moved to the account's reset at {reset}");
-            qc::publish(&state, session, "scheduled");
         }
         return;
     }
@@ -276,19 +324,44 @@ fn record(store: &qc::Store, session: &str, result: &str, reason: &str, reset_at
 
 /// The worker: sends due continuations (management process only).
 pub(super) fn spawn_worker() -> anyhow::Result<()> {
-    std::thread::Builder::new().name("cutex-quota-continue".into()).spawn(|| loop {
-        let state = qc::Store::open_default().and_then(|store| store.snapshot()).unwrap_or_default();
-        let now = Utc::now();
-        for session in state.due(now) {
-            fire(&session);
+    std::thread::Builder::new().name("cutex-quota-continue".into()).spawn(|| {
+        let mut cursor = 0;
+        loop {
+            let now = Utc::now();
+            let tick = (|| -> anyhow::Result<_> {
+                let store = qc::Store::open_default()?;
+                let state = store.snapshot()?;
+                if cutex::maintenance::reserve_background_dispatch()?.is_some() {
+                    for session in state.due(now) {
+                        fire(&session);
+                    }
+                } else {
+                    qc::maintenance_tick(
+                        super::management_context::management_request_context(),
+                        &store, &state, now, &mut cursor, prepare_maintenance,
+                    )?;
+                }
+                Ok(state)
+            })();
+            let sleep = match tick {
+                Ok(state) => state.next_at()
+                    .and_then(|at| (at - Utc::now()).to_std().ok())
+                    .map(|until| until.min(MAX_SLEEP))
+                    .unwrap_or_else(|| {
+                        if cutex::maintenance::reserve_background_dispatch().is_ok_and(|permit| permit.is_none()) {
+                            Duration::from_secs(1)
+                        } else {
+                            MAX_SLEEP
+                        }
+                    })
+                    .max(Duration::from_millis(200)),
+                Err(error) => {
+                    eprintln!("quota auto-continue: maintenance or source unavailable: {error:#}");
+                    MAX_SLEEP
+                }
+            };
+            checked_operation!(RetrySleep, std::thread::sleep(sleep));
         }
-        let sleep = state
-            .next_at()
-            .and_then(|at| (at - Utc::now()).to_std().ok())
-            .map(|until| until.min(MAX_SLEEP))
-            .unwrap_or(MAX_SLEEP)
-            .max(Duration::from_millis(200));
-        std::thread::sleep(sleep);
     })?;
     Ok(())
 }
@@ -307,6 +380,7 @@ mod pause_tests {
         let now = Utc::now();
         let session = "cutex.quota";
         let (ask, _) = asks.create_ask(NewAsk {
+            owner_project: None,
             ask_id: None,
             action_id: "wr-0123456789abcdef:fedcba9876543210#1".into(),
             requester: Requester::Owner,

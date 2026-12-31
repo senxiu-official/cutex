@@ -115,11 +115,16 @@ async def test_sdk_fork_exports_private_projection_with_inert_sources(native, tm
     native.store.db.execute('INSERT INTO thread_plan_mode VALUES(?,1)', (native.tid,))
     ExternalInputService(SimpleNamespace(store=native.store,
         settings=SimpleNamespace(external_owner_id='source-owner', external_runtime_generation=42)))
+    worktree = tmp_path / 'worktree'
+    worktree.mkdir()
     new_tid = identifier()
-    result = await native.ops.fork(native.tid, {'targetThreadId': new_tid, 'targetStateDir': str(tmp_path / 'forked'), 'lastTurnId': native.turns[0]})
+    result = await native.ops.fork(native.tid, {'targetThreadId': new_tid, 'targetStateDir': str(tmp_path / 'forked'),
+        'lastTurnId': native.turns[0], 'targetCwd': str(worktree)})
     forked = Store(Path(result['stateDir']))
     try:
         assert result['threadId'] == new_tid
+        assert result['cwd'] == forked.thread(new_tid)['cwd'] == str(worktree)
+        assert native.store.thread(native.tid)['cwd'] == str(tmp_path)
         assert forked.thread_properties(new_tid)['forkedFromId'] == native.tid
         assert len(History(forked).full_read(new_tid)) == 1
         copied = History(forked).page(new_tid, {}, items=True)['data']

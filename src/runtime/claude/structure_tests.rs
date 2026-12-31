@@ -1,5 +1,29 @@
 use super::*;
 
+#[test]
+fn large_claude_fork_counts_wal_and_leaves_revert_timeout_unchanged() {
+    let dir = std::env::temp_dir().join(format!("cutex-claude-timeout-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    assert_eq!(structural_timeout("claude/thread/fork", &dir).as_secs(), 120);
+    // The incident source had a 607,444,992-byte projection. Sparse lengths
+    // let this test cover the real budget without storing a transcript.
+    std::fs::File::create(dir.join("state.sqlite3"))
+        .unwrap()
+        .set_len(607_444_992)
+        .unwrap();
+    let large = structural_timeout("claude/thread/fork", &dir);
+    assert!(large.as_secs() > 167);
+    let wal = std::fs::File::create(dir.join("state.sqlite3-wal")).unwrap();
+    wal.set_len(2 * 1024 * 1024).unwrap();
+    assert_eq!(
+        structural_timeout("claude/thread/fork", &dir),
+        large + Duration::from_secs(2)
+    );
+    assert_eq!(structural_timeout("claude/thread/revert", &dir).as_secs(), 120);
+    drop(wal);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn source(root: &Path) -> CutexSessionRecord {
     let mut record = CutexSessionRecord::new(
         "cutex.source".into(),

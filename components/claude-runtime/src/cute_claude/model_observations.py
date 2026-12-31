@@ -81,15 +81,24 @@ class ModelObservations:
                 (turn_id, tid, *context, dump(models), model, int(time.time() * 1000), int(truncated)))
         return True
 
-    def status(self, tid: str, owner=None) -> dict:
+    def status(self, tid: str, owner=None, *, effort: str | None = None) -> dict:
         requested = self.store.thread(tid)['model']
-        result = {'threadId': tid, 'requestedModel': requested,
+        owner_alive = owner is not None and not owner.task.done()
+        online = owner_alive and owner.state in {'waiting', 'working'}
+        pending = getattr(owner, 'pending_model_effort', None) if owner_alive else None
+        inherited = getattr(owner, 'applied_effort', None) if online else None
+        effective_effort = effort
+        if effort is None and inherited and inherited['requestedModel'] == requested:
+            effective_effort = inherited['effort']
+        result = {'threadId': tid, 'requestedModel': requested, 'requestedEffort': effort,
+                  'effectiveModel': (pending.prior_model if pending else requested) if online else None,
+                  'effectiveEffort': (pending.prior_effort if pending else effective_effort) if online else None,
                   'observedForRequestedModel': None, 'observedModels': [],
                   'observedModelsTruncated': False,
                   'lastObservedModel': None, 'source': None, 'turnId': None,
                   'turnStatus': None, 'observedAtMs': None, 'current': False,
                   'freshness': 'unobserved', 'staleReason': None,
-                  'confirmationScope': 'observedMessagesOnly', 'appliesToNextTurn': False}
+                  'confirmationScope': 'observedMessagesOnly', 'appliesToNextTurn': pending is not None}
         row = self.store.db.execute('''SELECT o.*, t.state AS turn_state FROM model_observations o
             JOIN turns t ON t.id=o.turn_id AND t.thread_id=o.thread_id
             WHERE o.thread_id=? AND t.reverted=0 ORDER BY t.started DESC, t.rowid DESC LIMIT 1''',
@@ -104,7 +113,7 @@ class ModelObservations:
                       observedAtMs=row['observed_at_ms'], freshness='historical')
         latest = self.store.db.execute('''SELECT id FROM turns WHERE thread_id=? AND reverted=0
             ORDER BY started DESC, rowid DESC LIMIT 1''', (tid,)).fetchone()
-        if owner is None or owner.task.done() or owner.state not in {'waiting', 'working'}:
+        if not online:
             reason = 'runtimeOffline'
         elif requested != row['requested_model']:
             reason = 'requestedModelChanged'

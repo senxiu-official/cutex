@@ -1,6 +1,6 @@
 //! `cutex/session/delete {expectedRevision?}`: permanently delete a cutex
 //! session (durable record + native thread), and the delete-empty step of
-//! `cutex/session/retire` (settings `archiveDeleteEmpty`, default true).
+//! `cutex/session/retire` (settings `archiveDeleteEmpty`, off on new installs).
 //!
 //! The app layer (`ManagementRequestContext::delete_session`) refuses a
 //! session that is still referenced (Director / Operator / owned services:
@@ -15,6 +15,7 @@
 //! confirmed delete, also when a retire deleted an empty session
 //! (`viaRetire: true`, no `cutex/session/retired` then).
 
+use crate::platform::lock_accounting::checked_operation;
 use serde_json::{json, Value};
 
 use crate::management::control_plane::HumanManagementPrincipal;
@@ -30,6 +31,51 @@ use super::user_input::UserInputExecutionError;
 pub const METHOD: &str = "cutex/session/delete";
 pub const EVENT: &str = "cutex/session/deleted";
 
+/// Read the roster and service references that prevent permanent deletion.
+/// A plain project membership is cleaned up with the session.
+pub fn blocking_references(session: &str) -> anyhow::Result<Value> {
+    let id = crate::role_revision::CutexSessionId::new(session.to_string())
+        .map_err(|_| anyhow::anyhow!("invalid cutex session id"))?;
+    let provider = crate::agent_management::AgentManagementProvider::open_default()?;
+    let found = provider.session_delete_references(&id)?;
+    let services = crate::services::store::ServiceStore::open_default()?.load()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    let owned_services: Vec<_> = services.services.values()
+        .filter(|service| service.owner_cutex_session_id.as_deref() == Some(session) && service.owner_scope.is_session())
+        .map(|service| &service.slug)
+        .collect();
+    if !found.blocks_delete() && owned_services.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut blockers: Vec<_> = found.director_projects.iter()
+        .map(|project| json!({"kind":"directorAuthority","projectId":project})).collect();
+    blockers.extend(found.operator_grant_projects.iter()
+        .map(|project| json!({"kind":"operatorGrant","projectId":project})));
+    blockers.extend(owned_services.iter().map(|slug| json!({"kind":"ownedService","serviceSlug":slug})));
+    let mut details = serde_json::to_value(found)?;
+    details["ownedServices"] = json!(owned_services);
+    details["blockingReferences"] = json!(blockers);
+    Ok(details)
+}
+
+pub fn referenced_error(mut details: Value) -> UserInputExecutionError {
+    let message = if details["nativeForkReferences"] == true {
+        details["blockingReferences"] = json!([{"kind":"nativeFork"}]);
+        "a fork of this session on the same runtime home still reads its history; delete that fork first"
+    } else {
+        "this session is still referenced (Director, Deputy or owned services); resolve those first"
+    };
+    UserInputExecutionError {
+        code: "session_referenced".into(), message: message.into(), stage: "route".into(),
+        retryable: false, outcome_unknown: false, details,
+    }
+}
+
+pub fn deletion_retry_after_refresh(mut error: UserInputExecutionError) -> UserInputExecutionError {
+    error.details["retryAction"] = json!("refreshAndRetry");
+    error
+}
+
 /// Input of the app-layer delete handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionDeleteRequest {
@@ -38,6 +84,214 @@ pub struct SessionDeleteRequest {
     /// Retire path: delete only a session that never received input and
     /// return `{deleted: false}` (nothing changed) for any other session.
     pub only_if_empty: bool,
+    /// Internal callback input, never accepted in the session request JSON.
+    /// Project deletion records this stable recovery key before dispatch.
+    pub project_recovery: Option<ProjectRecovery>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRecovery {
+    pub key: crate::role_revision::Sha256,
+    pub retained_paths: Vec<std::path::PathBuf>,
+}
+
+pub fn project_recovery_path(key: &crate::role_revision::Sha256) -> anyhow::Result<std::path::PathBuf> {
+    Ok(crate::config::paths::config_dir()?.join(project_recovery_relative(key)))
+}
+
+pub(super) fn project_recovery_relative(key: &crate::role_revision::Sha256) -> std::path::PathBuf {
+    std::path::Path::new("runtime").join("session-deletes")
+        .join(format!("project-v1-{}", key.as_str()))
+}
+
+/// Retain the private recovery directory across receipt writes and moves.
+#[cfg(windows)]
+pub struct SessionRecoveryGuard {
+    _pin: super::storage_cleanup_fs::ArchiveDirectoryPin,
+}
+
+/// A project inventory may release this immediately. Deletion must retain
+/// it until the state move, including while stopping and reloading the agent.
+#[must_use]
+pub struct SessionStateGuard {
+    #[cfg(windows)]
+    root: Option<crate::config::paths::windows::ManagedRoot>,
+    #[cfg(windows)]
+    paths: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    #[cfg(windows)]
+    source: Option<super::storage_cleanup_fs::SessionDirectory>,
+}
+
+impl SessionStateGuard {
+    pub fn hold(record: &crate::session::model::CutexSessionRecord) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        {
+            use crate::config::paths::windows::{child_of_under, same_directory, ManagedRoot};
+            let paths = Self::paths(record)?;
+            let Some((recorded, expected)) = &paths else {
+                return Ok(Self { root: None, paths, source: None });
+            };
+            let root = ManagedRoot::open(&crate::config::paths::config_dir()?)?;
+            let recorded = root.resolve(recorded)?;
+            let expected = root.resolve(expected)?;
+            let parent = expected.parent().ok_or_else(|| anyhow::anyhow!("missing state parent"))?;
+            let source = super::storage_cleanup_fs::SessionDirectory::pin(&root, &recorded, &expected)?;
+            anyhow::ensure!(
+                child_of_under(Some(root.path()), &recorded, parent)? && same_directory(&recorded, &expected)?,
+                "session state is not in its managed agent directory"
+            );
+            Ok(Self { root: Some(root), paths, source })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = record;
+            Ok(Self {})
+        }
+    }
+
+    #[cfg(windows)]
+    fn paths(
+        record: &crate::session::model::CutexSessionRecord,
+    ) -> anyhow::Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
+        let (recorded, parent) = if let Some(session) = &record.dsh_session {
+            (&session.state_dir, crate::config::paths::runtime_dir()?.join(session.flavor.state_root()))
+        } else if let Some(session) = &record.claude_session {
+            (&session.state_dir, crate::config::paths::runtime_dir()?.join("claude").join("sessions"))
+        } else {
+            return Ok(None);
+        };
+        let id = std::ffi::OsStr::new(&record.cutex_session_id);
+        anyhow::ensure!(std::path::Path::new(id).file_name() == Some(id), "invalid session directory name");
+        Ok(Some((recorded.clone(), parent.join(id))))
+    }
+
+    #[cfg(windows)]
+    pub fn verify(&self, record: &crate::session::model::CutexSessionRecord) -> anyhow::Result<bool> {
+        anyhow::ensure!(self.paths == Self::paths(record)?, "session state binding changed");
+        if let Some((recorded, expected)) = &self.paths {
+            if self.source.is_none() {
+                // Never authorize an entry that appeared after an absent suffix.
+                anyhow::ensure!(
+                    !self.resolve(recorded)?.try_exists()? && !self.resolve(expected)?.try_exists()?,
+                    "session state appeared"
+                );
+            }
+        }
+        Ok(self.source.is_some())
+    }
+
+    #[cfg(windows)]
+    fn root(&self) -> anyhow::Result<&crate::config::paths::windows::ManagedRoot> {
+        self.root.as_ref().ok_or_else(|| anyhow::anyhow!("missing managed session root"))
+    }
+
+    #[cfg(windows)]
+    fn resolve(&self, path: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+        self.root()?.resolve(path)
+    }
+
+    /// A pending DSH swap can contain absolute names written through the
+    /// configured alias. Pin its descendants while the caller replays it.
+    #[cfg(windows)]
+    pub fn pin_state_file(
+        &self,
+        path: &std::path::Path,
+    ) -> anyhow::Result<(std::path::PathBuf, Vec<std::fs::File>)> {
+        use crate::config::paths::windows::{direct_entry, hold_below};
+        let (recorded, _) = self.paths.as_ref().ok_or_else(|| anyhow::anyhow!("missing session binding"))?;
+        anyhow::ensure!(self.source.is_some(), "absent session directory");
+        let state = self.resolve(recorded)?;
+        let path = self.resolve(path)?;
+        let parent = path.parent().ok_or_else(|| anyhow::anyhow!("missing swap parent"))?;
+        let held = hold_below(Some(&state), parent)?
+            .ok_or_else(|| anyhow::anyhow!("missing session swap directory"))?;
+        direct_entry(&path)?;
+        Ok((path, held))
+    }
+
+    #[cfg(windows)]
+    pub fn prepare_recovery(
+        &self,
+        directory: &std::path::Path,
+    ) -> anyhow::Result<(std::path::PathBuf, SessionRecoveryGuard)> {
+        let path = self.resolve(directory)?;
+        let pin = super::storage_cleanup_fs::prepare_session_recovery(self.root()?, &path)?;
+        Ok((path, SessionRecoveryGuard { _pin: pin }))
+    }
+
+    #[cfg(windows)]
+    pub fn move_to(self, recovery: &std::path::Path, name: &str) -> anyhow::Result<bool> {
+        let Some(source) = self.source else { return Ok(false) };
+        let root = self.root.as_ref().ok_or_else(|| anyhow::anyhow!("missing managed session root"))?;
+        source.move_to(root, &root.resolve(recovery)?, name)?;
+        Ok(true)
+    }
+}
+
+/// Inventory/cleanup share the same ownership and path checks.
+pub fn check_project_member_storage(
+    record: &crate::session::model::CutexSessionRecord,
+    retained: &[std::path::PathBuf],
+) -> anyhow::Result<SessionStateGuard> {
+    use super::project_delete::ensure_record_storage_separate;
+    let guard = SessionStateGuard::hold(record)?;
+    if let Some(session) = &record.dsh_session {
+        let parent = crate::config::paths::runtime_dir()?.join(session.flavor.state_root());
+        #[cfg(not(windows))]
+        {
+            let expected = parent.join(&record.cutex_session_id);
+            anyhow::ensure!(crate::config::paths::same_managed_directory(&session.state_dir, &expected)?, "DSH state is not in its managed agent directory");
+        }
+        verify_managed_agent_directory(&session.state_dir, &parent)?;
+        ensure_record_storage_separate(&session.state_dir, retained)?;
+    } else if let Some(session) = &record.claude_session {
+        let parent = crate::config::paths::runtime_dir()?.join("claude").join("sessions");
+        #[cfg(not(windows))]
+        {
+            let expected = parent.join(&record.cutex_session_id);
+            anyhow::ensure!(crate::config::paths::same_managed_directory(&session.state_dir, &expected)?, "Claude state is not in its managed agent directory");
+        }
+        verify_managed_agent_directory(&session.state_dir, &parent)?;
+        ensure_record_storage_separate(&session.state_dir, retained)?;
+        let recovery = crate::config::paths::runtime_dir()?.join("session-deletes");
+        #[cfg(windows)]
+        let recovery = guard.resolve(&recovery)?;
+        for history in crate::runtime::claude::fork_history::session_delete_history(record)? {
+            history.ensure_same_volume(&recovery)?;
+            for path in history.paths() {
+                ensure_record_storage_separate(&path, retained)?;
+            }
+        }
+    } else if record.codex_session_id.is_some() {
+        let native_home = match &record.explicit_launch {
+            Some(launch) => launch.native_home.clone(),
+            None => crate::launch::local_deployment::LocalDeployment::source_home()?,
+        };
+        for path in [native_home.join("sessions"), native_home.join("archived_sessions")] {
+            ensure_record_storage_separate(&path, retained)?;
+        }
+    }
+    super::archive_records::check_project_delete_source(record, retained)?;
+    Ok(guard)
+}
+
+fn verify_managed_agent_directory(
+    path: &std::path::Path,
+    parent: &std::path::Path,
+) -> anyhow::Result<()> {
+    match path.canonicalize() {
+        Ok(actual) => {
+            let runtime = crate::config::paths::runtime_dir()?;
+            let relative_parent = parent.strip_prefix(&runtime)?;
+            let canonical_runtime = runtime.canonicalize()?;
+            let expected = canonical_runtime.join(relative_parent)
+                .join(path.file_name().ok_or_else(|| anyhow::anyhow!("missing session directory name"))?);
+            anyhow::ensure!(actual == expected, "session data directory is redirected");
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -106,7 +360,7 @@ fn delete_stopping_first(
     stop_first: bool,
     settle: std::time::Duration,
 ) -> Result<Value, UserInputExecutionError> {
-    let request = SessionDeleteRequest { expected_revision, only_if_empty: false };
+    let request = SessionDeleteRequest { expected_revision, only_if_empty: false, project_recovery: None };
     let first = delete(&request);
     let refusal = match first {
         Err(error) if stop_first && busy_refusal(&error) => error,
@@ -121,7 +375,7 @@ fn delete_stopping_first(
     }
     // Keep the owner's revision fence across the stop and every retry. A
     // concurrent edit must be reviewed before a new destructive request.
-    let request = SessionDeleteRequest { expected_revision, only_if_empty: false };
+    let request = SessionDeleteRequest { expected_revision, only_if_empty: false, project_recovery: None };
     let deadline = std::time::Instant::now() + settle;
     let mut last = refusal;
     loop {
@@ -138,7 +392,7 @@ fn delete_stopping_first(
         if std::time::Instant::now() >= deadline {
             return Err(stop_timeout("route", "the session was stopped but is still busy; nothing was deleted, retry shortly".into(), Some(&last)));
         }
-        std::thread::sleep(STOP_FIRST_POLL.min(settle));
+        checked_operation!(RetrySleep, std::thread::sleep(STOP_FIRST_POLL.min(settle)));
     }
 }
 
@@ -172,7 +426,9 @@ pub(super) fn dispatch(
     super::archive::require_archive_revision(
         session,
         request.params.as_object().expect("validated object"),
-    )?;
+    ).map_err(|error| {
+        if error.code == "revision_conflict" { deletion_retry_after_refresh(error) } else { error }
+    })?;
     // The delete moves the session's state directory: stop its offline
     // history reader first and keep it stopped (Windows: open handles / cwd).
     let fence = super::history::fence_offline_reader(cutex_session_id);
@@ -220,6 +476,7 @@ pub(super) fn dispatch_retire(
             &SessionDeleteRequest {
                 expected_revision,
                 only_if_empty: true,
+                project_recovery: None,
             },
         );
         drop(fence);
@@ -284,6 +541,9 @@ fn append_deleted_event(
     result: &Value,
     via_retire: bool,
 ) -> Result<(), UserInputExecutionError> {
+    if let Some(epoch) = session["createdAt"].as_str() {
+        super::file_data::session_deleted(cutex_session_id,epoch);
+    }
     append_cutex_event(
         event_repository,
         cutex_session_id,
@@ -315,6 +575,70 @@ pub(super) fn event_params(cutex_session_id: &str, result: &Value, via_retire: b
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_session_delete_pins_the_configured_alias_and_rejects_redirected_children() -> anyhow::Result<()> {
+        use crate::config::instance::{scoped_test_selection, Selection};
+        use crate::platform::shared_assets::link_directory;
+        use crate::session::model::{CutexSessionRecord, CutexSessionRuntimeBackend};
+        use std::fs;
+        let base = std::env::temp_dir().join(format!("state-{}", uuid::Uuid::new_v4()));
+        let real = base.join("real");
+        let alias = base.join("alias");
+        fs::create_dir_all(&real)?;
+        link_directory(&real, &alias)?;
+        let home = alias.join("instance");
+        let _selection = scoped_test_selection(Selection::Custom(home.clone()));
+        let runtime = home.join("runtime");
+        let id = "cutex.alias-test";
+        let state = runtime.join("dsh").join(id);
+        fs::create_dir_all(&state)?;
+        fs::write(state.join("marker"), b"original")?;
+        let mut record = CutexSessionRecord::new(
+            id.into(), None, "host".into(), home.display().to_string(), None,
+        )?;
+        record.runtime_backend = CutexSessionRuntimeBackend::Dsh;
+        record.dsh_session = Some(serde_json::from_value(json!({
+            "thread_id": "fixture", "state_dir": state, "node": "node", "adapter": "adapter",
+            "dsh_cli": "dsh", "patch": "patch", "install_root": "install", "spike": false
+        }))?);
+        let recovery = runtime.join("session-deletes/test");
+        let parent = runtime.join("dsh");
+        let moved = runtime.join("other");
+        fs::rename(&parent, &moved)?;
+        link_directory(&moved.canonicalize()?, &parent)?;
+        assert!(SessionStateGuard::hold(&record).is_err());
+        fs::remove_dir(&parent)?;
+        fs::rename(&moved, &parent)?;
+        let guard = check_project_member_storage(&record, &[])?;
+        assert!(fs::rename(&alias, base.join("changed")).is_err());
+        assert!(fs::rename(&parent, &moved).is_err());
+        assert!(fs::rename(&state, parent.join("foreign")).is_err());
+        let outside = base.join("outside");
+        fs::create_dir(&outside)?;
+        let (file, _parents) = guard.pin_state_file(&state.join("marker"))?;
+        assert_eq!(file.canonicalize()?, state.join("marker").canonicalize()?);
+        assert!(guard.pin_state_file(&runtime.join("other/marker")).is_err());
+        let linked = state.join("linked");
+        link_directory(&outside, &linked)?;
+        assert!(guard.pin_state_file(&linked.join("marker")).is_err());
+        fs::remove_dir(&linked)?;
+        let recovery_parent = recovery.parent().unwrap();
+        link_directory(&outside, recovery_parent)?;
+        assert!(guard.prepare_recovery(&recovery).is_err());
+        assert!(!outside.join("test").exists());
+        fs::remove_dir(recovery_parent)?;
+        let (physical, pin) = guard.prepare_recovery(&recovery)?;
+        assert!(guard.verify(&record)?);
+        assert!(guard.move_to(&physical, "dsh-state")?);
+        assert_eq!(fs::read(recovery.join("dsh-state/marker"))?, b"original");
+        assert!(!state.exists());
+        drop(pin);
+        fs::remove_dir(&alias)?;
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
 
     static CALLS: Mutex<Vec<(String, SessionDeleteRequest)>> = Mutex::new(Vec::new());
     type R = Result<Value, UserInputExecutionError>;
@@ -491,12 +815,13 @@ mod tests {
         let conflict = dispatch(&repository, refusing_handler, Some(&owner), "cutex.s1", &session,
             &request(METHOD, json!({ "expectedRevision": 6 })), &no_stop).unwrap_err();
         assert_eq!(conflict.code, "revision_conflict");
+        assert_eq!(conflict.details["retryAction"], "refreshAndRetry");
         let result = dispatch(&repository, ok_handler, Some(&owner), "cutex.s1", &session,
             &request(METHOD, json!({ "expectedRevision": 7 })), &no_stop).unwrap();
         assert_eq!(result["deleted"], true);
         let calls = CALLS.lock().unwrap().clone();
         assert!(calls.iter().any(|(id, call)| id == "cutex.s1"
-            && call == &SessionDeleteRequest { expected_revision: Some(7), only_if_empty: false }));
+            && call == &SessionDeleteRequest { expected_revision: Some(7), only_if_empty: false, project_recovery: None }));
         let page = repository.page(super::super::repository::ReplayQuery::default()).unwrap();
         assert_eq!(page.events.len(), 1);
         let event = page.events[0].cutex.as_ref().unwrap();
@@ -511,6 +836,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn offline_reader_is_stopped_before_the_delete_moves_the_state() {
+        // Post-delete image cleanup resolves the default runtime directory.
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::session_delete::tests::offline_reader_is_stopped_before_the_delete_moves_the_state",
+        ) {
+            return;
+        }
         use super::super::history::reader_probe;
         fn handler(id: &str, _: &SessionDeleteRequest) -> Result<Value, UserInputExecutionError> {
             let dir = reader_probe::dir(id);

@@ -5,7 +5,7 @@
 //! Kits include a consistent SQLite snapshot; an absent cache rebuilds from
 //! the retained authoritative journal without touching delivery/source rows.
 use super::{EventRepository, LookupCheckpoint};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 
 pub(super) fn latest(repository: &EventRepository, session: &str, id: &str)
     -> anyhow::Result<(Option<String>, usize)>
@@ -16,7 +16,7 @@ pub(super) fn latest(repository: &EventRepository, session: &str, id: &str)
         CREATE TABLE IF NOT EXISTS submitted_checkpoint(singleton INTEGER PRIMARY KEY CHECK(singleton=1),stream TEXT NOT NULL,cursor TEXT NOT NULL,sequence INTEGER NOT NULL,byte_offset INTEGER NOT NULL);")?;
     // Only lookups acquire this database lock. Snapshot construction takes the
     // journal lock briefly; journal appends never acquire this database lock.
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = crate::platform::lock_accounting::runtime::Immediate::begin(&mut db, "submitted_input_index")?;
     let snapshot = repository.integration_read_snapshot()?;
     let checkpoint: Option<LookupCheckpoint> = tx.query_row(
         "SELECT stream,cursor,sequence,byte_offset FROM submitted_checkpoint WHERE singleton=1", [],

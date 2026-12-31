@@ -26,10 +26,16 @@ const MENTION_GRANT_FEATURES: [&str; 6] = [
     crate::mention_grants::peer_child::FEATURE,
 ];
 
-pub const OPTIONAL_FEATURES: [&str; 11] = [
+pub const OPTIONAL_FEATURES: [&str; 17] = [
+    super::stall::FEATURE,
+    super::relay_auth::FEATURE,
+    super::OWNER_PAIR_UPGRADE_FEATURE,
     super::owner_images::FEATURE,
     super::pa_scope::FEATURE,
+    super::pa_members::FEATURE,
     crate::personal_assistants::communications::peer::FEATURE,
+    crate::personal_assistants::communications::peer::TELL_FEATURE,
+    crate::personal_assistants::message_wake::FEATURE,
     crate::personal_assistants::project_admin::roles_peer::FEATURE,
     crate::personal_assistants::default_target::FEATURE,
     super::tells::FEATURE,
@@ -41,7 +47,17 @@ pub const OPTIONAL_FEATURES: [&str; 11] = [
 ];
 
 pub fn features() -> Vec<String> {
-    features_for_ledger(crate::management::v2::input_ledger::enabled())
+    let features = features_for_ledger(crate::management::v2::input_ledger::enabled());
+    #[cfg(test)]
+    if LEGACY_PA_TELL_FIXTURE.get() {
+        return features.into_iter().filter(|feature| feature != crate::personal_assistants::communications::peer::TELL_FEATURE).collect();
+    }
+    features
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static LEGACY_PA_TELL_FIXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn features_for_ledger(enabled: bool) -> Vec<String> {
@@ -49,10 +65,10 @@ fn features_for_ledger(enabled: bool) -> Vec<String> {
     let all = FEATURES.iter().chain(OPTIONAL_FEATURES.iter()).chain(grants);
     #[cfg(debug_assertions)]
     if crate::config::instance::is_isolated()
-        && std::env::var_os("CUTEX_TEST_FORBID_REAL_HOME")
+        && crate::config::env::var_os("CUTEX_TEST_FORBID_REAL_HOME")
             .is_some_and(|value| !value.is_empty() && value != "0")
     {
-        if let Ok(value) = std::env::var("CUTEX_PEER_TEST_FEATURES") {
+        if let Ok(value) = crate::config::env::var("CUTEX_PEER_TEST_FEATURES") {
             return all
                 .filter(|feature| value.split(',').any(|part| part.trim() == **feature))
                 .map(|feature| (*feature).into())
@@ -230,6 +246,7 @@ fn make_peer(id: &str, host: &str, name: &str, url: &str, inbound: &str) -> Resu
         urls: vec![url.trim_end_matches('/').into()],
         allow_loopback: false,
         last_successful_url: None,
+        relay_url: None,
         enabled: true,
         inbound_token_sha256: token::hash(inbound),
         policy: Policy::default(),
@@ -237,6 +254,9 @@ fn make_peer(id: &str, host: &str, name: &str, url: &str, inbound: &str) -> Resu
         mention_grant_revision: None,
         owner_pair_epoch: None,
         owner_pair_confirmed: false,
+        owner_pair_upgrade_pending_epoch: None,
+        own_host_undo: None,
+        own_host_revert_receipt: None,
         pa_scopes: Default::default(),
         pa_outgoing: Default::default(),
         pa_catalog: None,

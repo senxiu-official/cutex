@@ -201,9 +201,10 @@ mod tests {
     #[test]
     fn legacy_outside_creator_still_starts_with_a_warning_and_no_snapshot() {
         const FLAG: &str = "CUTEX_CREATOR_PATH_WARNING_PROBE";
-        if std::env::var_os(FLAG).is_none() {
+        if crate::config::env::var_os(FLAG).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "agent_management::creator_paths::tests::legacy_outside_creator_still_starts_with_a_warning_and_no_snapshot", "--nocapture", "--test-threads=1"])
+                .env_remove(crate::config::env::current_name(FLAG).as_ref())
                 .env(FLAG, "1").output().unwrap();
             assert!(
                 output.status.success(),

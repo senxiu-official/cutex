@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::instance::{scoped_test_selection, Selection as Instance};
 use crate::personal_assistants::{inbox::Draft, Config, Fault, Seat};
 use crate::schedules::{CreateArgs, DeleteArgs, Rule};
 use std::{collections::BTreeSet, path::PathBuf};
@@ -218,6 +219,7 @@ impl Fixture {
                 receipt: None,
                 last_error: None,
                 system_notice_data: None,
+                retirement: None,
             }],
         };
         Self {
@@ -330,6 +332,8 @@ impl Drop for Fixture {
 #[test]
 fn archives_and_restores_requests_schedules_and_reminders() {
     let mut f = Fixture::new();
+    let _instance = scoped_test_selection(Instance::Custom(f.home.clone()));
+    assert_eq!(Store::default_root().unwrap(), f.store.root());
     let schedule = f.schedule("schedule", true);
     let disabled = f.schedule("manual-pause", false);
     assert_eq!(
@@ -434,6 +438,8 @@ fn archives_and_restores_requests_schedules_and_reminders() {
 #[test]
 fn retry_recovers_after_external_effect_and_preserves_action_identity() {
     let mut f = Fixture::new();
+    let _instance = scoped_test_selection(Instance::Custom(f.home.clone()));
+    assert_eq!(Store::default_root().unwrap(), f.store.root());
     let schedule = f.schedule("schedule", true);
     f.effects.crash_after_project = true;
     assert!(f
@@ -493,6 +499,7 @@ fn restore_after_r300_export_preserves_registry_and_schedule_choices() {
             epoch: 1,
         };
         let confirmed = f.queue_request(&director);
+        let _instance = scoped_test_selection(Instance::Custom(f.home.clone()));
         let schedule = f.schedule("edit-after-export", true);
         let archived = f.archive().unwrap();
 
@@ -509,7 +516,11 @@ fn restore_after_r300_export_preserves_registry_and_schedule_choices() {
         owner_edit.track_scope_change(&exported);
         // Simulate the old writer, which did not consult the new lifecycle gate.
         f.write_registry(&owner_edit);
-        let latest_schedule = f.edit_schedule(&schedule, SESSION, false);
+        let latest_schedule = {
+            // The old writer sees the same schedule but has no lifecycle registry.
+            let _legacy = scoped_test_selection(Instance::Custom(f.home.join("legacy-writer")));
+            f.edit_schedule(&schedule, SESSION, false)
+        };
         f.effects.session_archived = false;
         f.effects.project_archived = false;
         assert_eq!(status(&f.store, &f.assistant.id).unwrap(), State::Archived);
@@ -693,10 +704,14 @@ fn archived_assistant_can_restore_legacy_rules_for_downgrade() {
 #[test]
 fn restore_preserves_schedule_only_drift_and_resumes_untouched_pauses_once() {
     let mut f = Fixture::new();
+    let _instance = scoped_test_selection(Instance::Custom(f.home.clone()));
+    assert_eq!(Store::default_root().unwrap(), f.store.root());
     let untouched = f.schedule("untouched", true);
     let retargeted = f.schedule("retargeted", true);
     let deleted = f.schedule("deleted", true);
     let archived = f.archive().unwrap();
+    // An older editor could change schedules without consulting the archived PA.
+    let legacy = scoped_test_selection(Instance::Custom(f.home.join("legacy-writer")));
     let modified = f.edit_schedule(&retargeted, OTHER_SESSION, true);
     f.effects
         .schedules
@@ -710,6 +725,8 @@ fn restore_preserves_schedule_only_drift_and_resumes_untouched_pauses_once() {
         )
         .unwrap();
     let created = f.schedule("old-create", true);
+    drop(legacy);
+    assert!(holds_session(SESSION).unwrap());
     assert_eq!(
         f.store.get(&f.assistant.id).unwrap().revision,
         archived.revision
@@ -828,4 +845,24 @@ fn archive_protects_empty_bound_or_dedicated_session() {
         CutexSessionRecord::new(SESSION.into(), None, "local".into(), "cwd".into(), None).unwrap();
     record.creation_action = Some(format!("human-agent:personal-assistant-{}", f.assistant.id));
     assert!(protects_session(&record.cutex_session_id, Some(&record)).unwrap());
+}
+
+#[test]
+fn first_registry_read_is_retryable_until_the_schema_commits() {
+    let home = std::env::temp_dir().join(super::super::id("pa-first-read"));
+    let _instance = scoped_test_selection(Instance::Custom(home.clone()));
+    let root = Store::default_root().unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let mut writer = Connection::open(root.join(super::super::store::DB)).unwrap();
+    writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    let tx = writer.transaction().unwrap();
+    tx.execute_batch("CREATE TABLE pa_assistants(id TEXT,session TEXT);").unwrap();
+    let pending = holds_session(SESSION).unwrap_err();
+    assert!(is_retryable_runtime_read_busy(&pending), "{pending:#}");
+    tx.commit().unwrap();
+    assert!(!holds_session(SESSION).unwrap());
+    writer.execute_batch("PRAGMA user_version=4; DROP TABLE pa_assistants;").unwrap();
+    assert!(!is_runtime_read_busy(&holds_session(SESSION).unwrap_err()));
+    drop(writer);
+    std::fs::remove_dir_all(home).unwrap();
 }

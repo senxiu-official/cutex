@@ -57,7 +57,7 @@ impl ExplicitLaunchContract {
 pub fn file_sha256(path: &Path) -> anyhow::Result<Sha256> {
     let started = std::time::Instant::now();
     let digest = digest_memo::file_sha256_memoized(path, file_sha256_uncached);
-    if std::env::var_os("CUTEX_DEBUG_CREATE_TIMING").is_some_and(|v| v == "1") {
+    if crate::config::env::var_os("CUTEX_DEBUG_CREATE_TIMING").is_some_and(|v| v == "1") {
         eprintln!("[create-timing] sha256 {} {}ms", path.display(), started.elapsed().as_millis());
     }
     digest
@@ -228,6 +228,12 @@ mod digest_memo {
 
         #[test]
         fn replacement_during_hash_is_not_remembered() {
+            // A recycled Unix inode can match a stale key in another test's process-wide memo.
+            if crate::test_support::test_runs_in_private_home(
+                "agent_management::explicit_launch::digest_memo::tests::replacement_during_hash_is_not_remembered",
+            ) {
+                return;
+            }
             let dir = std::env::temp_dir().join(format!("cutex-digest-race-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&dir).unwrap();
             let path = dir.join("large.bin");

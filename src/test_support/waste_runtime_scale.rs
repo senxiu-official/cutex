@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub fn before() -> bool {
-    std::env::var("CUTEX_WASTE_PHASE")
-        .or_else(|_| std::env::var("CUTEX_SCALE_PHASE"))
+    crate::config::env::var("CUTEX_WASTE_PHASE")
+        .or_else(|_| crate::config::env::var("CUTEX_SCALE_PHASE"))
         .as_deref()
         == Ok("before")
 }

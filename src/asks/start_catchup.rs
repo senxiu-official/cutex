@@ -23,6 +23,8 @@ pub(super) fn reconcile(
     else {
         return Ok(());
     };
+    #[cfg(test)]
+    super::scheduler::TEST_START_READS.set(super::scheduler::TEST_START_READS.get() + 1);
     let occurrence = store.project_snapshot(|state| {
         if state.leases.get(&lease.cutex_session_id) != Some(lease)
             || !super::observe::attempt_open(state, ask_id, *attempt)

@@ -1,3 +1,5 @@
+use crate::management::v2::control_timing::http::input::Step as InputStep;
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::File;
@@ -5,6 +7,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use anyhow::Context;
@@ -33,7 +36,12 @@ pub mod history;
 
 #[path = "agent_bus_settlement_state.rs"]
 mod settlement_state;
+
+pub(super) const ADMISSION_EVIDENCE_STORE: &str = settlement_state::EVIDENCE_STORE;
 use settlement_state::{settlement_closed, settlement_view, validate_settlement_record};
+#[path = "agent_bus_receipt_scan.rs"]
+mod receipt_scan;
+pub use receipt_scan::{log_isolated_bus_row, NativeReceiptScan};
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -43,8 +51,21 @@ static AGENT_BUS_MESSAGE_REPOSITORY: super::process_repository::ProcessRepositor
     AgentBusMessageRepository,
 > = super::process_repository::ProcessRepository::new();
 
+// The bounded log queue can be full. Keep the count available independently
+// in process diagnostics, without retaining private message or error text.
+static COMMITTED_INDEX_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn committed_index_failures() -> u64 {
+    COMMITTED_INDEX_FAILURES.load(Ordering::Relaxed)
+}
+
 /// Presentation attempts per bridge poll.
 const PRESENTATION_BATCH: usize = 4;
+
+// The old collector cached even an unsupported adapter as a final failure.
+// Invalidate only the negative observation cache when the proof contract
+// changes. This never releases or resubmits a frozen input.
+const SETTLEMENT_COLLECTOR_REVISION: u64 = 2;
 
 /// What one recipient's bridge worker last learned about its presentation
 /// work: the store generation it searched and its earliest open attempt.
@@ -52,6 +73,27 @@ const PRESENTATION_BATCH: usize = 4;
 pub(crate) struct PresentationSchedule {
     cursor: Option<u64>,
     next_due: Option<i64>,
+    root: Option<PathBuf>,
+}
+
+impl PresentationSchedule {
+    /// An already initialized bridge can rule out recovery without opening
+    /// a repository, migrating legacy data or entering a dispatch lease.
+    /// A new generation or due time always goes through leased recovery.
+    pub(crate) fn confirmed_idle(&self, now: i64) -> bool {
+        let Some(root) = &self.root else { return false };
+        if self.next_due.is_some_and(|due| due <= now) {
+            return false;
+        }
+        let database = root.join(super::hot_store::DATABASE_FILE);
+        match super::hot_store::cached_snapshot(&database, "agent_bus", |_, generation| Ok(generation)) {
+            Ok(Some(Some(generation))) => self.cursor == Some(generation),
+            Ok(Some(None)) if self.cursor.is_none() => {
+                matches!(root.join(AGENT_BUS_STATE_FILE).try_exists(), Ok(false))
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -91,6 +133,9 @@ pub struct AgentBusMessageSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredAgentBusMessage {
+    /// Display facts captured by the trusted producer before the first ledger write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<Value>,
     /// Native audit item, not a persistent context receipt. Retained on the
     /// source so a retry cannot race the ledger projection and resend it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +153,8 @@ struct StoredAgentBusMessage {
     /// Explicit per-input choice, independent of session stopHold/resume.
     #[serde(default, skip_serializing_if = "is_false")]
     owner_hold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_skip_wait_at: Option<DateTime<Utc>>,
     from_runtime_agent_id: Option<String>,
     to_runtime_agent_id: Option<String>,
     #[serde(default)]
@@ -130,6 +177,43 @@ struct StoredAgentBusMessage {
     /// Rebuildable observation sidecar; never serialized into agent_bus rows.
     #[serde(skip)]
     observed_settlement: Option<super::agent_bus_settlement_model::SettlementRecord>,
+}
+
+/// Immutable input to the native builder. Only a repository read can
+/// supply it, and the installer rechecks all builder inputs under Bus.
+pub(crate) struct NativeInputSource(StoredAgentBusMessage);
+
+pub(crate) enum NativeDelivery {
+    Suppressed,
+    Missing,
+    Present(Box<NativeInputSource>),
+}
+
+impl NativeInputSource {
+    pub(crate) fn canonical(&self) -> anyhow::Result<&AgentBusMessage> {
+        self.0.canonical_envelope.as_ref()
+            .context("canonical business message unavailable; explicit review required")
+    }
+
+    pub(crate) fn meta(&self) -> Option<&AgentBusMessageMeta> { self.0.meta.as_ref() }
+    pub(crate) fn unfrozen(&self) -> bool { self.0.snapshot.external_input.is_none() }
+    pub(crate) fn skipped_wait(&self) -> bool { self.0.owner_skip_wait_at.is_some() }
+
+    fn check(row: &StoredAgentBusMessage, owner: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(row.snapshot.to_cutex_session_id == owner, "canonical recipient changed");
+        anyhow::ensure!(!row.owner_hold, "input held by owner");
+        if let Some(envelope) = &row.snapshot.external_input {
+            // Owner carries may recover the same frozen identity for status.
+            return envelope.validate();
+        }
+        anyhow::ensure!(
+            row.owner_carry.is_none() && row.snapshot.state == "pending"
+                && !settlement_closed(row) && row.snapshot.a2_submission_id.is_none()
+                && row.snapshot.a4_receipt.is_none() && row.snapshot.external_input_receipt.is_none(),
+            "legacy native submission ambiguous; explicit review required"
+        );
+        Ok(())
+    }
 }
 
 /// One side of an agent message as clients see it (`AgentParty`).
@@ -183,6 +267,10 @@ pub struct AgentBusMessageMeta {
     pub recipient: Option<AgentParty>,
     #[serde(default)]
     pub facts: crate::agent_bus::model::AgentSenderFacts,
+    /// Old inter-agent transports reconstruct the image fallback on retry.
+    /// Keep the original text (and digest) for records predating this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_fallback_v2: bool,
     /// The recipient turn the message was read into.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_turn_id: Option<String>,
@@ -239,6 +327,14 @@ pub struct AgentBusMessageRepository {
     process_lock: Mutex<()>,
     cache: Mutex<Option<CachedStore>>,
     admission_index: Mutex<Option<AdmissionIndex>>,
+    admission_reader: Mutex<Option<rusqlite::Connection>>,
+}
+
+/// A read-only absence observation that can be rechecked while holding the
+/// same file lock as all durable Agent Bus writers.
+pub(crate) struct AlarmBusEvidence {
+    legacy: Option<crate::platform::file_stamp::FileStamp>,
+    database: Option<(crate::platform::file_stamp::FileStamp, rusqlite::Connection, i64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -373,7 +469,7 @@ impl OwnerDiscardError {
 /// Owner-discarded: this route's code, or a message the r214 owner script
 /// (a one-off owner maintenance script, drop-stuck-messages.sh) marked
 /// `quarantined` with `{source: human, code: stale_message_discarded}`.
-fn is_owner_discarded(snapshot: &AgentBusMessageSnapshot) -> bool {
+pub(crate) fn is_owner_discarded(snapshot: &AgentBusMessageSnapshot) -> bool {
     let error = snapshot.error.as_ref();
     let field = |name: &str| error.and_then(|e| e.get(name)).and_then(Value::as_str);
     match snapshot.state.as_str() {
@@ -414,6 +510,100 @@ fn native_evidence(snapshot: &AgentBusMessageSnapshot) -> bool {
 /// Candidates must not have crossed any native admission boundary.
 fn owner_carry_candidate(stored: &StoredAgentBusMessage, session: &str) -> bool {
     !stored.owner_hold && owner_holdable(stored, session)
+        && stored.canonical_envelope.as_ref().is_none_or(|message| !crate::member_requests::is_director_wake(message))
+}
+
+fn hold_incoming(stored: &StoredAgentBusMessage, session: &str) -> anyhow::Result<bool> {
+    let Some(message) = stored.canonical_envelope.as_ref() else { return Ok(false) };
+    if stored.snapshot.to_cutex_session_id != session
+        || !matches!(stored.snapshot.state.as_str(), "pending" | "inbox_accepted" | "stale_held")
+    {
+        return Ok(false);
+    }
+    super::incoming_review::capture_bus(session, message, stored.meta.as_ref(), review_unsubmitted(stored))
+}
+
+fn review_unsubmitted(stored: &StoredAgentBusMessage) -> bool {
+    stored.snapshot.state == "pending"
+        && !stored.snapshot.may_have_reached_runtime()
+        && stored.snapshot.external_input_last_observed.is_none()
+        && stored.native_timeline.is_none() && stored.owner_carry.is_none()
+}
+
+#[derive(Default)]
+struct ArtifactMessageHistory {
+    latest: Option<String>,
+    highest_version: Option<u64>,
+    highest_delivered: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArtifactNoticeQueue {
+    Queued,
+    Replayed,
+    Superseded { delivered: bool },
+}
+
+enum ArtifactNoticeDecision {
+    Queue,
+    Merge(crate::artifacts::version_notices::UpdateRange),
+    Supersede { delivered: bool },
+}
+
+const ARTIFACT_NOTICE_SUPERSEDED: &str = "artifactNoticeSuperseded";
+
+fn superseded_notice(row: &StoredAgentBusMessage) -> Option<bool> {
+    let error = row.snapshot.error.as_ref()?;
+    (row.snapshot.state == "discarded" && error["code"] == ARTIFACT_NOTICE_SUPERSEDED)
+        .then(|| error["newerVersionDelivered"].as_bool().unwrap_or(false))
+}
+
+fn artifact_message_history(store: &AgentBusMessageStore, topic: &str) -> ArtifactMessageHistory {
+    use crate::artifacts::version_notices::{is_notice, mentions_artifact, notice_range};
+    let mut highest_version = None;
+    let mut highest_delivered = None;
+    let latest = store.messages.iter().filter(|(_, row)| {
+        if superseded_notice(row).is_some() { return false; }
+        if let Some(range) = row.canonical_envelope.as_ref().filter(|message| is_notice(message))
+            .and_then(notice_range).filter(|range| range.artifact_id == topic)
+        {
+            highest_version = highest_version.max(Some(range.last_version()));
+            if row.snapshot.state == "delivered" {
+                highest_delivered = highest_delivered.max(Some(range.last_version()));
+            }
+            return true;
+        }
+        mentions_artifact(&row.snapshot.content, topic)
+    }).max_by(|(id, row), (other, other_row)| {
+        let time = |row: &StoredAgentBusMessage| row.queued_at.as_deref()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        (time(row), id).cmp(&(time(other_row), other))
+    }).map(|(id, _)| id.clone());
+    ArtifactMessageHistory { latest, highest_version, highest_delivered }
+}
+
+fn artifact_notice_decision(history: &ArtifactMessageHistory, store: &AgentBusMessageStore, topic: &str, version: u64) -> ArtifactNoticeDecision {
+    use crate::artifacts::version_notices::{is_notice, notice_range};
+    if let Some(row) = history.latest.as_ref().and_then(|id| store.messages.get(id)) {
+        let snapshot = &row.snapshot;
+        let mergeable = snapshot.state == "pending" && snapshot.external_input.is_none()
+            && !snapshot.may_have_reached_runtime() && snapshot.external_input_last_observed.is_none()
+            && row.owner_carry.is_none() && row.accepted_note_batch.is_none() && !row.owner_hold
+            && row.native_timeline.is_none() && !settlement_closed(row);
+        if mergeable {
+            if let Some(range) = row.canonical_envelope.as_ref().filter(|message| is_notice(message))
+                .and_then(notice_range).filter(|range| range.artifact_id == topic)
+            {
+                return ArtifactNoticeDecision::Merge(range);
+            }
+        }
+    }
+    if history.highest_version.is_some_and(|highest| highest > version) {
+        return ArtifactNoticeDecision::Supersede {
+            delivered: history.highest_delivered.is_some_and(|highest| highest > version),
+        };
+    }
+    ArtifactNoticeDecision::Queue
 }
 
 fn passive_note(row: &StoredAgentBusMessage, session: &str) -> bool {
@@ -434,7 +624,7 @@ fn automatic_wake(row: &StoredAgentBusMessage, session: &str) -> Option<bool> {
     if crate::agent_bus::delivery::is_approval_notice(message)
         || crate::agent_bus::claude_task::is_claude_task(message) { return None; }
     if (message.sender_kind.is_agent() || message.sender_kind.is_alarm_system())
-        && owner_carry_candidate(row, session) {
+        && !row.owner_hold && owner_holdable(row, session) {
         return Some(true);
     }
     (message.sender_kind.is_agent() && passive_note(row, session)
@@ -496,6 +686,31 @@ fn owner_holdable(stored: &StoredAgentBusMessage, session: &str) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SkipWaitSource {
+    Waiting,
+    Applied(DateTime<Utc>),
+    NextStep(Option<DateTime<Utc>>),
+    Unavailable,
+}
+
+fn skip_wait_source(row: &StoredAgentBusMessage, session: &str, now: DateTime<Utc>,
+    wait: Option<std::time::Duration>) -> SkipWaitSource {
+    if row.snapshot.to_cutex_session_id != session { return SkipWaitSource::Unavailable; }
+    // Retain idempotency of the owner's committed action even if a bridge has
+    // since claimed the input. A natural timeout does not authorize a replay of
+    // a frozen or held input.
+    if let Some(at) = row.owner_skip_wait_at { return SkipWaitSource::NextStep(Some(at)); }
+    if row.owner_hold || row.snapshot.external_input.is_some() || !owner_holdable(row, session) {
+        return SkipWaitSource::Unavailable;
+    }
+    match row.canonical_envelope.as_ref() {
+        Some(message) if bus_admission_timing(message, None, now, wait).0 == "nextStep" => SkipWaitSource::NextStep(None),
+        Some(_) => SkipWaitSource::Waiting,
+        None => SkipWaitSource::Unavailable,
+    }
+}
+
 #[cfg(test)]
 #[path = "agent_bus_owner_carry_tests.rs"]
 mod owner_carry_tests;
@@ -506,7 +721,29 @@ pub fn native_id_matches_source(source: &str, native: &str) -> bool {
         .is_some_and(|(attempt, original)| uuid::Uuid::parse_str(attempt).is_ok() && original == source)
 }
 
+fn incoming_claim_terminal(row: &StoredAgentBusMessage) -> bool {
+    settlement_closed(row) || matches!(row.snapshot.state.as_str(), "delivered" | "discarded" | "quarantined")
+}
+
 impl AgentBusMessageRepository {
+    pub(crate) fn incoming_poll_source(&self, session: &str, id: &str) -> anyhow::Result<Option<super::incoming_review::Source>> {
+        use super::incoming_review::{bus_source, ReadEvidence};
+        let Some(row) = self.get(id)? else { return Ok(None) };
+        if row.snapshot.to_cutex_session_id != session || incoming_claim_terminal(&row) {
+            return Ok(None);
+        }
+        let evidence = if review_unsubmitted(&row) { ReadEvidence::Unclaimed } else { ReadEvidence::Uncertain };
+        Ok(row.canonical_envelope.as_ref().and_then(|message| bus_source(message, row.meta.as_ref(), evidence)))
+    }
+
+    pub(crate) fn terminal_incoming_claims(&self, ids: &[String]) -> anyhow::Result<std::collections::BTreeSet<String>> {
+        self.read_selected(Some(ids), |store| {
+            Ok(ids.iter().filter(|id| {
+                store.messages.get(*id).is_none_or(incoming_claim_terminal)
+            }).cloned().collect())
+        })
+    }
+
     pub fn record_note_attempt(&self, owner: &str, id: &str, error: Option<&str>, waiting_for: &str) -> anyhow::Result<()> {
         self.record_note_attempt_kind(owner, id, "nativeAdmission", error, waiting_for)
     }
@@ -583,15 +820,23 @@ impl AgentBusMessageRepository {
         mut make: impl FnMut(&AgentBusMessage) -> anyhow::Result<crate::app_server::external_input::Envelope>,
     ) -> anyhow::Result<Vec<crate::app_server::external_input::Envelope>> {
         anyhow::ensure!(!owner_input_id.trim().is_empty(), "owner input id absent");
-        let mut ids = self.read_admission(session, |rows| {
+        let candidates = |rows: &mut dyn Iterator<Item = &StoredAgentBusMessage>| {
             let mut rows: Vec<_> = rows.filter(|row| owner_carry_candidate(row, session)).collect();
             rows.sort_by(|a, b| (a.canonical_envelope.as_ref().map(|m| m.created_at_epoch_secs), &a.snapshot.message_id)
                 .cmp(&(b.canonical_envelope.as_ref().map(|m| m.created_at_epoch_secs), &b.snapshot.message_id)));
             Ok(rows.into_iter().map(|row| row.snapshot.message_id.clone()).collect::<Vec<_>>())
-        })?;
-        for id in self.owner_carry_ids(session, owner_input_id)? {
+        };
+        let (mut ids, carried) = match self.verified_admission_selection(session, Some(owner_input_id))? {
+            Some((store, carried)) => (candidates(&mut store.messages.values())?, carried),
+            None => (self.locked_read_admission(session, candidates)?, self.owner_carry_ids(session, owner_input_id)?),
+        };
+        for id in carried {
             if !ids.contains(&id) { ids.push(id); }
         }
+        // The selection covers retries too, including already settled rows.
+        // Only an empty selection is a no-op. Revalidate all real claims under
+        // the normal writer fences before building or returning any envelope.
+        if ids.is_empty() { return Ok(Vec::new()); }
         self.update_inner(DirtyRows::Messages(ids.clone()), false, |store| {
             let existing: Vec<_> = ids.iter().filter_map(|id| store.messages.get(id)).filter(|row|
                 row.snapshot.to_cutex_session_id == session && row.owner_carry.as_deref() == Some(owner_input_id))
@@ -748,6 +993,30 @@ impl AgentBusMessageRepository {
         })
     }
 
+    pub(super) fn owner_skip_wait_source(&self, session: &str, id: &str) -> anyhow::Result<SkipWaitSource> {
+        let wait = crate::agent_bus::delivery::wake_busy_wait();
+        Ok(self.get(id)?.as_ref().map_or(SkipWaitSource::Unavailable, |row| skip_wait_source(row, session, Utc::now(), wait)))
+    }
+
+    pub(super) fn set_owner_skip_wait(&self, session: &str, id: &str) -> anyhow::Result<SkipWaitSource> {
+        let wait = crate::agent_bus::delivery::wake_busy_wait();
+        self.update_message(id, |store| {
+            let Some(row) = store.messages.get_mut(id) else { return Ok((SkipWaitSource::Unavailable, false)); };
+            let now = Utc::now();
+            let status = skip_wait_source(row, session, now, wait);
+            if status == SkipWaitSource::Waiting {
+                row.owner_skip_wait_at = Some(now);
+                row.updated_at = now.to_rfc3339();
+                return Ok((SkipWaitSource::Applied(now), true));
+            }
+            Ok((status, false))
+        })
+    }
+
+    pub fn owner_skipped_wait(&self, session: &str, id: &str) -> anyhow::Result<bool> {
+        Ok(self.get(id)?.is_some_and(|row| row.snapshot.to_cutex_session_id == session && row.owner_skip_wait_at.is_some()))
+    }
+
     /// Fresh check for already queued sweeps; never blocks receipt/status recovery.
     pub fn owner_delivery_blocked(&self, session: &str, input_id: &str) -> anyhow::Result<bool> {
         Ok(self.get(input_id)?.is_some_and(|row| row.snapshot.to_cutex_session_id == session
@@ -881,13 +1150,14 @@ pub fn receipt_read_inputs_default(
     }
     READER.get_or_open(|| Ok(root), |root| Ok(AgentBusMessageRepository {
         root, read_only: true, process_lock: Mutex::new(()), cache: Mutex::new(None), admission_index: Mutex::new(None),
+        admission_reader: Mutex::new(None),
     }))?.receipt_read_inputs(message_ids)
 }
 
 #[cfg(test)]
 fn require_private_test_home() -> anyhow::Result<()> {
     let home = std::env::var("HOME").context("tests require HOME")?;
-    let private = std::env::var("CUTEX_TEST_PRIVATE_HOME")
+    let private = crate::config::env::var("CUTEX_TEST_PRIVATE_HOME")
         .context("tests touching Agent Bus message state require CUTEX_TEST_PRIVATE_HOME")?;
     validate_private_test_home(&home, &private)?;
     if !Path::new(&private)
@@ -972,6 +1242,7 @@ impl AgentBusMessageRepository {
         Self {
             root: root.into(), read_only: true, process_lock: Mutex::new(()),
             cache: Mutex::new(None), admission_index: Mutex::new(None),
+            admission_reader: Mutex::new(None),
         }
     }
 
@@ -1034,24 +1305,38 @@ impl AgentBusMessageRepository {
         schedule: &mut PresentationSchedule,
     ) -> anyhow::Result<Vec<String>> {
         let database = self.root.join(super::hot_store::DATABASE_FILE);
+        enum Search {
+            Missing,
+            Unchanged,
+            Open(u64, Vec<(String, i64)>),
+        }
         let searched = super::hot_store::cached_snapshot(&database, "agent_bus", |db, generation| {
+            let Some(generation) = generation else { return Ok(Search::Missing) };
             if schedule.cursor == Some(generation) && schedule.next_due.is_none_or(|due| due > now) {
-                return Ok(None);
+                return Ok(Search::Unchanged);
             }
             let open = super::hot_store::presentation_due_rows(db, owner, PRESENTATION_BATCH)?;
-            Ok(Some((generation, open)))
+            Ok(Search::Open(generation, open))
         })?;
         match searched {
-            Some(None) => Ok(Vec::new()),
-            Some(Some((generation, open))) => {
+            Some(Search::Unchanged) => Ok(Vec::new()),
+            Some(Search::Open(generation, open)) => {
                 // Unprocessed due work keeps next_due <= now: search again.
+                schedule.root = Some(self.root.clone());
                 schedule.cursor = Some(generation);
                 schedule.next_due = open.first().map(|(_, at)| *at);
                 Ok(open.into_iter().filter(|(_, at)| *at <= now).map(|(id, _)| id).collect())
             }
-            None => {
-                // Absent, legacy-only or unverified store: the previous reader.
+            missing => {
                 *schedule = PresentationSchedule::default();
+                // No store has ever been committed in this snapshot. Check
+                // legacy state on every poll as well. A first peer commit,
+                // even without a signal, is visible on the very next poll.
+                if matches!(missing, Some(Search::Missing))
+                    && !self.root.join(AGENT_BUS_STATE_FILE).try_exists()? {
+                    schedule.root = Some(self.root.clone());
+                    return Ok(Vec::new());
+                }
                 self.due_presentations_from_history(owner, now)
             }
         }
@@ -1173,45 +1458,51 @@ impl AgentBusMessageRepository {
             Ok(expected)
         })
     }
-    pub(crate) fn commit_presentation(
+    pub(crate) fn commit_presentation<G>(
         &self,
         owner: &str,
         id: &str,
         expected: &crate::app_server::presentation::Receipt,
         receipt: &crate::app_server::presentation::Receipt,
         generation: u64,
+        guard: impl FnOnce() -> anyhow::Result<G>,
     ) -> anyhow::Result<()> {
         receipt.validate()?;
         anyhow::ensure!(
             expected == receipt && receipt.owner_id == owner,
             "presentation receipt mismatch"
         );
-        self.mutate_checked_message(id, |s| {
-            let m = s
-                .messages
-                .get_mut(id)
-                .context("presentation canonical absent")?;
-            anyhow::ensure!(
-                m.snapshot.to_cutex_session_id == owner,
-                "presentation recipient changed"
-            );
-            let p = m
-                .snapshot
-                .presentation
-                .as_mut()
-                .context("presentation not requested")?;
-            anyhow::ensure!(
-                p.frozen.as_ref() == Some(expected)
-                    && m.snapshot.semantic_sha256.as_deref() == Some(&p.canonical_sha256)
-                    && p.receipt.as_ref().is_none_or(|r| r == receipt),
-                "presentation commit CAS conflict"
-            );
-            p.receipt = Some(receipt.clone());
-            p.commit_generation.get_or_insert(generation);
-            p.last_error = None;
-            // Deliberately leave input state/A4/Job ACK unchanged.
-            Ok(())
-        })
+        self.update_keyed_guarded(
+            || Ok((DirtyRows::Messages(vec![id.to_owned()]), ())),
+            None,
+            |s, ()| {
+                let m = s
+                    .messages
+                    .get_mut(id)
+                    .context("presentation canonical absent")?;
+                anyhow::ensure!(
+                    m.snapshot.to_cutex_session_id == owner,
+                    "presentation recipient changed"
+                );
+                let p = m
+                    .snapshot
+                    .presentation
+                    .as_mut()
+                    .context("presentation not requested")?;
+                anyhow::ensure!(
+                    p.frozen.as_ref() == Some(expected)
+                        && m.snapshot.semantic_sha256.as_deref() == Some(&p.canonical_sha256)
+                        && p.receipt.as_ref().is_none_or(|r| r == receipt),
+                    "presentation commit CAS conflict"
+                );
+                p.receipt = Some(receipt.clone());
+                p.commit_generation.get_or_insert(generation);
+                p.last_error = None;
+                // Deliberately leave input state/A4/Job ACK unchanged.
+                Ok(((), true))
+            },
+            Some(guard),
+        )
     }
     pub(crate) fn presentation_error(&self, id: &str, error: &str) -> anyhow::Result<()> {
         self.mutate_checked_message(id, |s| {
@@ -1239,11 +1530,32 @@ impl AgentBusMessageRepository {
         self.read(|s| Ok(s.external_recovery_actions.get(action).cloned()))
     }
 
-    pub(crate) fn save_recovery_action(
+    /// Select the frozen message and the permission in a single generation.
+    /// Receipt replay must revalidate even if no rows need writing.
+    pub(crate) fn save_recovery_action<G>(
         &self,
         receipt: &crate::app_server::external_recovery::RecoveryReceipt,
+        canonical: Option<&[u8]>,
+        guard: impl FnOnce() -> anyhow::Result<G>,
     ) -> anyhow::Result<()> {
-        self.mutate_recovery(&receipt.action_id, |s| {
+        let message = &receipt.review.envelope.message.id;
+        let dirty = DirtyRows::Recovery {
+            action: receipt.action_id.clone(),
+            message: message.clone(),
+        };
+        self.update_keyed_guarded(|| Ok((dirty, ())), None, |s, ()| {
+            match (s.messages.get(message), canonical) {
+                (Some(row), Some(expected)) => {
+                    let current = row.canonical_envelope.as_ref().context("recovery message absent")?;
+                    anyhow::ensure!(
+                        serde_json::to_vec(current)? == expected
+                            && row.snapshot.external_input.as_ref() == Some(&receipt.review.envelope),
+                        "recovery message changed"
+                    );
+                }
+                (None, None) => {} // Ask event, no colliding Bus key
+                _ => anyhow::bail!("recovery message source changed"),
+            }
             if let Some(old) = s.external_recovery_actions.get(&receipt.action_id) {
                 anyhow::ensure!(
                     old.review == receipt.review && old.retry_id == receipt.retry_id,
@@ -1257,8 +1569,8 @@ impl AgentBusMessageRepository {
             s.external_recovery_actions
                 .insert(receipt.action_id.clone(), receipt.clone());
             s.version = s.version.max(4);
-            Ok(())
-        })
+            Ok(((), true))
+        }, Some(guard))
     }
     pub fn open(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let root = root.into();
@@ -1270,6 +1582,7 @@ impl AgentBusMessageRepository {
             process_lock: Mutex::new(()),
             cache: Mutex::new(None),
             admission_index: Mutex::new(None),
+            admission_reader: Mutex::new(None),
         })
     }
 
@@ -1311,14 +1624,73 @@ impl AgentBusMessageRepository {
         self.record_queued_internal(message, false, None, None,None)
     }
 
+    pub(crate) fn record_artifact_notice(
+        &self, message: AgentBusQueuedMessage, range: crate::artifacts::version_notices::UpdateRange,
+    ) -> anyhow::Result<ArtifactNoticeQueue> {
+        self.record_queue(message, false, None, None, None, Some(range), None)
+    }
+
+    pub(crate) fn artifact_notice_supersession(&self, recipient: &str, topic: &str, version: u64) -> anyhow::Result<Option<bool>> {
+        let notice_id = crate::artifacts::version_notices::notice_id(topic, version, recipient);
+        let Some(store) = self.matching_store(|db| {
+            let mut rows = super::hot_store::bus_recent_artifact_rows(db, recipient, topic)?;
+            if let Some(row) = super::hot_store::verified_row(db, "agent_bus", "message", &notice_id)? {
+                rows.insert(("message".into(), notice_id.clone()), row);
+            }
+            Ok(rows)
+        })? else {
+            return Ok(None);
+        };
+        if let Some(existing) = store.messages.get(&notice_id) {
+            return Ok(superseded_notice(existing));
+        }
+        let history = artifact_message_history(&store, topic);
+        Ok(match artifact_notice_decision(&history, &store, topic, version) {
+            ArtifactNoticeDecision::Supersede { delivered } => Some(delivered),
+            _ => None,
+        })
+    }
+
     fn record_queued_internal(
+        &self, message: AgentBusQueuedMessage, record_management_event: bool,
+        presentation: Option<crate::app_server::presentation::Obligation>,
+        meta: Option<AgentBusMessageMeta>, frozen_recipient_label: Option<String>,
+    ) -> anyhow::Result<bool> {
+        let notice = crate::agent_bus::notice_view::queued(&message);
+        Ok(self.record_queue(message, record_management_event, presentation, meta, frozen_recipient_label, None, notice)?
+            == ArtifactNoticeQueue::Queued)
+    }
+
+    /// Only the operation outbox has the audience-filtered presentation.
+    /// Never recover it from a caller's control payload or the raw batch.
+    pub(crate) fn record_operation_notice(
+        &self, message: AgentBusQueuedMessage,
+        view: Option<&crate::app_server::external_input::view::StructuredView>,
+    ) -> anyhow::Result<bool> {
+        use crate::agent_bus::operation_notices as op;
+        let envelope = &message.canonical_envelope;
+        let notice = view.filter(|v| op::is_notice(envelope) && envelope.from == op::SOURCE
+            && message.from_cutex_session_id.is_none() && envelope.from_cutex_session_id.is_none()
+            && envelope.content == message.content && v.schema == op::CONTROL
+            && v.data["code"] == op::EVENT_TYPE && v.canonical_json().is_ok()
+        ).map(|v| {
+            let mut data = v.data.clone();
+            data["kind"] = json!("operationChanged");
+            data
+        });
+        Ok(self.record_queue(message, true, None, None, None, None, notice)? == ArtifactNoticeQueue::Queued)
+    }
+
+    fn record_queue(
         &self,
-        message: AgentBusQueuedMessage,
+        mut message: AgentBusQueuedMessage,
         record_management_event: bool,
         presentation: Option<crate::app_server::presentation::Obligation>,
         meta: Option<AgentBusMessageMeta>,
         frozen_recipient_label: Option<String>,
-    ) -> anyhow::Result<bool> {
+        artifact_range: Option<crate::artifacts::version_notices::UpdateRange>,
+        notice: Option<Value>,
+    ) -> anyhow::Result<ArtifactNoticeQueue> {
         validate_session_identity(&message.owner_cutex_session_id)?;
         if let Some(from) = message.from_cutex_session_id.as_deref() {
             validate_session_identity(from)?;
@@ -1341,9 +1713,44 @@ impl AgentBusMessageRepository {
             anyhow::bail!("agent-bus delivery mode is outside the v2 contract");
         }
         let dirty_message_id = message.message_id.clone();
-        self.update_message(&dirty_message_id, |store| {
-            if store.live_discards.contains_key(&message.message_id){return Ok((false,false));}
+        let maintenance_input = if record_management_event
+            && crate::maintenance::is_configured()
+        {
+            crate::agent_bus::maintenance_delivery::ordinary_input(&message.canonical_envelope)?
+        } else {
+            None
+        };
+        // A canonical source accepted before the release checkpoint must also
+        // reach the maintenance journal before that checkpoint can complete.
+        let maintenance_store = if maintenance_input.is_some() {
+            crate::maintenance::Store::configured()?
+        } else {
+            None
+        };
+        let _maintenance_writer = if let Some(store) = &maintenance_store {
+            let Some(lease) = store.try_dispatch_lock(false)? else {
+                let operation_id = store.read()?.operation
+                    .filter(|operation| !operation.phase.terminal())
+                    .map(|operation| operation.operation_id);
+                return Err(crate::maintenance::Hold { operation_id }.into());
+            };
+            Some(lease)
+        } else {
+            None
+        };
+        let artifact_topic = artifact_range.as_ref().map(|range|
+            (message.to_cutex_session_id.clone(), range.artifact_id.clone()));
+        let action = |store: &mut AgentBusMessageStore, history: ArtifactMessageHistory| {
+            if store.live_discards.contains_key(&message.message_id){return Ok((ArtifactNoticeQueue::Replayed,false));}
             if let Some(existing) = store.messages.get(&message.message_id) {
+                if artifact_range.is_some()
+                    && existing.owner_cutex_session_id == message.owner_cutex_session_id
+                    && existing.canonical_envelope.as_ref().is_some_and(crate::artifacts::version_notices::is_notice)
+                {
+                    // The stable ID represents this version even after it gets merged into a newer row.
+                    return Ok((superseded_notice(existing).map_or(ArtifactNoticeQueue::Replayed,
+                        |delivered| ArtifactNoticeQueue::Superseded { delivered }), false));
+                }
                 if existing.owner_cutex_session_id == message.owner_cutex_session_id
                     && existing.snapshot.from_cutex_session_id == message.from_cutex_session_id
                     && existing.snapshot.to_cutex_session_id == message.to_cutex_session_id
@@ -1352,9 +1759,28 @@ impl AgentBusMessageRepository {
                     && existing.snapshot.semantic_sha256.as_deref()
                         == Some(message.semantic_sha256.as_str())
                 {
-                    return Ok((false, false));
+                    return Ok((ArtifactNoticeQueue::Replayed, false));
                 }
                 anyhow::bail!("agent-bus messageId was reused with different canonical content");
+            }
+            let mut supersession = None;
+            if let Some(range) = artifact_range {
+                match artifact_notice_decision(&history, store, &range.artifact_id, range.last_version()) {
+                    ArtifactNoticeDecision::Merge(mut earlier) => {
+                        earlier.extend(range);
+                        message.content = earlier.render();
+                        message.canonical_envelope.content.clone_from(&message.content);
+                        message.canonical_envelope.control_payload = Some(serde_json::to_value(earlier)?);
+                        let prior = history.latest.as_ref().and_then(|id| store.messages.get_mut(id))
+                            .context("selected artifact notice to merge disappeared")?;
+                        prior.snapshot.state = "discarded".into();
+                        prior.snapshot.error = Some(json!({"code":"artifactNoticeMerged","replacementId":message.message_id}));
+                        prior.updated_at = message.queued_at.to_rfc3339();
+                    }
+                    ArtifactNoticeDecision::Supersede { delivered } => supersession = Some(delivered),
+                    ArtifactNoticeDecision::Queue => {}
+                }
+                message.semantic_sha256 = crate::app_server::bus_bridge::artifact_notice_digest(&message.canonical_envelope);
             }
             // Agent messages, and cross-host tells (no local sender session;
             // `remote` names where they came from).
@@ -1403,12 +1829,14 @@ impl AgentBusMessageRepository {
             store.messages.insert(
                 message.message_id.clone(),
                 StoredAgentBusMessage {
+                    notice,
                     native_timeline: None,
                     frozen_recipient_label,
                     owner_cutex_session_id: message.owner_cutex_session_id,
                     owner_carry: None,
                     accepted_note_batch: None,
                     owner_hold: false,
+                    owner_skip_wait_at: None,
                     from_runtime_agent_id: message.from_runtime_agent_id,
                     to_runtime_agent_id: message.to_runtime_agent_id,
                     canonical_envelope: Some(message.canonical_envelope),
@@ -1418,7 +1846,7 @@ impl AgentBusMessageRepository {
                         to_cutex_session_id: message.to_cutex_session_id,
                         delivery_mode: message.delivery_mode,
                         content: message.content,
-                        state: "pending".to_string(),
+                        state: if supersession.is_some() { "discarded" } else { "pending" }.into(),
                         stale_release_authorized: false,
                         semantic_sha256: Some(message.semantic_sha256),
                         a2_submission_id: None,
@@ -1429,7 +1857,7 @@ impl AgentBusMessageRepository {
                         external_input_last_observed: None,
                         external_input_commit_generation: None,
                         presentation,
-                        error: None,
+                        error: supersession.map(|delivered| json!({"code":ARTIFACT_NOTICE_SUPERSEDED,"newerVersionDelivered":delivered})),
                     },
                     admission_started_idle: false,
                     queued_at: Some(message.queued_at.to_rfc3339()),
@@ -1440,8 +1868,30 @@ impl AgentBusMessageRepository {
                     observed_settlement: None,
                 },
             );
-            Ok((true, true))
-        })
+            Ok((supersession.map_or(ArtifactNoticeQueue::Queued, |delivered| ArtifactNoticeQueue::Superseded { delivered }), true))
+        };
+        let queued = if let Some((recipient, topic)) = artifact_topic {
+            self.update_keyed_with(
+                || {
+                    let history = self.matching_store(|db| super::hot_store::bus_recent_artifact_rows(db, &recipient, &topic))?
+                        .map(|store| artifact_message_history(&store, &topic)).unwrap_or_default();
+                    let ids = std::iter::once(dirty_message_id).chain(history.latest.iter().cloned()).collect();
+                    Ok((DirtyRows::Messages(ids), history))
+                },
+                None,
+                action,
+            )
+        } else {
+            self.update_message(&dirty_message_id, |store| action(store, ArtifactMessageHistory::default()))
+        }?;
+        if let (Some(store), Some(input)) = (maintenance_store, maintenance_input.filter(|_| queued == ArtifactNoticeQueue::Queued)) {
+            if let Err(error) = store.hold_input(&input, Utc::now()) {
+                // The canonical write already succeeded. Recovery scans
+                // pending Bus rows, so don't turn it into an apparent refusal.
+                eprintln!("maintenance Agent Bus admission {}: {error:#}", input.event_id);
+            }
+        }
+        Ok(queued)
     }
 
     /// Freeze from the authenticated, persisted canonical record, never a poll
@@ -1454,43 +1904,54 @@ impl AgentBusMessageRepository {
             &AgentBusMessage,
         ) -> anyhow::Result<crate::app_server::external_input::Envelope>,
     ) -> anyhow::Result<crate::app_server::external_input::Envelope> {
-        // Every delivery sweep of a retained-pending message (a passive one
-        // waits natively for the recipient's next turn) calls this again: an
-        // already frozen envelope changes nothing, so the whole store is not
-        // serialized just to learn that (47 MB per call on the Linux host,
-        // r240 idle CPU, 2026-10-15).
-        self.update_inner(DirtyRows::Messages(vec![message_id.to_string()]), true, |store| {
-            let stored = store
-                .messages
-                .get_mut(message_id)
+        let source = self.read_selected(Some(&[message_id.to_owned()]), |store| {
+            anyhow::ensure!(!store.live_discards.contains_key(message_id), "native input discarded");
+            let row = store.messages.get(message_id)
                 .context("canonical message absent; explicit review required")?;
+            Ok(NativeInputSource(row.clone()))
+        })?;
+        self.freeze_native_source(owner, message_id, &source, make)
+    }
+
+    pub(crate) fn freeze_native_source(
+        &self,
+        owner: &str,
+        message_id: &str,
+        source: &NativeInputSource,
+        make: impl FnOnce(&AgentBusMessage) -> anyhow::Result<crate::app_server::external_input::Envelope>,
+    ) -> anyhow::Result<crate::app_server::external_input::Envelope> {
+        let prior = &source.0;
+        NativeInputSource::check(prior, owner)?;
+        if let Some(envelope) = &prior.snapshot.external_input {
+            return Ok(envelope.clone());
+        }
+        let canonical = prior.canonical_envelope.as_ref()
+            .context("legacy canonical envelope absent; explicit review required")?;
+        anyhow::ensure!(canonical.id == message_id, "canonical message identity changed");
+        // May read sessions, prepare images or spill to Documents. Preserve
+        // a builder error only if this is still the source it describes.
+        let prepared = make(canonical).and_then(|envelope| {
+            envelope.validate()?;
+            anyhow::ensure!(envelope.owner_id == owner && envelope.message.id == message_id,
+                "native envelope recipient/message mismatch");
+            Ok(envelope)
+        });
+        self.update_inner(DirtyRows::Messages(vec![message_id.to_string()]), true, |store| {
+            anyhow::ensure!(!store.live_discards.contains_key(message_id), "native input discarded");
+            let stored = store.messages.get_mut(message_id)
+                .context("canonical message absent; explicit review required")?;
+            NativeInputSource::check(stored, owner)?;
             anyhow::ensure!(
-                stored.snapshot.to_cutex_session_id == owner,
-                "canonical recipient changed"
+                stored.canonical_envelope.as_ref() == Some(canonical)
+                    && stored.snapshot.semantic_sha256 == prior.snapshot.semantic_sha256,
+                "canonical message changed during native input preparation"
             );
-            anyhow::ensure!(!stored.owner_hold, "input held by owner");
             if let Some(envelope) = &stored.snapshot.external_input {
-                envelope.validate()?;
                 return Ok((envelope.clone(), false));
             }
-            anyhow::ensure!(
-                stored.owner_carry.is_none() && stored.snapshot.state == "pending"
-                    && stored.snapshot.a2_submission_id.is_none()
-                    && stored.snapshot.a4_receipt.is_none(),
-                "legacy native submission ambiguous; explicit review required"
-            );
-            let canonical = stored
-                .canonical_envelope
-                .as_ref()
-                .context("legacy canonical envelope absent; explicit review required")?;
-            let envelope = make(canonical)?;
-            envelope.validate()?;
-            anyhow::ensure!(
-                envelope.owner_id == owner
-                    && envelope.message.id == canonical.id
-                    && canonical.id == message_id,
-                "native envelope recipient/message mismatch"
-            );
+            anyhow::ensure!(stored.meta == prior.meta && stored.owner_skip_wait_at == prior.owner_skip_wait_at,
+                "native delivery policy changed during preparation");
+            let envelope = prepared?;
             stored.snapshot.external_input = Some(envelope.clone());
             store.version = store.version.max(if envelope.version == 2 {
                 6
@@ -1514,6 +1975,7 @@ impl AgentBusMessageRepository {
         message_id: &str,
         frozen: &crate::app_server::external_input::Envelope,
         spilled: &crate::app_server::external_input::Envelope,
+        notice: Value,
     ) -> anyhow::Result<()> {
         spilled.validate()?;
         anyhow::ensure!(
@@ -1540,6 +2002,7 @@ impl AgentBusMessageRepository {
                     && stored.snapshot.external_input.as_ref() == Some(frozen),
                 "frozen native envelope changed; not replaced"
             );
+            mark_notice_overlength(&mut stored.notice, notice);
             stored.snapshot.external_input = Some(spilled.clone());
             stored.snapshot.external_input_last_observed = None;
             Ok(())
@@ -1556,7 +2019,24 @@ impl AgentBusMessageRepository {
         receipt: &crate::app_server::external_input::Receipt,
         generation: u64,
     ) -> anyhow::Result<()> {
-        self.mutate_checked_message(message_id, |store| {
+        emit_both(self.commit_external_input_delivered(owner, message_id, envelope, receipt, generation, || Ok(()))?)
+    }
+
+    /// The bridge publishes the resulting Management event after releasing
+    /// both the occurrence and authority fences.
+    /// Stage the exact row and S0 changes first. Take the nonblocking
+    /// occurrence guard only for publication, including the replay path.
+    pub(crate) fn commit_external_input_delivered<G>(
+        &self,
+        owner: &str,
+        message_id: &str,
+        envelope: &crate::app_server::external_input::Envelope,
+        receipt: &crate::app_server::external_input::Receipt,
+        generation: u64,
+        guard: impl FnOnce() -> anyhow::Result<G>,
+    ) -> anyhow::Result<Option<BusEvent>> {
+        let dirty = DirtyRows::Messages(vec![message_id.to_string()]);
+        self.update_keyed_guarded(|| Ok((dirty, ())), None, |store, ()| {
             let stored = store
                 .messages
                 .get_mut(message_id)
@@ -1599,14 +2079,13 @@ impl AgentBusMessageRepository {
             stored.snapshot.error = None;
             stored.updated_at = now.clone();
             if !first_delivery {
-                return Ok(None);
+                return Ok((None, true));
             }
             let meta = stored.meta.get_or_insert_with(Default::default);
             meta.context_turn_id = Some(receipt.turn_id.clone());
             meta.delivered_at = Some(now.clone());
-            Ok(delivered_event(stored, Some(receipt.receipt_id.clone()), &receipt.turn_id, "codex", &now))
-        })
-        .and_then(|event| emit_both(event))
+            Ok((delivered_event(stored, Some(receipt.receipt_id.clone()), &receipt.turn_id, "codex", &now), true))
+        }, Some(guard))
     }
 
     /// Resolve a native attempt back to its stable source id, without scanning.
@@ -1623,8 +2102,9 @@ impl AgentBusMessageRepository {
     }
 
     pub fn record_native_context_injected(&self, owner: &str, message_id: &str,
-        envelope: &crate::app_server::external_input::Envelope, turn_id: &str) -> anyhow::Result<bool> {
-        self.record_context_injected_checked(owner, message_id, turn_id, Some(envelope))
+        envelope: &crate::app_server::external_input::Envelope,
+        receipt: &crate::app_server::external_input::Receipt, generation: u64) -> anyhow::Result<bool> {
+        self.record_context_injected_checked(owner, message_id, &receipt.turn_id, Some((envelope, receipt, generation)))
     }
 
     /// Claude context insertion. Idempotent; emits `messageDelivered` once.
@@ -1638,15 +2118,29 @@ impl AgentBusMessageRepository {
     }
 
     fn record_context_injected_checked(&self, owner: &str, message_id: &str, turn_id: &str,
-        expected: Option<&crate::app_server::external_input::Envelope>) -> anyhow::Result<bool> {
+        expected: Option<(&crate::app_server::external_input::Envelope,
+            &crate::app_server::external_input::Receipt, u64)>) -> anyhow::Result<bool> {
         let event = self.mutate_checked_message(message_id, |store| {
             let Some(stored) = store.messages.get_mut(message_id) else {
                 return Ok(None);
             };
-            if expected.is_some_and(|e| stored.snapshot.external_input.as_ref() != Some(e)) { return Ok(None); }
+            if expected.is_some_and(|(e, _, _)| stored.snapshot.external_input.as_ref() != Some(e)) { return Ok(None); }
             anyhow::ensure!(stored.snapshot.to_cutex_session_id == owner, "agent-bus message owner mismatch");
             if !matches!(stored.snapshot.state.as_str(), "pending" | "inbox_accepted") {
                 return Ok(None);
+            }
+            // Commit Claude's actual context receipt with delivery. In particular
+            // a Job Service outbox cannot acknowledge a turn id or local inbox.
+            if let Some((envelope, receipt, generation)) = expected {
+                receipt.validate(&crate::launch::stock::ExternalInputBinding {
+                    version: 1,
+                    owner_id: owner.into(),
+                    thread_id: envelope.thread_id.clone(),
+                    runtime_generation: envelope.runtime_generation,
+                    canonical_byte_limit: Default::default(),
+                }, &envelope.key())?;
+                stored.snapshot.external_input_receipt = Some(receipt.clone());
+                stored.snapshot.external_input_commit_generation = Some(generation);
             }
             let now = Utc::now().to_rfc3339();
             stored.snapshot.state = "delivered".into();
@@ -1683,6 +2177,23 @@ impl AgentBusMessageRepository {
         })
     }
 
+    /// Older ACP adapters report only active turns. A wake-capable submission
+    /// already sent to one may still be waiting in its in-memory queue.
+    pub(crate) fn acp_submitted_wake_pending(&self, session: &str) -> anyhow::Result<bool> {
+        self.read_admission(session, |rows| {
+            for row in rows {
+                if row.snapshot.to_cutex_session_id == session
+                && !settlement_closed(row)
+                && row.snapshot.state == "pending"
+                && (row.snapshot.a2_submission_id.is_some() || row.snapshot.external_input.is_some())
+                && row.canonical_envelope.as_ref().is_some_and(|message| message.delivery_mode.trigger_turn()) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// A read-now click captures identities, not message bodies. Startup-held
     /// and closed entries need their own explicit owner disposition first.
     pub fn pending_note_ids(&self, session: &str) -> anyhow::Result<Vec<String>> {
@@ -1710,15 +2221,32 @@ impl AgentBusMessageRepository {
     /// submitted again here; holds, owner reservations and closed rows wait
     /// for their own reconciliation/disposition.
     pub fn unsubmitted_note_ids(&self, session: &str) -> anyhow::Result<Vec<String>> {
-        self.read_admission(session, |rows| {
-            let mut rows: Vec<_> = rows.filter(|row| passive_note(row, session)
-                && row.snapshot.state == "pending" && !settlement_closed(row)
-                && !row.owner_hold && row.owner_carry.is_none()
-                && !row.snapshot.may_have_reached_runtime() && row.snapshot.external_input_last_observed.is_none())
-                .map(|row| (row.queued_at.clone(), row.snapshot.message_id.clone())).collect();
-            rows.sort();
-            Ok(rows.into_iter().map(|(_, id)| id).collect())
-        })
+        let unsubmitted = |row: &StoredAgentBusMessage| passive_note(row, session)
+            && row.snapshot.state == "pending" && !settlement_closed(row)
+            && !row.owner_hold && row.owner_carry.is_none()
+            && !row.snapshot.may_have_reached_runtime() && row.snapshot.external_input_last_observed.is_none();
+        let mut review = super::incoming_review::TurnNoteReview::default();
+        loop {
+            let selection = self.read_admission_with_review(session, unsubmitted, |rows| {
+                let mut eligible = Vec::new();
+                for row in rows.filter(|row| unsubmitted(row)) {
+                    let message = row.canonical_envelope.as_ref().context("passive note envelope missing")?;
+                    let Some(held) = review.try_capture(
+                        session, message, row.meta.as_ref(), review_unsubmitted(row),
+                    )? else { return Ok(None) };
+                    if !held {
+                        eligible.push((row.queued_at.clone(), row.snapshot.message_id.clone()));
+                    }
+                }
+                eligible.sort();
+                Ok(Some(eligible.into_iter().map(|(_, id)| id).collect()))
+            })?;
+            if let Some(ids) = selection { return Ok(ids); }
+            // Startup/migration and any writer wait happen without the Bus
+            // process, file or index lock. Discard even the earlier eligible
+            // rows: delivery, claim evidence and rules can all change here.
+            review.prepare_or_wait()?;
+        }
     }
 
     pub(crate) fn ordinary_automatic_inputs(
@@ -1729,22 +2257,43 @@ impl AgentBusMessageRepository {
     ) -> anyhow::Result<Vec<super::automatic_input::Candidate>> {
         use super::automatic_input::{Candidate, Source};
         let held = !pausing_tells && super::admission::ridealong_held(asks, session, false).is_some();
-        if held {
-            return Ok(Vec::new());
-        }
-        self.read_admission(session, |rows| {
-            Ok(rows.filter_map(|row| {
-                let message = row.canonical_envelope.as_ref()?;
-                let wake = automatic_wake(row, session)?;
-                if pausing_tells && (wake || !crate::agent_bus::delivery::is_passive_tell(message)) {
-                    return None;
+        self.read_admission_with_review(session, |row| row.canonical_envelope.is_some(), |rows| {
+            let mut candidates = Vec::new();
+            for row in rows {
+                if hold_incoming(row, session)? || held {
+                    continue;
                 }
-                let received_at = row.queued_at.as_deref().and_then(crate::asks::parse_time)
-                    .or_else(|| DateTime::from_timestamp(i64::try_from(message.created_at_epoch_secs).ok()?, 0))?;
-                Some(Candidate {
+                let Some(message) = row.canonical_envelope.as_ref() else { continue };
+                let Some(wake) = automatic_wake(row, session) else { continue };
+                if pausing_tells && (wake || !crate::agent_bus::delivery::is_passive_tell(message)) {
+                    continue;
+                }
+                let Some(received_at) = row.queued_at.as_deref().and_then(crate::asks::parse_time)
+                    .or_else(|| DateTime::from_timestamp(i64::try_from(message.created_at_epoch_secs).ok()?, 0))
+                else { continue };
+                candidates.push(Candidate {
                     source: Source::Bus, id: message.id.clone(), received_at, may_wake: wake,
-                })
-            }).collect())
+                    skip_wait: wake && row.owner_skip_wait_at.is_some(),
+                });
+            }
+            Ok(candidates)
+        })
+    }
+
+    pub(crate) fn refresh_incoming_review(&self, session: &str) -> anyhow::Result<()> {
+        let ids = self.read_admission(session, |rows| {
+            Ok(rows.map(|row| row.snapshot.message_id.clone()).collect::<Vec<_>>())
+        })?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.update_inner(DirtyRows::Messages(ids.clone()), false, |store| {
+            for row in ids.iter().filter_map(|id| store.messages.get(id)) {
+                if !settlement_closed(row) {
+                    hold_incoming(row, session)?;
+                }
+            }
+            Ok(((), false))
         })
     }
 
@@ -1774,7 +2323,9 @@ impl AgentBusMessageRepository {
                 if row.owner_carry.as_deref() == Some(batch) && row.snapshot.external_input.as_ref() == Some(envelope) {
                     continue; // Recovered after the source commit.
                 }
-                if automatic_wake(row, session).is_none() { return Ok((false, false)); }
+                if automatic_wake(row, session).is_none() || hold_incoming(row, session)? {
+                    return Ok((false, false));
+                }
             }
             let mut changed = false;
             for (_, envelope) in members {
@@ -1806,6 +2357,7 @@ impl AgentBusMessageRepository {
                 let row = store.messages.get(id).context("selected note absent")?;
                 anyhow::ensure!(passive_note(row, session), "selected note recipient or kind changed");
                 if settlement_closed(row) || matches!(row.snapshot.state.as_str(), "delivered" | "discarded" | "quarantined") { continue; }
+                if hold_incoming(row, session)? { continue; }
                 anyhow::ensure!(ordered_read_now_block(row, Some((thread, generation))).is_none(),
                     "selected note is awaiting ordered delivery recovery; dismiss remains available");
                 if automatic_reservation(row) { continue; } // Already in the runtime inbox. Keep the original batch claim.
@@ -1859,6 +2411,88 @@ impl AgentBusMessageRepository {
         }))
     }
 
+    pub(crate) fn present_alarm_ids(&self, ids: &[String]) -> anyhow::Result<std::collections::BTreeSet<String>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        self.read_only_view().read_selected(Some(ids), |store| {
+            Ok(ids.iter().filter(|id| {
+                store.messages.contains_key(*id) || store.live_discards.contains_key(*id)
+            }).cloned().collect())
+        })
+    }
+
+    pub(crate) fn alarm_bus_evidence(&self) -> anyhow::Result<AlarmBusEvidence> {
+        use crate::platform::file_stamp::FileStamp;
+        let path = self.root.join(super::hot_store::DATABASE_FILE);
+        let database = if path.try_exists()? {
+            let stamp = FileStamp::of(&path).context("Bus database identity unavailable")?;
+            let db = super::hot_store::read_connection(&path)?;
+            // Alarm retirement reuses this connection beneath an alarm fence.
+            // Treat a busy recheck as unverifiable instead of waiting there.
+            db.busy_timeout(std::time::Duration::ZERO)?;
+            let version = db.pragma_query_value(None, "data_version", |row| row.get(0))?;
+            Some((stamp, db, version))
+        } else {
+            None
+        };
+        Ok(AlarmBusEvidence {
+            legacy: FileStamp::of(&self.root.join(AGENT_BUS_STATE_FILE)),
+            database,
+        })
+    }
+
+    pub(crate) fn alarm_bus_unchanged(&self, evidence: &AlarmBusEvidence) -> anyhow::Result<bool> {
+        use crate::platform::file_stamp::FileStamp;
+        let path = self.root.join(super::hot_store::DATABASE_FILE);
+        if FileStamp::of(&self.root.join(AGENT_BUS_STATE_FILE)) != evidence.legacy {
+            return Ok(false);
+        }
+        match &evidence.database {
+            Some((stamp, db, version)) if FileStamp::of(&path).as_ref() == Some(stamp) => {
+                Ok(db.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))? == *version)
+            }
+            Some(_) => Ok(false),
+            None => Ok(!path.try_exists()?),
+        }
+    }
+
+    pub(crate) fn open_alarm_bus_fence(&self) -> anyhow::Result<File> {
+        open_private_lock(&self.root.join(AGENT_BUS_LOCK_FILE))
+    }
+
+    pub(crate) fn delivered_message_ids(&self, ids: &[String]) -> anyhow::Result<std::collections::BTreeSet<String>> {
+        self.read_selected(Some(ids), |store| {
+            Ok(ids.iter().filter(|id| store.messages.get(*id)
+                .is_some_and(|stored| stored.snapshot.state == "delivered")).cloned().collect())
+        })
+    }
+
+    pub(crate) fn delivered_assistant_contact(&self, assistant: &str, member: &str, project: &str) -> anyhow::Result<bool> {
+        let contact = super::hot_store::AssistantContact::Local(project);
+        let store = self.matching_store(|db| contact.rows(db, assistant, member))?;
+        Ok(store.as_ref().and_then(|store| store.messages.values().next()).is_some_and(|stored|
+            stored.snapshot.from_cutex_session_id.as_deref() == Some(assistant)
+                && stored.snapshot.to_cutex_session_id == member && stored.snapshot.state == "delivered"
+                && stored.meta.as_ref().is_some_and(|meta| meta.facts.assistant_project.as_deref() == Some(project))))
+    }
+
+    pub(crate) fn delivered_peer_assistant_contact(
+        &self, peer: &str, assistant: &str, member: &str,
+    ) -> anyhow::Result<Option<crate::peers::pa_members::Reply>> {
+        use crate::agent_bus::peer_tell;
+        let contact = super::hot_store::AssistantContact::Peer(peer);
+        let store = self.matching_store(|db| contact.rows(db, assistant, member))?;
+        Ok(store.as_ref().and_then(|store| store.messages.values().next()).and_then(|stored| {
+            if stored.snapshot.to_cutex_session_id != member || stored.snapshot.state != "delivered" { return None; }
+            let message = stored.canonical_envelope.as_ref().filter(|message| peer_tell::has_grant(message))?;
+            let facts = peer_tell::validated_facts(message).ok()?;
+            if facts.peer_id != peer || facts.sender_id != assistant { return None; }
+            let peer_tell::ContactProof::Assistant { member: proof, operation } = facts.grant_proof? else { return None };
+            Some(crate::peers::pa_members::Reply { proof, operation })
+        }))
+    }
+
     /// Display facts of a message (agent messaging v2), if recorded.
     pub fn message_meta(&self, message_id: &str) -> anyhow::Result<Option<AgentBusMessageMeta>> {
         Ok(self.get(message_id)?.and_then(|stored| stored.meta))
@@ -1896,22 +2530,41 @@ impl AgentBusMessageRepository {
         )
     }
 
-    /// The newest wake `from → to` that was read into `to`'s turn
-    /// `turn_id` (wake loop guard), with its chain count.
-    pub fn wake_into_turn(&self, from: &str, to: &str, turn_id: &str) -> anyhow::Result<Option<u32>> {
-        self.read(|store| {
-            Ok(store
-                .messages
-                .values()
-                .filter(|m| {
-                    m.snapshot.from_cutex_session_id.as_deref() == Some(from)
-                        && m.snapshot.to_cutex_session_id == to
+    /// Highest chain count of a wake read into this turn from the other agent
+    /// since the owner's last operation on either endpoint.
+    pub fn wake_into_turn(&self, from: &str, to: &str, turn_id: &str, owner_activity: Option<DateTime<Utc>>) -> anyhow::Result<Option<u32>> {
+        let (direct, alarms) = self.read_matching(|db| super::hot_store::wake_rows(db, to, turn_id), |store| {
+            let mut direct = None;
+            let mut alarms = Vec::new();
+            for m in store.messages.values().filter(|m| {
+                    m.snapshot.to_cutex_session_id == to
                         && m.snapshot.delivery_mode != "passive"
                         && m.meta.as_ref().and_then(|meta| meta.context_turn_id.as_deref()) == Some(turn_id)
+                        && owner_activity.is_none_or(|activity| {
+                            m.queued_at.as_deref().and_then(crate::asks::parse_time)
+                                .is_some_and(|queued| queued > activity)
+                        })
                 })
-                .map(|m| m.meta.as_ref().and_then(|meta| meta.facts.wake_chain).unwrap_or(1))
-                .max())
-        })
+            {
+                if m.snapshot.from_cutex_session_id.as_deref() == Some(from) {
+                    let depth = m.meta.as_ref().and_then(|meta| meta.facts.wake_chain).unwrap_or(1);
+                    direct = direct.max(Some(depth));
+                } else if m.snapshot.message_id.starts_with("alarm-") {
+                    alarms.push((m.snapshot.message_id.clone(), m.snapshot.content.clone()));
+                } else if let Some(facts) = m.canonical_envelope.as_ref()
+                    .filter(|message| crate::agent_bus::peer_tell::is_peer_tell(message))
+                    .and_then(|message| crate::agent_bus::peer_tell::validated_facts(message).ok())
+                    .filter(|facts| facts.sender_id == from)
+                {
+                    direct = direct.max(Some(facts.contact_wake_depth.unwrap_or(1)));
+                }
+            }
+            Ok((direct, alarms))
+        })?;
+        // Alarm storage is separate from the message ledger. Authenticate
+        // possible PA notices after releasing the ledger snapshot.
+        Ok(direct.into_iter().chain(alarms.iter().filter_map(|(id, content)|
+            crate::agent_bus::alarms::contact_wake_depth(id, to, content, from))).max())
     }
 
     pub(crate) fn record_external_input_error(
@@ -1979,6 +2632,7 @@ impl AgentBusMessageRepository {
                 "code": "settlement_observation_unavailable", "retryable": false,
                 "message": "Automatic settlement observation ended without proof. Delivery remains unconfirmed; review this stuck message. A changed runtime binding or native status permits a fresh observation.",
                 "details": { "observationState": "failed", "observingGeneration": observing_generation,
+                    "collectorRevision": SETTLEMENT_COLLECTOR_REVISION,
                     "envelopeSemanticSha256": expected.external_input.as_ref().map(|envelope| &envelope.semantic_sha256),
                     "nativeStatus": expected.external_input_last_observed }
             }));
@@ -1990,6 +2644,7 @@ impl AgentBusMessageRepository {
     pub fn settlement_observation_failed(snapshot: &AgentBusMessageSnapshot, generation: u64) -> bool {
         snapshot.error.as_ref().is_some_and(|error| {
             error["code"] == "settlement_observation_unavailable"
+                && error["details"]["collectorRevision"] == SETTLEMENT_COLLECTOR_REVISION
                 && error["details"]["observingGeneration"] == generation
                 && error["details"]["envelopeSemanticSha256"] == serde_json::to_value(snapshot.external_input.as_ref().map(|envelope| &envelope.semantic_sha256)).unwrap_or(Value::Null)
                 && error["details"]["nativeStatus"] == serde_json::to_value(&snapshot.external_input_last_observed).unwrap_or(Value::Null)
@@ -2265,20 +2920,174 @@ impl AgentBusMessageRepository {
     /// Turn-triggering messages still waiting in cutex or the native inbox.
     /// The cached index visits only this recipient; held input stays visible but
     /// cannot prevent another ridealong from starting.
+    pub fn owner_admission_messages(&self, session: &str, store: &crate::asks::store::AskStore)
+        -> anyhow::Result<Vec<super::admission::AdmissionNextStep>> {
+        let state = store.overview(crate::asks::overview::Scope::Admission)?;
+        self.pending_admission_messages(session, &state)
+    }
+
     pub fn pending_admission_messages(
         &self,
         session: &str,
         asks: &crate::asks::store::AskState,
     ) -> anyhow::Result<Vec<super::admission::AdmissionNextStep>> {
-        self.read_admission(session, |messages| {
-            let now = Utc::now();
-            let wait = crate::agent_bus::delivery::wake_busy_wait();
-            let sessions = crate::session::store::load_cutex_session_store_shared().ok();
-            let is_local_session = local_sender(sessions.as_deref());
-            Ok(messages.filter_map(|stored| Self::project_pending_admission(
-                stored, session, asks, now, wait, &is_local_session,
-            )).collect())
+        self.pending_admission_projection(session, asks).map(|(_, messages)| messages)
+    }
+
+    pub(crate) fn pending_admission_projection(
+        &self, session: &str, asks: &crate::asks::store::AskState,
+    ) -> anyhow::Result<(Vec<super::admission::AdmissionNote>, Vec<super::admission::AdmissionNextStep>)> {
+        use super::control_timing::{Path, Stage, Trace};
+        let mut timing = Trace::new(Path::AdmissionProjection);
+        timing.stage(Stage::StoreRead);
+        let rows = self.admission_snapshot_rows(session, &mut timing)?;
+        if rows.is_empty() {
+            timing.status(200);
+            return Ok((Vec::new(), Vec::new()));
+        }
+        timing.stage(Stage::ContextRead);
+        let wait = timing.dispatch_step("busConfig", crate::agent_bus::delivery::wake_busy_wait);
+        let sessions = timing.dispatch_step("busSessions", || crate::session::store::load_cutex_session_store_shared().ok());
+        let is_local_session = local_sender(sessions.as_deref());
+        let now = Utc::now();
+        timing.stage(Stage::Dispatch);
+        let notes = rows.iter().filter_map(Self::project_pending_note).collect();
+        let messages = Self::project_pending_batch(&rows, session, asks, now, wait, &is_local_session);
+        timing.status(200);
+        Ok((notes, messages))
+    }
+
+    fn admission_snapshot_rows(
+        &self, session: &str, timing: &mut super::control_timing::Trace,
+    ) -> anyhow::Result<Vec<StoredAgentBusMessage>> {
+        anyhow::ensure!(!self.read_only, "read-only agent-bus view cannot write");
+        let started = std::time::Instant::now();
+        let result = (|| {
+            // Recipient, business rows and settlement evidence are observed in
+            // one verified WAL snapshot. The periodic worker still refreshes
+            // the shared index for change notifications and started turns.
+            let store = self.read_recipient_admission(session, timing)?;
+            if let Some(store) = store {
+                return Ok(store.messages.into_values().collect());
+            }
+            self.locked_admission_snapshot_rows(session, timing)
+        })();
+        timing.record_dispatch_step("busSnapshot", started.elapsed());
+        result
+    }
+
+    fn read_recipient_admission(
+        &self, session: &str, timing: &mut super::control_timing::Trace,
+    ) -> anyhow::Result<Option<AgentBusMessageStore>> {
+        use super::hot_store;
+        // Keep one warm handle per repository, never the result of a poll.
+        // A concurrent poll can open its own reader without waiting for SQLite
+        // or decoding on the checked-out handle.
+        let cached = timing.dispatch_step("busReaderWait", || {
+            match self.admission_reader.try_lock() {
+                Ok(mut slot) => Ok(slot.take()),
+                Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+                Err(std::sync::TryLockError::Poisoned(_)) => anyhow::bail!("agent-bus admission reader lock poisoned"),
+            }
+        })?;
+        enum Lookup {
+            Absent,
+            Rows(Option<AgentBusMessageStore>),
+        }
+        let lookup = timing.dispatch_step("busSqliteRead", || -> anyhow::Result<_> {
+            let mut reader = match cached {
+                Some(reader) => reader,
+                None => {
+                    let path = self.database_path();
+                    if !path.try_exists()? { return Ok(None); }
+                    hot_store::read_connection(&path)?
+                }
+            };
+            let snapshot = hot_store::optional_snapshot_on(&mut reader, "agent_bus", |db, generation| {
+                if generation.is_none() { return Ok(Lookup::Absent); }
+                Self::recipient_admission_store(db, session).map(Lookup::Rows)
+            })?;
+            // Never evict a concurrent return or close a connection under the
+            // slot mutex. Failed reads and unfinished transactions are discarded.
+            if reader.is_autocommit() {
+                if let Ok(mut slot) = self.admission_reader.try_lock() {
+                    if slot.is_none() { *slot = Some(reader); }
+                }
+            }
+            Ok(snapshot)
+        })?;
+        // The first legacy import still needs the writer fence. Recheck
+        // both sources on each projection even without a change signal.
+        match lookup {
+            Some(Lookup::Rows(store)) => Ok(store),
+            Some(Lookup::Absent) if !self.root.join(AGENT_BUS_STATE_FILE).try_exists()? => {
+                Ok(Some(AgentBusMessageStore::default()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn locked_admission_snapshot_rows(
+        &self, session: &str, timing: &mut super::control_timing::Trace,
+    ) -> anyhow::Result<Vec<StoredAgentBusMessage>> {
+        let wait = std::time::Instant::now();
+        self.with_lock(|path| {
+            timing.record_dispatch_step("busLockWait", wait.elapsed());
+            timing.dispatch_step("busStorePrepare", || self.prepare_keyed_store(path))?;
+            let index_wait = std::time::Instant::now();
+            let mut index = self.admission_index.lock()
+                .map_err(|_| anyhow::anyhow!("agent-bus admission index lock poisoned"))?;
+            timing.record_dispatch_step("busIndexWait", index_wait.elapsed());
+            timing.dispatch_step("busIndexRefresh", || refresh_index(&bus_database_path(path), &mut index))?;
+            let ids: Vec<_> = index.as_ref().unwrap().sessions.get(session).into_iter().flatten().cloned().collect();
+            timing.dispatch_step("busSqliteRead", || {
+                let mut store = self.selected_store(Some(&ids))?.unwrap_or_default();
+                Ok(ids.iter().filter_map(|id| store.messages.remove(id)).collect())
+            })
         })
+    }
+
+    /// A pending job cannot reserve the next turn while the bridge is
+    /// deliberately collecting its batch. Only unfrozen wakes participate;
+    /// a native receipt, pause or quarantine is never undone here.
+    fn project_pending_batch(
+        rows: &[StoredAgentBusMessage],
+        session: &str,
+        asks: &crate::asks::store::AskState,
+        now: DateTime<Utc>,
+        wait: Option<std::time::Duration>,
+        is_local_session: &dyn Fn(&str) -> bool,
+    ) -> Vec<super::admission::AdmissionNextStep> {
+        let mut candidates = Vec::new();
+        let mut messages: Vec<_> = rows.iter().filter_map(|stored| {
+            let row = Self::project_pending_admission(stored, session, asks, now, wait, is_local_session)?;
+            if row.eligible && stored.snapshot.external_input.is_none() {
+                candidates.push(stored.canonical_envelope.as_ref()?);
+            }
+            Some(row)
+        }).collect();
+        let plan = crate::agent_bus::job_completion::job_notice_plan(
+            candidates, now.timestamp().max(0) as u64,
+            asks.waits.values().any(|wait| wait.cutex_session_id == session),
+        );
+        if let Some(due) = plan.hold_until.and_then(|s| i64::try_from(s).ok())
+            .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0)) {
+            for row in &mut messages {
+                if plan.hold.contains(&row.id) {
+                    row.eligible = false;
+                    row.wait_reason = Some("resultCoalescing".into());
+                    row.next_step_at = Some(due.to_rfc3339());
+                    row.timing = "afterTurn".into();
+                }
+            }
+        }
+        messages
+    }
+
+    fn admission_accepted(snapshot: &AgentBusMessageSnapshot) -> bool {
+        snapshot.a2_submission_id.is_some() || snapshot.local_inbox_receipt.is_some()
+            || snapshot.external_input_last_observed.as_ref().is_some_and(|status|
+                status.delivery_state != crate::app_server::external_input::DeliveryState::Unknown)
     }
 
     /// Pure shared projection: no repository, session-store or runtime IO.
@@ -2314,11 +3123,12 @@ impl AgentBusMessageRepository {
         {
             return None;
         }
-        let accepted = snapshot.a2_submission_id.is_some() || snapshot.local_inbox_receipt.is_some()
-            || snapshot.external_input_last_observed.as_ref().is_some_and(|status|
-                status.delivery_state != crate::app_server::external_input::DeliveryState::Unknown);
+        let accepted = Self::admission_accepted(snapshot);
         let detail = ridealong_detail(stored, message, asks, &is_local_session);
-        let (timing, next_step_at) = bus_admission_timing(message, snapshot.external_input.as_ref(), now, wait);
+        let (timing, next_step_at) = match stored.owner_skip_wait_at {
+            Some(at) if snapshot.external_input.is_none() => ("nextStep".into(), Some(at.to_rfc3339())),
+            _ => bus_admission_timing(message, snapshot.external_input.as_ref(), now, wait),
+        };
         Some(super::admission::AdmissionNextStep {
             id: message.id.clone(),
             enqueued_at: stored.queued_at.clone().unwrap_or_else(|| DateTime::<Utc>::from_timestamp(
@@ -2334,7 +3144,7 @@ impl AgentBusMessageRepository {
             from: detail.from, from_host: detail.from_host,
             from_peer_instance_id: detail.from_peer_instance_id,
             from_cutex_session_id: detail.from_cutex_session_id, preview: detail.preview,
-            settlement: settlement_view(stored, now),
+            settlement: settlement_view(stored, now), delivery_stall: None,
         })
     }
 
@@ -2343,36 +3153,93 @@ impl AgentBusMessageRepository {
     /// admission index, load/repair session metadata, or recover native input.
     pub(super) fn cleanup_next_steps(
         &self,
-        asks: &crate::asks::store::AskState,
+        store: &crate::asks::store::AskStore,
     ) -> anyhow::Result<Vec<(String, super::admission::AdmissionNextStep)>> {
-        let reader = self.read_only_view();
-        reader.read(|store| {
-            let now = Utc::now();
-            let wait = crate::agent_bus::delivery::wake_busy_wait();
-            let mut rows: Vec<_> = store.messages.values().filter_map(|stored| {
-                let snapshot = &stored.snapshot;
-                if snapshot.a4_receipt.is_some() || snapshot.external_input_receipt.is_some()
-                    || snapshot.external_input_last_observed.as_ref().is_some_and(|status|
-                        status.receipt.is_some()
-                            || status.delivery_state == crate::app_server::external_input::DeliveryState::ContextPersisted)
-                {
-                    return None;
+        self.cleanup_next_steps_with(|rows| {
+            let mut sessions = std::collections::BTreeSet::new();
+            let mut linked = std::collections::BTreeSet::new();
+            let mut jobs = std::collections::BTreeSet::new();
+            for row in rows {
+                let Some(message) = &row.canonical_envelope else { continue };
+                sessions.insert(row.snapshot.to_cutex_session_id.clone());
+                if let Some(id) = message.control_payload.as_ref().and_then(|p| p["askId"].as_str()) {
+                    linked.insert(id.to_owned());
                 }
-                let session = &snapshot.to_cutex_session_id;
-                // Keep durable sender names/previews; omit the optional local
-                // avatar identity rather than invoke its repairing loader.
-                let row = Self::project_pending_admission(stored, session, asks, now, wait, &|_| false)?;
-                (row.wait_reason.as_deref() == Some("nativeReceipt"))
-                    .then(|| (session.clone(), row))
-            }).collect();
-            rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
-            Ok(rows)
+                if message.control_type.as_deref() == Some(crate::agent_bus::job_completion::SCHEMA_V2) {
+                    if let Ok(projection) = crate::agent_bus::job_completion::FrozenProjection::from_message(message) {
+                        jobs.insert(projection.request.job_id.clone());
+                    }
+                }
+            }
+            store.overview_receipts(&sessions, &linked, &jobs)
         })
     }
 
-    /// Compare transport cursors under the shared bus lock. An unchanged cursor
-    /// needs no message decode or admission-index traversal.
+    fn cleanup_next_steps_with(
+        &self, load: impl FnOnce(&[StoredAgentBusMessage]) -> anyhow::Result<crate::asks::store::AskState>,
+    ) -> anyhow::Result<Vec<(String, super::admission::AdmissionNextStep)>> {
+        let reader = self.read_only_view();
+        let candidates = reader.read_matching(super::hot_store::cleanup_admission_rows, |store| {
+            Ok(store.messages.values().filter(|stored| {
+                let snapshot = &stored.snapshot;
+                !settlement_closed(stored) && !stored.owner_hold && stored.owner_carry.is_none()
+                    && matches!(snapshot.state.as_str(), "pending" | "inbox_accepted" | "stale_held")
+                    && snapshot.a4_receipt.is_none() && snapshot.external_input_receipt.is_none()
+                    && !snapshot.external_input_last_observed.as_ref().is_some_and(|status|
+                        status.receipt.is_some()
+                            || status.delivery_state == crate::app_server::external_input::DeliveryState::ContextPersisted)
+                    && Self::admission_accepted(snapshot)
+            }).cloned().collect::<Vec<_>>())
+        })?;
+        if candidates.is_empty() { return Ok(Vec::new()); }
+        // The Bus snapshot and any legacy file lock are closed before the
+        // AskStore read. Never acquire its writer or start recovery here.
+        let asks = load(&candidates)?;
+        let now = Utc::now();
+        let wait = crate::agent_bus::delivery::wake_busy_wait();
+        let mut rows: Vec<_> = candidates.iter().filter_map(|stored| {
+            let session = &stored.snapshot.to_cutex_session_id;
+            let row = Self::project_pending_admission(stored, session, &asks, now, wait, &|_| false)?;
+            (row.wait_reason.as_deref() == Some("nativeReceipt")).then(|| (session.clone(), row))
+        }).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+        Ok(rows)
+    }
+
+    /// Compare the same pair of positions as refresh_index in one WAL view.
+    /// Do not hold the index while querying the database. If either position
+    /// changed, the original path rechecks both under the Bus writer fence.
+    fn admission_unchanged(&self) -> Option<bool> {
+        use super::hot_store::{self, bus_changes};
+        let (db, business, evidence) = {
+            let guard = self.admission_index.try_lock().ok()?;
+            let index = guard.as_ref().filter(|i| !i.observation_unavailable)?;
+            (index.db.clone()?, index.position.clone()?, index.observation_position.clone()?)
+        };
+        if !self.database_path().is_file() { return None; }
+        let unchanged = db.read(|tx| {
+            if business.generation.is_none() && hot_store::meta(tx.sql(), "agent_bus")?.is_some() {
+                return Ok(false); // unverified, recovery must inspect legacy state
+            }
+            Ok(bus_changes::position(tx, &db, "agent_bus")? == business
+                && bus_changes::position(tx, &db, settlement_state::EVIDENCE_STORE)? == evidence)
+        }).ok()?;
+        if !unchanged || (business.generation.is_none()
+            && self.root.join(AGENT_BUS_STATE_FILE).try_exists().ok()?) {
+            return Some(false);
+        }
+        let guard = self.admission_index.try_lock().ok()?;
+        let index = guard.as_ref()?;
+        Some(!index.observation_unavailable
+            && index.db.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(current, &db))
+            && index.position.as_ref() == Some(&business)
+            && index.observation_position.as_ref() == Some(&evidence))
+    }
+
     pub fn refresh_admission_if_changed(&self) -> anyhow::Result<bool> {
+        if !self.read_only && self.admission_unchanged() == Some(true) {
+            return Ok(false);
+        }
         self.with_lock(|path| {
             self.prepare_keyed_store(path)?;
             let mut index = self.admission_index.lock().map_err(|_| anyhow::anyhow!("agent-bus admission index lock poisoned"))?;
@@ -2384,25 +3251,25 @@ impl AgentBusMessageRepository {
     /// together with an exclusive ask. Unsubmitted bus messages are not yet
     /// part of that turn, even when their delivery mode is passive.
     pub fn pending_admission_notes(&self, session: &str) -> anyhow::Result<Vec<super::admission::AdmissionNote>> {
-        self.read_admission(session, |messages| {
-            Ok(messages.filter_map(|stored| {
-                let snapshot = &stored.snapshot;
-                let message = stored.canonical_envelope.as_ref()?;
-                if settlement_closed(stored) || snapshot.state == "stale_held" || !message.sender_kind.is_agent()
-                    || message.control_type.is_some()
-                    || message.kind != crate::agent_bus::model::AgentBusEnvelopeKind::Message
-                {
-                    return None;
-                }
-                let passive = snapshot.external_input.as_ref().map(|envelope|
-                    envelope.message.delivery == crate::app_server::external_input::Delivery::Passive)
-                    .unwrap_or(message.delivery_mode == crate::agent_bus::delivery::AgentDeliveryMode::Passive);
-                let accepted = snapshot.a2_submission_id.is_some() || snapshot.local_inbox_receipt.is_some()
-                    || snapshot.external_input_last_observed.as_ref().is_some_and(|status|
-                        status.delivery_state == crate::app_server::external_input::DeliveryState::Pending);
-                (passive && accepted).then(|| super::admission::AdmissionNote { label: "Agent note".into() })
-            }).collect())
-        })
+        self.read_admission(session, |messages| Ok(messages.filter_map(Self::project_pending_note).collect()))
+    }
+
+    fn project_pending_note(stored: &StoredAgentBusMessage) -> Option<super::admission::AdmissionNote> {
+        let snapshot = &stored.snapshot;
+        let message = stored.canonical_envelope.as_ref()?;
+        if settlement_closed(stored) || snapshot.state == "stale_held" || !message.sender_kind.is_agent()
+            || message.control_type.is_some()
+            || message.kind != crate::agent_bus::model::AgentBusEnvelopeKind::Message
+        {
+            return None;
+        }
+        let passive = snapshot.external_input.as_ref().map(|envelope|
+            envelope.message.delivery == crate::app_server::external_input::Delivery::Passive)
+            .unwrap_or(message.delivery_mode == crate::agent_bus::delivery::AgentDeliveryMode::Passive);
+        let accepted = snapshot.a2_submission_id.is_some() || snapshot.local_inbox_receipt.is_some()
+            || snapshot.external_input_last_observed.as_ref().is_some_and(|status|
+                status.delivery_state == crate::app_server::external_input::DeliveryState::Pending);
+        (passive && accepted).then(|| super::admission::AdmissionNote { label: "Agent note".into() })
     }
 
     /// Written only by the bridge that held the session input lock, observed
@@ -2428,6 +3295,30 @@ impl AgentBusMessageRepository {
         session: &str,
         action: impl FnOnce(&mut dyn Iterator<Item = &StoredAgentBusMessage>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        self.read_admission_with_review(session, |_| false, action)
+    }
+
+    fn read_admission_with_review<T>(
+        &self,
+        session: &str,
+        may_capture: impl Fn(&StoredAgentBusMessage) -> bool,
+        action: impl FnOnce(&mut dyn Iterator<Item = &StoredAgentBusMessage>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        if let Some((store, _)) = self.verified_admission_selection(session, None)? {
+            if !store.messages.values().any(may_capture) {
+                return action(&mut store.messages.values());
+            }
+        }
+        // hold_incoming may persist evidence about whether the source was
+        // submitted. Read it again and keep the writer fences through capture.
+        self.locked_read_admission(session, action)
+    }
+
+    fn locked_read_admission<T>(
+        &self,
+        session: &str,
+        action: impl FnOnce(&mut dyn Iterator<Item = &StoredAgentBusMessage>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         self.with_admission_index(|index| {
             let ids = index.sessions.get(session).into_iter().flatten().cloned().collect::<Vec<_>>();
             let store = self.selected_store(Some(&ids))?.unwrap_or_default();
@@ -2435,11 +3326,39 @@ impl AgentBusMessageRepository {
         })
     }
 
+    fn recipient_admission_store(
+        db: &rusqlite::Connection, session: &str,
+    ) -> anyhow::Result<Option<AgentBusMessageStore>> {
+        super::hot_store::recipient_admission_rows(db, session)?
+            .map(|rows| Self::decode_matching_store(db, rows)).transpose()
+    }
+
+    fn verified_admission_selection(
+        &self, session: &str, owner: Option<&str>,
+    ) -> anyhow::Result<Option<(AgentBusMessageStore, Vec<String>)>> {
+        use super::hot_store;
+        anyhow::ensure!(!self.read_only, "read-only agent-bus view cannot write");
+        // Use one committed WAL view for recipient rows, settlement evidence
+        // and any previous reservation. The BTreeMap preserves index key order.
+        // Close the transaction before review, authorization or mutation.
+        let _detail = InputStep::BusSelect.enter();
+        let selected = hot_store::verified_snapshot(&self.database_path(), "agent_bus", |db, _| {
+            let Some(store) = Self::recipient_admission_store(db, session)? else { return Ok(None) };
+            let carried = owner.map(|id| hot_store::owner_carry_keys(db, session, id))
+                .transpose()?.unwrap_or_default();
+            Ok(Some((store, carried)))
+        })?;
+        Ok(selected.flatten())
+    }
+
     fn with_admission_index<T>(&self, action: impl FnOnce(&AdmissionIndex) -> anyhow::Result<T>) -> anyhow::Result<T> {
         self.with_lock(|path| {
             self.prepare_keyed_store(path)?;
+            let mut detail = InputStep::BusIndexWait.enter();
             let mut index = self.admission_index.lock().map_err(|_| anyhow::anyhow!("agent-bus admission index lock poisoned"))?;
+            detail.next(InputStep::BusIndexRefresh);
             refresh_index(&bus_database_path(path), &mut index)?;
+            detail.next(InputStep::BusSelect);
             action(index.as_ref().unwrap())
         })
     }
@@ -2510,36 +3429,6 @@ impl AgentBusMessageRepository {
         })
     }
 
-    pub fn pending_v2(&self) -> anyhow::Result<Vec<PendingAgentBusMessage>> {
-        self.read_selected(None, |store| {
-            store
-                .messages
-                .values()
-                .filter(|stored| !settlement_closed(stored) && stored.snapshot.state == "pending")
-                .map(|stored| {
-                    Ok(PendingAgentBusMessage {
-                        owner_cutex_session_id: stored.owner_cutex_session_id.clone(),
-                        target_cutex_session_id: stored.snapshot.to_cutex_session_id.clone(),
-                        canonical_envelope: stored
-                            .canonical_envelope
-                            .clone()
-                            .context("pending v2 message lacks canonical envelope")?,
-                        semantic_sha256: stored
-                            .snapshot
-                            .semantic_sha256
-                            .clone()
-                            .context("pending v2 message lacks semantic digest")?,
-                        native_submission_present: stored.snapshot.a2_submission_id.is_some()
-                            || stored.snapshot.a4_receipt.is_some()
-                            || stored.snapshot.external_input.is_some()
-                            || stored.snapshot.external_input_receipt.is_some(),
-                        stale_release_authorized: stored.snapshot.stale_release_authorized,
-                    })
-                })
-                .collect()
-        })
-    }
-
     pub fn hold_stale_pending(
         &self,
         owner_cutex_session_id: &str,
@@ -2561,7 +3450,10 @@ impl AgentBusMessageRepository {
                 stored.snapshot.semantic_sha256.as_deref() == Some(expected_semantic_sha256),
                 "agent-bus message semantic digest changed"
             );
-            if stored.snapshot.state == "stale_held" {
+            if stored.snapshot.state == "stale_held"
+                || (stored.snapshot.state == "discarded" && stored.snapshot.error.as_ref()
+                    .is_some_and(|error| error["code"] == "profile_quota_notice_expired"))
+            {
                 return Ok(false);
             }
             anyhow::ensure!(
@@ -2572,12 +3464,15 @@ impl AgentBusMessageRepository {
                     && stored.snapshot.external_input_receipt.is_none(),
                 "message is no longer safe to hold before native submission"
             );
-            stored.snapshot.state = "stale_held".into();
+            let quota_notice = stored.canonical_envelope.as_ref().is_some_and(|message|
+                crate::agent_bus::quota_notice::model_text(message, owner_cutex_session_id).is_ok());
+            stored.snapshot.state = if quota_notice { "discarded" } else { "stale_held" }.into();
             stored.snapshot.stale_release_authorized = false;
             stored.snapshot.error = Some(json!({
                 "source": "cutex",
-                "code": "stale_startup_redrive_held",
-                "message": "historical message held before native submission; analyze then release or discard",
+                "code": if quota_notice { "profile_quota_notice_expired" } else { "stale_startup_redrive_held" },
+                "message": if quota_notice { "profile quota notice expired before submission" }
+                    else { "historical message held before native submission; analyze then release or discard" },
                 "retryable": false,
                 "details": {"staleAfterSecs": stale_after_secs}
             }));
@@ -2740,11 +3635,32 @@ impl AgentBusMessageRepository {
         allow_protected: bool,
         at: DateTime<Utc>,
     ) -> anyhow::Result<Result<OwnerDiscardOutcome, OwnerDiscardError>> {
+        self.owner_discard_checked(message_id, None, expected_semantic_sha256, reason, allow_protected, at)
+    }
+
+    pub(super) fn owner_discard_for_recipient(
+        &self, message_id: &str, recipient: &str, reason: &str, at: DateTime<Utc>,
+    ) -> anyhow::Result<Result<OwnerDiscardOutcome, OwnerDiscardError>> {
+        self.owner_discard_checked(message_id, Some(recipient), None, reason, true, at)
+    }
+
+    fn owner_discard_checked(
+        &self,
+        message_id: &str,
+        expected_recipient: Option<&str>,
+        expected_semantic_sha256: Option<&str>,
+        reason: &str,
+        allow_protected: bool,
+        at: DateTime<Utc>,
+    ) -> anyhow::Result<Result<OwnerDiscardOutcome, OwnerDiscardError>> {
         let reason = reason.trim();
         if reason.is_empty() || reason.len() > 1024 {
             return Ok(Err(OwnerDiscardError::InvalidReason));
         }
         let check = |stored: &StoredAgentBusMessage| -> Result<bool, OwnerDiscardError> {
+            if expected_recipient.is_some_and(|recipient| stored.snapshot.to_cutex_session_id != recipient) {
+                return Err(OwnerDiscardError::NotFound);
+            }
             if let Some(expected) = expected_semantic_sha256 {
                 if stored.snapshot.semantic_sha256.as_deref() != Some(expected) {
                     return Err(OwnerDiscardError::DigestMismatch);
@@ -2950,33 +3866,62 @@ impl AgentBusMessageRepository {
         message_id: &str,
     ) -> anyhow::Result<bool> {
         self.read_selected(Some(&[message_id.to_owned()]), |store| {
-            if store.live_discards.contains_key(message_id) {return Ok(true);}
-            let Some(stored) = store.messages.get(message_id) else {
-                return Ok(false);
-            };
-            anyhow::ensure!(
-                stored.snapshot.to_cutex_session_id == owner_cutex_session_id,
-                "agent-bus message owner session changed"
-            );
-            // The owner discarded it (`cutex human bus-messages discard`):
-            // ACK it wherever it is still queued, native evidence or not.
-            if settlement_closed(stored) || is_owner_discarded(&stored.snapshot)
-                || (stored.snapshot.state == "quarantined"
-                    && stored.snapshot.error.as_ref().is_some_and(|error| error["code"] == "grantRevoked")) {
-                return Ok(true);
-            }
-            let suppressed = matches!(stored.snapshot.state.as_str(), "stale_held" | "discarded");
-            if suppressed {
-                anyhow::ensure!(
-                    stored.snapshot.a2_submission_id.is_none()
-                        && stored.snapshot.a4_receipt.is_none()
-                        && stored.snapshot.external_input.is_none()
-                        && stored.snapshot.external_input_receipt.is_none(),
-                    "suppressed message unexpectedly has native submission evidence"
-                );
-            }
-            Ok(suppressed)
+            Self::native_suppressed(store, owner_cutex_session_id, message_id)
         })
+    }
+
+    /// Read all inputs to a single bridge stage from the same WAL snapshot.
+    /// Suppression has precedence over missing canonical data, including for
+    /// live-only discards. Re-read after acquiring the recipient lane.
+    pub(crate) fn native_delivery(&self, owner: &str, id: &str) -> anyhow::Result<NativeDelivery> {
+        self.read_selected(Some(&[id.to_owned()]), |store| {
+            if Self::native_suppressed(store, owner, id)? {
+                return Ok(NativeDelivery::Suppressed);
+            }
+            Ok(match store.messages.get(id) {
+                None => NativeDelivery::Missing,
+                Some(row) => NativeDelivery::Present(Box::new(NativeInputSource(row.clone()))),
+            })
+        })
+    }
+
+    fn native_suppressed(
+        store: &AgentBusMessageStore,
+        owner_cutex_session_id: &str,
+        message_id: &str,
+    ) -> anyhow::Result<bool> {
+        if store.live_discards.contains_key(message_id) {return Ok(true);}
+        let Some(stored) = store.messages.get(message_id) else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            stored.snapshot.to_cutex_session_id == owner_cutex_session_id,
+            "agent-bus message owner session changed"
+        );
+        // The owner discarded it (`cutex human bus-messages discard`):
+        // ACK it wherever it is still queued, native evidence or not.
+        if settlement_closed(stored) || is_owner_discarded(&stored.snapshot)
+            || (stored.snapshot.state == "quarantined"
+                && stored.snapshot.error.as_ref().is_some_and(|error| error["code"] == "grantRevoked")) {
+            return Ok(true);
+        }
+        if matches!(stored.snapshot.state.as_str(), "failed" | "quarantined")
+            && stored.canonical_envelope.as_ref().is_some_and(|message|
+                crate::agent_bus::quota_notice::model_text(message, owner_cutex_session_id).is_ok())
+        {
+            return Ok(true);
+        }
+        let suppressed = matches!(stored.snapshot.state.as_str(), "stale_held" | "discarded");
+        if suppressed {
+            anyhow::ensure!(
+                stored.snapshot.a2_submission_id.is_none()
+                    && stored.snapshot.a4_receipt.is_none()
+                    && stored.snapshot.external_input.is_none()
+                    && stored.snapshot.external_input_receipt.is_none(),
+                "suppressed message unexpectedly has native submission evidence"
+            );
+        }
+        Ok(suppressed)
     }
 
     pub fn canonical_control_type(&self, message_id: &str) -> anyhow::Result<Option<String>> {
@@ -3073,6 +4018,24 @@ impl AgentBusMessageRepository {
         })
     }
 
+    pub(crate) fn peer_tell_by_external_id(
+        &self, external_id: &str, peer: &str, sender: &str, recipient: &str,
+    ) -> anyhow::Result<Option<AgentBusMessageSnapshot>> {
+        self.read(|store| {
+            let mut matches = store.messages.values().filter(|stored| {
+                stored.snapshot.to_cutex_session_id == recipient
+                    && stored.canonical_envelope.as_ref().is_some_and(|message|
+                        message.external_message_id.as_deref() == Some(external_id)
+                        && crate::agent_bus::peer_tell::is_peer_tell(message)
+                        && crate::agent_bus::peer_tell::validated_facts(message).is_ok_and(|facts|
+                            facts.peer_id == peer && facts.sender_id == sender))
+            });
+            let result = matches.next().map(|stored| stored.snapshot.clone());
+            anyhow::ensure!(matches.next().is_none(), "peer tell external identity is ambiguous");
+            Ok(result)
+        })
+    }
+
     pub fn record_failed(
         &self,
         owner_cutex_session_id: &str,
@@ -3099,29 +4062,55 @@ impl AgentBusMessageRepository {
         Ok(true)
     }
 
+    /// Stop a passive operation notice only while no runtime handoff exists.
+    pub fn cancel_unfrozen_operation_notice(&self, message_id: &str, reason: &str) -> anyhow::Result<bool> {
+        self.cancel_unfrozen_notice(
+            message_id, crate::agent_bus::operation_notices::is_notice,
+            json!({"code":"operation_notice_ineligible","reason":reason,"retryable":false}),
+        )
+    }
+
+    pub(crate) fn cancel_unfrozen_expired_quota_notice(&self, message_id: &str) -> anyhow::Result<bool> {
+        self.cancel_unfrozen_notice(
+            message_id, crate::agent_bus::quota_notice::is_notice,
+            json!({"code":"expiredDuringMaintenance","retryable":false}),
+        )
+    }
+
+    fn cancel_unfrozen_notice(
+        &self, message_id: &str, matches_notice: fn(&AgentBusMessage) -> bool, error: Value,
+    ) -> anyhow::Result<bool> {
+        let event = self.mutate_message(message_id, |store| {
+            let Some(stored) = store.messages.get_mut(message_id) else { return Ok(None); };
+            let row = &mut stored.snapshot;
+            if row.state != "pending" || row.external_input.is_some() || row.a2_submission_id.is_some()
+                || !stored.canonical_envelope.as_ref().is_some_and(matches_notice) {
+                return Ok(None);
+            }
+            let at = Utc::now().to_rfc3339();
+            row.state = "failed".into();
+            row.error = Some(error.clone());
+            stored.updated_at.clone_from(&at);
+            Ok(Some(failed_event(stored, &error, &at)))
+        })?;
+        let Some(event) = event else { return Ok(false); };
+        emit_both(event)?;
+        Ok(true)
+    }
+
     /// Only unresolved native deliveries need recovery polling. Avoid cloning
     /// and JSON-serializing the owner's completed message history each tick.
     pub fn pending_native_envelopes(
         &self,
         cutex_session_id: &str,
     ) -> anyhow::Result<Vec<crate::app_server::external_input::Envelope>> {
-        self.read_selected(None, |store| {
-            Ok(store.messages.values()
-                .filter(|stored| !stored.settlement.as_ref().is_some_and(|record| record.owner_request.is_some()))
-                .filter(|stored| stored.snapshot.to_cutex_session_id == cutex_session_id
-                    && matches!(stored.snapshot.state.as_str(), "pending" | "inbox_accepted"))
-                .filter_map(|stored| stored.snapshot.external_input.clone())
-                .collect())
-        })
+        Ok(self.native_receipt_scan(cutex_session_id)?.envelopes)
     }
 
     /// Missed audit events need one current-turn read on the existing receipt
     /// recovery cadence, only while a native message has no timeline fact.
     pub fn native_timeline_pending(&self, owner: &str) -> anyhow::Result<bool> {
-        self.read_selected(None, |store| Ok(store.messages.values().any(|stored|
-            stored.snapshot.to_cutex_session_id == owner && stored.native_timeline.is_none()
-                && stored.snapshot.external_input.is_some()
-                && matches!(stored.snapshot.state.as_str(), "pending" | "inbox_accepted"))))
+        Ok(self.native_receipt_scan(owner)?.timeline_pending)
     }
 
     /// Recover audit items from a read of the authenticated current turn. The
@@ -3155,6 +4144,37 @@ impl AgentBusMessageRepository {
         // Import/quarantine once, without retaining a decoded copy of every
         // historical message in either process merely to warm the repository.
         self.with_lock(|path| self.prepare_keyed_store(path))
+    }
+
+    /// Remove candidate-specific quiet messages before booting an older
+    /// Agent Bus. This transaction never claims to withdraw a native input.
+    /// All writers and runtime observers for this home must already be stopped.
+    pub fn cleanup_artifact_notices_for_rollback(&self) -> anyhow::Result<usize> {
+        use crate::artifacts::version_notices::{is_notice, model_text};
+        self.update_keyed_with(
+            || {
+                let ids = self.matching_store(super::hot_store::bus_state_rows)?
+                    .into_iter().flat_map(|store| store.messages)
+                    .filter(|(_, row)| row.canonical_envelope.as_ref().is_some_and(is_notice))
+                    .map(|(id, _)| id).collect();
+                Ok((DirtyRows::Messages(ids), ()))
+            },
+            None,
+            |store, ()| {
+                for (id, row) in &store.messages {
+                    model_text(row.canonical_envelope.as_ref().context("artifact notice envelope missing")?,
+                        &row.owner_cutex_session_id)?;
+                    anyhow::ensure!(matches!(row.snapshot.state.as_str(), "pending" | "stale_held")
+                        && !row.snapshot.may_have_reached_runtime() && row.native_timeline.is_none()
+                        && row.snapshot.external_input_last_observed.is_none() && row.owner_carry.is_none()
+                        && row.accepted_note_batch.is_none() && row.snapshot.local_inbox_receipt.is_none(),
+                        "artifact notice {id} has runtime evidence; settle it on the current release before rollback");
+                }
+                let removed = store.messages.len();
+                store.messages.clear();
+                Ok((removed, removed > 0))
+            },
+        )
     }
 
     /// Offline rollback export for a release that still reads the JSON file.
@@ -3264,18 +4284,27 @@ impl AgentBusMessageRepository {
     }
 
     fn matching_store(&self, select: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<super::hot_store::Rows>) -> anyhow::Result<Option<AgentBusMessageStore>> {
-        let database = self.root.join(super::hot_store::DATABASE_FILE);
+        let database = self.database_path();
         super::hot_store::verified_snapshot(&database, "agent_bus", |db, _| {
-            let mut rows = select(db)?;
-            if let Some(version) =
-                super::hot_store::verified_row(db, "agent_bus", "state", "version")?
-            {
-                rows.insert(("state".into(), "version".into()), version);
-            }
-            let mut store = bus_store_from_rows(&rows)?;
-            store.observation_unavailable = !settlement_state::observe_selected(db, &mut store.messages);
-            Ok(store)
+            Self::decode_matching_store(db, select(db)?)
         })
+    }
+
+    fn decode_matching_store(db: &rusqlite::Connection, rows: super::hot_store::Rows) -> anyhow::Result<AgentBusMessageStore> {
+        let mut store = Self::decode_business_rows(db, rows)?;
+        store.observation_unavailable = !settlement_state::observe_selected(db, &mut store.messages);
+        Ok(store)
+    }
+
+    fn decode_business_rows(db: &rusqlite::Connection, mut rows: super::hot_store::Rows) -> anyhow::Result<AgentBusMessageStore> {
+        if let Some(version) = super::hot_store::verified_row(db, "agent_bus", "state", "version")? {
+            rows.insert(("state".into(), "version".into()), version);
+        }
+        bus_store_from_rows(&rows)
+    }
+
+    pub(super) fn database_path(&self) -> PathBuf {
+        self.root.join(super::hot_store::DATABASE_FILE)
     }
 
     fn read_matching<T>(&self, select: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<super::hot_store::Rows>, action: impl FnOnce(&AgentBusMessageStore) -> anyhow::Result<T>) -> anyhow::Result<T> {
@@ -3337,8 +4366,9 @@ impl AgentBusMessageRepository {
                     keys.extend(ids.iter().cloned().map(|id| ("live-discard".into(), id)));
                     keys.extend(ids.iter().cloned().map(|id| ("message".into(), id)))
                 }
-                DirtyRows::Recovery(ids) => {
-                    keys.extend(ids.iter().cloned().map(|id| ("recovery".into(), id)))
+                DirtyRows::Recovery { action, message } => {
+                    keys.push(("recovery".into(), action.clone()));
+                    keys.push(("message".into(), message.clone()));
                 }
                 DirtyRows::All => anyhow::bail!("whole-store action is not a keyed write"),
             }
@@ -3365,8 +4395,29 @@ impl AgentBusMessageRepository {
         request: Option<&str>,
         action: impl FnOnce(&mut AgentBusMessageStore) -> anyhow::Result<(T, bool)>,
     ) -> anyhow::Result<T> {
+        self.update_keyed_with(|| Ok((dirty, ())), request, |store, ()| action(store))
+    }
+
+    fn update_keyed_with<T, Selection>(
+        &self,
+        select: impl FnOnce() -> anyhow::Result<(DirtyRows, Selection)>,
+        request: Option<&str>,
+        action: impl FnOnce(&mut AgentBusMessageStore, Selection) -> anyhow::Result<(T, bool)>,
+    ) -> anyhow::Result<T> {
+        self.update_keyed_guarded(select, request, action, None::<fn() -> anyhow::Result<()>>)
+    }
+
+    fn update_keyed_guarded<T, Selection, G>(
+        &self,
+        select: impl FnOnce() -> anyhow::Result<(DirtyRows, Selection)>,
+        request: Option<&str>,
+        action: impl FnOnce(&mut AgentBusMessageStore, Selection) -> anyhow::Result<(T, bool)>,
+        guard: Option<impl FnOnce() -> anyhow::Result<G>>,
+    ) -> anyhow::Result<T> {
         let mut ledger_changes = Vec::new();
+        let mut index_failure = None;
         let result = self.with_lock(|path| {
+            let (dirty, selected) = select()?;
             let (mut store, generation) = self.load_dirty_store(path, &dirty, request)?;
             let tracked = match &dirty {
                 DirtyRows::Messages(ids) if super::input_ledger_bus::active() => {
@@ -3376,12 +4427,14 @@ impl AgentBusMessageRepository {
             };
             let old_projection = admission_projections(&store);
             let before = dirty_rows(&store, &dirty)?;
-            let (result, changed) = action(&mut store)?;
+            let (result, changed) = action(&mut store, selected)?;
             if !changed {
+                if let Some(check) = guard { drop(check()?); }
                 return Ok(result);
             }
             let changes = bus_changes(&store, dirty, before)?;
             if changes.is_empty() {
+                if let Some(check) = guard { drop(check()?); }
                 return Ok(result);
             }
             let database = bus_database_path(path);
@@ -3390,7 +4443,14 @@ impl AgentBusMessageRepository {
                 .admission_index
                 .lock()
                 .map_err(|_| anyhow::anyhow!("agent-bus admission index lock poisoned"))?;
-            super::hot_store::commit(&database, "agent_bus", generation, changes)?;
+            if guard.is_some() {
+                // load_dirty_store already prepared this database.
+                super::hot_store::bus_changes::commit_guarded(
+                    &database, "agent_bus", generation, changes, guard,
+                )?;
+            } else {
+                super::hot_store::commit(&database, "agent_bus", generation, changes)?;
+            }
             if let Some(before) = tracked {
                 ledger_changes = ledger_changes_of(&store, before);
             }
@@ -3398,7 +4458,7 @@ impl AgentBusMessageRepository {
                 if let Err(error) = refresh_index(&database, &mut index) {
                     *index = None;
                     notify_projection_changes(&old_projection, &admission_projections(&store));
-                    eprintln!("committed bus write; admission projection will resync: {error:#}");
+                    index_failure = Some(error);
                 }
             } else {
                 // A writer that never serves admission needs no history cache.
@@ -3406,6 +4466,15 @@ impl AgentBusMessageRepository {
             }
             Ok(result)
         });
+        // The commit stands even if unlocking subsequently failed. Callers
+        // can still hold delivery/session fences, so defer formatting and I/O.
+        if let Some(error) = index_failure {
+            COMMITTED_INDEX_FAILURES.fetch_add(1, Ordering::Relaxed);
+            crate::platform::lock_accounting::async_report(
+                "committed bus write; admission projection will resync:",
+                move || format!("{error:#}"),
+            );
+        }
         if result.is_ok() && !ledger_changes.is_empty() {
             super::input_ledger_bus::apply_changes(ledger_changes);
         }
@@ -3435,16 +4504,6 @@ impl AgentBusMessageRepository {
         action: impl FnOnce(&mut AgentBusMessageStore) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         self.update_inner(DirtyRows::Messages(message_ids.to_vec()), false, |store| {
-            action(store).map(|result| (result, true))
-        })
-    }
-
-    fn mutate_recovery<T>(
-        &self,
-        action_id: &str,
-        action: impl FnOnce(&mut AgentBusMessageStore) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        self.update_inner(DirtyRows::Recovery(vec![action_id.to_string()]), true, |store| {
             action(store).map(|result| (result, true))
         })
     }
@@ -3591,13 +4650,16 @@ impl AgentBusMessageRepository {
 
     fn with_lock<T>(&self, action: impl FnOnce(&Path) -> anyhow::Result<T>) -> anyhow::Result<T> {
         anyhow::ensure!(!self.read_only, "read-only agent-bus view cannot write");
+        let mut detail = InputStep::BusProcessWait.enter();
         let _process_guard = self
             .process_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("management v2 agent-bus lock was poisoned"))?;
+        detail.next(InputStep::BusFileWait);
         let lock_file = open_private_lock(&self.root.join(AGENT_BUS_LOCK_FILE))?;
         lock_file.lock()?;
         #[cfg(test)] let bus_lock_started = std::time::Instant::now();
+        detail.next(InputStep::BusAction);
         let result = action(&self.root.join(AGENT_BUS_STATE_FILE));
         let unlock = lock_file.unlock();
         #[cfg(test)] write_tests::note_lock(bus_lock_started.elapsed());
@@ -3688,6 +4750,15 @@ fn ridealong_detail(
     let display_source = || message.display_source.as_deref().map(str::trim).filter(|name| !name.is_empty())
         .map(str::to_string);
     if crate::agent_bus::delivery::is_alarm(message) {
+        if let Some(notice) = stored.notice.as_ref().filter(|n| {
+            n["code"] == crate::personal_assistants::crosshost_notice::EVENT_TYPE
+        }) {
+            let preview = notice["body"].as_str().and_then(ridealong_preview);
+            return RidealongDetail {
+                kind: "bus", label: preview.clone().unwrap_or_else(|| "Personal Assistant notice".into()),
+                from: None, from_host: None, from_peer_instance_id: None, from_cutex_session_id: None, preview, ask_id: None,
+            };
+        }
         // A legacy alarm envelope carries the old `[message from …] ` prefix.
         let legacy = format!("[message from {}] ", crate::agent_bus::alarms::ALARM_SYSTEM_SENDER);
         let preview = ridealong_preview(message.content.strip_prefix(&legacy).unwrap_or(&message.content));
@@ -3846,9 +4917,9 @@ fn stored_agent_fields(stored: &StoredAgentBusMessage) -> serde_json::Map<String
 
 /// A Management event for one or more session streams: (sessions,
 /// messageId, method, params).
-type BusEvent = (Vec<String>, String, &'static str, Value);
+pub(crate) type BusEvent = (Vec<String>, String, &'static str, Value);
 
-fn emit_both(event: Option<BusEvent>) -> anyhow::Result<()> {
+pub(crate) fn emit_both(event: Option<BusEvent>) -> anyhow::Result<()> {
     if let Some((sessions, message_id, method, params)) = event {
         for session in sessions {
             append_event(&session, &message_id, method, params.clone())?;
@@ -4018,15 +5089,40 @@ pub(super) fn project_read_now_binding(diagnostics: &mut Value, binding: Option<
         value["threadId"].as_str().zip(value["runtimeGeneration"].as_u64())
     });
     match (binding, frozen) {
-        (Some(current), Some(original)) if current == original => {}
+        (Some(current), Some(original)) if current == original => {
+            if let Some(fields) = diagnostics.as_object_mut() {
+                if matches!(
+                    fields.get("readNowDisabledReason").and_then(Value::as_str),
+                    Some("orderedBindingReplaced" | "orderedBindingRechecking")
+                ) {
+                    fields.remove("readNowDisabledReason");
+                }
+            }
+        }
         (Some(_), Some(_)) => diagnostics["readNowDisabledReason"] = json!("orderedBindingReplaced"),
         _ => diagnostics["readNowDisabledReason"] = json!("orderedBindingRechecking"),
     }
 }
 
+// Both initial and delivery-time spills retain the verified PA source.
+// Only the stored notice can identify a PA, never the spilled text.
+fn mark_notice_overlength(notice: &mut Option<Value>, marker: Value) {
+    match notice {
+        Some(pa) if pa["code"] == crate::personal_assistants::crosshost_notice::EVENT_TYPE => {
+            pa["overlength"] = marker;
+        }
+        other => *other = Some(marker),
+    }
+}
+
 fn ledger_facts(stored: &StoredAgentBusMessage) -> super::input_ledger_bus::BusFacts {
     let snapshot = &stored.snapshot;
+    let mut notice = stored.notice.clone();
+    if let Some(marker) = snapshot.external_input.as_ref().and_then(crate::agent_bus::notice_view::spilled) {
+        mark_notice_overlength(&mut notice, marker.clone());
+    }
     super::input_ledger_bus::BusFacts {
+        notice,
         state: snapshot.state.clone(),
         stale_release_allowed: stale_release_allowed(stored),
         projection_failure: snapshot.error.as_ref().filter(|e| e["code"] == "external_projection_failed" || e["code"] == "external_projection_blocked").cloned(),
@@ -4039,7 +5135,7 @@ fn ledger_facts(stored: &StoredAgentBusMessage) -> super::input_ledger_bus::BusF
         external_receipt: snapshot.external_input_receipt.is_some(),
         observed: {
             let native = snapshot.external_input_last_observed.as_ref().and_then(super::input_ledger_bus::NativeObserved::of);
-            let holdable = stored.owner_hold || owner_carry_candidate(stored, &stored.snapshot.to_cutex_session_id);
+            let holdable = stored.owner_hold || owner_holdable(stored, &stored.snapshot.to_cutex_session_id);
             if holdable || stored.owner_carry.is_some() {
                 Some(super::input_ledger_bus::NativeObserved::OwnerPolicy {
                     hold: holdable.then_some(stored.owner_hold),
@@ -4073,15 +5169,27 @@ fn ledger_item(stored: &StoredAgentBusMessage) -> Option<String> {
 }
 
 fn ledger_input(stored: &StoredAgentBusMessage) -> super::input_ledger::NewInput {
+    use super::input_ledger::{InputKind, SenderKind};
+    use crate::personal_assistants::crosshost_notice;
     let snapshot = &stored.snapshot;
-    super::input_ledger_bus::new_input(
+    let mut input = super::input_ledger_bus::new_input(
         stored.canonical_envelope.as_ref(),
         &snapshot.message_id,
         snapshot.from_cutex_session_id.as_deref(),
         &snapshot.delivery_mode,
         &snapshot.content,
         stored.meta.as_ref().and_then(|meta| meta.sender.as_ref()).and_then(|sender| sender.name.as_deref()),
-    )
+    );
+    if let Some(notice) = stored.notice.as_ref().filter(|n| {
+        input.kind == InputKind::Alarm && n["code"] == crosshost_notice::EVENT_TYPE
+    }) {
+        input.kind = InputKind::SystemNotice;
+        input.sender.kind = SenderKind::Cutex;
+        input.sender.id = crosshost_notice::SOURCE.into();
+        input.sender.name = "Personal Assistant notice".into();
+        input.preview = notice["body"].as_str().unwrap_or("Personal Assistant notice").into();
+    }
+    input
 }
 
 /// See [`AgentBusMessageRepository::input_ledger_redeliverable`].
@@ -4191,6 +5299,23 @@ impl AgentBusMessageRepository {
                 (stored.snapshot.to_cutex_session_id.clone(), ledger_facts(stored), ledger_input(stored))
             }))
         })
+    }
+
+    /// The message archive keeps the same committed Bus facts after sweeping.
+    pub(super) fn archived_continuation_handoff(
+        archive: &crate::documents::archive::RecordArchive, owner: &str, id: &str,
+    ) -> anyhow::Result<bool> {
+        let Some(row) = archive.get(id)? else { return Ok(false) };
+        if row["kind"] != "message" || row["recordId"] != id {
+            return Ok(false);
+        }
+        let stored: StoredAgentBusMessage = serde_json::from_value(row["record"].clone())?;
+        Ok(stored.snapshot.message_id == id && stored.snapshot.to_cutex_session_id == owner
+            && stored.snapshot.state == "continuation_handoff" && !settlement_closed(&stored)
+            && stored.canonical_envelope.as_ref().is_some_and(|message| {
+                message.id == id && message.to_cutex_session_id.as_deref() == Some(owner)
+                    && crate::agent_bus::claude_task::is_claude_task(message)
+            }))
     }
 
     /// The native timeline items of delivered messages, for the ledger's
@@ -4345,7 +5470,7 @@ impl AgentBusMessageRepository {
                 Some(next) => cursor = Some(next),
                 None => return Ok(created),
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50)));
         }
     }
 }
@@ -4508,7 +5633,7 @@ fn decode_legacy_bus_store(bytes: &[u8]) -> anyhow::Result<super::hot_store::Row
 enum DirtyRows {
     All,
     Messages(Vec<String>),
-    Recovery(Vec<String>),
+    Recovery { action: String, message: String },
 }
 
 fn bus_changes(
@@ -4540,15 +5665,11 @@ fn bus_changes(
                 put_or_delete(&mut changes,"live-discard",&id,store.live_discards.get(&id).map(serde_json::to_vec).transpose()?);
             }
         }
-        DirtyRows::Recovery(ids) => {
-            for id in ids.into_iter().collect::<std::collections::BTreeSet<_>>() {
-                put_or_delete(
-                    &mut changes,
-                    "recovery",
-                    &id,
-                    store.external_recovery_actions.get(&id).map(serde_json::to_vec).transpose()?,
-                );
-            }
+        DirtyRows::Recovery { action, .. } => {
+            put_or_delete(
+                &mut changes, "recovery", &action,
+                store.external_recovery_actions.get(&action).map(serde_json::to_vec).transpose()?,
+            );
         }
         DirtyRows::All => {
             note_whole_state_serialization();
@@ -4600,11 +5721,9 @@ fn dirty_rows(store: &AgentBusMessageStore, dirty: &DirtyRows) -> anyhow::Result
                 }
             }
         }
-        DirtyRows::Recovery(ids) => {
-            for id in ids.iter().collect::<std::collections::BTreeSet<_>>() {
-                if let Some(action) = store.external_recovery_actions.get(id) {
-                    rows.insert(("recovery".into(), (*id).clone()), serde_json::to_vec(action)?);
-                }
+        DirtyRows::Recovery { action, .. } => {
+            if let Some(receipt) = store.external_recovery_actions.get(action) {
+                rows.insert(("recovery".into(), action.clone()), serde_json::to_vec(receipt)?);
             }
         }
         DirtyRows::All => unreachable!(),
@@ -4619,6 +5738,8 @@ struct AdmissionMessageProjection {
     owner_carry: Option<String>,
     #[serde(default)]
     owner_hold: bool,
+    #[serde(default)]
+    owner_skip_wait_at: Option<DateTime<Utc>>,
     #[serde(default)]
     settlement: Option<super::agent_bus_settlement_model::SettlementView>,
     canonical_envelope: Option<AdmissionCanonicalProjection>,
@@ -4722,6 +5843,7 @@ impl From<&StoredAgentBusMessage> for AdmissionMessageProjection {
         let snapshot = &stored.snapshot;
         Self {
             owner_carry: stored.owner_carry.clone(), owner_hold: stored.owner_hold,
+            owner_skip_wait_at: stored.owner_skip_wait_at,
             settlement: settlement_view(stored, Utc::now()),
             canonical_envelope: stored.canonical_envelope.as_ref().map(|message| {
                 AdmissionCanonicalProjection {
@@ -5142,6 +6264,9 @@ fn bus_admission_timing(
     if message.delivery_mode == crate::agent_bus::delivery::AgentDeliveryMode::Soon {
         return ("nextStep".into(), None);
     }
+    if crate::member_requests::is_director_wake(message) {
+        return ("afterTurn".into(), None);
+    }
     let Some(wait) = wait else { return ("afterTurn".into(), None); };
     // Runtime bridges compare this Duration against whole-second message age.
     // A fractional wait therefore becomes eligible on the next whole second;
@@ -5441,11 +6566,142 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleanup_receipts_keep_pauses_control_links_and_pagination() {
+        let (asks, root) = crate::asks::store::tests::temp_store("receipt-pause");
+        let fixture = root.clone();
+        let writer = AgentBusMessageRepository::open(&fixture).unwrap();
+        writer
+            .record_queued_isolated(system_queued_message("accepted"))
+            .unwrap();
+        let mut messages = persisted_store(&fixture);
+        let template = messages.messages.values().next().unwrap().clone();
+        messages.messages.clear();
+        let now = Utc::now();
+        let linked = asks
+            .with_state(|state| {
+                crate::asks::control::turn_stop(state, "owner", true, now);
+                crate::asks::agent_pause::pause(state, "agent", "owner", None, now);
+                state.project_control.projects.insert("p".into(),serde_json::from_value(json!({
+                    "projectId":"p","epoch":1,"pauseId":"paused","members":["project"],
+                    "excludedSessionIds":[],"mode":"afterTurn","scope":"members","membershipRevision":1
+                })).unwrap());
+                let id = state
+                    .create_ask(crate::asks::store::tests::new_ask("linked", "hello"), now)
+                    .unwrap()
+                    .0
+                    .ask_id;
+                let row = state.asks.get_mut(&id).unwrap();
+                row.closed = Some(crate::asks::model::CloseOutcome::Completed);
+                row.execution = crate::asks::model::ExecutionState::Answered;
+                id
+            })
+            .unwrap();
+        for id in ["project", "owner", "agent", "linked"] {
+            let mut row = template.clone();
+            row.snapshot.message_id = id.into();
+            row.snapshot.state = "inbox_accepted".into();
+            row.snapshot.to_cutex_session_id = id.into();
+            row.snapshot.local_inbox_receipt = Some(json!({"durable":true}));
+            let msg = row.canonical_envelope.as_mut().unwrap();
+            msg.id = id.into();
+            if id == "linked" {
+                msg.control_payload = Some(json!({"askId":linked}));
+            }
+            messages.messages.insert(id.into(), row);
+        }
+        let legacy = root.join("legacy");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join(AGENT_BUS_STATE_FILE),
+            serde_json::to_vec(&messages).unwrap(),
+        )
+        .unwrap();
+        let reader = AgentBusMessageRepository::open_read_only(&legacy);
+        replace_persisted_store(&fixture, &messages);
+        asks.clear_test_snapshot();
+        assert!(asks
+            .overview(crate::asks::overview::Scope::Admission)
+            .unwrap()
+            .asks
+            .contains_key(&linked));
+        let expected = reader
+            .cleanup_next_steps_with(|_| asks.history_snapshot())
+            .unwrap();
+        let observed = reader.cleanup_next_steps(&asks).unwrap();
+        let sqlite = AgentBusMessageRepository::open_read_only(&fixture);
+        let actual = sqlite.cleanup_next_steps(&asks).unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        for (key, rows) in [("full", &expected), ("projected", &observed)] {
+            for (session, row) in rows {
+                eprintln!(
+                    "REVIEW {key} {session} held={:?} linked={}",
+                    row.held,
+                    row.ask_id.is_some()
+                );
+            }
+        }
+        assert_eq!(expected.len(), 4);
+        assert_eq!(
+            serde_json::to_value(&observed).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        let pages = |rows: &[(String, super::super::admission::AdmissionNextStep)]| {
+            use super::super::admission_cleanup::{list_receipts, ReceiptListQuery};
+            let mut result = Vec::new();
+            let mut query = ReceiptListQuery {
+                limit: Some(1),
+                ..Default::default()
+            };
+            loop {
+                let page = list_receipts(
+                    rows.iter().map(|(session, _)| session.clone()),
+                    &query,
+                    now,
+                    |session| {
+                        Ok(super::super::admission::AdmissionSnapshot {
+                            next_step: rows
+                                .iter()
+                                .filter(|(id, _)| id == session)
+                                .map(|(_, row)| row.clone())
+                                .collect(),
+                            ..Default::default()
+                        })
+                    },
+                )
+                .unwrap();
+                query.cursor = page.next_cursor.clone();
+                result.push(serde_json::to_value(page).unwrap());
+                if query.cursor.is_none() {
+                    break;
+                }
+                assert!(result.len() <= rows.len());
+            }
+            result
+        };
+        let actual_pages = pages(&actual);
+        assert_eq!(actual_pages, pages(&expected));
+        assert_eq!(actual_pages.len(), 3);
+        for page in actual_pages {
+            let row = &page["items"][0];
+            let reason = match row["cutexSessionId"].as_str().unwrap() {
+                "agent" | "project" => "agentPause",
+                "owner" => "ownerStop",
+                other => panic!("unexpected cleanup candidate: {other}"),
+            };
+            assert_eq!(row["nextStep"]["held"], reason);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn cleanup_retained_receipts_are_cold_read_only_and_exclude_context() {
         let root = std::env::temp_dir().join(format!("cutex-cleanup-read-{}", uuid::Uuid::new_v4()));
         let absent = root.join("absent");
         let asks = crate::asks::store::AskState::default();
-        assert!(AgentBusMessageRepository::open_read_only(&absent).cleanup_next_steps(&asks).unwrap().is_empty());
+        assert!(AgentBusMessageRepository::open_read_only(&absent).cleanup_next_steps_with(|_| Ok(asks.clone())).unwrap().is_empty());
         assert!(!absent.exists());
         let fixture = root.join("fixture");
         let writer = AgentBusMessageRepository::open(&fixture).unwrap();
@@ -5487,7 +6743,7 @@ mod tests {
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         let reader = AgentBusMessageRepository::open_read_only(&legacy);
         for _ in 0..2 {
-            let rows = reader.cleanup_next_steps(&asks).unwrap();
+            let rows = reader.cleanup_next_steps_with(|_| Ok(asks.clone())).unwrap();
             assert_eq!(rows.iter().map(|(_, row)| row.id.as_str()).collect::<Vec<_>>(), ["inbox_accepted", "pending", "stale_held"]);
             assert!(rows.iter().all(|(session, row)| session == &format!("retained-{}", row.id)
                 && row.wait_reason.as_deref() == Some("nativeReceipt") && !row.eligible));
@@ -5719,12 +6975,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn external_bus_freeze_replay_cas_and_native_receipt_survive_reopen() {
+    include!("external_receipt_tests.rs");
+
+    fn frozen_receipt_fixture(root: &Path) -> (String, crate::app_server::external_input::Envelope) {
         use crate::app_server::external_input::*;
-        let root =
-            std::env::temp_dir().join(format!("cutex-external-store-{}", uuid::Uuid::new_v4()));
-        let repository = AgentBusMessageRepository::open(&root).unwrap();
+        let repository = AgentBusMessageRepository::open(root).unwrap();
         let queued = system_queued_message("original");
         let owner = queued.to_cutex_session_id.clone();
         repository.record_queued_isolated(queued).unwrap();
@@ -5752,6 +7007,59 @@ mod tests {
                 Ok(e)
             })
             .unwrap();
+        (owner, frozen)
+    }
+
+    #[test]
+    fn receipt_scan_isolates_each_recipient_and_each_row_without_rewriting_legacy_or_sqlite() {
+        let root = std::env::temp_dir().join(format!("receipt-scan-{}", uuid::Uuid::new_v4()));
+        let (owner, frozen) = frozen_receipt_fixture(&root);
+        let mut store = persisted_store(&root);
+        for (id, target) in [("bad", owner.as_str()), ("foreign", "other")] {
+            let mut row = store.messages["jsc_stable"].clone();
+            row.snapshot.message_id = id.into();
+            row.owner_cutex_session_id = target.into();
+            row.snapshot.to_cutex_session_id = target.into();
+            let envelope = row.snapshot.external_input.as_mut().unwrap();
+            envelope.owner_id = target.into();
+            envelope.message.id = id.into();
+            envelope.version = 2; // missing view and wrong digest
+            store.messages.insert(id.into(), row);
+        }
+        assert!(validate_store(store.clone()).is_err());
+        replace_persisted_store(&root, &store);
+        let generation = sqlite_generation(&root);
+        let legacy = root.join("legacy");
+        fs::create_dir(&legacy).unwrap();
+        let original = serde_json::to_vec(&store).unwrap();
+        fs::write(legacy.join(AGENT_BUS_STATE_FILE), &original).unwrap();
+        for path in [&root, &legacy] {
+            let repo = AgentBusMessageRepository::open_read_only(path);
+            let scan = repo.native_receipt_scan(&owner).unwrap();
+            assert_eq!(scan.invalid_rows, 1);
+            assert_eq!(scan.envelopes, vec![frozen.clone()]);
+            assert!(scan.timeline_pending);
+            let other = repo.native_receipt_scan("other").unwrap();
+            assert_eq!(other.invalid_rows, 1);
+            assert!(other.envelopes.is_empty() && !other.timeline_pending);
+            assert_eq!(repo.native_receipt_scan("absent").unwrap().invalid_rows, 0);
+            let pending = repo.pending_v2().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].canonical_envelope.id, "jsc_stable");
+            assert!(pending[0].native_submission_present);
+            assert!(repo.snapshot_by_message_id("bad").is_err());
+        }
+        assert_eq!(sqlite_generation(&root), generation);
+        assert_eq!(fs::read(legacy.join(AGENT_BUS_STATE_FILE)).unwrap(), original);
+        assert!(!legacy.join(super::super::hot_store::DATABASE_FILE).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_bus_freeze_replay_cas_and_native_receipt_survive_reopen() {
+        use crate::app_server::external_input::*;
+        let root = std::env::temp_dir().join(format!("cutex-external-store-{}", uuid::Uuid::new_v4()));
+        let (owner, frozen) = frozen_receipt_fixture(&root);
         let reopened = AgentBusMessageRepository::open(&root).unwrap();
         assert_eq!(reopened.pending_native_envelopes(&owner).unwrap(), vec![frozen.clone()]);
         assert!(reopened.pending_native_envelopes("other-owner").unwrap().is_empty());
@@ -5784,15 +7092,48 @@ mod tests {
             },
             result: None,
         };
-        reopened.save_recovery_action(&permission).unwrap();
-        reopened.save_recovery_action(&permission).unwrap();
+        use super::super::hot_store::bus_changes;
+        let db = bus_changes::open(&reopened.database_path()).unwrap();
+        let position = || db.read(|tx| bus_changes::position(tx, &db, "agent_bus")).unwrap();
+        let message = reopened.canonical_message(&frozen.message.id).unwrap();
+        let canonical = serde_json::to_vec(&message).unwrap();
+        // A separate reader must already see the published receipt when
+        // the commit guard drops. A check-then-unlock before COMMIT fails.
+        use crate::app_server::external_recovery::RecoveryReceipt;
+        struct Published<'a>(&'a AgentBusMessageRepository, &'a RecoveryReceipt);
+        impl Drop for Published<'_> {
+            fn drop(&mut self) {
+                if !std::thread::panicking() {
+                    let visible = self.0.recovery_action(&self.1.action_id).unwrap();
+                    assert_eq!(visible.as_ref(), Some(self.1));
+                }
+            }
+        }
+        let save = |r: &RecoveryReceipt| {
+            reopened.save_recovery_action(r, Some(&canonical), || Ok(Published(&reopened, r)))
+        };
+        let reject = |r: &RecoveryReceipt| {
+            let before = position();
+            let result = reopened.save_recovery_action(r, Some(&canonical), || -> anyhow::Result<()> {
+                anyhow::bail!("authority revoked")
+            });
+            assert_eq!(result.unwrap_err().to_string(), "authority revoked");
+            assert_eq!(position(), before, "S0 cursor, epoch and generation must roll back");
+        };
+        reject(&permission);
+        assert!(reopened.recovery_action("private-recovery").unwrap().is_none());
+        assert!(reopened.save_recovery_action(&permission, None, || Ok(())).is_err());
+        assert!(reopened.save_recovery_action(&permission, Some(b"other"), || Ok(())).is_err());
+        save(&permission).unwrap();
+        reject(&permission); // no-op prepared replay
+        save(&permission).unwrap();
         assert_eq!(
             reopened.recovery_action("private-recovery").unwrap(),
             Some(permission.clone())
         );
         let mut conflict = permission.clone();
         conflict.retry_id = "different".into();
-        assert!(reopened.save_recovery_action(&conflict).is_err());
+        assert!(save(&conflict).is_err());
         permission.result = Some(RetryResponse {
             version: 1,
             owner_id: owner.clone(),
@@ -5804,11 +7145,13 @@ mod tests {
             retry_id: permission.retry_id.clone(),
             disposition: RetryDisposition::Released,
         });
-        reopened.save_recovery_action(&permission).unwrap();
-        reopened.save_recovery_action(&permission).unwrap();
+        reject(&permission);
+        assert!(reopened.recovery_action("private-recovery").unwrap().unwrap().result.is_none());
+        save(&permission).unwrap();
+        save(&permission).unwrap();
         conflict = permission.clone();
         conflict.result = None;
-        assert!(reopened.save_recovery_action(&conflict).is_err());
+        assert!(save(&conflict).is_err());
         reopened
             .mutate(|s| {
                 assert_eq!(s.version, 4);
@@ -5873,6 +7216,11 @@ mod tests {
                 .unwrap(),
             Some(permission)
         );
+        // Windows requires both the test connection and cached readers to release the file.
+        let database = reopened.database_path();
+        drop(db);
+        drop(reopened);
+        super::super::hot_store::evict_cached_readers_for_test(&database);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -6028,18 +7376,7 @@ mod tests {
         assert_eq!((got.kind, got.label.as_str(), got.from.as_deref(), got.from_cutex_session_id), ("alarm", "stand-up", None, None));
         // A Job v2 completion bound to a delegation names it; the frozen JSON
         // body is never previewed.
-        use crate::agent_bus::job_completion::{CompletionV2, FrozenProjection, SCHEMA_V2};
-        let mut job = system_queued_message("");
-        let request: CompletionV2 = serde_json::from_value(json!({
-            "schema":SCHEMA_V2,"eventId":"event-1","jobId":"job-1","jobRevision":1,
-            "terminalStatus":"failed","resultSha256":"a".repeat(64),"targetCutexSessionId":target,
-            "facts":{"factsVersion":1,"actionId":"human-job","exitCode":2,"stdout":{"retainedBytes":0,"observedBytes":0,"truncated":false},"stderr":{"retainedBytes":0,"observedBytes":0,"truncated":false}},"outputReference":"job-output:job-1"
-        })).unwrap();
-        let projection = FrozenProjection::new(request).unwrap();
-        job.content = serde_json::to_string(&projection).unwrap();
-        job.canonical_envelope.content = job.content.clone();
-        job.canonical_envelope.control_type = Some(SCHEMA_V2.into());
-        job.canonical_envelope.control_payload = Some(serde_json::to_value(&projection).unwrap());
+        let job = queued_job_v2();
         repository.record_queued_isolated(job).unwrap();
         let mut asks = crate::asks::store::AskState::default();
         let mut request = crate::asks::store::tests::new_ask("job-ask", "build it");
@@ -6055,7 +7392,7 @@ mod tests {
         assert_eq!(detail("jsc_stable", &asks).ask_id.as_deref(), Some(ask.ask_id.as_str()));
         // The wire shape: camelCase, absent when unknown.
         let step = super::super::admission::AdmissionNextStep {
-            settlement: None,
+            settlement: None, delivery_stall: None,
             id: "x".into(), delivery_kind: "tell".into(), label: Some("l".into()), enqueued_at: "t".into(),
             timing: "afterTurn".into(), next_step_at: None, wait_reason: None, held: None, ask_id: None,
             from: Some("worker@alpha".into()), from_host: Some("alpha".into()),
@@ -6254,6 +7591,60 @@ mod tests {
     }
 
     #[test]
+    fn owner_reorder_survives_bus_writes_on_every_optimistic_attempt() {
+        use crate::management::v2::{
+            admission::AdmissionRef,
+            user_input::{parse_user_input_submit_params, QueueEnqueueDecision},
+        };
+        let root = std::env::temp_dir().join(format!("cutex-move-bus-race-{}", uuid::Uuid::new_v4()));
+        let target = format!("cutex.{}", uuid::Uuid::new_v4());
+        let store = crate::asks::store::AskStore::at_runtime(&root);
+        let queue = store.queue_repository().unwrap();
+        let bus = agent_bus_message_repository().unwrap();
+        let [first, second] = ["first", "second"].map(|id| {
+            let params = parse_user_input_submit_params(&json!({
+                "clientUserMessageId":id, "origin":{"kind":"android","clientId":"fixture"},
+                "strategy":"queue","input":[{"type":"text","text":id,"text_elements":[]}]
+            })).unwrap();
+            let QueueEnqueueDecision::Queued(item) = queue.enqueue(&target, "thread", id, &params).unwrap()
+                else { panic!("input was not queued"); };
+            item.queue_id
+        });
+        let order = queue.list_admission(&target).unwrap().3.order_revision;
+        let mut writes = Vec::new();
+        let (admission, _, items, changed) = queue.move_admission_item_with(
+            &target, &second, order, Some(&AdmissionRef::owner(first.clone())), true, || {
+                let id = uuid::Uuid::new_v4().to_string();
+                let mut message = system_queued_message("concurrent Bus write");
+                message.message_id = id.clone();
+                message.owner_cutex_session_id = target.clone();
+                message.to_cutex_session_id = target.clone();
+                let envelope = &mut message.canonical_envelope;
+                envelope.id = id.clone();
+                envelope.to = target.clone();
+                envelope.to_cutex_session_id = Some(target.clone());
+                envelope.control_type = None;
+                envelope.external_action_id = None;
+                envelope.external_message_id = None;
+                assert!(bus.record_queued_isolated(message)?);
+                writes.push(id);
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(writes.len(), 3, "every optimistic compare raced a Bus commit");
+        assert!(changed);
+        assert!(admission.order_revision > order);
+        assert_eq!(items.iter().map(|item| item.queue_id.as_str()).collect::<Vec<_>>(), [second.as_str(), first.as_str()]);
+        assert_eq!(queue.list(&target).unwrap().1, items);
+        bus.mutate(|state| {
+            for id in writes { state.messages.remove(&id); }
+            Ok(())
+        }).unwrap();
+        drop(queue);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn admission_timing_matches_busy_wake_deadline_for_alarms() {
         use std::time::Duration;
         let mut message = system_queued_message("private").canonical_envelope;
@@ -6295,6 +7686,103 @@ mod tests {
         assert_eq!(bus_admission_timing(&message, None, before, Some(Duration::from_secs(120))),
             ("nextStep".into(), None), "023 approval notices retain their zero-wait exception");
         assert_eq!(bus_admission_timing(&message, None, before, None), ("nextStep".into(), None));
+    }
+
+    fn queued_job_v2() -> AgentBusQueuedMessage {
+        use crate::agent_bus::job_completion::{CompletionV2, FrozenProjection, SCHEMA_V2};
+        let mut job = system_queued_message("");
+        let request: CompletionV2 = serde_json::from_value(json!({
+            "schema":SCHEMA_V2,"eventId":"event-1","jobId":"job-1","jobRevision":1,
+            "terminalStatus":"failed","resultSha256":"a".repeat(64),"targetCutexSessionId":job.to_cutex_session_id,
+            "facts":{"factsVersion":1,"actionId":"human-job","exitCode":2,"stdout":{"retainedBytes":0,"observedBytes":0,"truncated":false},"stderr":{"retainedBytes":0,"observedBytes":0,"truncated":false}},"outputReference":"job-output:job-1"
+        })).unwrap();
+        let projection = FrozenProjection::new(request).unwrap();
+        job.content = serde_json::to_string(&projection).unwrap();
+        job.canonical_envelope.content = job.content.clone();
+        job.canonical_envelope.control_type = Some(SCHEMA_V2.into());
+        job.canonical_envelope.control_payload = Some(serde_json::to_value(&projection).unwrap());
+        job
+    }
+
+    #[test]
+    fn job_notice_window_yields_to_idle_delegation_and_reports_its_deadline() {
+        use crate::management::v2::{input_ledger as il, input_ledger_bus, input_ledger_wake};
+        use crate::asks::scheduler::tests::plan_idle_with_bus;
+        let root = std::env::temp_dir().join(format!("job-wait-{}", uuid::Uuid::new_v4()));
+        let repository = AgentBusMessageRepository::open(&root).unwrap();
+        let mut job = queued_job_v2();
+        job.canonical_envelope.created_at_epoch_secs = 100;
+        let target = job.to_cutex_session_id.clone();
+        repository.record_queued_isolated(job).unwrap();
+        let stored = persisted_store(&root).messages.into_values().next().unwrap();
+        let message = stored.canonical_envelope.as_ref().unwrap();
+        let ledger = il::InputLedger::open(root.join("ledger.sqlite3"));
+        let input = input_ledger_bus::new_input(Some(message), &message.id, None, "after_turn", &message.content, None);
+        let record = ledger.transition(&target, &message.id, il::Expect::NEW,
+            il::Next::waiting("afterTurn").create(input)).unwrap().record;
+        let at = |s| DateTime::<Utc>::from_timestamp(s, 0).unwrap();
+        let project = |rows: &[StoredAgentBusMessage], asks: &crate::asks::store::AskState, seconds| {
+            AgentBusMessageRepository::project_pending_batch(rows, &target, asks, at(seconds), None, &|_| false)
+        };
+        let mut asks = crate::asks::store::AskState::default();
+        let mut old = stored.clone();
+        old.snapshot.state = "quarantined".into();
+        old.snapshot.message_id = "uncertain-start".into();
+        let old_message = old.canonical_envelope.as_mut().unwrap();
+        old_message.id = old.snapshot.message_id.clone();
+        old_message.sender_kind = crate::agent_bus::model::AgentMessageKind::Agent;
+        let mut rows = vec![old, stored.clone()];
+        let initial = project(&rows, &asks, 101);
+        assert_eq!(initial.len(), 1);
+        assert!(!initial[0].eligible);
+        let next = input_ledger_wake::job_window(&record, initial.first()).unwrap();
+        let waiting = ledger.transition(&target, &message.id, il::Expect::rev(record.rev), next).unwrap().record;
+        assert_eq!(waiting.reason.as_deref(), Some("resultCoalescing"));
+        assert_eq!(waiting.deadline.as_deref(), Some("1970-01-01T00:06:40.000Z"));
+        assert!(input_ledger_wake::job_window(&waiting, initial.first()).is_none());
+        assert!(super::super::input_ledger_settle::stall_next(&waiting, true, Utc::now(),
+            std::time::Duration::ZERO).is_none());
+        let mut request = crate::asks::store::tests::new_ask("mid-batch", "build");
+        request.target_cutex_session_id = target.clone();
+        let (ask, _) = asks.create_ask(request, Utc::now()).unwrap();
+        let before = project(&rows, &asks, 399);
+        assert_eq!(plan_idle_with_bus(&mut asks, &target, before), Some(ask.ask_id.clone()));
+        assert!(asks.asks[&ask.ask_id].hold.is_none());
+        assert_eq!(crate::asks::ledger::queued_reason(&asks, &asks.asks[&ask.ask_id]).0, "explicitQueue");
+        let due = project(&rows, &asks, 400);
+        assert!(due[0].eligible);
+        let release = input_ledger_wake::job_window(&waiting, due.first()).unwrap();
+        let released = ledger.transition(&target, &message.id, il::Expect::rev(waiting.rev), release).unwrap().record;
+        assert_eq!(released.reason.as_deref(), Some("afterTurn"));
+        assert!(released.deadline.is_none());
+        assert_eq!(plan_idle_with_bus(&mut asks, &target, due), None);
+
+        // Repeated arrivals extend the quiet window, never past oldest + 900.
+        for created in (200..=900).step_by(100) {
+            let mut later = stored.clone();
+            let m = later.canonical_envelope.as_mut().unwrap();
+            m.id = format!("later-{created}");
+            m.created_at_epoch_secs = created;
+            later.snapshot.message_id = m.id.clone();
+            rows.push(later);
+        }
+        assert!(project(&rows, &asks, 999).iter().all(|row|
+            !row.eligible && row.next_step_at == Some(at(1000).to_rfc3339())));
+        assert!(project(&rows, &asks, 1000).iter().all(|row| row.eligible));
+
+        // An awaited completion is passive even at the end of a batch.
+        let active = asks.asks.get_mut(&ask.ask_id).unwrap();
+        active.jobs.push(crate::asks::model::JobBinding {
+            job_id: "job-1".into(), source: crate::asks::model::JobSource::Auto, attempt: 1,
+            bound_at: Utc::now().to_rfc3339(), action_id: None, terminal: None, cancel: None,
+        });
+        active.awaiting = Some(serde_json::from_value(json!({
+            "attempt":1, "jobs":["job-1"], "since":Utc::now().to_rfc3339()
+        })).unwrap());
+        assert!(project(&rows[..2], &asks, 400).is_empty());
+        drop(repository);
+        drop(ledger);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6352,7 +7840,81 @@ mod tests {
             let schedule=input_ledger_wake::project(&latest.record,true,capability,Some(&before),wait,None).unwrap();
             assert_eq!(schedule.timing,"afterTurn");assert!(schedule.next_step_at.is_none());
         }
+        use crate::personal_assistants::crosshost_notice;
+        let mut crosshost = stored.clone();
+        let notice = json!({"code":crosshost_notice::EVENT_TYPE,"kind":"remoteDirectorResponse",
+            "requestId":"dr-demo","source":{"role":"service"},"body":"已提交"});
+        crosshost.notice = Some(notice.clone());
+        let input = ledger_input(&crosshost);
+        assert_eq!(input.kind, il::InputKind::SystemNotice);
+        assert_eq!(input.sender.id, crosshost_notice::SOURCE);
+        assert_eq!(input.preview, "已提交");
+        assert_eq!(ledger_facts(&crosshost).notice.as_ref(), Some(&notice));
+        let crosshost_record = ledger.transition(&target, "crosshost-wake-fixture", il::Expect::NEW,
+            il::Next::waiting("afterTurn").create(input).details(json!({"notice":notice}))).unwrap().record;
+        let admission = AgentBusMessageRepository::project_pending_admission(&crosshost,&target,&asks,
+            DateTime::<Utc>::from_timestamp(219,0).unwrap(),wait,&|_|true).unwrap();
+        assert_eq!(admission.delivery_kind, "bus");
+        assert!(admission.from_cutex_session_id.is_none());
+        let schedule = input_ledger_wake::project(&crosshost_record,true,Capability::Soon,Some(&admission),wait,None).unwrap();
+        assert_eq!(schedule.next_step_at, before.next_step_at);
         drop(reopened);drop(ledger);drop(repository);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn owner_skip_wait_survives_reopen_and_is_idempotent() {
+        use crate::agent_bus::{busy_delivery::Capability, delivery::{wake_timing, WakeTiming}, model::AgentMessageKind};
+        use crate::management::v2::{input_ledger as il, input_ledger_bus, input_ledger_wake as wake};
+        let root = std::env::temp_dir().join(format!("cutex-skip-wait-{}", uuid::Uuid::new_v4()));
+        let bus = AgentBusMessageRepository::open(&root).unwrap();
+        let mut queued = system_queued_message("private wake");
+        let sender = "cutex.22222222-2222-4222-8222-222222222222";
+        queued.from_cutex_session_id = Some(sender.into());
+        queued.canonical_envelope.from_cutex_session_id = Some(sender.into());
+        queued.canonical_envelope.from = sender.into();
+        queued.canonical_envelope.sender_kind = AgentMessageKind::Agent;
+        queued.canonical_envelope.control_type = None;
+        queued.canonical_envelope.created_at_epoch_secs = Utc::now().timestamp() as u64 + 60;
+        let session = queued.to_cutex_session_id.clone();
+        let message = queued.canonical_envelope.clone();
+        let id = message.id.clone();
+        bus.record_queued_isolated(queued).unwrap();
+        let ledger_path = root.join("ledger.sqlite3");
+        let ledger = il::InputLedger::open(&ledger_path);
+        let input = input_ledger_bus::new_input(Some(&message), &id, Some(sender), "after_turn", &message.content, None);
+        let record = ledger.transition(&session, &id, il::Expect::NEW, il::Next::waiting("afterTurn").create(input)).unwrap().record;
+        let schedule = wake::WakeSchedule { timing: "afterTurn".into(), wait_secs: Some(120.0),
+            next_step_at: Some((Utc::now() + chrono::Duration::seconds(120)).to_rfc3339()), capability: Capability::Soon, held: None };
+        let record = ledger.annotate_wake_schedule(&session, &id, il::Expect::rev(record.rev), Some(schedule)).unwrap().record;
+        let params = json!({"inputId":id,"expectedRev":record.rev});
+        let _enabled = il::pin_enabled(Some(true));
+        assert_eq!(il::dispatch(&session, wake::METHOD, &params, false).unwrap_err().code, "owner_required");
+        assert_eq!(wake::skip_wait_with(&ledger, &bus, &session, &json!({"inputId":"missing","expectedRev":1}), || Capability::Soon).unwrap_err().code, "input_not_found");
+        assert_eq!(wake::skip_wait_with(&ledger, &bus, &session, &params, || Capability::AfterTurn).unwrap_err().code, "input_skip_wait_unsupported");
+        assert_eq!(wake::skip_wait_with(&ledger, &bus, &session, &json!({"inputId":id,"expectedRev":record.rev + 1}), || Capability::Soon).unwrap_err().code, "input_revision_conflict");
+        bus.set_owner_hold(&session, &id, true).unwrap();
+        assert_eq!(wake::skip_wait_with(&ledger, &bus, &session, &params, || Capability::Soon).unwrap_err().code, "input_not_waiting");
+        bus.set_owner_hold(&session, &id, false).unwrap();
+        let result = wake::skip_wait_with(&ledger, &bus, &session, &params, || Capability::Soon).unwrap();
+        assert_eq!(result["outcome"], "nextStep");
+        assert_eq!(result["record"]["rev"], record.rev + 1);
+        assert_eq!(result["record"]["wakeSchedule"]["timing"], "nextStep");
+        super::super::contract_validation::validate_cutex_request(&json!({"requestId":"skip","method":wake::METHOD,"params":params})).unwrap();
+        drop(bus);
+        drop(ledger);
+        let bus = AgentBusMessageRepository::open(&root).unwrap();
+        let ledger = il::InputLedger::open(&ledger_path);
+        assert!(bus.owner_skipped_wait(&session, &id).unwrap());
+        assert!(!bus.owner_skipped_wait("different", &id).unwrap());
+        let wait = bus.owner_skipped_wait(&session, &id).unwrap().then_some(std::time::Duration::ZERO);
+        assert_eq!(wake_timing(std::time::Duration::ZERO, wait, || Some(true)), WakeTiming::NextStep);
+        let repeat = wake::skip_wait_with(&ledger, &bus, &session, &params, || Capability::AfterTurn).unwrap();
+        assert_eq!(repeat["outcome"], "alreadyNextStep");
+        assert_eq!(repeat["stateRevision"], result["stateRevision"]);
+        assert_eq!(repeat["record"], result["record"]);
+        drop(bus);
+        drop(ledger);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6401,6 +7963,8 @@ mod tests {
         drop(writer);
         fs::remove_dir_all(root).unwrap();
     }
+
+    include!("agent_bus_admission_snapshot_tests.rs");
 
     #[test]
     fn admission_sparse_refresh_ignores_retry_writes_without_hydrating_bodies() {
@@ -6560,6 +8124,99 @@ mod tests {
                 .as_str()
                 .to_string(),
         }
+    }
+
+    #[test]
+    fn wake_into_turn_ignores_messages_enqueued_before_owner_activity() {
+        let root = std::env::temp_dir().join(format!("wake-chain-{}", uuid::Uuid::new_v4()));
+        let repository = AgentBusMessageRepository::open(&root).unwrap();
+        let from = "cutex.00000000-0000-0000-0000-000000000001";
+        let to = "cutex.00000000-0000-0000-0000-000000000002";
+        let before = Utc::now();
+        let owner_activity = before + chrono::Duration::milliseconds(1);
+        let enqueue = |id: &str, at, chain: u32| {
+            let mut message = system_queued_message(id);
+            message.owner_cutex_session_id = to.into();
+            message.message_id = id.into();
+            message.from_cutex_session_id = Some(from.into());
+            message.to_cutex_session_id = to.into();
+            message.queued_at = at;
+            message.canonical_envelope.id = id.into();
+            message.canonical_envelope.from = from.into();
+            message.canonical_envelope.to = to.into();
+            message.canonical_envelope.from_cutex_session_id = Some(from.into());
+            message.canonical_envelope.to_cutex_session_id = Some(to.into());
+            message.canonical_envelope.sender_kind = crate::agent_bus::model::AgentMessageKind::Agent;
+            message.canonical_envelope.control_type = None;
+            message.canonical_envelope.external_action_id = None;
+            message.canonical_envelope.external_message_id = None;
+            let meta = AgentBusMessageMeta {
+                facts: crate::agent_bus::model::AgentSenderFacts { wake_chain: Some(chain), ..Default::default() },
+                context_turn_id: Some("active-turn".into()),
+                ..Default::default()
+            };
+            repository.record_queued_internal(message, false, None, Some(meta), None).unwrap();
+        };
+        enqueue("wake-old", before, 5);
+        enqueue("different-turn", before, 9);
+        repository.mutate_message("different-turn", |store| {
+            store.messages.get_mut("different-turn").unwrap().meta.as_mut().unwrap()
+                .context_turn_id = Some("unrelated".into());
+            Ok(())
+        }).unwrap();
+        let reader = AgentBusMessageRepository::open(&root).unwrap();
+        assert_eq!(reader.wake_into_turn(from, to, "unrelated", None).unwrap(), Some(9));
+        assert_eq!(reader.wake_into_turn(from, from, "active-turn", None).unwrap(), None);
+        assert!(reader.cache.lock().unwrap().is_none(), "wake lookup hydrated the entire ledger");
+        drop(reader);
+        assert_eq!(repository.wake_into_turn(from, to, "active-turn", None).unwrap(), Some(5));
+        assert_eq!(repository.wake_into_turn(from, to, "active-turn", Some(owner_activity)).unwrap(), None);
+        enqueue("wake-new", owner_activity + chrono::Duration::milliseconds(1), 1);
+        assert_eq!(repository.wake_into_turn(from, to, "active-turn", Some(owner_activity)).unwrap(), Some(1));
+        drop(repository);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_profile_quota_notes_are_replayed_but_terminal_r325_notes_are_acked() {
+        use crate::agent_bus::{delivery::AgentDeliveryMode, model::AgentMessageKind, quota_notice::LEGACY_SOURCE};
+        let root = std::env::temp_dir().join(format!("quota-note-{}", uuid::Uuid::new_v4()));
+        let repository = AgentBusMessageRepository::open(&root).unwrap();
+        for (index, terminal) in [None, Some("failed"), Some("quarantined")].into_iter().enumerate() {
+            let mut queued = system_queued_message("[额度提醒] 当前额度已用完。");
+            let owner = queued.owner_cutex_session_id.clone();
+            let id = format!("quota-note-{index:064x}");
+            queued.message_id = id.clone();
+            queued.delivery_mode = "passive".into();
+            let message = &mut queued.canonical_envelope;
+            message.id = id.clone();
+            message.external_message_id = Some(id.clone());
+            message.sender_kind = AgentMessageKind::Agent;
+            message.from = LEGACY_SOURCE.into();
+            message.delivery_mode = AgentDeliveryMode::Passive;
+            message.trigger_turn = false;
+            message.control_type = None;
+            message.external_action_id = None;
+            let digest = queued.semantic_sha256.clone();
+            repository.record_queued_isolated(queued).unwrap();
+            if let Some(state) = terminal {
+                repository.mutate(|store| {
+                    store.messages.get_mut(&id).unwrap().snapshot.state = state.into();
+                    Ok(())
+                }).unwrap();
+            }
+            assert_eq!(repository.suppress_native_delivery(&owner, &id).unwrap(), terminal.is_some());
+            if terminal.is_none() {
+                assert!(repository.hold_stale_pending(&owner, &id, &digest, 86400, Utc::now()).unwrap());
+                assert!(!repository.hold_stale_pending(&owner, &id, &digest, 86400, Utc::now()).unwrap());
+                assert!(repository.suppress_native_delivery(&owner, &id).unwrap());
+                let snapshot = repository.snapshot_by_message_id(&id).unwrap().unwrap();
+                assert_eq!(snapshot.state, "discarded");
+                assert_eq!(snapshot.error.unwrap()["code"], "profile_quota_notice_expired");
+            }
+        }
+        drop(repository);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn presentation_job() -> AgentBusQueuedMessage {
@@ -6866,9 +8523,9 @@ mod tests {
                 .unwrap(),
             frozen
         );
-        repo.commit_presentation(&owner, "jsc_stable", &frozen, &frozen, 1)
+        repo.commit_presentation(&owner, "jsc_stable", &frozen, &frozen, 1, || Ok(()))
             .unwrap();
-        repo.commit_presentation(&owner, "jsc_stable", &frozen, &frozen, 2)
+        repo.commit_presentation(&owner, "jsc_stable", &frozen, &frozen, 2, || Ok(()))
             .unwrap();
         let after = repo.snapshot_by_message_id("jsc_stable").unwrap().unwrap();
         assert_eq!(after.external_input_receipt, before.external_input_receipt);
@@ -6980,15 +8637,25 @@ mod tests {
         let mut changed = frozen.clone();
         changed.presentation.body.push('!');
         assert!(repo
-            .commit_presentation(&owner, "jsc_stable", &frozen, &changed, 2)
+            .commit_presentation(&owner, "jsc_stable", &frozen, &changed, 2, || Ok(()))
             .is_err());
         assert!(repo
-            .commit_presentation("foreign", "jsc_stable", &frozen, &frozen, 2)
+            .commit_presentation("foreign", "jsc_stable", &frozen, &frozen, 2, || Ok(()))
             .is_err());
-        repo.commit_presentation(&owner, "jsc_stable", &frozen, &frozen, 2)
+        // Simulate a stale occurrence discovered after staging. The durable
+        // frozen receipt must still be recoverable, with no local success.
+        let rejected = || -> anyhow::Result<()> { anyhow::bail!("stale presentation occurrence") };
+        let error = repo.commit_presentation(&owner, "jsc_stable", &frozen, &frozen, 2, rejected).unwrap_err();
+        assert!(format!("{error:#}").contains("stale presentation occurrence"));
+        let pending = repo.snapshot_by_message_id("jsc_stable").unwrap().unwrap().presentation.unwrap();
+        assert_eq!(pending.frozen.as_ref(), Some(&frozen));
+        assert!(pending.receipt.is_none() && pending.commit_generation.is_none());
+        repo.commit_presentation(&owner, "jsc_stable", &frozen, &frozen, 2, || Ok(()))
             .unwrap();
-        repo.commit_presentation(&owner, "jsc_stable", &frozen, &frozen, 3)
+        repo.commit_presentation(&owner, "jsc_stable", &frozen, &frozen, 3, || Ok(()))
             .unwrap();
+        // Replays must check the fence too, even on the no-op path.
+        assert!(repo.commit_presentation(&owner, "jsc_stable", &frozen, &frozen, 4, rejected).is_err());
         let after = repo.snapshot_by_message_id("jsc_stable").unwrap().unwrap();
         assert_eq!(after.external_input_receipt, before.external_input_receipt);
         assert_eq!(after.state, before.state);
@@ -7038,6 +8705,50 @@ mod tests {
     }
 
     #[test]
+    fn presentation_empty_store_skips_history_and_sees_first_peer_commit() {
+        use super::super::hot_store;
+        use crate::app_server::presentation::PrivateJobPolicy;
+        const PEER: &str = "CUTEX_TEST_PRESENTATION_PEER";
+        let owner = presentation_job().to_cutex_session_id;
+        if let Some(dir) = crate::config::env::var_os(PEER) {
+            let path = std::path::PathBuf::from(dir);
+            assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
+            assert!(path.file_name().unwrap().to_string_lossy().starts_with("presentation-peer-"));
+            let repo = AgentBusMessageRepository::open(&path).unwrap();
+            let policy = PrivateJobPolicy { version: 1, recipients: vec![owner], template: None };
+            repo.record_queued_private_job(presentation_job(), Some(&policy)).unwrap();
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("presentation-peer-{}", uuid::Uuid::new_v4()));
+        let repo = AgentBusMessageRepository::open(&root).unwrap();
+        hot_store::prepare(&root.join(hot_store::DATABASE_FILE)).unwrap();
+        let mut schedule = PresentationSchedule::default();
+        let due = |schedule: &mut PresentationSchedule| repo.due_presentations_scheduled(&owner, 100, schedule);
+        assert!(!schedule.confirmed_idle(100));
+        for _ in 0..3 {
+            assert!(due(&mut schedule).unwrap().is_empty());
+            assert!(schedule.confirmed_idle(100));
+        }
+        assert!(!root.join(AGENT_BUS_LOCK_FILE).exists(), "empty poll took history lock");
+        // A newly appeared legacy file must be read, including errors.
+        fs::write(root.join(AGENT_BUS_STATE_FILE), b"{").unwrap();
+        assert!(!schedule.confirmed_idle(100));
+        assert!(due(&mut schedule).is_err());
+        fs::remove_file(root.join(AGENT_BUS_STATE_FILE)).unwrap();
+        assert!(due(&mut schedule).unwrap().is_empty());
+        assert!(schedule.confirmed_idle(100));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "management::v2::agent_bus_state::tests::presentation_empty_store_skips_history_and_sees_first_peer_commit", "--test-threads=1"])
+            .env_remove(crate::config::env::current_name(PEER).as_ref())
+            .env(PEER, &root).status().unwrap();
+        assert!(status.success());
+        assert!(!schedule.confirmed_idle(100));
+        assert_eq!(due(&mut schedule).unwrap(), [presentation_job().message_id]);
+        hot_store::clear_cached_generation();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn presentation_idle_poll_searches_only_after_store_change_or_due_attempt() {
         use crate::app_server::presentation::PrivateJobPolicy;
         let root =
@@ -7076,6 +8787,10 @@ mod tests {
         }
         assert_eq!(searches(), before + 1, "idle polls probe the generation only");
         // The retry comes due with no store change and no signal.
+        drop(due);
+        assert!(schedule.confirmed_idle(129));
+        assert!(!schedule.confirmed_idle(130));
+        let mut due = |now| repo.due_presentations_scheduled(&owner, now, &mut schedule).unwrap();
         assert_eq!(due(130), ["job-0", "job-1"]);
         assert_eq!(searches(), before + 2);
         // Unprocessed due work is searched again on the next poll.
@@ -7188,12 +8903,14 @@ mod tests {
                 store.messages.insert(
                     "message-1".to_string(),
                     StoredAgentBusMessage {
+                        notice: None,
                         native_timeline: None,
                         frozen_recipient_label:None,
                         owner_cutex_session_id: "cutex.target".to_string(),
                         owner_carry: None,
                         accepted_note_batch: None,
                         owner_hold: false,
+                        owner_skip_wait_at: None,
                         from_runtime_agent_id: Some("runtime-from".to_string()),
                         to_runtime_agent_id: Some("runtime-to".to_string()),
                         canonical_envelope: None,
@@ -7527,6 +9244,13 @@ mod tests {
         assert!(text.contains("read full text: call the MCP tool read_overlength_content (cutex server) with id=\"doc-"), "{text}");
         assert!(text.contains("Assignment line with \"quotes\" and 中文"), "{text}");
         assert_ne!(spilled.semantic_sha256, frozen.semantic_sha256);
+        assert_eq!(spilled.version, frozen.version);
+        assert_eq!(spilled.view, frozen.view);
+        let (_, facts, _) = repository.input_ledger_view("jsc_stable").unwrap().unwrap();
+        let notice = facts.notice.unwrap();
+        assert_eq!(notice["code"], "overlength");
+        assert_eq!(notice["bytes"], content.len());
+        assert_eq!(notice["what"], "alarm");
         // Stored as the frozen envelope: later sweeps deliver it as is.
         let again = repository.freeze_external_input(&owner, "jsc_stable", |_| panic!("already frozen")).unwrap();
         assert_eq!(again, spilled);
@@ -7778,8 +9502,11 @@ mod tests {
         let (_, method, params) = &events[0];
         assert_eq!(params["deliveryKind"], "note");
         assert_eq!(params["wakeDowngraded"], true);
+        assert!(params.get("wakeDowngradedReason").is_none());
         crate::management::v2::contract_validation::validate_cutex_event_message(&json!({"method": method, "params": params})).unwrap();
         let snapshot = repository.snapshot(&to).unwrap();
+        let note = snapshot.iter().find(|entry| entry["messageId"] == "ptell-note").unwrap();
+        assert_eq!(note["wakeDowngradedReason"], "rate_limited");
         let kinds: std::collections::BTreeMap<_, _> = snapshot.iter()
             .map(|entry| (entry["messageId"].as_str().unwrap().to_string(), entry["deliveryKind"].clone())).collect();
         assert_eq!(kinds["ptell-wake"], "wake");
@@ -7988,6 +9715,93 @@ mod owner_discard_tests {
         )
     }
 
+    fn loop_guard_note() -> (AgentBusQueuedMessage, AgentBusMessageMeta) {
+        use crate::agent_bus::delivery::AgentDeliveryMode;
+        let mut note = agent_message("rollback-loop-guard", 1);
+        note.delivery_mode = "passive".into();
+        note.canonical_envelope.delivery_mode = AgentDeliveryMode::Passive;
+        note.canonical_envelope.trigger_turn = false;
+        let facts = crate::asks::tools::tests::exercise_loop_guard();
+        (note, AgentBusMessageMeta { facts, ..Default::default() })
+    }
+
+    #[test]
+    fn loop_guard_event_has_strict_legacy_schema_and_history_keeps_reason() {
+        let root = std::env::temp_dir().join(format!("cutex-loop-guard-{}", uuid::Uuid::new_v4()));
+        let repository = AgentBusMessageRepository::open(&root).unwrap();
+        let (note, meta) = loop_guard_note();
+        let to = note.to_cutex_session_id.clone();
+        let (result, events) = capture_events(|| repository.record_queued_with_meta(note, meta));
+        assert!(result.unwrap());
+        assert_eq!(events.len(), 1);
+        let (_, method, params) = &events[0];
+        assert_eq!(params["wakeDowngraded"], true);
+        assert_eq!(params["deliveryKind"], "note");
+        assert!(params.get("wakeDowngradedReason").is_none());
+        crate::management::v2::contract_validation::validate_cutex_event_message(&json!({"method":method,"params":params})).unwrap();
+        assert_eq!(repository.snapshot(&to).unwrap()[0]["wakeDowngradedReason"], "loop_guard");
+        drop(repository);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "writes an isolated downgrade journal for the r331 rollback harness"]
+    fn write_wake_downgrade_rollback_fixture() {
+        use crate::agent_bus::{delivery::AgentDeliveryMode, peer_tell};
+        use crate::management::v2::repository::{EventRepository, RepositoryOptions};
+
+        let root = std::path::PathBuf::from(crate::config::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
+        assert!(root.is_absolute() && root.join(crate::config::paths::PRIVATE_HOME_MARKER).is_file());
+        let runtime = root.join(".cutex/runtime/management-v2");
+        assert!(!runtime.exists(), "rollback rehearsal needs a fresh private instance");
+        let messages = AgentBusMessageRepository::open(&runtime).unwrap();
+        let (local, local_meta) = loop_guard_note();
+        let facts = crate::peers::tells_tests::exercise_peer_wake_limit();
+        let mut peer = message("rollback-peer-limit", "cross-host wake above hourly cap", 1,
+            crate::agent_bus::model::AgentMessageKind::JobServiceSystem, None);
+        peer.delivery_mode = "passive".into();
+        let envelope = &mut peer.canonical_envelope;
+        envelope.id = peer.message_id.clone();
+        envelope.from = facts.sender_label();
+        envelope.sender_kind = crate::agent_bus::model::AgentMessageKind::Agent;
+        envelope.delivery_mode = AgentDeliveryMode::Passive;
+        envelope.trigger_turn = false;
+        envelope.display_source = None;
+        envelope.control_type = Some(peer_tell::CONTROL_TYPE.into());
+        envelope.control_payload = Some(json!(facts));
+        envelope.external_action_id = None;
+        envelope.external_message_id = Some(peer.message_id.clone());
+        let (stored, events) = capture_events(|| {
+            messages.record_queued_with_meta(local, local_meta).unwrap()
+                && messages.record_queued(peer).unwrap()
+        });
+        assert!(stored);
+        assert_eq!(events.len(), 2);
+        let host = current_host_name();
+        let repository = EventRepository::open_with_options(&runtime, &host, RepositoryOptions {
+            rotate_bytes: 1, ..Default::default()
+        }).unwrap();
+        let append = |session: String, method: String, params: Value, correlation| repository.append(PendingEvent {
+            cutex_session_id: session, host_id: host.clone(), source: EventSource::Cutex, schema: None,
+            correlation, native: None, cutex: Some(CutexMessage { method, params }),
+        }).unwrap();
+        let filler = |n| append(TO.into(), "cutex/test/event".into(), json!({"value":n}), EventCorrelation::default());
+        let before = filler(0);
+        for (session, method, params) in events {
+            assert_eq!(params["wakeDowngraded"], true);
+            assert!(params.get("wakeDowngradedReason").is_none());
+            let id = params["messageId"].as_str().unwrap().to_string();
+            append(session, method, params, EventCorrelation { agent_bus_message_id: Some(id), ..Default::default() });
+        }
+        for n in 1..=6 {
+            filler(n);
+        }
+        assert!(runtime.join("events.jsonl.6").is_file() && runtime.join("events.jsonl.7").is_file());
+        std::fs::write(root.join("rollback-cursor.json"), json!({
+            "streamId":before.stream_id, "after":before.cursor,
+        }).to_string()).unwrap();
+    }
+
     fn freeze(repository: &AgentBusMessageRepository, id: &str) {
         repository
             .freeze_external_input(TO, id, |message| {
@@ -8113,6 +9927,12 @@ mod owner_discard_tests {
             OwnerDiscardError::NotFound
         );
         assert_eq!(
+            repository.owner_discard_for_recipient("old", "cutex.other", "obsolete", at)
+                .unwrap().unwrap_err(),
+            OwnerDiscardError::NotFound
+        );
+        assert_eq!(repository.snapshot_by_message_id("old").unwrap().unwrap().state, "pending");
+        assert_eq!(
             repository.owner_discard("old", None, "  ", false, at).unwrap().unwrap_err(),
             OwnerDiscardError::InvalidReason
         );
@@ -8200,6 +10020,7 @@ mod owner_discard_tests {
     struct FakeBus {
         queued: RefCell<Vec<QueuedAgentBusMessage>>,
         available: bool,
+        withdraw_error: std::cell::Cell<Option<&'static str>>,
         withdrawn: RefCell<Vec<String>>,
     }
 
@@ -8215,6 +10036,9 @@ mod owner_discard_tests {
             _reason: &str,
         ) -> anyhow::Result<Vec<(String, String)>> {
             anyhow::ensure!(self.available, "bus down");
+            if let Some(error) = self.withdraw_error.get() {
+                return Err(anyhow::anyhow!(error));
+            }
             self.withdrawn.borrow_mut().extend(ids.iter().cloned());
             let mut queued = self.queued.borrow_mut();
             let removed = queued
@@ -8269,6 +10093,7 @@ mod owner_discard_tests {
                 live("young", NOW - 5, None, "cutex"),
             ]),
             available: true,
+            withdraw_error: Default::default(),
             withdrawn: RefCell::new(Vec::new()),
         };
         let names = |id: &str| (id == TO).then(|| "Target Agent".to_string());
@@ -8375,6 +10200,7 @@ mod owner_discard_tests {
         let down = FakeBus {
             queued: RefCell::new(Vec::new()),
             available: false,
+            withdraw_error: Default::default(),
             withdrawn: RefCell::new(Vec::new()),
         };
         let view =
@@ -8386,10 +10212,58 @@ mod owner_discard_tests {
         });
         let result = result.unwrap().unwrap();
         assert_eq!(result["durable"]["changed"], true);
+        assert_eq!(result["discarded"], true);
+        assert_eq!(result["withdrawUnconfirmed"], false);
         assert!(result["liveWithdrawError"]
             .as_str()
             .unwrap()
             .contains("bus down"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn live_only_discard_stays_unconfirmed_until_withdrawal_succeeds() {
+        let (repository, root) = repo("withdraw-unconfirmed");
+        let bus = FakeBus {
+            queued: RefCell::new(vec![live("ghost", 30, None, "cutex")]),
+            available: true,
+            withdraw_error: std::cell::Cell::new(Some("withdrawal timed out")),
+            withdrawn: RefCell::new(Vec::new()),
+        };
+        let facts = RefCell::new(Vec::new());
+        let attempt = || {
+            agent_bus_stuck::discard(
+                &repository,
+                &bus,
+                &request("ghost", false),
+                Utc::now(),
+                &|fact| facts.borrow_mut().push(fact),
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        for changed in [true, false] {
+            let result = attempt();
+            assert_eq!(result["discarded"], false);
+            assert_eq!(result["withdrawUnconfirmed"], true);
+            assert_eq!(result["changed"], changed);
+            assert_eq!(result["durable"]["liveOnly"], true);
+            assert_eq!(result["liveWithdrawn"], json!([]));
+            assert_eq!(result["liveWithdrawError"], "withdrawal timed out");
+            assert_eq!(bus.queued.borrow().len(), 1);
+        }
+        assert!(repository.live_discarded("ghost").unwrap());
+        assert_eq!(facts.borrow()[0]["discarded"], false);
+        assert_eq!(facts.borrow()[0]["withdraw_unconfirmed"], true);
+
+        bus.withdraw_error.set(None);
+        let result = attempt();
+        assert_eq!(result["discarded"], true);
+        assert_eq!(result["withdrawUnconfirmed"], false);
+        assert_eq!(result["liveWithdrawn"], json!([{"agentId":"rt-to"}]));
+        assert!(result.get("liveWithdrawError").is_none());
+        assert!(bus.queued.borrow().is_empty());
         let _ = fs::remove_dir_all(root);
     }
 

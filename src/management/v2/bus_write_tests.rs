@@ -192,6 +192,65 @@ fn tombstones_recreation_and_recipient_changes_update_only_contributions() {
 }
 
 #[test]
+fn committed_index_failure_does_not_wait_for_stderr() {
+    // A separate test process keeps the stderr lock and capture settings local.
+    const CHILD: &str = "CUTEX_BUS_INDEX_FAILURE_CHILD";
+    if crate::config::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env_remove(crate::config::env::current_name(CHILD).as_ref())
+            .env(CHILD, "1")
+            .output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        assert_eq!(log.matches("committed bus write; admission projection will resync").count(), 1, "{log}");
+        assert!(log.contains("missing field `generation`"), "{log}");
+        return;
+    }
+    let root = root("projection-error");
+    fixture(&root, 0, 0);
+    let repo = AgentBusMessageRepository::open(&root).unwrap();
+    repo.refresh_admission_if_changed().unwrap();
+    assert_eq!(committed_index_failures(), 0);
+    // Corrupt only the transport summary after INSERT. The business row still
+    // commits and only the subsequent projection read sees the invalid JSON shape.
+    let db = rusqlite::Connection::open(bus_database_path(&root.join(AGENT_BUS_STATE_FILE))).unwrap();
+    db.execute_batch("CREATE TRIGGER bad_summary AFTER INSERT ON store_changes BEGIN
+        UPDATE store_changes SET summary=x'7B7D' WHERE store=NEW.store AND seq=NEW.seq;
+        END;").unwrap();
+    std::thread::scope(|scope| {
+        let stderr = std::io::stderr().lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = &repo;
+        scope.spawn(move || {
+            let result = writer.mutate_message("hot-a", |store| {
+                store.messages.get_mut("hot-a").unwrap().snapshot.content = "committed".into();
+                Ok(())
+            });
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        drop(stderr);
+        result.expect("committed write waited on stderr").unwrap();
+    });
+    assert!(repo.admission_index.lock().unwrap().is_none());
+    assert_eq!(committed_index_failures(), 1);
+    db.execute_batch("DROP TRIGGER bad_summary; UPDATE store_changes SET summary=NULL;").unwrap();
+    assert!(repo.refresh_admission_if_changed().unwrap());
+    assert_eq!(repo.message_content("hot-a").unwrap().as_deref(), Some("committed"));
+    // Wait for the preceding diagnostic to reach stderr before child exit.
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::platform::lock_accounting::async_report("flushed", move || {
+        tx.send(()).unwrap();
+        String::new()
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop(db);
+    drop(repo);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn callback_error_and_external_cas_failure_do_not_publish_partial_changes() {
     let root = root("rollback");
     fixture(&root, 20, 128);
@@ -622,4 +681,95 @@ fn settled_owner_carry_lookup_is_keyed_and_survives_reopen() {
         fs::remove_dir_all(root).unwrap();
     }
     assert!(measured.iter().all(|counts|counts==&measured[0]));
+}
+
+#[test]
+fn owner_dispatch_reads_committed_rows_during_sustained_bus_writes() {
+    use std::sync::mpsc;
+    const WRITES: usize = 24;
+    const HISTORY: usize = 10_000;
+    let root = root("owner-dispatch");
+    fixture(&root, HISTORY, 128);
+    let repo = AgentBusMessageRepository::open(&root).unwrap();
+    repo.migrate_legacy_v1().unwrap();
+    let (writing, read) = mpsc::sync_channel(0);
+    let (done, resume) = mpsc::sync_channel(0);
+    let mut worst = Duration::ZERO;
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            for _ in read {
+                let started = Instant::now();
+                let (bodies, counts) = crate::store::metrics::measure(|| {
+                    assert!(repo
+                        .unsubmitted_note_ids("cutex.writer")
+                        .unwrap()
+                        .is_empty());
+                    assert!(repo
+                        .reserve_owner_carries("cutex.writer", "owner", 8, |_| panic!(
+                            "no authorized canonical envelope"
+                        ))
+                        .unwrap()
+                        .is_empty());
+                    // The current writer has changed its private copy. Only the
+                    // previous commit may be visible in the recipient snapshot.
+                    repo.read_admission("cutex.writer", |rows| {
+                        Ok(rows
+                            .map(|row| row.snapshot.content.clone())
+                            .collect::<Vec<_>>())
+                    })
+                    .unwrap()
+                });
+                assert!(counts.rows_visited < 50, "{counts:?}");
+                assert_eq!(counts.whole_state_copies, 0);
+                done.send((started.elapsed(), bodies)).unwrap();
+            }
+        });
+        let mut blocked = false;
+        for n in 0..WRITES {
+            repo.mutate_message("hot-a", |store| {
+                store.messages.get_mut("hot-a").unwrap().snapshot.content =
+                    format!("change-{}", n + 1);
+                writing.send(n).unwrap();
+                // Keep both Bus locks held until the reader completes. Bound the
+                // negative control so a regression cannot hang the suite.
+                match resume.recv_timeout(Duration::from_secs(2)) {
+                    Ok((elapsed, bodies)) => {
+                        let expected = if n == 0 {
+                            "active".into()
+                        } else {
+                            format!("change-{n}")
+                        };
+                        assert_eq!(bodies, [expected, "active".into()]);
+                        worst = worst.max(elapsed);
+                    }
+                    Err(_) => blocked = true,
+                }
+                Ok(())
+            })
+            .unwrap();
+            if blocked {
+                worst = resume
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_default()
+                    .0;
+                break;
+            }
+        }
+        drop(writing);
+        reader.join().unwrap();
+        eprintln!("bus hot: history={HISTORY} writer_blocked_reader={blocked} worst={worst:?}");
+        assert!(!blocked, "owner dispatch waited for the Bus writer");
+    });
+    drop(repo);
+    let reopened = AgentBusMessageRepository::open(&root).unwrap();
+    assert_eq!(
+        reopened
+            .snapshot_by_message_id("hot-a")
+            .unwrap()
+            .unwrap()
+            .content,
+        format!("change-{WRITES}")
+    );
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
 }

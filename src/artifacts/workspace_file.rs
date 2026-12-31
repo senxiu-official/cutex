@@ -1,4 +1,4 @@
-//! Validate the actual file descriptor before using the PA workspace exception.
+//! Validate the actual file descriptor before using a private workspace exception.
 use std::{
     fs::File,
     io,
@@ -29,7 +29,7 @@ impl PrivateWorkspace {
 
     pub(crate) fn validate_file(&self, file: &File) -> io::Result<()> {
         let denied = || {
-            io::Error::new(io::ErrorKind::PermissionDenied, "the PA artifact must be a regular file with one link in its registered private workspace")
+            io::Error::new(io::ErrorKind::PermissionDenied, "the artifact must be a regular file with one link in its registered workspace")
         };
         if !file.metadata()?.is_file() || links(file)? != 1 {
             return Err(denied());

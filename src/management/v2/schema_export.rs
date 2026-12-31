@@ -22,8 +22,29 @@ pub struct ExportedSchema {
 
 pub const SCHEMAS: &[ExportedSchema] = &[
     ExportedSchema {
+        name: "memory-versions",
+        title: "Owner project memory history and rewind protection",
+        routes: &["GET /v2/projects/{projectId}/memory-versions",
+            "PUT /v2/projects/{projectId}/memory/{file}",
+            "DELETE /v2/projects/{projectId}/memory/{file}",
+            "POST /v2/projects/{projectId}/memory-versions/{versionId}/undo",
+            "POST /v2/projects/{projectId}/memory-versions/{versionId}/forget",
+            "POST /v2/projects/{projectId}/memory-versions/{actionId}/release-rewind"],
+        text: include_str!("schema/export/memory-versions.json"),
+    },
+    ExportedSchema {
+        name: "runtime-setup-v1", title: "Owner runtime setup",
+        routes: &["GET /v2/components/runtime-setup", "POST /v2/components/runtime-setup/refresh", "POST /v2/components/runtime-setup/install", "POST /v2/components/runtime-setup/detect"],
+        text: include_str!("schema/export/runtime-setup-v1.json"),
+    },
+    ExportedSchema {
+        name: "member-scopes", title: "Project member scopes",
+        routes: &["GET /v2/agent-management/member-scopes", "POST /v2/agent-management/member-scopes"],
+        text: include_str!("schema/export/member-scopes.json"),
+    },
+    ExportedSchema {
         name: "personal-assistant-project-creation", title: "Personal Assistant project creation",
-        routes: &["GET|PATCH /v2/personal-assistants/{id}", "GET /v2/approvals",
+        routes: &["GET|PATCH /v2/personal-assistants/{id}", "POST /v2/personal-assistants", "GET /v2/approvals",
             "POST /v2/approvals/{id}/approve", "POST /v2/approvals/{id}/deny",
             "pa_project_manage createProject", "pa_project_action_status"],
         text: include_str!("schema/export/personal-assistant-project-creation.json"),
@@ -41,14 +62,21 @@ pub const SCHEMAS: &[ExportedSchema] = &[
     },
     ExportedSchema {
         name: "mention-grants", title: "Owner mention grants",
-        routes: &["GET /v2/mention-grants", "GET /v2/mention-grants/{id}", "POST /v2/mention-grants/{id}/revoke",
-            "POST /v2/mention-grants/resolve", "GET /v2/mention-grants/submissions/{messageId}"],
+        routes: &["GET /v2/mention-grants", "GET /v2/mention-grants?recipientSessionId=", "GET /v2/mention-grants/{id}", "POST /v2/mention-grants/{id}/revoke",
+            "POST /v2/mention-grants/resolve", "GET /v2/mention-grants/submissions/{messageId}",
+            "POST /v2/mention-grants/batch", "POST /v2/mention-grants/batch/preview"],
         text: include_str!("schema/export/mention-grants.json"),
     },
     ExportedSchema {
         name:"project-table",title:"Project table summaries and owner lifecycle batches",
         routes:&["GET /v2/agent-management/projects?includeTableSummary=true", "GET /v2/agent-management/projects/{id}?includeTableSummary=true", "GET /v2/summary?includeTableSummary=true", "POST /v2/agent-management/projects/archive-batch"],
         text:include_str!("schema/export/project-table.json"),
+    },
+    ExportedSchema {
+        name: "project-permanent-delete", title: "Confirmed permanent project deletion",
+        routes: &["GET /v2/agent-management/projects/{projectId}/delete-preview",
+            "POST /v2/agent-management/projects/{projectId}/delete"],
+        text: include_str!("schema/export/project-permanent-delete.json"),
     },
     // r290 P6
     ExportedSchema {name:"board",title:"Host project board",routes:&["GET /v2/board", "If-None-Match / ETag"],text:include_str!("schema/export/board.json")},
@@ -89,7 +117,7 @@ pub const SCHEMAS: &[ExportedSchema] = &[
     },
     ExportedSchema {
         name: "project-presentation", title: "Shared project presentation",
-        routes: &["POST /v2/agent-management/project-presentation", "GET /v2/agent-management/projects", "GET /v2/agent-management/projects/{id}"],
+        routes: &["POST /v2/agent-management/project-presentation", "GET /v2/agent-management/projects", "GET /v2/agent-management/projects/{id}", "GET /v2/agent-management/project-icon-picture", "POST /v2/agent-management/project-icon-picture"],
         text: include_str!("schema/export/project-presentation.json"),
     },
     ExportedSchema {
@@ -146,6 +174,12 @@ pub const SCHEMAS: &[ExportedSchema] = &[
         name: "profile-relay-runtimes", title: "Profile provider interface addresses",
         routes: &["GET /v2/profiles", "GET|PATCH /v2/profiles/{profile}", "POST /v2/profiles", "GET /v2/profile-presets", "GET /v2/capabilities profile-relay-runtimes"],
         text: include_str!("schema/export/profile-relay-runtimes.json"),
+    },
+    ExportedSchema {
+        name: "archived-workspace-stats", title: "Archived workspace statistics",
+        routes: &["GET /v2/storage/archived-workspaces", "GET /v2/storage/archived-workspaces/{projectId}",
+            "POST /v2/storage/archived-workspaces/{projectId}/scan", "DELETE /v2/storage/archived-workspaces/{projectId}/scan/{scanId}"],
+        text: include_str!("schema/export/archived-workspace-stats.json"),
     },
     ExportedSchema {
         name: "storage-cleanup", title: "Owner desktop storage cleanup",
@@ -385,7 +419,20 @@ pub const SCHEMAS: &[ExportedSchema] = &[
     super::skills_archive::EXPORTED_SCHEMA,
     super::runtime_skills::EXPORTED_SCHEMA,
     super::runtime_restore_api::EXPORTED_SCHEMA,
+    ExportedSchema {
+        name: "external-command-limits",
+        title: "Host limits for command-based continuation waits",
+        routes: &["GET|PATCH /v2/settings externalCommandLimits"],
+        text: include_str!("schema/export/external-command-limits.json"),
+    },
+    ExportedSchema {
+        name: "owner-notify-settings",
+        title: "Owner notification agent settings",
+        routes: &["GET|PATCH /v2/settings ownerNotify", "GET|PATCH /v2/settings/owner-notify/agents/{id}"],
+        text: include_str!("schema/export/owner-notify-settings.json"),
+    },
     super::quota_continue::EXPORTED_SCHEMA,
+    super::quota_guard::EXPORTED_SCHEMA,
     super::claude_runtime_api::EXPORTED_SCHEMA,
     super::clients_api::EXPORTED_SCHEMA,
     ExportedSchema {
@@ -436,10 +483,14 @@ pub const SCHEMAS: &[ExportedSchema] = &[
             "GET|POST /v2/peers",
             "POST /v2/peers/invites",
             "PATCH|DELETE /v2/peers/{peerId}",
+            "POST /v2/peers/{peerId}/upgrade-owner-pair",
             "GET /v2/peers/{peerId}/agents",
             "GET /v2/peers/{peerId}/agents/{id}/avatar?version=",
             "GET /peer/v1/agents/{id}/avatar/{version}",
             "GET /v2/peers/{peerId}/inflight",
+            "GET /v2/peers/{peerId}/tell-rate-limit",
+            "GET /v2/peers/{peerId}/tell-rate-limit?cursor=",
+            "GET /v2/peers/{peerId}/tell-rate-limit?senderSessionId=",
             "GET /v2/peers/{peerId}/audit?limit=",
             "POST /peer/v1/pair",
             "GET /peer/v1/hello",
@@ -462,7 +513,7 @@ pub fn index() -> Value {
         "contractVersion": 2,
         "cutexBuild": crate::build_info::build_json(),
         "draft": "https://json-schema.org/draft/2020-12/schema",
-        "capabilities": super::capabilities::capabilities_resource()["featureList"].clone(),
+        "capabilities": super::capabilities::schema_feature_list(),
         "files": SCHEMAS
             .iter()
             .map(|schema| {
@@ -538,6 +589,29 @@ pub fn assert_valid(name: &str, definition: &str, value: &Value) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn project_delete_schema_matches_confirm_request_and_preview() {
+        let name = "project-permanent-delete";
+        let schema = SCHEMAS.iter().find(|entry| entry.name == name).unwrap();
+        assert_eq!(
+            crate::role_revision::sha256_bytes(schema.text.as_bytes()).as_str(),
+            "6b029095b96c89d612529742b17faea52ad570db163c3ce203cf57aee92f9481",
+        );
+        let digest = "a".repeat(64);
+        assert_valid(name, "request", &json!({"actionId":"request-1","previewDigest":digest}));
+        assert!(!validator(name, "request").unwrap().is_valid(&json!({"actionId":"request-1"})));
+        assert_valid(name, "controlRequest", &json!({"actionId":"request-1","previewDigest":digest,
+            "expectedControlRevision":0,"operation":"abandon"}));
+        assert_valid(name, "controlReceipt", &json!({"controlRevision":1,"step":"memory","state":"abandoned"}));
+        assert_valid(name, "preview", &json!({
+            "contractVersion":1,"projectId":"p","projectRevision":2,"previewDigest":digest,
+            "deletes":[{"kind":"project_memory","count":2,"bytes":4096}],
+            "members":[{"sessionId":"cutex.example","name":"Research Lead","hostId":"host"}],
+            "retainedPaths":[{"kind":"project_workspace","path":"/example/p","hostId":"host"}],
+            "blockers":[]
+        }));
+    }
+
     // r290 P13
     #[test]
     fn context_schema_matches_runtime_resources_and_percent_writes() {
@@ -584,7 +658,7 @@ mod tests {
         assert!(!validator("sessions", "newAgentMemoryInjection").unwrap().is_valid(&json!({"memoryInjection":null})));
         use sha2::{Digest,Sha256};
         for (name,expected) in [
-            ("sessions","130e6d55f96513cc2b51d9b85df17c82a25d8df771bf09913ecc808e7ba6b155".to_string()),
+            ("sessions","a05ee3270406f5fe09e7c69d5c961718f2ac85a68f97612b08055d748423d635".to_string()),
             ("events","8896b6e8967e149d6445abe47a5af4f3b52435993660e10c877e7a27261abe45".to_string()),
         ] {
             let text=SCHEMAS.iter().find(|s|s.name==name).unwrap().text;
@@ -612,6 +686,17 @@ mod tests {
         assert_eq!(capabilities["features"]["claudeRuntimeDiagnosticsV1"], true);
         assert_eq!(capabilities["features"]["sessionBackgroundWork"],true);
         assert!(capabilities["featureList"].as_array().unwrap().iter().any(|v|v=="session-background-work"));
+        assert!(capabilities["featureList"].as_array().unwrap().iter().any(|v|v=="claude-background-inventory"));
+        assert_eq!(capabilities["features"]["claudeBackgroundInventory"],true);
+        assert_eq!(capabilities["features"]["runtimeConnectionReason"],true);
+        assert!(capabilities["featureList"].as_array().unwrap().iter().any(|v|v=="runtime-connection-reason"));
+        let mut inventory=json!({"state":"incomplete","activeTasks":0,"runtimeGeneration":1,
+            "threadId":"t","connectionId":"c"});
+        assert_valid("sessions","backgroundInventory",&inventory);
+        inventory["state"]=json!("invalid");
+        assert!(!validator("sessions","backgroundInventory").unwrap().is_valid(&inventory));
+        inventory["activeTasks"]=Value::Null;
+        assert_valid("sessions","backgroundInventory",&inventory);
     }
 
     #[test]
@@ -655,13 +740,65 @@ mod tests {
     }
 
     #[test]
+    fn browser_batch_wire_schema_covers_existing_commands_and_receipts() {
+        let validate = |name| validator("browser", name).unwrap();
+        let args = validate("browser_actArguments");
+        let click = json!({"kind":"click","ref":"r1"});
+        let mut batch = json!({"title":"Fill","guestId":"g","actions":[click],"snapshot":true});
+        assert!(args.is_valid(&batch));
+        batch["action"] = click.clone();
+        assert!(!args.is_valid(&batch));
+        batch.as_object_mut().unwrap().remove("actions");
+        assert!(!args.is_valid(&batch));
+        let op = validate("operation");
+        let mut operation = json!({"kind":"tab.actBatch","actions":[click],"snapshot":true});
+        assert!(op.is_valid(&operation));
+        for actions in [json!([]), json!(vec![click; 21]), json!([{"kind":"click","ref":"r1","extra":0}])] {
+            operation["actions"] = actions;
+            assert!(!op.is_valid(&operation));
+        }
+        let reply = validate("deviceResult");
+        let mut receipt = json!({"dispatchSeq":1,"target":{"hostId":"local","deviceId":"d","guestId":"g"},
+            "operationKind":"tab.actBatch","status":"succeeded","result":{"kind":"tab.actBatch",
+            "steps":[{"status":"done","value":false},{"status":"failed","code":"stale_ref","kind":"fill","ref":"r2"},{"status":"not_run"}],
+            "snapshot":{"kind":"tab.snapshot","pageGeneration":1,"snapshotId":1,"url":"about:blank","nodes":[],"truncated":false}}});
+        assert!(reply.is_valid(&receipt));
+        for bad in [json!({"status":"done","value":"x".repeat(513)}),
+            json!({"status":"failed","code":"stale_ref","extra":1}), json!({"status":"not_run","value":true})] {
+            receipt["result"]["steps"][0] = bad;
+            assert!(!reply.is_valid(&receipt));
+        }
+    }
+
+    #[test]
+    fn browser_click_dialog_export_matches_runtime() {
+        use crate::browser_relay::click_dialog;
+        let schema: Value = serde_json::from_str(SCHEMAS.iter().find(|s| s.name == "browser").unwrap().text).unwrap();
+        assert_eq!(schema["$defs"]["clickDialog"], click_dialog::policy_schema());
+        assert_eq!(schema["$defs"]["dialogReceipt"], click_dialog::receipt_schema());
+        let click = json!({"kind":"click","ref":"r","dialog":{"type":"prompt","response":"accept","text":"hi"}});
+        let receipt = json!({"matched":true,"handled":true,"responseApplied":true,"expired":false});
+        assert_valid("browser", "browser_actArguments", &json!({"guestId":"g","title":"Probe","actions":[click]}));
+        assert_valid("browser", "providerResult", &json!({"kind":"tab.act","pageGeneration":1,"dialog":receipt}));
+        assert_valid("browser", "providerResult", &json!({"kind":"tab.actBatch","steps":[{"status":"done","dialog":receipt}]}));
+        let mut invalid = click.clone();
+        invalid["dialog"]["response"] = json!("dismiss");
+        assert!(!validator("browser","action").unwrap().is_valid(&invalid));
+    }
+
+    #[test]
     fn browser_schema_snapshot_and_strict_owner_model_boundaries() {
         use sha2::{Digest,Sha256};
         let schema=SCHEMAS.iter().find(|s|s.name=="browser").unwrap();
-        assert_eq!(format!("{:x}",Sha256::digest(schema.text.as_bytes())),"d881e40eaa30ca44e7c96775abb785e3ed045601946f55db67a077f4cb610c45");
+        assert_eq!(format!("{:x}",Sha256::digest(schema.text.as_bytes())),"a02db4a0437fbdd0509a35db9d9f6ea979d6791f12ef838529cc01ad40b36d2d");
         assert_valid("browser","heartbeatRequest",&json!({"ownerActivity":true}));
         assert_valid("browser","heartbeatRequest",&json!({}));
         assert!(!validator("browser","heartbeatRequest").unwrap().is_valid(&json!({"ownerActivity":true,"timestamp":1})));
+        let mut observations = json!({"tabs":[{"leaseId":"lease","committedUrl":null,"title":"","pageGeneration":1,
+            "loading":false,"controller":"owner","availability":"paused"}]});
+        assert_valid("browser","heartbeatRequest",&observations);
+        observations["tabs"][0]["controller"] = json!("unknown");
+        assert!(!validator("browser","heartbeatRequest").unwrap().is_valid(&observations));
         assert_valid("browser","registration",&json!({"deviceId":"d","hostId":"local","providerId":"browser","executor":"inApp"}));
         let registration = json!({"deviceId":"d","hostId":"local","providerId":"browser","executor":"inApp",
             "capabilities":["browser-identities-v1","future.feature"]});
@@ -677,6 +814,15 @@ mod tests {
             "title":"Page","pageGeneration":1,"identity":{"kind":"owner","name":"Work"}}}));
         assert_valid("browser","agentCommand",&json!({"requestId":"r","tool":"browser_act","arguments":{"title":"Submit","guestId":"g","action":{"kind":"click","ref":"r1"}}}));
         assert!(!validator("browser","agentCommand").unwrap().is_valid(&json!({"requestId":"r","tool":"browser_read","arguments":{"title":"Observe","guestId":"g","leaseId":"spoof"}})));
+        let command = validator("browser", "agentCommand").unwrap();
+        let mut release = json!({"requestId":"release","tool":"browser_release","arguments":{"title":"Release","guestId":"g"}});
+        assert!(command.is_valid(&release));
+        release["arguments"]["leaseId"] = json!("spoof");
+        assert!(!command.is_valid(&release));
+        release["arguments"]["leaseId"] = json!("bl-0123456789abcdef0123456789abcdef");
+        assert!(command.is_valid(&release));
+        release["tool"] = json!("browser_read");
+        assert!(!command.is_valid(&release));
         assert!(!validator("browser","grant").unwrap().is_valid(&json!({"deviceId":"d","guestId":"g","cutexSessionId":"s","title":"Page","url":"about:blank","source":{"kind":"owner","partition":"spoof"}})));
         assert_valid("browser","deviceResult",&json!({"dispatchSeq":1,"target":{"hostId":"local","deviceId":"d","guestId":"g"},"operationKind":"tab.snapshot","status":"succeeded","metadataOnly":true}));
         assert_valid("browser","settings",&json!({"agentOpenApproval":"off","heartbeatMs":10000,"offlineMs":30000,"leaseIdleSecs":1800,"imageRetainSecs":120,"imageRetainBytes":67108864}));
@@ -684,10 +830,124 @@ mod tests {
     }
 
     #[test]
+    fn browser_evidence_schema_is_closed_at_each_boundary() {
+        let check = |definition| validator("browser", definition).unwrap();
+        let provider = check("providerResult");
+        let mut node = json!({"ref":"r","role":"checkbox","name":"","checked":"mixed","disabled":false,"level":1});
+        for kind in ["tab.snapshot", "tab.find"] {
+            let read = |node: &Value| json!({"kind":kind,"pageGeneration":1,"snapshotId":1,
+                "url":"about:blank","nodes":[node],"truncated":false});
+            assert!(provider.is_valid(&read(&node)));
+            node["checked"] = Value::Null;
+            assert!(!provider.is_valid(&read(&node)));
+            node["checked"] = json!(false);
+            node["level"] = json!(65);
+            assert!(!provider.is_valid(&read(&node)));
+            node["level"] = json!(64);
+        }
+        let act = |evidence| json!({"kind":"tab.act","pageGeneration":1,"evidence":evidence});
+        assert!(provider.is_valid(&act(json!({"after":["a"],"upAck":true,"verified":false}))));
+        for bad in [Value::Null, json!({"unknown":true}), json!({"downAck":false}),
+            json!({"redacted":true,"after":false}), json!({"redacted":true,"changed":false}), json!({"after":["大".repeat(513)]})] {
+            assert!(!provider.is_valid(&act(bad.clone())), "{bad}");
+        }
+        let step = check("batchStep");
+        assert!(step.is_valid(&json!({"status":"done","value":false,"evidence":{"verified":false}})));
+        assert!(!step.is_valid(&json!({"status":"done","value":"sample","evidence":{"redacted":true}})));
+        assert!(step.is_valid(&json!({"status":"failed","code":"outcome_unknown","evidence":{"downAck":true}})));
+        assert!(!step.is_valid(&json!({"status":"not_run","evidence":{"downAck":true}})));
+        let mut failure = json!({"dispatchSeq":1,"target":{"hostId":"local","deviceId":"d","guestId":"g"},
+            "operationKind":"tab.act","status":"outcome_unknown",
+            "error":{"code":"outcome_unknown","detail":{"reason":"input_ack_lost","evidence":{"downAck":true}}}});
+        let device = check("deviceResult");
+        assert!(device.is_valid(&failure));
+        failure["operationKind"] = json!("tab.find");
+        assert!(!device.is_valid(&failure));
+        failure["operationKind"] = json!("tab.act");
+        failure["error"]["detail"]["evidence"]["unknown"] = json!(true);
+        assert!(!device.is_valid(&failure));
+        let status = check("commandStatus");
+        assert!(status.is_valid(&json!({"requestId":"r","status":"outcome_unknown","steps":[
+            {"status":"failed","evidence":{"downAck":true}},{"status":"not_run"}
+        ]})));
+        assert!(!status.is_valid(&json!({"requestId":"r","status":"outcome_unknown","evidence":{"before":true}})));
+    }
+
+    #[test]
+    fn browser_locator_export_preserves_strict_find_boundaries() {
+        let command = validator("browser", "agentCommand").unwrap();
+        let mut input = json!({"requestId":"r","tool":"browser_find","arguments":{
+            "title":"Save","guestId":"g","query":{"locator":[{"by":"css","value":"li.item[data-test=one]"},
+                {"by":"role","value":"button","name":"Save"}],"strict":true,"state":"actionable","timeoutMs":8000}}});
+        assert!(command.is_valid(&input));
+        input["arguments"]["query"]["text"] = json!("mixed");
+        assert!(!command.is_valid(&input));
+        let provider = validator("browser", "providerResult").unwrap();
+        let mut result = json!({"kind":"tab.find","pageGeneration":1,"snapshotId":1,"url":"about:blank",
+            "nodes":[],"truncated":false,"match":{"count":0,"matched":true,"elapsedMs":1}});
+        assert!(provider.is_valid(&result));
+        result["match"]["extra"] = json!(true);
+        assert!(!provider.is_valid(&result));
+        result["match"] = json!({"count":101,"matched":false,"elapsedMs":1,"reason":"limit"});
+        result["nodes"] = json!(vec![json!({"ref":"r","role":"button","name":"Save"});101]);
+        assert!(!provider.is_valid(&result));
+    }
+
+    #[test]
+    fn browser_files_schema_limits_extended_event_to_selection() {
+        let validator = validator("browser", "event").unwrap();
+        let file = json!({"fileRef":"cutex:file/id","name":"sample.pdf","bytes":0,"sha256":"0".repeat(64)});
+        let mut frame = json!({"version":1,"providerId":"browser","deviceId":"d",
+            "connectionGeneration":"00000000-0000-4000-8000-000000000000",
+            "kind":"command","requestId":"r","dispatchSeq":1,"remainingMs":225000,
+            "cutexSessionId":"s","turnId":"t","target":{"hostId":"local","deviceId":"d","guestId":"g"},
+            "title":"Attach","leaseId":"bl-fixture","purpose":"agent",
+            "operation":{"kind":"tab.files","mode":"set","ref":"r1","files":[file]}});
+        assert!(validator.is_valid(&frame), "{frame}");
+        frame["remainingMs"] = json!(225001);
+        assert!(!validator.is_valid(&frame));
+        frame["remainingMs"] = json!(30001);
+        frame["operation"]["checkOnly"] = json!(true);
+        assert!(!validator.is_valid(&frame));
+        for operation in [json!({"kind":"tab.files","mode":"downloads"}), json!({"kind":"tab.snapshot"})] {
+            frame["operation"] = operation;
+            frame["remainingMs"] = json!(30001);
+            assert!(!validator.is_valid(&frame));
+            frame["remainingMs"] = json!(30000);
+            assert!(validator.is_valid(&frame));
+        }
+    }
+
+    #[test]
+    fn browser_files_export_forbids_unverified_arguments_and_malformed_downloads() {
+        let command = validator("browser", "agentCommand").unwrap();
+        let mut request = json!({"requestId":"r","tool":"browser_files","arguments":{
+            "title":"Attach report","guestId":"g","mode":"set","ref":"r1","fileRefs":["cutex:file/id"]}});
+        assert!(command.is_valid(&request));
+        request["arguments"]["files"] = json!([]);
+        assert!(!command.is_valid(&request));
+
+        let operation = validator("browser", "operation").unwrap();
+        let file = json!({"fileRef":"cutex:file/id","name":"résumé.pdf","bytes":0,"sha256":"0".repeat(64)});
+        assert!(operation.is_valid(&json!({"kind":"tab.files","mode":"set","ref":"r1","files":[file]})));
+        assert!(!operation.is_valid(&json!({"kind":"tab.actBatch","actions":[{"kind":"tab.files","mode":"downloads"}]})));
+
+        let response = validator("browser", "providerResult").unwrap();
+        let mut body = json!({"kind":"tab.files","mode":"downloads","downloads":[{
+            "downloadId":"a".repeat(32),"name":"résumé.pdf","state":"completed","receivedBytes":0,"file":file}]});
+        assert!(response.is_valid(&body));
+        body["downloads"][0]["file"]["name"] = json!("/tmp/path");
+        assert!(!response.is_valid(&body));
+        body["downloads"][0]["file"] = file;
+        body["downloads"][0]["state"] = json!("pending");
+        assert!(!response.is_valid(&body));
+    }
+
+    #[test]
     fn profile_relay_runtimes_schema_snapshot_matches_real_profiles_and_presets() {
         use sha2::{Digest, Sha256};
         let schema = SCHEMAS.iter().find(|s| s.name == "profile-relay-runtimes").unwrap();
-        assert_eq!(format!("{:x}", Sha256::digest(schema.text.as_bytes())), "b91254fa4b9e3890d2d6e94ba4b9c50634b12de3440d333eb1e7b505004be844");
+        assert_eq!(format!("{:x}", Sha256::digest(schema.text.as_bytes())), "2049171578c2e16b1b9f64143ca8c52b3145e299eab74c98d4225444ac7dfd93");
         let _home = crate::profiles::lifecycle::tests::TestHome::new();
         for body in [
             json!({"name":"ds","kind":"apiKey","preset":"deepseek"}),
@@ -761,6 +1021,26 @@ mod tests {
     }
 
     #[test]
+    fn continuation_conditions_export_only_public_wait_facts() {
+        let schema: Value = serde_json::from_str(SCHEMAS.iter().find(|s| s.name == "asks").unwrap().text).unwrap();
+        let summary = jsonschema::validator_for(&schema["$defs"]["askSummary"]["properties"]["continuationWait"]).unwrap();
+        let detail = validator("asks", "askDetail").unwrap();
+        for kind in ["after", "children", "jobs", "command", "processExit", "file", "http", "interrupted"] {
+            let mut wait = json!({"state":"waiting","kind":kind,"since":null,"nextWakeAt":null});
+            assert!(summary.is_valid(&wait));
+            wait["deadlineAt"] = json!("2026-12-28T05:00:00Z");
+            assert!(summary.is_valid(&wait));
+            assert!(detail.is_valid(&json!({"ask":{"continuationWait":wait}})));
+            for field in ["argv","path","url","pid","startedAt","output","waitingFor"] {
+                let mut private = wait.clone();
+                private[field] = json!("private");
+                assert!(!summary.is_valid(&private));
+                assert!(!detail.is_valid(&json!({"ask":{"continuationWait":private}})));
+            }
+        }
+    }
+
+    #[test]
     fn ask_handover_view_fields_are_exported_optional_and_match_real_views(){
         use crate::asks::{model::route::{pin,Pin},store::{AskState,tests::new_ask}};
         let mut state=AskState::default();
@@ -820,6 +1100,39 @@ mod tests {
     }
 
     #[test]
+    fn schema_index_keeps_build_features_without_advertising_local_services() {
+        let index = index();
+        let features = index["capabilities"].as_array().unwrap();
+        let has = |name: &str| features.iter().any(|feature| feature == name);
+        for name in [
+            "schema-export",
+            "delegation-continuation-conditions-v1",
+            "personal-assistants-communications-v1",
+            "pa-message-wake-v1",
+            "profile-relay-runtimes",
+        ] {
+            assert!(has(name), "{name}");
+        }
+        let linux = cfg!(target_os = "linux");
+        for name in ["inbound-mail", "nci-mail-address"] {
+            assert_eq!(has(name), linux, "{name}");
+        }
+        for name in ["nci-verification", "nci-host-keygen"] {
+            assert_eq!(has(name), linux && cfg!(feature = "nci-qstat"), "{name}");
+        }
+        for name in [
+            "personal-assistants-agent-v1",
+            "dsh-runtime",
+            "job-external",
+            "job-source-nci",
+            "input-ledger-v1",
+            "asks-short-id-lookup-v1",
+        ] {
+            assert!(!has(name), "{name}");
+        }
+    }
+
+    #[test]
     fn export_writes_schemas_and_index() {
         let dir =
             std::env::temp_dir().join(format!("cutex-schema-export-{}", uuid::Uuid::new_v4()));
@@ -861,7 +1174,7 @@ mod tests {
     fn real_resources_match_their_schemas() {
         let asks=SCHEMAS.iter().find(|s|s.name=="asks").unwrap();
         assert!(!asks.text.contains('\r'));
-        { use sha2::{Digest,Sha256}; assert_eq!(format!("{:x}",Sha256::digest(asks.text.as_bytes())),"fbb22d2f0c7c7d3406bee69d69332ed3f2e700eecd4ad38e107b75e934f063eb"); }
+        { use sha2::{Digest,Sha256}; assert_eq!(format!("{:x}",Sha256::digest(asks.text.as_bytes())),"0d602690f5f00d0a9ca793a089e12f3426c4a54c1672ff1378c16d7896d11cfb"); }
         use crate::management::v2::model::{
             EventCorrelation, EventEnvelope, EventSource, NativeMessage, NativeMessageKind,
         };

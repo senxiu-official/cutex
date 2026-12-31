@@ -8,6 +8,12 @@
 
 use chrono::{DateTime, Duration, Utc};
 mod delegation_children;
+mod persisted_wake;
+pub(crate) mod external;
+mod external_watch;
+mod external_command;
+pub(crate) mod view;
+pub mod stall;
 use serde::{Deserialize, Serialize};
 
 #[path = "continuation/runtime.rs"]
@@ -16,7 +22,9 @@ pub mod runtime;
 pub mod approval;
 
 pub const STALL_WAKES: u32 = 8;
+const EXTERNAL_WAIT_CREDITS: u32 = 8;
 pub const MIN_WAKE_SECONDS: u32 = 60;
+const EMPTY_WAKE_DELAYS: [u32; 5] = [60, 120, 240, 480, 900];
 pub const MAX_WAKE_SECONDS: u32 = 86_400;
 pub const MAX_CHILDREN: usize = 64;
 pub const MAX_NOTE_CHARS: usize = 16_000;
@@ -89,6 +97,29 @@ pub enum Until {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 pub enum WakeCondition {
+    Command {
+        argv: Vec<String>,
+        #[serde(rename = "timeoutSeconds")]
+        timeout_seconds: u32,
+    },
+    ProcessExit {
+        pid: u32,
+        #[serde(rename = "startedAt")]
+        started_at: String,
+        #[serde(rename = "timeoutSeconds")]
+        timeout_seconds: u32,
+    },
+    File {
+        path: String,
+        mode: external::FileMode,
+        #[serde(rename = "timeoutSeconds")]
+        timeout_seconds: u32,
+    },
+    Http {
+        url: String,
+        #[serde(rename = "timeoutSeconds")]
+        timeout_seconds: u32,
+    },
     After {
         #[serde(rename = "delaySeconds")]
         delay_seconds: u32,
@@ -211,6 +242,7 @@ pub struct LimitNotice {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(try_from = "persisted_wake::StoredDeclaration", into = "persisted_wake::StoredDeclaration")]
 pub struct Declaration {
     pub source: AttemptIdentity,
     pub note: String,
@@ -272,16 +304,27 @@ pub enum WakeBlocker {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContinuationRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external_ready: bool,
     pub state: Phase,
     pub revision: u64,
     pub budget_epoch: u64,
     pub round_number: u32,
     pub started_at: DateTime<Utc>,
-    /// Compatibility with the old reader. The scheduler does not consult it.
+    /// Legacy budget cutoff. For a host condition this is the absolute
+    /// registration deadline, also available in its immutable receipt.
     #[serde(default)]
     pub deadline_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external: Option<external::Plan>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub empty_wakes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) peer_accepted_at: Option<DateTime<Utc>>,
     pub declaration: Declaration,
     pub running_attempt: Option<AttemptIdentity>,
     pub next_wake_at: Option<DateTime<Utc>>,
@@ -332,6 +375,42 @@ pub struct DeclareRequest {
     pub wake: Option<WakeCondition>,
 }
 
+impl DeclareRequest {
+    fn argument_issue(&self) -> Option<String> {
+        if self.action_id.trim().is_empty() {
+            return Some("Use a nonempty action_id.".into());
+        }
+        if self.note.trim().is_empty() || self.note.chars().count() > MAX_NOTE_CHARS {
+            return Some(format!("Set continuation.note to a nonempty note of at most {MAX_NOTE_CHARS} characters."));
+        }
+        if let Some((spec, timeout)) = self.wake.as_ref().and_then(WakeCondition::external) {
+            if !(1..=MAX_WAKE_SECONDS).contains(&timeout) {
+                return Some(format!("Set continuation.wake.timeoutSeconds to 1 through {MAX_WAKE_SECONDS}."));
+            }
+            if let external::Spec::Command { argv } = spec {
+                if argv.is_empty() || argv.len() > 128 || argv.iter().map(String::len).sum::<usize>() > 24*1024
+                    || argv.iter().any(|s| s.contains('\0')) || !std::path::Path::new(&argv[0]).is_absolute()
+                {
+                    return Some("Use an absolute executable path and at most 128 arguments totaling 24 KiB.".into());
+                }
+            }
+        }
+        match &self.wake {
+            Some(WakeCondition::After { delay_seconds })
+                if !(MIN_WAKE_SECONDS..=MAX_WAKE_SECONDS).contains(delay_seconds) =>
+            {
+                Some(format!("Set continuation.wake.delaySeconds to a value from {MIN_WAKE_SECONDS} to {MAX_WAKE_SECONDS}."))
+            }
+            Some(WakeCondition::Children { children, .. }) if children.is_empty() || children.len() > MAX_CHILDREN =>
+                Some(format!("List between 1 and {MAX_CHILDREN} children in continuation.wake.children.")),
+            Some(WakeCondition::Children { children, .. }) if children.iter().enumerate()
+                .any(|(index, child)| child.id.trim().is_empty() || children[..index].contains(child)) =>
+                Some("Give each child a nonempty ID and list each child once in continuation.wake.children.".into()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResetRequest {
@@ -341,6 +420,7 @@ pub struct ResetRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
+#[serde(try_from = "persisted_wake::StoredAction", into = "persisted_wake::StoredAction")]
 enum ActionRequest {
     Declare { request: DeclareRequest },
     Reset { request: ResetRequest },
@@ -378,7 +458,27 @@ pub struct BudgetResetAudit {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContinuationData {
+    // Survive declaration replacement and daemon restart. Credit belongs to
+    // the completed wake, never to the condition requested by its next turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_external_admission: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waited_external_wake: Option<String>,
+    // A short or failed wait must not replenish the successful-wait budget.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    external_credits_used: u32,
+    #[serde(default, with = "persisted_wake::current")]
     pub current: Option<ContinuationRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_stall: Option<stall::StallNotice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_progress: Option<stall::ProgressEvidence>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    remote_stall_revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_stall_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_delivery_id: Option<String>,
     pub stages: Vec<StageNote>,
     pub child_facts: Vec<ChildFact>,
     pub budget_resets: Vec<BudgetResetAudit>,
@@ -523,6 +623,7 @@ impl ContinuationData {
     }
     pub fn is_empty(&self) -> bool {
         self.current.is_none()
+            && self.remote_stall.is_none()
             && self.stages.is_empty()
             && self.child_facts.is_empty()
             && self.actions.is_empty()
@@ -647,6 +748,24 @@ impl ContinuationData {
         support: ConditionSupport,
         now: DateTime<Utc>,
     ) -> Result<MutationReceipt, Error> {
+        if request.wake.as_ref().and_then(WakeCondition::external).is_some() {
+            // Host conditions require a registration and cannot be armed
+            // by the pure timer/child API alone.
+            return Err(Error::ConditionUnsupported);
+        }
+        self.declare_authenticated(actor, context, request, awaiting_this_attempt, guards, support, now)
+    }
+
+    fn declare_authenticated(
+        &mut self,
+        actor: &Actor,
+        context: &AttemptIdentity,
+        request: &DeclareRequest,
+        awaiting_this_attempt: bool,
+        guards: Guards,
+        support: ConditionSupport,
+        now: DateTime<Utc>,
+    ) -> Result<MutationReceipt, Error> {
         if !context.valid()
             || !matches!(actor, Actor::Agent { session_id } if session_id == &context.owner_session_id)
         {
@@ -658,10 +777,7 @@ impl ContinuationData {
         if let Some(replay) = self.replay(actor, &request.action_id, &action)? {
             return Ok(replay);
         }
-        if request.action_id.trim().is_empty()
-            || request.note.trim().is_empty()
-            || request.note.chars().count() > MAX_NOTE_CHARS
-        {
+        if request.argument_issue().is_some() {
             return Err(Error::InvalidArguments);
         }
         if request.expected_attempt_id != context.attempt_id {
@@ -723,13 +839,19 @@ impl ContinuationData {
             }
         };
         self.current = Some(ContinuationRecord {
+            external_ready: false,
             state: Phase::Declared,
             revision,
             budget_epoch: epoch,
             round_number: round,
             started_at: started,
-            deadline_at: deadline,
+            deadline_at: request.wake.as_ref().and_then(WakeCondition::external)
+                .map_or(deadline, |(_, seconds)| now + Duration::seconds(i64::from(seconds))),
+            external: None,
             empty_wakes,
+            last_progress_at: self.current.as_ref().and_then(|r| r.last_progress_at),
+            paused_at: None,
+            peer_accepted_at: None,
             declaration: Declaration {
                 source: context.clone(),
                 note: request.note.clone(),
@@ -756,21 +878,10 @@ impl ContinuationData {
         support: ConditionSupport,
     ) -> Result<(), Error> {
         match condition {
-            None => Ok(()),
-            Some(WakeCondition::After { delay_seconds })
-                if (MIN_WAKE_SECONDS..=MAX_WAKE_SECONDS).contains(delay_seconds) =>
-            {
-                Ok(())
-            }
-            Some(WakeCondition::After { .. }) => Err(Error::InvalidArguments),
+            None | Some(WakeCondition::After { .. } | WakeCondition::Command { .. }
+                | WakeCondition::ProcessExit { .. } | WakeCondition::File { .. } | WakeCondition::Http { .. }) => Ok(()),
             Some(WakeCondition::Children { children, .. }) => {
-                if children.is_empty() || children.len() > MAX_CHILDREN {
-                    return Err(Error::InvalidArguments);
-                }
-                for (index, child) in children.iter().enumerate() {
-                    if child.id.trim().is_empty() || children[..index].contains(child) {
-                        return Err(Error::InvalidArguments);
-                    }
+                for child in children {
                     if !match child.kind {
                         ChildKind::NativeAgent => support.native_children,
                         ChildKind::Delegation => support.delegation_children,
@@ -835,7 +946,11 @@ impl ContinuationData {
             Some(WakeCondition::After { delay_seconds }) => delay_seconds,
             _ => MIN_WAKE_SECONDS,
         };
-        record.next_wake_at = Some(now + Duration::seconds(i64::from(delay)));
+        record.next_wake_at = if record.external.is_some() {
+            None
+        } else {
+            Some(now + Duration::seconds(i64::from(delay)))
+        };
         // Stable across scheduler repetitions and serialization/restart.
         record.wake = Some(Wake {
             id: format!(
@@ -849,11 +964,39 @@ impl ContinuationData {
         EndDisposition::StageNote
     }
 
-    pub fn record_wake_progress(&mut self, progressed: bool, director: Option<&str>) {
+    fn external_due(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        let mut due = now;
+        if let Some(last) = self.last_external_admission {
+            due = due.max(last + Duration::seconds(i64::from(MIN_WAKE_SECONDS)));
+        }
+        if let Some(record) = self.current.as_ref().filter(|r| r.empty_wakes > 0) {
+            if let Some(at) = record.declaration.yielded_at {
+                let index = (record.empty_wakes as usize).min(EMPTY_WAKE_DELAYS.len() - 1);
+                due = due.max(at + Duration::seconds(i64::from(EMPTY_WAKE_DELAYS[index])));
+            }
+        }
+        due
+    }
+
+    pub fn record_wake_progress(&mut self, progressed: bool, waited: bool, director: Option<&str>) {
         let Some(record) = self.current.as_mut() else { return };
-        record.empty_wakes = if progressed { 0 } else { record.empty_wakes.saturating_add(1) };
+        if progressed {
+            record.last_progress_at = record.declaration.yielded_at;
+            self.last_progress = None;
+            self.external_credits_used = 0;
+            record.empty_wakes = 0;
+        } else if waited && self.external_credits_used < EXTERNAL_WAIT_CREDITS {
+            self.external_credits_used += 1;
+        } else {
+            record.empty_wakes = record.empty_wakes.saturating_add(1);
+        }
         if record.empty_wakes >= STALL_WAKES {
             self.pause(LimitReason::Stall, director);
+        } else if !progressed && !matches!(record.declaration.wake, Some(WakeCondition::Children { .. })) {
+            if let (Some(yielded), Some(next)) = (record.declaration.yielded_at, record.next_wake_at) {
+                let index = (record.empty_wakes as usize).min(EMPTY_WAKE_DELAYS.len() - 1);
+                record.next_wake_at = Some(next.max(yielded + Duration::seconds(i64::from(EMPTY_WAKE_DELAYS[index]))));
+            }
         }
     }
 
@@ -903,7 +1046,10 @@ impl ContinuationData {
         };
         record.limit_reason = None;
         record.limit_notice = None;
+        record.paused_at = None;
+        record.peer_accepted_at = None;
         record.empty_wakes = 0;
+        self.external_credits_used = 0;
         record.revision += 1;
         self.legacy_limit_migrated_at = Some(now);
         if self.approval.as_ref().is_some_and(|approval| approval.decision.is_none()) {
@@ -1002,6 +1148,10 @@ impl ContinuationData {
         }
         let due = record.next_wake_at.is_some_and(|due| now >= due);
         let condition_met = match &record.declaration.wake {
+            _ if record.lost_external() => record.interruption_scheduled(),
+            Some(WakeCondition::Command { .. } | WakeCondition::File { .. }
+                | WakeCondition::Http { .. } | WakeCondition::ProcessExit { .. }) =>
+                record.external.as_ref().is_some_and(|plan| plan.result.is_some()),
             Some(WakeCondition::Children { children, until }) => {
                 let terminal = |child: &ChildRef| {
                     self.child_facts.iter().any(|f| {
@@ -1119,6 +1269,7 @@ impl ContinuationData {
         wake_id: &str,
         attempt: &AttemptIdentity,
         native_message_id: &str,
+        now: DateTime<Utc>,
     ) -> Result<bool, Error> {
         let record = self.current.as_mut().ok_or(Error::StaleWake)?;
         let wake = record
@@ -1159,6 +1310,9 @@ impl ContinuationData {
                 && *runtime_generation == attempt.runtime_generation
                 && message == native_message_id => {}
             _ => return Err(Error::StaleWake),
+        }
+        if record.external.is_some() {
+            self.last_external_admission = Some(now);
         }
         wake.submission = Submission::Accepted {
             attempt: attempt.clone(),
@@ -1276,12 +1430,25 @@ impl ContinuationData {
             previous_limit_notice: record.limit_notice.clone(),
         });
         record.budget_epoch += 1;
-        record.deadline_at = now + Duration::days(1);
+        if record.external.is_none() && !record.lost_external() {
+            record.deadline_at = now + Duration::days(1);
+        }
         record.empty_wakes = 0;
+        self.external_credits_used = 0;
         record.state = Phase::Waiting;
         record.limit_reason = None;
         record.limit_notice = None;
-        record.next_wake_at = Some(now + Duration::seconds(i64::from(MIN_WAKE_SECONDS)));
+        record.paused_at = None;
+        record.peer_accepted_at = None;
+        // Regenerate the synthetic due time after approval, never before the
+        // original deadline. Keep the new epoch's normal submission fence.
+        if record.lost_external() {
+            record.external = None;
+        }
+        record.next_wake_at = match &record.external {
+            Some(plan) => plan.result.as_ref().map(|_| now),
+            None => Some(now + Duration::seconds(i64::from(MIN_WAKE_SECONDS))),
+        };
         record.blocked_reason = None;
         record.wake = Some(Wake {
             id: format!(

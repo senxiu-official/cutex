@@ -204,7 +204,7 @@ fn tick_at(
         }
         Err(e) => return Err(e.into()),
     };
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for event in &page.events {
         let Some(thread) = event.correlation.thread_id.as_deref() else {
             continue;

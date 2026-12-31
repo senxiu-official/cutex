@@ -27,7 +27,7 @@ pub struct Detected {
 
 pub fn detect() -> Detected {
     detect_with(
-        std::env::var(SERVICE_MANAGER_ENV).ok().as_deref(),
+        crate::config::env::var(SERVICE_MANAGER_ENV).ok().as_deref(),
         std::env::var_os("INVOCATION_ID").is_some(),
         cgroup_unit(),
         runtime_host_published(),
@@ -78,7 +78,9 @@ pub(crate) fn parse_cgroup_unit(text: &str) -> Option<String> {
 /// launchd sets `XPC_SERVICE_NAME` to the job label for the processes it
 /// starts.
 fn launchd_label() -> Option<String> {
-    std::env::var("XPC_SERVICE_NAME").ok().filter(|label| label.starts_with(super::launchd::LABEL_PREFIX))
+    std::env::var("XPC_SERVICE_NAME").ok().filter(|label| {
+        label.starts_with(super::launchd::LABEL_PREFIX) || label.starts_with(super::launchd::NEW_LABEL_PREFIX)
+    })
 }
 
 fn runtime_host_published() -> bool {
@@ -97,7 +99,7 @@ pub fn host_view() -> Value {
     json!({
         "kind": detected.kind,
         "unit": detected.unit,
-        "managedInstall": super::layout::Layout::detect().is_some(),
+        "managedInstall": super::layout::Layout::detect_runtime().is_some(),
     })
 }
 

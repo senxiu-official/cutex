@@ -1,6 +1,7 @@
 #[test]
 fn r264_historical_archive_replay_does_not_settle_post_restore_delegations() {
     let f = Fixture::new();
+    let _instance = f.select_instance();
     let mut runtime = Offline {
         stops: 0,
         reject: false,
@@ -20,7 +21,7 @@ fn r264_historical_archive_replay_does_not_settle_post_restore_delegations() {
                 &format!("post-restore-{}", uuid::Uuid::new_v4()),
                 "caller",
             );
-            ask.target_cutex_session_id = "cutex.archive-test".into();
+            ask.target_cutex_session_id = f.id.as_str().into();
             state.create_ask(ask, now).unwrap().0.ask_id
         })
         .unwrap();
@@ -38,9 +39,9 @@ fn r264_runtime_can_write_session_store_and_identity_change_is_fenced() {
         fn prepare(&mut self, _: &CutexSessionRecord, _: bool) -> anyhow::Result<()> {
             Ok(())
         }
-        fn stop_and_verify(&mut self, _: &CutexSessionRecord) -> anyhow::Result<()> {
+        fn stop_and_verify(&mut self, archive_target: &CutexSessionRecord) -> anyhow::Result<()> {
             crate::session::store::with_locked_session_store(&self.path, |sessions| {
-                let record = sessions.sessions.get_mut("cutex.archive-test").unwrap();
+                let record = sessions.sessions.get_mut(&archive_target.cutex_session_id).unwrap();
                 if self.change_identity {
                     record.codex_session_id = Some("other-native".into());
                 } else {
@@ -55,6 +56,7 @@ fn r264_runtime_can_write_session_store_and_identity_change_is_fenced() {
     }
     for change_identity in [false, true] {
         let f = Fixture::new();
+        let _instance = f.select_instance();
         let request = f.request(AgentArchiveOperation::Archive, "runtime-write");
         let result = f.provider.execute_agent_archive(
             &HumanManagementPrincipal::authenticated(),
@@ -68,11 +70,11 @@ fn r264_runtime_can_write_session_store_and_identity_change_is_fenced() {
         let saved = load_cutex_session_store_from_path(&f.path).unwrap();
         if change_identity {
             assert!(result.is_err());
-            assert!(saved.sessions["cutex.archive-test"].is_active());
+            assert!(saved.sessions[f.id.as_str()].is_active());
         } else {
             assert_eq!(result.unwrap().stage, AgentArchiveStage::Committed);
             assert_eq!(
-                saved.sessions["cutex.archive-test"].profile.as_deref(),
+                saved.sessions[f.id.as_str()].profile.as_deref(),
                 Some("current-config")
             );
         }
@@ -82,6 +84,7 @@ fn r264_runtime_can_write_session_store_and_identity_change_is_fenced() {
 #[test]
 fn r264_authorization_precedes_effects_and_historical_receipts() {
     let f = Fixture::new();
+    let _instance = f.select_instance();
     let request = f.request(AgentArchiveOperation::Archive, "authorized-archive");
     let mut runtime = Offline {
         stops: 0,
@@ -107,6 +110,7 @@ fn r264_authorization_precedes_effects_and_historical_receipts() {
 #[test]
 fn r264_action_id_is_bound_to_target_and_operation_in_both_stores() {
     let f = Fixture::new();
+    let _instance = f.select_instance();
     let request = f.request(AgentArchiveOperation::Archive, "bound-archive");
     let mut runtime = Offline {
         stops: 0,
@@ -126,7 +130,7 @@ fn r264_action_id_is_bound_to_target_and_operation_in_both_stores() {
         for change_target in [false, true] {
             let mut changed = request.clone();
             if change_target {
-                changed.review.cutex_session_id = CutexSessionId::new("cutex.other").unwrap();
+                changed.review.cutex_session_id = CutexSessionId::new(format!("{}.other", f.id.as_str())).unwrap();
             } else {
                 changed.review.operation = AgentArchiveOperation::Restore;
             }
@@ -144,9 +148,10 @@ fn r264_action_id_is_bound_to_target_and_operation_in_both_stores() {
 #[test]
 fn r264_soft_restore_keeps_session_thread_profile_and_offline_state() {
     let f = Fixture::new();
+    let _instance = f.select_instance();
     let before = load_cutex_session_store_from_path(&f.path)
         .unwrap()
-        .sessions["cutex.archive-test"]
+        .sessions[f.id.as_str()]
         .clone();
     let mut runtime = Offline {
         stops: 0,
@@ -179,6 +184,7 @@ fn r264_soft_restore_keeps_session_thread_profile_and_offline_state() {
 fn r264_permanent_owner_confirmation_and_agent_denial() {
     for soft_first in [false, true] {
         let f = Fixture::new();
+        let _instance = f.select_instance();
         let mut runtime = Offline {
             stops: 0,
             reject: false,
@@ -192,10 +198,10 @@ fn r264_permanent_owner_confirmation_and_agent_denial() {
         }
         let owner = HumanManagementPrincipal::authenticated();
         let confirmation = f.provider.review_permanent_agent_retirement(&owner, &f.path,
-            &PermanentAgentRetirementReviewRequest { cutex_session_id: CutexSessionId::new("cutex.archive-test").unwrap() }).unwrap();
+            &PermanentAgentRetirementReviewRequest { cutex_session_id: f.id.clone() }).unwrap();
         let mut request = PermanentAgentRetirementRequest {
-            action_id: AgentActionId::new("owner-permanent").unwrap(),
-            cutex_session_id: CutexSessionId::new("cutex.archive-test").unwrap(),
+            action_id: f.action("owner-permanent"),
+            cutex_session_id: f.id.clone(),
             confirmed_name: "wrong".into(),
             confirmation_token: confirmation.confirmation_token,
             expected_revision: confirmation.revision,
@@ -251,12 +257,13 @@ fn r264_permanent_owner_confirmation_and_agent_denial() {
 #[test]
 fn r264_permanent_tombstone_survives_projection_crash() {
     let f = Fixture::new();
+    let _instance = f.select_instance();
     let owner = HumanManagementPrincipal::authenticated();
     let confirmation = f.provider.review_permanent_agent_retirement(&owner, &f.path,
-        &PermanentAgentRetirementReviewRequest { cutex_session_id: CutexSessionId::new("cutex.archive-test").unwrap() }).unwrap();
+        &PermanentAgentRetirementReviewRequest { cutex_session_id: f.id.clone() }).unwrap();
     let request = PermanentAgentRetirementRequest {
-        action_id: AgentActionId::new("permanent-recover").unwrap(),
-        cutex_session_id: CutexSessionId::new("cutex.archive-test").unwrap(),
+        action_id: f.action("permanent-recover"),
+        cutex_session_id: f.id.clone(),
         confirmed_name: "Formal Agent".into(),
         confirmation_token: confirmation.confirmation_token,
         expected_revision: confirmation.revision,
@@ -281,7 +288,7 @@ fn r264_permanent_tombstone_survives_projection_crash() {
         .unwrap();
     let mut sessions = load_cutex_session_store_from_path(&f.path).unwrap();
     sessions.agent_archive_receipts.clear();
-    let record = sessions.sessions.get_mut("cutex.archive-test").unwrap();
+    let record = sessions.sessions.get_mut(f.id.as_str()).unwrap();
     record.archive_state = crate::session::model::CutexSessionArchiveState::Active;
     record.retired_at = None;
     save_cutex_session_store_to_path(&f.path, &sessions).unwrap();
@@ -306,11 +313,12 @@ fn r264_permanent_tombstone_survives_projection_crash() {
 #[test]
 fn r264_permanent_confirmation_expiry_revision_target_and_single_action() {
     for case in ["expired", "revision", "target", "rename", "reuse"] {
-        let f=Fixture::new();
+        let f = Fixture::new();
+        let _instance = f.select_instance();
         let owner=HumanManagementPrincipal::authenticated();
-        let id=CutexSessionId::new("cutex.archive-test").unwrap();
+        let id=f.id.clone();
         let review=f.provider.review_permanent_agent_retirement(&owner,&f.path,&PermanentAgentRetirementReviewRequest { cutex_session_id:id.clone() }).unwrap();
-        let mut request=PermanentAgentRetirementRequest { action_id:AgentActionId::new("token-first").unwrap(), cutex_session_id:id,
+        let mut request=PermanentAgentRetirementRequest { action_id:f.action("token-first"), cutex_session_id:id,
             confirmed_name:review.formal_name,confirmation_token:review.confirmation_token,expected_revision:review.revision };
         let mut runtime=Offline {stops:0,reject:false};
         match case {
@@ -319,12 +327,12 @@ fn r264_permanent_confirmation_expiry_revision_target_and_single_action() {
                 Ok((state,(),true))
             }).unwrap(); }
             "revision" => request.expected_revision+=1,
-            "target" => request.cutex_session_id=CutexSessionId::new("cutex.other").unwrap(),
+            "target" => request.cutex_session_id=CutexSessionId::new(format!("{}.other", f.id.as_str())).unwrap(),
             "rename" => { let mut sessions=load_cutex_session_store_from_path(&f.path).unwrap();
-                sessions.sessions.get_mut("cutex.archive-test").unwrap().formal_agent_name=Some("renamed".into());
+                sessions.sessions.get_mut(f.id.as_str()).unwrap().formal_agent_name=Some("renamed".into());
                 save_cutex_session_store_to_path(&f.path,&sessions).unwrap(); }
             "reuse" => { f.provider.permanently_retire_agent(&owner,&f.path,&request,&mut runtime).unwrap();
-                request.action_id=AgentActionId::new("token-second").unwrap(); }
+                request.action_id=f.action("token-second"); }
             _ => unreachable!(),
         }
         let stops=runtime.stops;
@@ -342,39 +350,44 @@ fn r264_permanent_unfinished_retry_never_stops_a_new_occurrence() {
         fn verify_offline(&mut self,_:&CutexSessionRecord)->anyhow::Result<()> {Ok(())}
     }
     for changed in ["generation", "thread"] {
-        let f=Fixture::new();let owner=HumanManagementPrincipal::authenticated();
+        let f = Fixture::new();
+        let _instance = f.select_instance();
+        let owner=HumanManagementPrincipal::authenticated();
         let review=f.provider.review_permanent_agent_retirement(&owner,&f.path,&PermanentAgentRetirementReviewRequest {
-            cutex_session_id:CutexSessionId::new("cutex.archive-test").unwrap() }).unwrap();
-        let request=PermanentAgentRetirementRequest { action_id:AgentActionId::new("unfinished-permanent").unwrap(),
+            cutex_session_id:f.id.clone() }).unwrap();
+        let request=PermanentAgentRetirementRequest { action_id:f.action("unfinished-permanent"),
             cutex_session_id:review.cutex_session_id,confirmed_name:review.formal_name,
             confirmation_token:review.confirmation_token,expected_revision:review.revision };
         let mut runtime=FailingStop {stops:0};
         let first=f.provider.permanently_retire_agent(&owner,&f.path,&request,&mut runtime).unwrap();
         assert_eq!(first.stage,AgentArchiveStage::Uncertain);assert_eq!(runtime.stops,1);
         let mut sessions=load_cutex_session_store_from_path(&f.path).unwrap();
-        let record=sessions.sessions.get_mut("cutex.archive-test").unwrap();
+        let record=sessions.sessions.get_mut(f.id.as_str()).unwrap();
         let revision=record.durable_revision();
         if changed=="generation" {record.runtime_generation+=1;} else {record.codex_session_id=Some("new-native-thread".into());}
         assert_eq!(record.durable_revision(),revision);
         save_cutex_session_store_to_path(&f.path,&sessions).unwrap();
         assert!(f.provider.permanently_retire_agent(&owner,&f.path,&request,&mut runtime).is_err(),"{changed}");
         assert_eq!(runtime.stops,1,"retry must reject before the stop effect: {changed}");
-        assert!(load_cutex_session_store_from_path(&f.path).unwrap().sessions["cutex.archive-test"].is_active());
+        assert!(load_cutex_session_store_from_path(&f.path).unwrap().sessions[f.id.as_str()].is_active());
         assert_eq!(f.provider.store().snapshot().unwrap().extra["archive_storage_contract_v1"]["minimum_reader_release"],"r264");
     }
 }
 #[test]
 fn r264_permanent_thread_changes_after_authorization_before_transaction_never_stop() {
-    let f=Fixture::new(); let owner=HumanManagementPrincipal::authenticated();
+    let f = Fixture::new();
+    let _instance = f.select_instance();
+    let owner=HumanManagementPrincipal::authenticated();
     let review=f.provider.review_permanent_agent_retirement(&owner,&f.path,&PermanentAgentRetirementReviewRequest {
-        cutex_session_id:CutexSessionId::new("cutex.archive-test").unwrap() }).unwrap();
-    let request=PermanentAgentRetirementRequest { action_id:AgentActionId::new("between-reads-thread-change").unwrap(),
+        cutex_session_id:f.id.clone() }).unwrap();
+    let request=PermanentAgentRetirementRequest { action_id:f.action("between-reads-thread-change"),
         cutex_session_id:review.cutex_session_id,confirmed_name:review.formal_name,
         confirmation_token:review.confirmation_token,expected_revision:review.revision };
     let path=f.path.clone();
+    let id = f.id.clone();
     AFTER_ARCHIVE_AUTHORIZE.with(|hook| *hook.borrow_mut()=Some(Box::new(move || {
         crate::session::store::with_locked_session_store(&path, |sessions| {
-            let record=sessions.sessions.get_mut("cutex.archive-test").unwrap();
+            let record=sessions.sessions.get_mut(id.as_str()).unwrap();
             // Deliberately retain generation and durable revision: only the thread changes.
             record.codex_session_id=Some("changed-after-authorize".into());
             crate::session::store::save_locked_session_store(&path,sessions)
@@ -384,5 +397,5 @@ fn r264_permanent_thread_changes_after_authorization_before_transaction_never_st
     let error=f.provider.permanently_retire_agent(&owner,&f.path,&request,&mut runtime).unwrap_err();
     assert!(error.to_string().contains("archive_confirmation_occurrence_changed"));
     assert_eq!(runtime.stops,0);
-    assert!(load_cutex_session_store_from_path(&f.path).unwrap().sessions["cutex.archive-test"].is_active());
+    assert!(load_cutex_session_store_from_path(&f.path).unwrap().sessions[f.id.as_str()].is_active());
 }

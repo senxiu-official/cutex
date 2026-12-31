@@ -47,6 +47,12 @@ pub fn derive_names(name: &str, check_session: impl FnOnce(&str) -> Result<()>) 
     })
 }
 
+pub(super) fn check_new_name_profile_collision(candidate: &str) -> Result<()> {
+    crate::agent_names::check_profile_collision_with_limit(
+        candidate, PROJECT_NAME_LIMIT, crate::session::store::formal_names,
+    )
+}
+
 fn name_collision<'a>(
     name: &str,
     holders: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -77,6 +83,13 @@ pub fn check_session_name_available<'a>(
 ) -> Result<()> {
     let sessions = sessions.into_iter().collect::<Vec<_>>();
     let normalized = normalized_name(candidate);
+    let owns_name = sessions.iter().any(|record| {
+        own_session == Some(record.cutex_session_id.as_str())
+            && record.formal_agent_name.as_deref().is_some_and(|name| normalized_name(name) == normalized)
+    });
+    if !owns_name {
+        check_new_name_profile_collision(candidate)?;
+    }
     let active = sessions
         .iter()
         .filter_map(|record| {

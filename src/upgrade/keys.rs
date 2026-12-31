@@ -8,10 +8,11 @@
 //!    the second line of `minisign.pub`), committed here: the primary key and
 //!    an offline spare for rotation (generated 2026-10-15). With no key every
 //!    check fails closed (`no_trusted_keys`).
-//! 2. `CUTEX_RELEASE_PUBKEYS` at build time (`;`-separated `RW…` lines) for a
+//! 2. `TETHYS_UNE_RELEASE_PUBKEYS` (fallback `CUTEX_RELEASE_PUBKEYS`) at build time (`;`-separated `RW…` lines) for a
 //!    release build made before the key is committed.
 //!
-//! A debug build (never a release build) also reads `CUTEX_UPGRADE_TEST_PUBKEY`
+//! A debug build (never a release build) also reads `TETHYS_UNE_UPGRADE_TEST_PUBKEY`
+//! (fallback `CUTEX_UPGRADE_TEST_PUBKEY`)
 //! at run time, for end-to-end tests with a test key.
 
 use super::minisign::PublicKey;
@@ -25,7 +26,7 @@ pub const EMBEDDED_PUBLIC_KEYS: &[&str] = &[
     "RWROeG+d2mko0etWv0Aty4m3z61dYl8Bc1IBTlgOoHA7FGhZMg+BfXSa",
 ];
 
-const BUILD_PUBLIC_KEYS: Option<&str> = option_env!("CUTEX_RELEASE_PUBKEYS");
+const BUILD_PUBLIC_KEYS: Option<&str> = crate::option_env_compat!("RELEASE_PUBKEYS");
 pub const TEST_PUBLIC_KEY_ENV: &str = "CUTEX_UPGRADE_TEST_PUBKEY";
 
 fn parse_list(text: &str) -> impl Iterator<Item = PublicKey> + '_ {
@@ -39,7 +40,7 @@ pub fn trusted_keys() -> Vec<PublicKey> {
         keys.extend(parse_list(list));
     }
     if cfg!(debug_assertions) {
-        if let Ok(list) = std::env::var(TEST_PUBLIC_KEY_ENV) {
+        if let Ok(list) = crate::config::env::var(TEST_PUBLIC_KEY_ENV) {
             keys.extend(parse_list(&list).collect::<Vec<_>>());
         }
     }

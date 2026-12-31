@@ -1,4 +1,5 @@
 //! One bounded planner per process. Slow I/O can outlive its caller, never its capacity permit.
+use crate::platform::lock_accounting::checked_operation;
 use anyhow::ensure;
 use serde_json::Value;
 use std::{
@@ -110,7 +111,7 @@ pub fn wait(stream: &TcpStream, job: &Arc<Job>, duration: Duration) -> anyhow::R
             }
             anyhow::bail!("runtime inspection deadline exceeded");
         }
-        std::thread::sleep(Duration::from_millis(20));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(20)));
     }
 }
 

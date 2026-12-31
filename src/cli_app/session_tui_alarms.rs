@@ -181,7 +181,7 @@ fn render(frame: &mut Frame<'_>, model: &Model) {
     ])
     .split(frame.area());
     frame.render_widget(Paragraph::new(theme::tabs(PrimaryPanel::Alarms, frame.area().width)), chunks[0]);
-    frame.render_widget(Paragraph::new(theme::heading("Cutex", "Alarms")), chunks[1]);
+    frame.render_widget(Paragraph::new(theme::heading(cutex::cli::CORE_PRODUCT, "Alarms")), chunks[1]);
     let panes = theme::list_details(chunks[2], true);
     input_policy::render_input(frame, panes.filter, &model.query, " Filter alarms [/] ", model.editing);
     let table = Table::new(
@@ -206,7 +206,7 @@ fn render(frame: &mut Frame<'_>, model: &Model) {
     frame.render_stateful_widget(table, panes.list, &mut state);
     if let Some(area) = panes.details.or_else(|| model.inspect.then_some(chunks[2])) {
         let text = current.map(|a| details(model, a)).unwrap_or_else(|| {
-            "Create with alarm_set (MCP) or cutex alarm set (CLI).".into()
+            "Create with alarm_set (MCP) or tethys-une-core alarm set (CLI).".into()
         });
         frame.render_widget(
             Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::bordered().title(" Alarm details ")),
@@ -272,6 +272,7 @@ mod tests {
             last_error: None,
             last_attempt: None,
             system_notice_data: None,
+            retirement: None,
         }
     }
 
@@ -349,7 +350,7 @@ mod tests {
             assert!(!text.contains("Tasks"), "{text}");
         }
         let text = rendered(160, &model());
-        assert!(text.contains("Cutex Alarms"), "{text}");
+        assert!(text.contains("TethysUNE Core Alarms"), "{text}");
         assert!(text.contains("Alpha") && text.contains("wake standup"), "{text}");
     }
 }

@@ -44,6 +44,7 @@ fn owner_message_and_result_clear_next_up_on_context_before_steer_start_turn_end
     let store=AskStore::at(&root);let now=chrono::Utc::now();
     let (ask_id,delivery_id)=store.with_state(|state| {
         let (ask,_)=state.create_ask(NewAsk {
+            owner_project: None,
             ask_id:None,action_id:"steer-result".into(),
             requester:Requester::Agent{cutex_session_id:"cutex.private".into(),name:None},
             target_cutex_session_id:"cutex.handler".into(),target_name:None,project_id:None,

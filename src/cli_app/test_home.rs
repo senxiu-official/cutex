@@ -13,7 +13,8 @@ pub(crate) struct TestEnvironmentLock;
 pub(crate) struct TestEnvironmentGuard {
     previous_home: Option<OsString>,
     previous_private_test_home: Option<OsString>,
-    previous_instance_home: Option<OsString>,
+    previous_instance_home: [Option<OsString>; 2],
+    previous_private_alias: Option<OsString>,
     _mutex_guard: MutexGuard<'static, ()>,
 }
 
@@ -24,11 +25,24 @@ impl TestEnvironmentLock {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Tests never run inside an independent instance (docs/INSTANCES.md).
-        let previous_instance_home = std::env::var_os("CUTEX_HOME");
-        unsafe { std::env::remove_var("CUTEX_HOME") };
+        let previous_instance_home = cutex::config::env::pair_os("CUTEX_HOME");
+        let [previous_private_alias, previous_private_test_home] =
+            cutex::config::env::pair_os("CUTEX_TEST_PRIVATE_HOME");
+        // Under the shared lock, expose one effective marker to older fixture
+        // code that temporarily overrides only CUTEX_TEST_PRIVATE_HOME.
+        unsafe {
+            for key in cutex::config::env::names("CUTEX_HOME") {
+                std::env::remove_var(key);
+            }
+            if let Some(value) = &previous_private_alias {
+                std::env::set_var("CUTEX_TEST_PRIVATE_HOME", value);
+                std::env::remove_var("TETHYS_UNE_TEST_PRIVATE_HOME");
+            }
+        }
         Ok(TestEnvironmentGuard {
             previous_home: std::env::var_os("HOME"),
-            previous_private_test_home: std::env::var_os("CUTEX_TEST_PRIVATE_HOME"),
+            previous_private_test_home,
+            previous_private_alias,
             previous_instance_home,
             _mutex_guard: mutex_guard,
         })
@@ -46,11 +60,50 @@ impl Drop for TestEnvironmentGuard {
                 Some(value) => std::env::set_var("CUTEX_TEST_PRIVATE_HOME", value),
                 None => std::env::remove_var("CUTEX_TEST_PRIVATE_HOME"),
             }
-            if let Some(value) = self.previous_instance_home.take() {
-                std::env::set_var("CUTEX_HOME", value);
+            match self.previous_private_alias.take() {
+                Some(value) => std::env::set_var("TETHYS_UNE_TEST_PRIVATE_HOME", value),
+                None => std::env::remove_var("TETHYS_UNE_TEST_PRIVATE_HOME"),
+            }
+            for (key, previous) in cutex::config::env::names("CUTEX_HOME")
+                .into_iter().zip(&self.previous_instance_home)
+            {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
             }
         }
     }
+}
+
+/// Isolate fixtures that switch HOME or need stable process-wide stores.
+/// The environment mutex alone cannot protect concurrent default-store readers.
+pub(crate) fn runs_in_private_process(name: &str) -> bool {
+    let root = std::env::temp_dir().join(format!("cli-home-{}", uuid::Uuid::new_v4()));
+    const CHILD: &str = "CUTEX_CLI_FIXTURE_CHILD";
+    if cutex::config::env::var(CHILD).ok().as_deref() != Some(name) {
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(".cutex-test-private-home"), b"CLI test").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("HOME", &root)
+            .env_remove("TETHYS_UNE_TEST_PRIVATE_HOME")
+            .env("CUTEX_TEST_PRIVATE_HOME", &root)
+            .env_remove("TETHYS_UNE_HOME")
+            .env_remove("CUTEX_HOME")
+            .env_remove("TETHYS_UNE_CLI_FIXTURE_CHILD")
+            .env(CHILD, name)
+            .output().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.lines().any(|line|
+                line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+            "isolated CLI test did not pass exactly once: {name}\n{output:?}",
+        );
+        return true;
+    }
+    false
 }
 
 pub(crate) fn environment_lock() -> &'static TestEnvironmentLock {
@@ -163,12 +216,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_guard_restores_both_spellings() {
+        use cutex::config::env::pair_os;
+        const CHILD: &str = "TETHYS_UNE_TEST_GUARD_PROBE";
+        if std::env::var_os(CHILD).is_some() {
+            let markers = pair_os("CUTEX_TEST_PRIVATE_HOME");
+            let roots = pair_os("CUTEX_HOME");
+            {
+                let _guard = environment_lock().lock().unwrap();
+                assert_eq!(pair_os("CUTEX_HOME"), [None, None]);
+                assert_eq!(pair_os("CUTEX_TEST_PRIVATE_HOME"), [None, markers[0].clone()]);
+            }
+            assert_eq!(pair_os("CUTEX_HOME"), roots);
+            assert_eq!(pair_os("CUTEX_TEST_PRIVATE_HOME"), markers);
+            return;
+        }
+        let private = IsolatedTestHome::new("alias-guard").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli_app::test_home::tests::private_guard_restores_both_spellings"])
+            .env(CHILD, "1")
+            .env("CUTEX_HOME", private.root().join("old"))
+            .env("TETHYS_UNE_HOME", "")
+            .env("TETHYS_UNE_TEST_PRIVATE_HOME", private.root())
+            .env_remove("CUTEX_TEST_PRIVATE_HOME")
+            .output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"));
+    }
+
+    #[test]
     fn isolated_home_restores_environment_and_removes_root() {
         let (previous_home, previous_private_test_home, root) = {
             let home = IsolatedTestHome::new("cth").expect("create isolated HOME");
             let previous_home = home._environment_guard.previous_home.clone();
             let previous_private_test_home =
-                home._environment_guard.previous_private_test_home.clone();
+                home._environment_guard.previous_private_alias.clone()
+                    .or_else(|| home._environment_guard.previous_private_test_home.clone());
             assert_eq!(
                 std::env::var_os("HOME").as_deref(),
                 Some(home.root().as_os_str())
@@ -222,7 +304,8 @@ mod tests {
             let home = IsolatedTestHome::new("ctp").expect("create isolated HOME");
             previous_home = Some(home._environment_guard.previous_home.clone());
             previous_private_test_home =
-                Some(home._environment_guard.previous_private_test_home.clone());
+                Some(home._environment_guard.previous_private_alias.clone()
+                    .or_else(|| home._environment_guard.previous_private_test_home.clone()));
             root = Some(home.root().to_path_buf());
             panic!("exercise isolated HOME unwind");
         }));

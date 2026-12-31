@@ -1,6 +1,8 @@
 //! Durable owner decisions are source authority, not a ledger projection.
 //! The sibling database survives a ledger rebuild. Its short file fence orders
 //! decisions and projection writes; it is never held over native/source IO.
+use crate::management::v2::control_timing::http::input::Step as InputStep;
+use crate::platform::lock_accounting::checked_operation;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -23,7 +25,7 @@ pub struct Disposition {
 
 pub(super) struct Guard {
     connection: Option<Connection>,
-    _file: std::fs::File,
+    _file: crate::platform::lock_accounting::runtime::Timed<std::fs::File>,
     path: PathBuf,
 }
 fn parent(path: &Path) -> &Path {
@@ -58,6 +60,7 @@ impl Guard {
         create: bool,
         on_wait: impl FnOnce(),
     ) -> anyhow::Result<Self> {
+        let mut detail = InputStep::DisposalOpen.enter();
         let root = parent(ledger);
         std::fs::create_dir_all(root)?;
         let file = std::fs::OpenOptions::new()
@@ -65,6 +68,8 @@ impl Guard {
             .read(true)
             .write(true)
             .open(root.join("input-dispositions.lock"))?;
+        detail.next(InputStep::DisposalWait);
+        let wait = crate::platform::lock_accounting::runtime::Wait::start();
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => {}
             Err(error) if crate::platform::file_lock::lock_contended(&error) => {
@@ -73,6 +78,8 @@ impl Guard {
             }
             Err(error) => return Err(error.into()),
         }
+        let file = wait.guard(file, "input_disposal");
+        detail.next(InputStep::DisposalOpen);
         let path = root.join("input-dispositions.sqlite3");
         let connection = if create || path.try_exists()? {
             let db = Connection::open(&path)?;
@@ -101,20 +108,41 @@ impl Guard {
         id: &str,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Disposition> {
-        anyhow::ensure!(
-            !session.is_empty() && !id.is_empty() && id.len() <= 4096,
-            "session and inputId must be non-empty bounded identifiers"
-        );
+        self.request_batch(&[(session, id)], now)?;
+        Ok(self.get(session, id)?.expect("durable decision"))
+    }
+
+    /// Commit decisions before the caller removes their ledger projections.
+    /// Replays retain the original decision identity and applied status.
+    pub(super) fn request_batch(
+        &mut self,
+        records: &[(&str, &str)],
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        if records.is_empty() { return Ok(()); }
         if self.connection.is_none() {
             let db = Connection::open(&self.path)?;
             configure(&db)?;
             self.connection = Some(db);
         }
-        self.connection.as_mut().expect("created decision store").execute(
-            "INSERT OR IGNORE INTO owner_dispositions(session,input_id,disposition_id,requested_at) VALUES(?1,?2,?3,?4)",
-            params![session,id,uuid::Uuid::new_v4().to_string(),now.to_rfc3339()])?;
-        self.connection.as_ref().expect("decision store").execute("UPDATE owner_dispositions SET next_check_ms=0 WHERE session=?1 AND input_id=?2 AND applied_at IS NULL",params![session,id])?;
-        Ok(self.get(session, id)?.expect("durable decision"))
+        let tx = self.connection.as_mut().expect("created decision store").transaction()?;
+        let timestamp = now.to_rfc3339();
+        {
+            let mut request = tx.prepare(
+                "INSERT INTO owner_dispositions(session,input_id,disposition_id,requested_at) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(session,input_id) DO UPDATE SET next_check_ms=0
+                 WHERE applied_at IS NULL AND next_check_ms<>0",
+            )?;
+            for &(session, id) in records {
+                anyhow::ensure!(
+                    !session.is_empty() && !id.is_empty() && id.len() <= 4096,
+                    "session and inputId must be non-empty bounded identifiers"
+                );
+                request.execute(params![session, id, uuid::Uuid::new_v4().to_string(), timestamp])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
     fn pending(&self) -> anyhow::Result<Vec<Disposition>> {
         let Some(db) = &self.connection else {
@@ -292,12 +320,7 @@ fn settle_missing(session: &str, id: &str) -> Result<bool, String> {
     }
     let bus =
         super::agent_bus_state::agent_bus_message_repository().map_err(|e| format!("{e:#}"))?;
-    if bus
-        .snapshot_by_message_id(id)
-        .map_err(|e| format!("{e:#}"))?
-        .is_some()
-    {
-        super::input_ledger_bus::dismiss_id_with(bus, session, id, Utc::now())?;
+    if super::input_ledger_bus::dismiss_id_with(bus, session, id, Utc::now())?.is_some() {
         return Ok(true);
     }
     let store = crate::asks::store::AskStore::open_default().map_err(|e| format!("{e:#}"))?;
@@ -337,7 +360,7 @@ pub(super) fn ensure_started() {
                         }
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(250)));
             })
         {
             eprintln!("cutex observation expiry: thread not started: {error}");
@@ -356,7 +379,7 @@ pub(super) fn ensure_started() {
                 }
                 #[cfg(test)]
                 drop(_test_worker_guard);
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(500)));
             })
         {
             eprintln!("cutex owner disposal: thread not started: {error}");
@@ -395,6 +418,7 @@ pub(super) fn requested_ids_at<'a>(
     session: &str,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let _detail = InputStep::DisposalRead.enter();
     let mut requested = std::collections::BTreeSet::new();
     if !parent(path)
         .join("input-dispositions.sqlite3")
@@ -422,7 +446,10 @@ pub fn check_submission(
     {
         return Ok(());
     }
-    let ids=crate::asks::store::AskStore::open_default()?.project_snapshot(|state|->anyhow::Result<Vec<String>> {
+    let state = crate::asks::store::AskStore::open_default()?.submission_rows(
+        session, &submission.message_id, submission.attempt.map(|_| submission.asks.as_slice()),
+    )?;
+    let ids = (|| -> anyhow::Result<Vec<String>> {
         if let Some(n)=submission.attempt {
             submission.asks.iter().map(|id| {
                 let ask=state.asks.get(id).ok_or_else(||anyhow::anyhow!("request source no longer exists"))?;
@@ -436,7 +463,7 @@ pub fn check_submission(
             Ok(state.events.values().find(|event|event.native_message_id==submission.message_id&&event.cutex_session_id==session)
                 .map(|event|event.delivery_ids.clone()).unwrap_or_else(||vec![submission.message_id.clone()]))
         }
-    })??;
+    })()?;
     check(session, ids.iter().map(String::as_str))
 }
 
@@ -453,15 +480,14 @@ pub fn check_envelope(
     {
         return Ok(());
     }
-    let ids = crate::asks::store::AskStore::open_default()?.project_snapshot(|state| {
-        state
+    let state = crate::asks::store::AskStore::open_default()?.submission_rows(session, &envelope.message.id, None)?;
+    let ids = state
             .events
             .values()
             .find(|event| {
                 event.native_message_id == envelope.message.id && event.cutex_session_id == session
             })
             .map(|event| event.delivery_ids.clone())
-            .unwrap_or_default()
-    })?;
+            .unwrap_or_default();
     check(session, ids.iter().map(String::as_str))
 }

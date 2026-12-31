@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { writeFileSync, readFileSync, existsSync } from 'node:fs';
-import { install, kimiMain, privateKimi, connect, poll, delay, READ_ONLY_HOOK } from './harness.mjs';
+import { install, kimiMain, privateKimi, connect, poll, delay, READ_ONLY_HOOK, READ_ONLY_TOOLS } from './harness.mjs';
+import { KimiRuntime, verifyReadOnlyHook } from '../src/runtime.mjs';
 
 if (install) process.env.KIMI_INSTALL_ROOT ??= install;
 const { startServer } = install ? await import('../src/server.mjs') : {};
@@ -47,7 +48,7 @@ test('a turn streams text, completes, and its history and token usage are kept',
   const started = await client.request('thread/start', {});
   assert.equal(started.modelProvider, 'kimi');
   assert.equal(started.model, 'mock/k');
-  const turnId = await send(client, threadId, 'hello there');
+  const turnId = await send(client, threadId, 'hello there', { clientUserMessageId: 'owner-one' });
   const done = await turnDone(client, turnId);
   assert.equal(done.params.turn.status, 'completed');
   const deltas = client.notifications.filter(n => n.method === 'item/agentMessage/delta' && n.params.turnId === turnId).map(n => n.params.delta).join('');
@@ -55,6 +56,7 @@ test('a turn streams text, completes, and its history and token usage are kept',
   const read = await client.request('thread/read', { threadId, includeTurns: true });
   const turn = read.thread.turns.find(entry => entry.id === turnId);
   assert.deepEqual(turn.items.map(item => item.type), ['userMessage', 'agentMessage']);
+  assert.equal(turn.items[0].clientId, 'owner-one');
   assert.equal(turn.items[1].text, 'echo: hello there');
   const usage = await poll(() => client.notifications.filter(n => n.method === 'thread/tokenUsage/updated'), list => list.length >= 1, 'token usage');
   assert.equal(usage.at(-1).params.tokenUsage.last.inputTokens, 100);
@@ -98,6 +100,22 @@ test('Bash waits for the owner; the pinned Kimi uses different workspace edit po
   assert.match(bash.aggregatedOutput, /done/);
 });
 
+test('workspace-write never approves a Kimi edit and refuses a shell request without asking', { skip: !install, timeout: 120000 }, async t => {
+  const kimi = await privateKimi(t, { label: 'workspace-never' });
+  const { client, threadId } = await adapter(t, kimi, { approvalPolicy: 'never', sandboxMode: 'workspace-write' });
+  await client.request('thread/start', {});
+  const notes = join(kimi.dirs.cwd, 'notes.txt');
+  writeFileSync(notes, 'alpha\nbeta\n');
+  const edit = await send(client, threadId, 'CALL Edit {"path":"notes.txt","old_string":"beta","new_string":"gamma"}');
+  await turnDone(client, edit);
+  const edited = (await client.request('thread/read', { threadId, includeTurns: true })).thread.turns.find(turn => turn.id === edit);
+  assert.equal(readFileSync(notes, 'utf8'), 'alpha\ngamma\n', JSON.stringify(edited.items));
+  const shell = await send(client, threadId, 'CALL Bash {"command":"echo x > shell.txt"}');
+  await turnDone(client, shell);
+  assert.equal(existsSync(join(kimi.dirs.cwd, 'shell.txt')), false);
+  assert.equal(client.requests.length, 0);
+});
+
 test('read-only: Write, Edit and any shell command are refused before they run, nobody is asked; reads still work', { skip: !install, timeout: 120000 }, async t => {
   const kimi = await privateKimi(t, { label: 'readonly', config: READ_ONLY_HOOK });
   const { client, threadId } = await adapter(t, kimi, { sandboxReadOnly: true });
@@ -123,14 +141,44 @@ test('read-only: Write, Edit and any shell command are refused before they run, 
   assert.equal(existsSync(join(kimi.dirs.cwd, 'y.txt')), false);
 });
 
-test('read-only without the hook: the adapter still declines every ask (no owner prompt)', { skip: !install, timeout: 120000 }, async t => {
+test('read-only refuses a broken hook launcher', () => {
+  assert.throws(() => verifyReadOnlyHook(join(process.cwd(), randomUUID()), {}), /self-check failed/);
+});
+
+test('read-only cutex MCP approval requires the injected server, exact catalog and agreeing identities', async () => {
+  const name = 'mcp__cutex__agent_list';
+  const runtime = Object.assign(Object.create(KimiRuntime.prototype), {
+    sessionId: 'one', turnId: 'turn', turnController: new AbortController(), cutexTools: new Set([name]),
+    cutexServer: { name: 'cutex' }, projection: { tools: new Map() },
+    permissions: { policy: () => 'denied' }, projectUpdate() {},
+  });
+  const decide = async fields => (await runtime.permission({ sessionId: 'one',
+    toolCall: { title: name, toolCallId: 'call', ...fields },
+    options: [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'reject_once', optionId: 'deny' }],
+  })).outcome.optionId;
+  assert.equal(await decide({}), 'allow');
+  for (const fields of [{ title: 'mcp__cutex__other' }, { title: 'mcp__cutex__x__run' },
+    { serverName: 'other' }, { tool: 'other' }, { source: 'builtin' }]) assert.equal(await decide(fields), 'deny');
+  runtime.projection.tools.set('call', { name, acpIdentity: { server: 'other' } });
+  assert.equal(await decide({}), 'deny');
+  runtime.projection.tools.clear();
+  runtime.cutexServer = null;
+  assert.equal(await decide({}), 'deny');
+});
+
+test('read-only without the hook: native allowlist also blocks unprompted writes', { skip: !install, timeout: 120000 }, async t => {
   const kimi = await privateKimi(t, { label: 'readonly-ask' });
+  const config = join(kimi.dirs.kimiHome, 'config.toml');
+  writeFileSync(config, readFileSync(config, 'utf8').replace('[tools]', `[tools]\nenabled = ${JSON.stringify(READ_ONLY_TOOLS)}`));
   const { client, threadId } = await adapter(t, kimi, { sandboxReadOnly: true });
   await client.request('thread/start', {});
   const turnId = await send(client, threadId, 'CALL Bash {"command":"echo z > z.txt"}');
   await turnDone(client, turnId);
   assert.equal(client.requests.length, 0);
   assert.equal(existsSync(join(kimi.dirs.cwd, 'z.txt')), false);
+  const write = await send(client, threadId, 'CALL Write {"path":"w.txt","content":"blocked"}');
+  await turnDone(client, write);
+  assert.equal(existsSync(join(kimi.dirs.cwd, 'w.txt')), false);
 });
 
 test('a declined Bash does not run; TodoList is the turn plan', { skip: !install, timeout: 120000 }, async t => {
@@ -209,7 +257,7 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAY
 test('cutex MCP tools run without an ask; approval policy never refuses without asking; reasoning streams', { skip: !install, timeout: 120000 }, async t => {
   const kimi = await privateKimi(t, { label: 'mcp', models: [{ alias: 'mock/k', model: 'mock-kimi', capabilities: ['tool_use', 'thinking'] }] });
   const mcp = { name: 'cutex', command: process.execPath, args: [fileURLToPath(new URL('./fake-cutex-mcp.mjs', import.meta.url))], env: [] };
-  const { client, threadId } = await adapter(t, kimi, { mcpServers: [mcp], approvalPolicy: 'never' });
+  const { client, threadId } = await adapter(t, kimi, { mcpServers: [mcp], cutexTools: ['mcp__cutex__agent_list'], approvalPolicy: 'never', sandboxMode: 'workspace-write' });
   await client.request('thread/start', {});
   const turnId = await send(client, threadId, 'CALL cutex:agent_list {}');
   const done = await turnDone(client, turnId);
@@ -225,6 +273,8 @@ test('cutex MCP tools run without an ask; approval policy never refuses without 
   await turnDone(client, refused);
   assert.equal(client.requests.length, 0);
   assert.equal(existsSync(join(kimi.dirs.cwd, 'never.txt')), false);
+  const denied = (await client.request('thread/read', { threadId, includeTurns: true })).thread.turns.find(turn => turn.id === refused).items;
+  assert.equal(denied.find(item => item.type === 'commandExecution').error.code, 'acp_policy_workspace_tool');
   const think = await send(client, threadId, 'THINK');
   await turnDone(client, think);
   const reasoning = client.notifications.filter(n => n.method === 'item/reasoning/textDelta' && n.params.turnId === think).map(n => n.params.delta).join('');

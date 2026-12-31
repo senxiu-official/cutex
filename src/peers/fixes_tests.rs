@@ -54,6 +54,7 @@ fn inbound(asks: &AskStore, mut ask: AskRecord, peer: &store::Peer) -> AskRecord
         label: "alpha".into(),
     };
     ask.peer_inbound = Some(model::Inbound {
+        hourly_exempt: false,
         dead_letters: vec![],
         queued_at: None,
         result_undeliverable: false,
@@ -101,6 +102,12 @@ fn disabled_deleted_and_unpaired_mirrors_reach_terminal_and_wake_waiters() {
         ("removedByPeer", InterruptReason::RemovedByPeer),
     ] {
         let (peers, asks, ask, peer) = fixture();
+        // The wait resolves the Director store through the default instance.
+        // Keep that read in this fixture's root (the ask store is root/runtime/asks).
+        let root = asks.dir().ancestors().nth(2).expect("fixture instance root");
+        let _selection = crate::config::instance::scoped_test_selection(
+            crate::config::instance::Selection::Custom(root.to_path_buf()),
+        );
         match change {
             "peerDisabled" => peers
                 .with(|s| {
@@ -149,6 +156,11 @@ fn disabled_deleted_and_unpaired_mirrors_reach_terminal_and_wake_waiters() {
 
 #[test]
 fn identity_and_version_mismatch_hold_then_expire_even_without_transport() {
+    if crate::test_support::test_runs_in_private_home(
+        "peers::fixes_tests::identity_and_version_mismatch_hold_then_expire_even_without_transport",
+    ) {
+        return;
+    }
     for (status, hold) in [
         ("identityChanged", Hold::PeerIdentityChanged),
         ("versionMismatch", Hold::PeerVersionMismatch),
@@ -403,6 +415,7 @@ fn local_intermediaries_inherit_maximum_peer_hops_through_parent_chain() {
         label: "alpha".into(),
     };
     incoming.peer_inbound = Some(model::Inbound {
+        hourly_exempt: false,
         dead_letters: vec![],
         queued_at: None,
         result_undeliverable: false,
@@ -451,7 +464,9 @@ fn semantic_event_rejection_dead_letters_are_bounded_and_never_requeued() {
             });
         })
         .unwrap();
-        worker::dead_letter(&peers, &asks, &peer, &ask.ask_id, code).unwrap();
+        let pending = asks.snapshot().unwrap();
+        let sent = &pending.asks[&ask.ask_id].peer_inbound.as_ref().unwrap().peer_deliveries;
+        worker::dead_letter(&peers, &asks, &peer, &ask.ask_id, code, sent).unwrap();
         let state = asks.snapshot().unwrap();
         let i = state.asks[&ask.ask_id].peer_inbound.as_ref().unwrap();
         assert!(i.peer_deliveries.is_empty());
@@ -474,7 +489,7 @@ fn semantic_event_rejection_dead_letters_are_bounded_and_never_requeued() {
         }
     })
     .unwrap();
-    worker::dead_letter(&peers, &asks, &peer, &ask.ask_id, "ask_not_found").unwrap();
+    worker::dead_letter(&peers, &asks, &peer, &ask.ask_id, "ask_not_found", &[]).unwrap();
     assert_eq!(
         asks.snapshot().unwrap().asks[&ask.ask_id]
             .peer_inbound

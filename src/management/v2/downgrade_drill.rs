@@ -16,7 +16,7 @@ fn write(path: &Path, value: &serde_json::Value) {
 #[ignore = "requires CUTEX_R257_DOWNGRADE_FIXTURE under private TEMP; produces a retained synthetic fixture"]
 fn write_synthetic_upgraded_home_for_older_binary_drill() {
     let root = std::path::PathBuf::from(
-        std::env::var_os("CUTEX_R257_DOWNGRADE_FIXTURE").expect("explicit fixture root"),
+        crate::config::env::var_os("CUTEX_R257_DOWNGRADE_FIXTURE").expect("explicit fixture root"),
     );
     assert!(root.starts_with(std::env::temp_dir()));
     assert!(root
@@ -169,7 +169,7 @@ fn write_synthetic_upgraded_home_for_older_binary_drill() {
 fn verify_public_015_download_with_embedded_release_keys() {
     use sha2::Digest;
     let root = std::path::PathBuf::from(
-        std::env::var_os("CUTEX_R257_PUBLIC_BASELINE").expect("explicit public asset directory"),
+        crate::config::env::var_os("CUTEX_R257_PUBLIC_BASELINE").expect("explicit public asset directory"),
     );
     let keys: Vec<_> = crate::upgrade::keys::EMBEDDED_PUBLIC_KEYS
         .iter()
@@ -189,7 +189,7 @@ fn verify_public_015_download_with_embedded_release_keys() {
     );
     assert_eq!(value["cutex"]["release"], "0.1.5");
     let platform =
-        std::env::var("CUTEX_R257_PUBLIC_PLATFORM").unwrap_or_else(|_| "windows-x64".into());
+        crate::config::env::var("CUTEX_R257_PUBLIC_PLATFORM").unwrap_or_else(|_| "windows-x64".into());
     let asset = &value["cutex"]["artifacts"][&platform];
     let name = asset["name"].as_str().unwrap();
     assert!(name.starts_with("cutex-0.1.5-") && !name.contains('/') && !name.contains('\\'));
@@ -211,7 +211,7 @@ fn verify_public_015_download_with_embedded_release_keys() {
 #[ignore = "run after r257_downgrade_smoke.py on the explicit synthetic upgraded fixture"]
 fn reopen_fixture_after_older_binary_writes() {
     let root = std::path::PathBuf::from(
-        std::env::var_os("CUTEX_R257_DOWNGRADE_FIXTURE").expect("explicit fixture root"),
+        crate::config::env::var_os("CUTEX_R257_DOWNGRADE_FIXTURE").expect("explicit fixture root"),
     );
     assert!(root.starts_with(std::env::temp_dir()));
     assert!(root

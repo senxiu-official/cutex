@@ -33,6 +33,70 @@ class ActivationFixes(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(value), encoding='utf-8')
 
+    @staticmethod
+    def create_bus(db):
+        db.executescript("""
+            CREATE TABLE hot_store_meta(store, format_version, verified);
+            INSERT INTO hot_store_meta VALUES ('agent_bus', 1, 1);
+            CREATE TABLE hot_store_rows(store, collection, row_key, value_json);
+        """)
+
+    def test_service_v2_rollback_counts_committed_pending_and_stale_held_and_blocks_previous(self):
+        directory = self.root / 'runtime/management-v2'
+        directory.mkdir(parents=True)
+        database = directory / 'management-state.sqlite3'
+        deploy = types.SimpleNamespace(home=self.root, plan={
+            'orderedAutomaticInput': {'previous': True, 'target': True}})
+        command = [sys.executable, '-B', preflight.__file__, '--service-notices-home', str(self.root)]
+        self.assertEqual(subprocess.run(command, capture_output=True).returncode, 1)
+        self.assertFalse(database.exists())
+        with closing(sqlite3.connect(database)) as db:
+            db.execute('PRAGMA journal_mode=WAL')
+            self.create_bus(db)
+            db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            for i, (recipient, version, state) in enumerate([
+                    ('b', 2, 'pending'), ('a', 2, 'pending'), ('a', 2, 'pending'),
+                    ('a', 2, 'stale_held'), ('a', 1, 'stale_held'), ('a', 1, 'pending'), ('a', 2, 'delivered'), ('b', 2, 'quarantined')]):
+                key = f'service-change-{i}'
+                payload = dict(type='SERVICE_CHANGED', schemaVersion=version, private='do-not-print')
+                row = dict(snapshot=dict(toCutexSessionId=recipient, state=state, messageId=key,
+                                         content=json.dumps(payload)),
+                           canonicalEnvelope=dict(id=key, toCutexSessionId=recipient,
+                                                  controlType='cutex.services.changed.v1', controlPayload=payload))
+                db.execute("INSERT INTO hot_store_rows VALUES ('agent_bus','message',?,?)",
+                           (key, json.dumps(row).encode()))
+            db.execute("INSERT INTO hot_store_rows VALUES ('agent_bus','message','ordinary',?)", (b'{}',))
+            self.assertEqual(preflight.pending_service_v2(database), {})
+            db.commit()
+            def stamps():
+                return {p.name: (p.stat().st_mtime_ns, p.stat().st_size) for p in directory.iterdir()}
+            before = stamps()
+            preflight.ordered_input_preflight(deploy)
+            deploy.plan['serviceNoticeV2'] = {'previous': True, 'target': False}
+            preflight.ordered_input_preflight(deploy, previous=True)
+            with self.assertRaisesRegex(RuntimeError, 'stale_held'):
+                preflight.ordered_input_preflight(deploy)
+            deploy.plan['serviceNoticeV2'] = {'previous': 'yes'}
+            with self.assertRaisesRegex(RuntimeError, 'malformed compatibility flag'):
+                preflight.ordered_input_preflight(deploy, previous=True)
+            deploy.plan['serviceNoticeV2'] = {'previous': False}
+            with self.assertRaisesRegex(RuntimeError, '"a": 3, "b": 1'):
+                preflight.ordered_input_preflight(deploy, previous=True)
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 4, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {'pendingServiceV2': {'a': 3, 'b': 1}, 'total': 4})
+            self.assertNotIn('do-not-print', result.stdout + result.stderr)
+            self.assertEqual(before, stamps())
+            db.execute("DELETE FROM hot_store_rows")
+            db.commit()
+        preflight.ordered_input_preflight(deploy, previous=True)
+        self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("UPDATE hot_store_meta SET verified=0")
+            db.commit()
+        with self.assertRaisesRegex(RuntimeError, 'cannot verify'):
+            preflight.ordered_input_preflight(deploy, previous=True)
+
     def test_ordered_downgrade_checks_daemon_and_pinned_inbox(self):
         management = self.root / 'runtime/management-v2'
         management.mkdir(parents=True)
@@ -40,6 +104,7 @@ class ActivationFixes(unittest.TestCase):
         external.mkdir()
         with closing(sqlite3.connect(management / 'management-state.sqlite3')) as daemon, closing(
                 sqlite3.connect(external / 'state.sqlite3')) as adapter:
+            self.create_bus(daemon)
             daemon.execute('CREATE TABLE automatic_input_publications(batch TEXT)')
             daemon.execute("INSERT INTO automatic_input_publications VALUES ('ordered-auto-fixture')")
             daemon.commit()

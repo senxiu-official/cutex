@@ -11,45 +11,36 @@ use std::sync::OnceLock;
 
 static INSTANCE_ID: OnceLock<String> = OnceLock::new();
 
-const FILE_NAME: &str = "instance-id";
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PEER_FIXTURE_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
 
-fn valid(id: &str) -> bool {
+pub(crate) fn valid(id: &str) -> bool {
     id.len() >= 8 && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn load_or_create(path: &std::path::Path) -> anyhow::Result<String> {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        let id = text.trim();
-        if valid(id) {
-            return Ok(id.to_string());
-        }
-    }
-    let id = format!("ci-{}", uuid::Uuid::new_v4().simple());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // Write-then-rename; a concurrent first start that wins keeps its id.
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&temp, format!("{id}\n"))?;
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if valid(text.trim()) {
-            let _ = std::fs::remove_file(&temp);
-            return Ok(text.trim().to_string());
-        }
-    }
-    std::fs::rename(&temp, path)?;
-    Ok(id)
+fn load_or_create(user: &std::path::Path, data: &std::path::Path) -> anyhow::Result<String> {
+    crate::config::identity::ensure_instance_id(user, data)
 }
 
 /// This cutex home's instance id (`ci-<32 hex>`), created on first use.
 pub fn instance_id() -> String {
+    #[cfg(test)]
+    if let Some(id) = PEER_FIXTURE_ID.with(|value| value.borrow().clone()) {
+        return id;
+    }
     INSTANCE_ID
         .get_or_init(|| {
             if cfg!(test) {
                 return "ci-test-instance".to_string();
             }
             let result = crate::config::paths::config_dir()
-                .and_then(|dir| load_or_create(&dir.join(FILE_NAME)));
+                .and_then(|dir| {
+                    let user = crate::config::paths::home_dir()
+                        .ok_or_else(|| anyhow::anyhow!("cannot resolve OS user home"))?;
+                    load_or_create(&user, &dir)
+                });
             match result {
                 Ok(id) => id,
                 Err(error) => {
@@ -90,13 +81,15 @@ mod tests {
     #[test]
     fn instance_id_is_created_once_and_reused() {
         let dir = std::env::temp_dir().join(format!("cutex-instance-{}", uuid::Uuid::new_v4()));
-        let path = dir.join(FILE_NAME);
-        let first = load_or_create(&path).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join(".tethys-une");
+        let path = data.join("instance-id");
+        let first = load_or_create(&dir, &data).unwrap();
         assert!(first.starts_with("ci-") && valid(&first), "{first}");
-        assert_eq!(load_or_create(&path).unwrap(), first);
+        assert_eq!(load_or_create(&dir, &data).unwrap(), first);
         std::fs::write(&path, "garbage id with spaces").unwrap();
-        let replaced = load_or_create(&path).unwrap();
-        assert!(valid(&replaced));
+        assert!(load_or_create(&dir, &data).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "garbage id with spaces");
         assert_eq!(instance_id(), "ci-test-instance");
         std::fs::remove_dir_all(dir).unwrap();
     }

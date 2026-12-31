@@ -1,4 +1,5 @@
 //! Explicit browser-only authority; never broadens ordinary Management routes.
+use crate::platform::lock_accounting::checked_operation;
 use super::{model::*, state::DesktopIdentity};
 use crate::http::server::SimpleHttpRequest;
 use crate::management::server::ManagementRequestContext;
@@ -54,12 +55,12 @@ pub fn desktop(request: &SimpleHttpRequest, root: Option<&str>) -> Result<Deskto
         return Err(RelayError::new("permission_denied"));
     }
     if let Some(token) = crate::management::listeners::current_client_token() {
-        if !token.still_valid_uncached() {
+        if !token.try_valid_uncached().map_err(|_| RelayError::new("persistence_unavailable"))? {
             return Err(RelayError::new("permission_denied"));
         }
         return Ok(DesktopIdentity {
             id: format!("client:{}", token.token_id),
-            valid: Arc::new(move || token.still_valid_uncached()),
+            valid: Arc::new(move || token.try_valid_uncached()),
         });
     }
     // Identity is a digest, never a raw Management credential. The running
@@ -70,7 +71,7 @@ pub fn desktop(request: &SimpleHttpRequest, root: Option<&str>) -> Result<Deskto
     );
     Ok(DesktopIdentity {
         id,
-        valid: Arc::new(|| true),
+        valid: Arc::new(|| Ok(true)),
     })
 }
 
@@ -159,10 +160,10 @@ fn live_fence(request: &SimpleHttpRequest, port: u16) -> Result<serde_json::Valu
             .ok_or_else(denied)?;
         headers.push_str(&format!("{key}: {value}\r\n"));
     }
-    let mut socket = TcpStream::connect_timeout(
+    let mut socket = checked_operation!(Http, TcpStream::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         Duration::from_millis(500),
-    )
+    ))
     .map_err(|_| unavailable())?;
     socket
         .set_read_timeout(Some(Duration::from_secs(1)))

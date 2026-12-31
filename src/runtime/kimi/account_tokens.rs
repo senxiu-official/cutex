@@ -132,7 +132,7 @@ pub fn ensure_fresh(account: &AccountRef) -> Result<Freshness, TokenError> {
     let usable = |stored: &Stored| !stored.access.is_empty() && !stored.refresh.is_empty();
     let check = || -> Result<Option<Stored>, TokenError> {
         let stored = read_stored(&path).ok_or_else(logged_out)?;
-        if !usable(&stored) {
+        if !usable(&stored) || kimi_accounts::refresh_rejected(&path, &stored.refresh) {
             return Err(logged_out());
         }
         Ok(due(&stored, now()).then_some(stored))
@@ -147,7 +147,22 @@ pub fn ensure_fresh(account: &AccountRef) -> Result<Freshness, TokenError> {
     }
     let _file_lock = RefreshLock::acquire(&account.home, &account.slot).map_err(|error| TokenError::Unavailable(format!("{error:#}")))?;
     let Some(stored) = check()? else { return Ok(Freshness::Fresh) };
-    match refresh(account, &stored.refresh) {
+    let result = refresh(account, &stored.refresh);
+    let check_rotation = || -> Result<bool, TokenError> {
+        let current = read_stored(&path).ok_or_else(|| TokenError::Unavailable("cannot re-read the Kimi credential".into()))?;
+        if !usable(&current) {
+            return Err(logged_out());
+        }
+        if current.refresh == stored.refresh && current.access == stored.access {
+            return Ok(false);
+        }
+        redaction::remember(&account.account_id, [current.access.as_str(), current.refresh.as_str()]);
+        if current.expires_at <= now() || kimi_accounts::refresh_rejected(&path, &current.refresh) {
+            return Err(TokenError::Unavailable("the Kimi credential changed during refresh; retry".into()));
+        }
+        Ok(true)
+    };
+    match result {
         Ok(fresh) => {
             let access = fresh.get("access_token").and_then(Value::as_str).unwrap_or("").to_string();
             let refresh_token = fresh.get("refresh_token").and_then(Value::as_str).unwrap_or("").to_string();
@@ -169,24 +184,29 @@ pub fn ensure_fresh(account: &AccountRef) -> Result<Freshness, TokenError> {
             // Fingerprints first: a reader never sees a value the ledger lacks.
             redaction::remember(&account.account_id, [stored.access.as_str(), stored.refresh.as_str(), access.as_str(), refresh_token.as_str()]);
             let bytes = serde_json::to_vec_pretty(&Value::Object(next)).map_err(|_| TokenError::Unavailable("encode the refreshed Kimi credential".into()))?;
+            if matches!(check_rotation(), Ok(true)) {
+                return Ok(Freshness::Fresh);
+            }
             crate::config::atomic::write_private_bytes_atomic(&path, &bytes).map_err(|error| TokenError::Unavailable(format!("store the refreshed Kimi credential: {error:#}")))?;
             Ok(Freshness::Refreshed)
         }
-        Err(RefreshFailure::Unauthorized) => {
-            // Kimi's own rule: a rejected refresh token is a logout (tombstone),
-            // so no process of the account retries it.
-            redaction::remember(&account.account_id, [stored.access.as_str(), stored.refresh.as_str()]);
-            let tombstone = json!({
-                "access_token": "", "refresh_token": "", "expires_at": 0, "expires_in": 0,
-                "scope": stored.raw.get("scope").and_then(Value::as_str).unwrap_or(""),
-                "token_type": stored.raw.get("token_type").and_then(Value::as_str).unwrap_or(""),
-            });
-            if let Ok(bytes) = serde_json::to_vec_pretty(&tombstone) {
-                let _ = crate::config::atomic::write_private_bytes_atomic(&path, &bytes);
+        Err(failure) => {
+            let mut rotated = check_rotation();
+            if matches!(failure, RefreshFailure::Unauthorized) && !matches!(rotated, Ok(true)) {
+                std::thread::sleep(Duration::from_secs(1));
+                rotated = check_rotation();
             }
+            if rotated? {
+                return Ok(Freshness::Fresh);
+            }
+            if let RefreshFailure::Transient(message) = failure {
+                return Err(TokenError::Unavailable(format!("the Kimi token refresh failed: {message}")));
+            }
+            redaction::remember(&account.account_id, [stored.access.as_str(), stored.refresh.as_str()]);
+            kimi_accounts::mark_refresh_rejected(&path, &stored.refresh)
+                .map_err(|_| TokenError::Unavailable("cannot record the Kimi login status".into()))?;
             Err(TokenError::LoggedOut(format!("the Kimi account {} must log in again (the token refresh was rejected)", account.account_id)))
         }
-        Err(RefreshFailure::Transient(message)) => Err(TokenError::Unavailable(format!("the Kimi token refresh failed: {message}"))),
     }
 }
 
@@ -287,7 +307,7 @@ fn refresh(account: &AccountRef, refresh_token: &str) -> Result<Value, RefreshFa
             return Ok(data);
         }
         let code = data.get("error").and_then(Value::as_str).unwrap_or("");
-        if status == 401 || status == 403 || code == "invalid_grant" {
+        if matches!(status, 400 | 401) && code == "invalid_grant" {
             return Err(RefreshFailure::Unauthorized);
         }
         last = format!("HTTP {status}");
@@ -428,6 +448,7 @@ mod tests {
         let home = kimi_accounts::account_home(&account.id).unwrap();
         near_expiry(&home, "fake-access-gen1-0123456789", "fake-refresh-gen1-0123456789");
         let reference = AccountRef { account_id: account.id.clone(), home: home.clone(), slot: "kimi-code".into() };
+        assert_eq!(oauth_host(&reference).unwrap(), host);
         // Four agents start at once (and a Kimi-side holder of the lock would wait too).
         let outcomes: Vec<_> = (0..4)
             .map(|_| {
@@ -452,11 +473,94 @@ mod tests {
         for value in ["fake-access-gen1-0123456789", "fake-refresh-gen1-0123456789", "fake-access-gen2-0123456789", "fake-refresh-gen2-0123456789"] {
             assert!(ledger.contains(&redaction::Fingerprint::of(value).unwrap()), "{value}");
         }
-        // A rejected refresh token is Kimi's logout: a tombstone, never retried.
         near_expiry(&home, "fake-access-stale-0123456789", "fake-refresh-stale-0123456789");
+        let path = home.join("credentials/kimi-code.json");
+        let before = std::fs::read(&path).unwrap();
         assert!(matches!(ensure_fresh(&reference), Err(TokenError::LoggedOut(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(kimi_accounts::account_credential_state(&account.id).unwrap().state_name(), "revoked");
         assert!(matches!(ensure_fresh(&reference), Err(TokenError::LoggedOut(_))));
         assert_eq!(fake.rejected.load(Ordering::SeqCst), 1);
+        near_expiry(&home, "fake-access-gen2-0123456789", "fake-refresh-gen2-0123456789");
+        assert_eq!(kimi_accounts::account_credential_state(&account.id).unwrap().state_name(), "loggedIn");
+        assert_eq!(ensure_fresh(&reference), Ok(Freshness::Refreshed));
+    }
+
+    #[test]
+    fn refresh_preserves_usable_peer_rotation_and_recovers_unusable_writes() {
+        #[derive(Clone, Copy, Debug)]
+        enum PeerWrite { Unchanged, Usable, Delayed, LoggedOut, Unreadable, Expired }
+        const SUCCESS: &str = r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#;
+        const REJECTED: &str = r#"{"error":"invalid_grant"}"#;
+        let home_guard = crate::profiles::lifecycle::tests::TestHome::new();
+        let account = logged_in_account("Rotation");
+        let home = kimi_accounts::account_home(&account.id).unwrap();
+        let reference = AccountRef { account_id: account.id, home: home.clone(), slot: "kimi-code".into() };
+        let path = home.join("credentials/kimi-code.json");
+        for (status, body, peer_write) in [
+            (403, "gateway", PeerWrite::Unchanged), (401, "{}", PeerWrite::Unchanged),
+            (400, r#"{"error":"invalid_client"}"#, PeerWrite::Unchanged),
+            (401, REJECTED, PeerWrite::Usable), (401, REJECTED, PeerWrite::Delayed),
+            (403, "gateway", PeerWrite::Usable), (200, SUCCESS, PeerWrite::Usable),
+            (200, SUCCESS, PeerWrite::LoggedOut), (200, SUCCESS, PeerWrite::Unreadable),
+            (200, SUCCESS, PeerWrite::Expired),
+        ] {
+            near_expiry(&home, "old-access", "old-refresh");
+            let before = std::fs::read(&path).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let host = format!("http://{}", listener.local_addr().unwrap());
+            let _env = EnvGuard::set(&[("CUTEX_TEST_PRIVATE_HOME", home_guard.root().to_str().unwrap()), (crate::profiles::kimi::TEST_OAUTH_HOST_ENV, &host)]);
+            assert_eq!(oauth_host(&reference).unwrap(), host);
+            let peer_home = home.clone();
+            let peer = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                let peer_path = peer_home.join("credentials/kimi-code.json");
+                match peer_write {
+                    PeerWrite::Unchanged | PeerWrite::Delayed => {}
+                    PeerWrite::Usable => near_expiry(&peer_home, "peer-access", "peer-refresh"),
+                    PeerWrite::LoggedOut => near_expiry(&peer_home, "", ""),
+                    PeerWrite::Unreadable => std::fs::write(peer_path, b"{").unwrap(),
+                    PeerWrite::Expired => std::fs::write(peer_path, br#"{"access_token":"expired","refresh_token":"expired","expires_at":1}"#).unwrap(),
+                }
+                write!(stream, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+                if matches!(peer_write, PeerWrite::Delayed) {
+                    drop(reader);
+                    drop(stream);
+                    std::thread::sleep(Duration::from_millis(200));
+                    near_expiry(&peer_home, "peer-access", "peer-refresh");
+                }
+            });
+            let result = ensure_fresh(&reference);
+            peer.join().unwrap();
+            match peer_write {
+                PeerWrite::Usable | PeerWrite::Delayed => {
+                    assert_eq!(result, Ok(Freshness::Fresh), "{peer_write:?}");
+                    assert_eq!(read_stored(&path).unwrap().refresh, "peer-refresh");
+                }
+                PeerWrite::Unchanged => {
+                    assert!(matches!(result, Err(TokenError::Unavailable(_))));
+                    assert_eq!(std::fs::read(&path).unwrap(), before);
+                }
+                PeerWrite::LoggedOut | PeerWrite::Unreadable | PeerWrite::Expired => {
+                    assert_eq!(result, Ok(Freshness::Refreshed), "{peer_write:?}");
+                    let saved = read_stored(&path).unwrap();
+                    assert_eq!(saved.access, "new-access");
+                    assert_eq!(saved.refresh, "new-refresh");
+                    assert!(!due(&saved, now()));
+                }
+            }
+            assert!(kimi_accounts::read_credential_state(&path).usable());
+            assert!(!path.with_extension("refresh-rejected").exists());
+        }
     }
 }

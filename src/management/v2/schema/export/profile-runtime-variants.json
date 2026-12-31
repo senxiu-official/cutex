@@ -47,6 +47,26 @@
         "id": { "$ref": "#/$defs/variantId" },
         "runtime": { "$ref": "#/$defs/runtime" },
         "primary": { "type": "boolean", "description": "The profile's own runtime (cliKind); never removable; its defaults are the profile's model settings." },
+        "device": {
+          "enum": ["account", "nativeHome", "unknown"],
+          "description": "Optional on Profile detail. Installation ID scope for a new managed launch with the selected default Native. account means private to this Profile, nativeHome means shared home, unknown means unverified. Existing pinned processes and public OS properties are outside this field."
+        },
+        "fingerprint": {
+          "type": "object",
+          "description": "Read-only Codex projection on GET Profile detail only. Describes new managed launches on the selected default, never a live process, pinned session or observed request. Does not generate missing IDs.",
+          "required": ["installationId", "installationIdSource", "shared", "telemetry", "telemetryScope", "disabledChannels", "userAgent", "runtimeVersion"],
+          "additionalProperties": false,
+          "properties": {
+            "installationId": {"oneOf": [{"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}, {"const": "notGeneratedYet"}, {"type": "null"}]},
+            "installationIdSource": {"enum": ["profile", "nativeHome", "unknown"]},
+            "shared": {"type": ["boolean", "null"]},
+            "telemetry": {"enum": ["off", "on", "unknown"]},
+            "telemetryScope": {"enum": ["managed", "unknown"]},
+            "disabledChannels": {"type": "array", "items": {"enum": ["analytics", "statsig", "otel", "feedback", "startupUpdateCheck"]}},
+            "userAgent": {"type": ["string", "null"], "description": "Null if process-specific parts cannot be inferred reliably."},
+            "runtimeVersion": {"type": ["string", "null"]}
+          }
+        },
         "defaults": { "$ref": "#/$defs/defaults" },
         "inUse": { "type": "integer", "minimum": 0, "description": "Non-retired sessions bound to this variant (primary: plus pre-r265 sessions of the profile)." },
         "models": {
@@ -134,7 +154,7 @@
     },
     "launchBinding": {
       "type": "object",
-      "description": "Session resource launchBinding: frozen at creation, never re-resolved; no secret. Absent on sessions created before r265.",
+      "description": "Session resource launchBinding: captures the selected profile, runtime variant and credential reference. A supported Personal Assistant profile switch updates the binding with the profile while retaining its pinned runtime. No secret. May be absent on older sessions.",
       "required": ["profileId", "variantId", "runtime", "credential", "model", "reasoningEffort", "runtimePackageVersion", "boundAt"],
       "properties": {
         "profileId": { "type": "string" },

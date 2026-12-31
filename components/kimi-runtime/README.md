@@ -1,177 +1,211 @@
-# Optional Kimi Code adapter — kimi-r5
+# kimi-runtime: Kimi Code agents in cutex
 
-The signed adapter archive uses cutex's `external-runtime-root-v1` interface and a separately installed upstream CLI. The detailed guide is maintained in this
-repository, outside the immutable adapter archive; componentGuideUrl links here.
+`kimi-runtime` is an optional cutex component that runs agents on
+[Kimi Code](https://www.npmjs.com/package/@moonshot-ai/kimi-code) (`kimi acp`). The
+component is a small adapter written in JavaScript. It does not contain Node.js, Kimi Code,
+node-pty or ripgrep: you install those yourself on the host that runs cutex, and cutex checks
+them before it uses the adapter. Release archives exist for Linux x64 and Windows x64.
 
 ## What ships
 
-Only our `src/`, `component.json`, `external-runtime.json`, minimal ESM
-`package.json`, LICENSE and NOTICE. This README is not included in the archive. No Node, upstream CLI,
-node_modules, node-pty or ripgrep is redistributed. Development dependencies,
-tests and build tools are excluded by the packager. The source checkout's ws
-dev dependency is for tests; the published package metadata has no dependencies.
+The archive contains only the adapter's `src/*.mjs`, `component.json`,
+`external-runtime.json`, a minimal `package.json` (no dependencies), `LICENSE` and `NOTICE`.
+This README, tests and development dependencies are not in the archive.
 
-`external-runtime.json` is the `cutex/external-runtime/v1` detection
-contract: an absolute npm prefix, exact upstream/ws package versions, a known
-relative JS entry, Node requirements and optional native/tool checks. The daemon
-passes the resolved prefix as `KIMI_INSTALL_ROOT`; it runs the real JS entry through an
-absolute Node executable rather than an npm shim or a shell command string.
+`external-runtime.json` tells cutex what the adapter needs: an npm prefix with the exact
+package versions below, the Kimi Code entry file inside that prefix, the Node.js range and the
+extra Kimi checks (ripgrep and node-pty). cutex passes the prefix to the adapter as
+`KIMI_INSTALL_ROOT` and starts Kimi's JavaScript entry with an absolute Node executable, never
+through an npm shim or a shell command line.
 
 ## Prerequisites
 
-- Stable Node 24.x >=24.9.0; recommended/test target24.21.0. Both adapters use
-  `node:sqlite`; r2's existing Node rules and session pins stay unchanged.
-- User-installed Kimi Code 2.3.3 and ws8.22.0 in one versioned npm prefix.
-- A loadable node-pty dependency for the configured Node, and ripgrep visible to the daemon (or an explicit rg path).
+On the host that runs cutex, for the same OS user:
 
-The install prefix must contain `node_modules/@moonshot-ai/kimi-code/dist/main.mjs` and the package metadata listed by the
-contract. Install a new version into a new prefix; configuring it changes only
-new agents. Never overwrite or rename the old r2 component directories. Normal
-npm installation is a user action; the cutex adapter builder/installer runs no
-npm, lifecycle hooks, login or model requests.
+- **Node.js 24.9.0 or later in the 24 series** (`>=24.9.0 <25`; 24.21.0 is the recommended and
+  tested version). Node must provide `node:sqlite`, which standard Node 24 builds do.
+- **Kimi Code 2.3.3 and ws 8.22.0** installed together in one npm prefix
+  (`@moonshot-ai/kimi-code@2.3.3`, `ws@8.22.0`). The prefix must contain
+  `node_modules/@moonshot-ai/kimi-code/dist/main.mjs`.
+- **node-pty** loadable from that Kimi Code installation with the Node you configure.
+- **ripgrep**, as an executable named `rg` (Linux) or `rg.exe` (Windows). Kimi looks up `rg`
+  by name on its PATH, so a link to it must keep that name.
+- A way to sign in: a Kimi account (device-code login in the desktop) or an account with a
+  Kimi / Moonshot API key.
+
+Use a new prefix for each Kimi Code version. Existing agents keep the prefix, Node and ripgrep
+they were started with and check them again at every start, so do not upgrade a prefix in
+place. Removing the component never deletes your npm prefix. cutex never runs npm, package
+install scripts, a Kimi login or a model request while installing or checking the component.
 
 ## Linux x64 setup
 
-Install Node24.21.0 first. Use a versioned prefix owned by the daemon's account:
+Install Node.js 24 first. Then, as the user that runs cutex:
 
 ```sh
+sudo apt-get install build-essential python3 ripgrep     # Debian / Ubuntu
 prefix="$HOME/.local/share/cutex-external/kimi/2.3.3"
 npm install --prefix "$prefix" @moonshot-ai/kimi-code@2.3.3 ws@8.22.0
-# cutex 0.2.1 interface; configure paths on the target daemon host.
 cutex component configure kimi-runtime --external-root "$prefix" --node "$(command -v node)" --rg "$(command -v rg)"
 ```
 
-On Ubuntu/Debian, install prerequisites with
-`sudo apt-get install build-essential python3 ripgrep`. Do not use
-`--ignore-scripts`: node-pty's normal install tries a prebuild then node-gyp.
-It is optional, so npm may succeed even if its native build failed. Verify load:
+Do not pass `--ignore-scripts`: node-pty's install step tries a prebuilt binary and otherwise
+compiles it with node-gyp (which needs the compiler and Python above). npm can finish even when
+that native build failed, so check that node-pty loads:
 
 ```sh
 node -e 'const p=require(process.argv[1]); if(typeof p.spawn!=="function") throw Error("node-pty unavailable")' "$prefix/node_modules/node-pty"
 rg --version
-# If the optional native install failed, fix compiler/Python prerequisites first:
+# If node-pty did not load, fix the compiler/Python prerequisites, then:
 npm rebuild --prefix "$prefix" node-pty
 ```
 
-This load test does not spawn a PTY or run Kimi. A user Kimi cache is not the
-same as cutex's per-agent private KIMI_CODE_HOME; ensure daemon-visible rg.
+This check only loads the module; it does not start a terminal or Kimi.
 
 ## Windows x64 setup (PowerShell)
 
-Install Node24.21.0 first. Use the account that runs the daemon:
+Install Node.js 24 and ripgrep first (`Get-Command rg.exe` must find it). Then, as the user that
+runs cutex:
 
 ```powershell
 $prefix = Join-Path $env:LOCALAPPDATA 'cutex-external/kimi/2.3.3'
 npm install --prefix $prefix '@moonshot-ai/kimi-code@2.3.3' 'ws@8.22.0'
-# cutex 0.2.1 interface; use the actual Node executable, not a node.cmd shim.
 cutex component configure kimi-runtime --external-root $prefix --node (Get-Command node.exe).Source --rg (Get-Command rg.exe).Source
 ```
 
-Install ripgrep and confirm `Get-Command rg.exe` finds it. Windows normally uses
-the node-pty prebuild. If native loading fails, use the tested Node version and
-follow node-pty's compiler/Build Tools instructions rather than ignoring the
-failure. Check with:
+Pass the real `node.exe`, not a `node.cmd` shim. Windows normally uses node-pty's prebuilt
+binary. If it does not load, use the recommended Node version and follow node-pty's Build Tools
+instructions. Check it with:
 
 ```powershell
 node -e 'const p=require(process.argv[1]); if(typeof p.spawn!=="function") throw Error("node-pty unavailable")' "$prefix/node_modules/node-pty"
 rg --version
 ```
 
-Then install the small component through the desktop or
-`cutex component install kimi-runtime` and check `cutex component status kimi-runtime`.
-Installing/configuring the adapter does not replace Profile credentials or
-upstream login. In a remote-host desktop, all paths and commands refer to that
-host, not the desktop machine.
+## Install the component
 
-## Missing prerequisites and existing sessions
-
-The cutex 0.2.1 daemon contract exposes needsUser details for missing/invalid
-prefix, wrong vendor/catalog/ws version and missing/unsupported Node, plus missing rg and a missing/unloadable node-pty binding. Show
-expected/actual versions, the target host, paths and actionable install/retry
-steps. The desktop must provide configuration and detection actions; a static
-refresh does not configure a prefix. An interactive shell's PATH may differ
-from the service/GUI daemon's PATH, so explicit paths are preferred.
-
-The existing bundled r2 layout remains valid for its pinned sessions. A new
-r3 selection affects new sessions only. Store resolved paths and versions in
-new session bindings; if an external package is upgraded in place, report the
-changed dependency on restart rather than silently rebinding it. Removing or
-updating an adapter does not delete profiles, histories or pinned versions.
-
-## Deterministic source-only build
-
-From a clean committed checkout with Python3.11+ and Git (no Node/npm needed):
+On a managed cutex install:
 
 ```sh
-bash components/kimi-runtime/build.sh linux-x64 kimi-r5 /tmp/adapter-out
+cutex component install kimi-runtime
+cutex component status kimi-runtime
 ```
 
-PowerShell7:
+On a managed install of a cutex you built from source, take the adapter from your checkout
+instead (the path must be absolute):
 
-```powershell
-./components/kimi-runtime/build.ps1 windows-x64 kimi-r5 <out-dir>
+```sh
+cutex component install kimi-runtime --from-source <absolute cutex checkout>
 ```
 
-Public CI passes `PYTHON` explicitly and uses the same three-argument build
-entrypoint. Both targets contain identical platform-neutral source bytes;
-platform/commit/build information is outside the tar. Entries are sorted regular
-USTAR files, owner0:0, mode0644, fixed mtime1735689600, LF committed bytes;
-gzip has no name or timestamp. The archive, SHA256SUMS and BUILD-INFO use the
-existing component artifact naming. Existing output names are never replaced.
-Public/private kits reuse one canonical released archive per identity/platform;
-local milestone builds are review fixtures, not published canonical assets.
+In the desktop, open **Settings › Agent programs** and use **Install** for Kimi.
+When dependencies are missing, the component card shows what is missing and lets you enter the
+npm prefix, Node and ripgrep paths.
 
-The four-argument offline r2 recipe is not accepted here. Never repack old r2
-bytes under the same version. The source checkout's runtime behavior tests
-still use explicit upstream installs and private test homes; no real keys are
-needed for the mock-provider tests.
+Installing selects the adapter for new Kimi agents only when every check passes; otherwise it
+reports that it needs you, with the expected and actual versions and paths. Fix the problem,
+then run `cutex component configure kimi-runtime ...` (to change paths) or
+`cutex component check kimi-runtime` (to check again), and install again. `configure` and
+`check` never select the adapter themselves.
+
+Without explicit paths, cutex looks for the prefix in `CUTEX_KIMI_INSTALL_ROOT`, then
+`KIMI_INSTALL_ROOT`; for Node in `CUTEX_KIMI_NODE`, then the PATH of the cutex service; for
+ripgrep in `CUTEX_KIMI_RG`, then that PATH. A service often has a different PATH from your
+interactive shell, so explicit paths are more reliable. `--clear-external-root`,
+`--clear-node` and `--clear-rg` remove a configured path.
+
+With a desktop connected to a remote host, every path and command above refers to that host.
+Installing the component does not sign in to Kimi and does not change account credentials.
 
 ## What each agent gets
 
-Each agent has its own private `KIMI_CODE_HOME`, `HOME`, XDG directories and
-temp directory under its cutex state directory. cutex writes that home's
-`config.toml` again at every start. It holds:
+Each Kimi agent has its own private `KIMI_CODE_HOME`, `HOME`, XDG directories
+(`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`) and temporary directory
+under its cutex state directory. cutex rewrites `config.toml` in that home at every start of the
+agent. It contains:
 
-- the provider: a stored or env API key named by `api_key_env`, or a Kimi
-  account's managed provider;
-- the models;
-- `[[permission.rules]]` (parsed but not applied by Kimi 2.3.3);
-- for a read-only agent, a `[[hooks]]` `PreToolUse` entry that refuses every
-  tool outside the read set (no writes, no shell commands);
-- `[tools] disabled = [CronCreate, CronList, CronDelete, AskUserQuestion]`;
-- `[watch] enabled = false`;
-- `telemetry = false`.
+- the provider: the account's API key (stored in cutex, or an environment variable of the cutex
+  service) or the Kimi account's provider, and the models;
+- `default_permission_mode = "manual"`, `telemetry = false`, `auto_session_title = false` and
+  `[watch] enabled = false`;
+- `[tools] disabled = ["CronCreate", "CronList", "CronDelete", "AskUserQuestion"]` (cutex alarms
+  are the scheduler, and cutex agents do not stop a turn to ask a question);
+- `[[permission.rules]]` (Kimi Code 2.3.3 reads but does not apply them);
+- for a read-only agent: `[tools].enabled` with the read-only tool set and a `PreToolUse` hook
+  that refuses every other tool. The adapter tests the hook command before it starts Kimi; if
+  that self-check fails, the agent does not start.
 
-The launch also sets `KIMI_CODE_WATCH=0`, `KIMI_DISABLE_TELEMETRY=1`,
-`KIMI_DISABLE_CRON=1`, `KIMI_CODE_NO_AUTO_UPDATE=1` and
-`KIMI_CODE_REGION_MARKER=off`.
+Every Kimi process also gets `KIMI_CODE_WATCH=0`, `KIMI_DISABLE_TELEMETRY=1`,
+`KIMI_DISABLE_CRON=1`, `KIMI_CODE_NO_AUTO_UPDATE=1` and `KIMI_CODE_REGION_MARKER=off`.
 
-cutex's instructions go into the agent's private `KIMI_CODE_HOME/AGENTS.md`.
-This covers `# Cutex`, the user AGENTS.md, file references and project memory.
-Project `AGENTS.md` and `.kimi-code/AGENTS.md` files are Kimi's own, so cutex
-does not inject them a second time.
+cutex writes its instructions to `AGENTS.md` in the agent's `KIMI_CODE_HOME`: the `# Cutex`
+section (when enabled), your user AGENTS.md, file reference rules and, for project members,
+project memory (at most 64 KiB). Kimi reads the project's own `AGENTS.md` / `agents.md` and
+`.kimi-code/AGENTS.md` itself, so cutex does not add them again.
 
-Kimi has no OS sandbox. cutex maps the agent's settings onto Kimi's modes:
+## Permissions
 
-| cutex | Kimi |
+Kimi Code has no OS sandbox. The adapter starts every session in Kimi's `default` mode and
+answers Kimi's permission requests according to the agent's cutex settings:
+
+| cutex sandbox / approval | Result |
 |---|---|
-| workspace-write (default) | mode `default`: workspace reads/edits run; commands and anything else ask the owner |
-| read-only | mode `default` + deny `Write`/`Edit` |
-| full access + approval never | mode `auto` (never asks) |
-| full access + another approval policy | mode `yolo` (asks only for sensitive cases) |
-| approval `never` with another sandbox | asks are refused at once (no prompt) |
+| workspace-write (default), approval asks | Kimi runs workspace reads and edits; other actions ask the owner |
+| workspace-write, approval `never` | file edits verified to be inside the workspace are approved; other requests are refused without a prompt |
+| read-only | only the read-only tool set runs; anything else is refused before it runs, never asked |
+| full access, approval asks | same as workspace-write: Kimi runs workspace reads and edits; other actions ask the owner |
+| full access, approval `never` | every request is approved |
 
-The cutex MCP tools (`mcp__cutex__*`) are always pre-approved.
+A request for a cutex tool is approved without asking only when its exact name is in the
+catalog of the `cutex` MCP server that cutex injected for this agent. Plan reviews reach the
+owner as an approval ("Kimi asks to carry out its plan").
 
-Kimi treats the nearest ancestor with `.git` as the project root. It reads
-instructions, skills and MCP files on every level down to the cwd. If that
-root is above the agent's folder and its `.git` is not a repository (for
-example an empty `.git` in a home directory), cutex refuses to start the
-agent. Make the agent's folder a git repository, or remove the stray `.git`.
+## Project root
+
+Kimi treats the nearest ancestor folder that contains `.git` as the project root and reads
+instruction, skill and MCP files on every level from there down to the agent's folder. If that
+root is above the agent's folder and its `.git` is not a repository (for example an empty `.git`
+in a home directory), cutex refuses to start the agent. Make the agent's folder a git
+repository (`git init`) or remove the stray `.git`. For folders that cutex creates for an agent
+(agents without a folder, quick chats and other workspaces cutex allocates), cutex adds an empty `.git` in that
+case, so Kimi's root stays in the agent's folder.
+
+## What works
+
+Supported: streaming turns, approvals, interruption, model and effort changes, image input (for
+models that accept images), fork, revert, delete, context usage and billing usage. Messages that
+arrive while a turn runs are delivered in the next turn (no steering). Not available: plan mode,
+compaction, goals, review, side chats and thread search.
+
+## Build the archive
+
+From a clean, committed checkout with Git and Python 3.9 or later (no Node or npm needed):
+
+```sh
+bash components/kimi-runtime/build.sh linux-x64 <version> <out-dir>
+```
+
+```powershell
+./components/kimi-runtime/build.ps1 windows-x64 <version> <out-dir>
+```
+
+`<version>` must equal `version` in `component.json`. `build.ps1` needs PowerShell 7 and uses
+`$env:PYTHON`, `py -3` or `python3`; `build.sh` uses `$PYTHON` or `python3`. Both platforms get
+identical bytes: sorted USTAR entries, owner 0:0, mode 0644, a fixed mtime, committed LF bytes
+and a gzip stream without name or timestamp. The output is
+`component-kimi-runtime-<version>-<platform>.tar.gz`,
+`SHA256SUMS-component-kimi-runtime-<platform>` and
+`BUILD-INFO-component-kimi-runtime-<platform>.json`; existing files are never overwritten.
 
 ## Tests
 
-`node --test test/*.test.mjs` drives the real pinned Kimi Code against the
-scripted offline mock (`test/mock-llm.mjs`). Set `KIMI_INSTALL_ROOT` to an npm
-prefix holding `@moonshot-ai/kimi-code@2.3.3`. The tests use no key or network,
-only private homes.
+The tests drive a real Kimi Code 2.3.3 installation against a scripted offline mock provider
+(`test/mock-llm.mjs`). They use private temporary homes and need no API key or network.
+
+```sh
+cd components/kimi-runtime
+npm ci
+KIMI_PRODUCT_INSTALL=/absolute/path/to/kimi-prefix node --test test/*.test.mjs
+```
+
+`KIMI_PRODUCT_INSTALL` is an npm prefix containing `@moonshot-ai/kimi-code@2.3.3`.

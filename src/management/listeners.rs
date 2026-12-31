@@ -6,6 +6,7 @@
 //! Remote (non-loopback) listeners accept only Management client / device
 //! tokens; see `docs/research/cutex-mobile-api.md` in cutex-desktop.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
@@ -97,6 +98,20 @@ pub fn set_current_connection(info: Option<ConnectionInfo>) {
     CONNECTION.with(|cell| *cell.borrow_mut() = info);
 }
 
+/// Dispatch an authenticated remote request carried over a local connection.
+pub(crate) fn with_remote_request<T>(peer: SocketAddr, dispatch: impl FnOnce() -> T) -> T {
+    struct RestoreConnection(Option<ConnectionInfo>);
+    impl Drop for RestoreConnection {
+        fn drop(&mut self) {
+            set_current_connection(self.0.take());
+        }
+    }
+
+    let _restore = RestoreConnection(current_connection());
+    set_current_connection(Some(ConnectionInfo { remote: true, peer }));
+    dispatch()
+}
+
 /// The client / device token that authenticated the current request.
 pub fn current_client_token() -> Option<VerifiedClientToken> {
     CLIENT_TOKEN.with(|cell| cell.borrow().clone())
@@ -126,18 +141,32 @@ pub fn active_remote_listeners() -> Vec<SocketAddr> {
 /// `http://<ip>:<port>` per active remote listener, then the MagicDNS name
 /// for each Tailscale listener port (when known).
 pub fn pairing_urls() -> Vec<String> {
+    mobile_pairing_urls(true)
+}
+
+/// Tailnet is an opt-in carrier for phone enrollment.
+pub(crate) fn mobile_pairing_urls(include_tailnet: bool) -> Vec<String> {
     let active = active_remote_listeners();
+    let name = MAGIC_DNS_NAME.lock().ok().and_then(|name| name.clone());
+    pairing_urls_for(&active, name.as_deref(), include_tailnet)
+}
+
+fn pairing_urls_for(
+    active: &[SocketAddr],
+    magic_dns_name: Option<&str>,
+    include_tailnet: bool,
+) -> Vec<String> {
     let mut urls: Vec<String> = active
         .iter()
         .filter(|socket| !socket.ip().is_unspecified())
+        .filter(|socket| include_tailnet || !is_tailnet_pairing_ip(socket.ip()))
         .map(|socket| match socket.ip() {
             IpAddr::V4(ip) => format!("http://{ip}:{}", socket.port()),
             IpAddr::V6(ip) => format!("http://[{ip}]:{}", socket.port()),
         })
         .collect();
-    let name = MAGIC_DNS_NAME.lock().ok().and_then(|name| name.clone());
-    if let Some(name) = name {
-        for socket in &active {
+    if let Some(name) = magic_dns_name.filter(|_| include_tailnet) {
+        for socket in active {
             if is_tailscale_ip(socket.ip()) {
                 let url = format!("http://{name}:{}", socket.port());
                 if !urls.contains(&url) {
@@ -147,6 +176,13 @@ pub fn pairing_urls() -> Vec<String> {
         }
     }
     urls
+}
+
+fn is_tailnet_pairing_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => is_tailscale_ip(ip),
+        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
 }
 
 pub(crate) fn is_tailscale_ip(ip: IpAddr) -> bool {
@@ -300,7 +336,7 @@ pub fn cors_preflight_headers(origin: Option<&str>) -> String {
         return base;
     }
     format!(
-        "{base}Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, If-Match, Last-Event-ID, Range, If-Range, Accept-Encoding, If-None-Match, X-Cutex-Read-Priority, X-Cutex-Session-Avatar-Pictures\r\nAccess-Control-Max-Age: 600\r\n"
+        "{base}Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, If-Match, Last-Event-ID, Range, If-Range, Accept-Encoding, If-None-Match, X-Cutex-Read-Priority, X-Cutex-Control-Pending, X-Cutex-Interrupt-Receipt, X-Cutex-Repeat-Grant, X-Cutex-Client, X-Cutex-Build, X-Cutex-Client-State, X-Cutex-Session-Avatar-Pictures, X-Cutex-Chunk-SHA256\r\nAccess-Control-Max-Age: 600\r\n"
     )
 }
 
@@ -438,11 +474,11 @@ impl StoppableListener {
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(ACCEPT_POLL)
+                            checked_operation!(RetrySleep, std::thread::sleep(ACCEPT_POLL))
                         }
                         Err(error) => {
                             eprintln!("\x1b[33mwarning:\x1b[0m management API accept failed on {socket}: {error}");
-                            std::thread::sleep(ACCEPT_POLL);
+                            checked_operation!(RetrySleep, std::thread::sleep(ACCEPT_POLL));
                         }
                     }
                 }
@@ -457,7 +493,7 @@ impl StoppableListener {
     /// Stop accepting, wait for the accept thread, release the socket.
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = self.handle.join();
+        let _ = checked_operation!(ThreadWait, self.handle.join());
     }
 }
 
@@ -604,7 +640,7 @@ fn tailscale_listener_loop(port: u16, serve: fn(TcpStream, ConnectionInfo, Conne
                 };
             }
         }
-        std::thread::sleep(backoff);
+        checked_operation!(RetrySleep, std::thread::sleep(backoff));
     }
 }
 
@@ -632,7 +668,7 @@ fn tailscale_output(args: &[&str]) -> anyhow::Result<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command.output().context("run tailscale")?;
+    let output = checked_operation!(ProcessStart, command.output()).context("run tailscale")?;
     if !output.status.success() {
         anyhow::bail!(
             "tailscale {} failed: {}",
@@ -665,6 +701,32 @@ fn tailscale_dns_name() -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_pairing_only_includes_tailnet_when_requested() {
+        let addresses = [
+            "100.64.0.2:24270".parse().unwrap(),
+            "10.0.0.5:24270".parse().unwrap(),
+            "[fd7a:115c:a1e0::1]:24270".parse().unwrap(),
+            "[fd12::1]:24270".parse().unwrap(),
+            "0.0.0.0:24270".parse().unwrap(),
+        ];
+        let name = Some("home.test-tailnet.ts.net");
+        assert_eq!(
+            pairing_urls_for(&addresses, name, false),
+            ["http://10.0.0.5:24270", "http://[fd12::1]:24270"]
+        );
+        assert_eq!(
+            pairing_urls_for(&addresses, name, true),
+            [
+                "http://100.64.0.2:24270",
+                "http://10.0.0.5:24270",
+                "http://[fd7a:115c:a1e0::1]:24270",
+                "http://[fd12::1]:24270",
+                "http://home.test-tailnet.ts.net:24270",
+            ]
+        );
+    }
 
     #[test]
     fn tls_transport_clone_retains_shared_bulk_and_open_permits() {
@@ -842,7 +904,7 @@ pub struct RevocationWatch {
     token: Option<VerifiedClientToken>,
     generation: u64,
     last_check: std::time::Instant,
-    validator: Box<dyn Fn(&VerifiedClientToken) -> bool + Send>,
+    validator: Box<dyn Fn(&VerifiedClientToken) -> anyhow::Result<bool> + Send>,
 }
 
 /// How often a stream loop wakes up to check for revocation.
@@ -881,7 +943,7 @@ impl RevocationWatch {
     /// private store).
     pub fn with_validator(
         token: Option<VerifiedClientToken>,
-        validator: impl Fn(&VerifiedClientToken) -> bool + Send + 'static,
+        validator: impl Fn(&VerifiedClientToken) -> anyhow::Result<bool> + Send + 'static,
     ) -> Self {
         Self {
             stream: None,
@@ -893,17 +955,58 @@ impl RevocationWatch {
         }
     }
 
+    /// Suspend delivery on a failed lookup. Never drain queued data under
+    /// unverified access or label the device revoked. A disconnected client
+    /// still releases its subscription while the store is down.
+    pub fn continue_stream(&mut self, stream: &mut impl std::io::Write) -> std::io::Result<bool> {
+        self.continue_with_grace(stream, Duration::from_secs(30))
+    }
+
+    fn continue_with_grace(
+        &mut self,
+        stream: &mut impl std::io::Write,
+        grace: Duration,
+    ) -> std::io::Result<bool> {
+        let mut outage = None;
+        loop {
+            if self.disconnected()? { return Ok(false); }
+            if outage.is_some_and(|start: std::time::Instant| start.elapsed() >= grace) {
+                return Ok(false);
+            }
+            match self.revoked() {
+                Ok(None) => return Ok(true),
+                Ok(Some(id)) => {
+                    write_revoked_frame(stream, &id)?;
+                    return Ok(false);
+                }
+                Err(_) => {
+                    let start = outage.get_or_insert_with(std::time::Instant::now);
+                    let pause = STREAM_TICK.min(grace.saturating_sub(start.elapsed()));
+                    checked_operation!(RetrySleep, std::thread::sleep(pause));
+                }
+            }
+        }
+    }
+
     /// `Some(tokenId)` once the stream's token is no longer valid.
-    pub fn revoked(&mut self) -> Option<String> {
-        let token = self.token.as_ref()?;
+    pub fn revoked(&mut self) -> std::io::Result<Option<String>> {
+        let Some(token) = self.token.as_ref() else { return Ok(None) };
         let generation = crate::management::client_tokens::revocation_generation();
         if generation == self.generation && self.last_check.elapsed() < REVOCATION_RECHECK {
-            return None;
+            return Ok(None);
         }
+        let valid = (self.validator)(token).map_err(auth_storage_error)?;
         self.generation = generation;
         self.last_check = std::time::Instant::now();
-        (!(self.validator)(token)).then(|| token.token_id.clone())
+        Ok((!valid).then(|| token.token_id.clone()))
     }
+}
+
+// An unavailable store is not proof of revocation. The stream loop pauses
+// delivery for up to 30s, then closes silently. A failed final token lookup
+// while building a terminal frame aborts that write immediately.
+fn auth_storage_error(_: anyhow::Error) -> std::io::Error {
+    std::io::Error::other("authentication storage temporarily unavailable")
 }
 
 /// `event: cutex/device/revoked` (no `id:`); the caller closes the stream.
@@ -915,7 +1018,8 @@ pub fn write_revoked_frame(
     // reconnects and gets the new view; it must not forget the token.
     let still_issued = crate::management::client_tokens::ClientTokenStore::open_default()
         .and_then(|store| store.list())
-        .is_ok_and(|tokens| tokens.iter().any(|token| token.token_id == token_id));
+        .map_err(auth_storage_error)?
+        .iter().any(|token| token.token_id == token_id);
     if still_issued {
         let data = serde_json::json!({
             "tokenId": token_id,
@@ -930,4 +1034,42 @@ pub fn write_revoked_frame(
     });
     write!(stream, "event: cutex/device/revoked\ndata: {data}\n\n")?;
     stream.flush()
+}
+
+#[cfg(test)]
+#[test]
+fn auth266_watch_pauses_delivery_then_resumes_without_a_terminal_frame() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let checks = calls.clone();
+    let mut watch = RevocationWatch::with_validator(
+        Some(VerifiedClientToken::test_token("fixture")),
+        move |_| {
+            if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                anyhow::bail!("temporary read error");
+            }
+            Ok(true)
+        },
+    );
+    watch.last_check -= REVOCATION_RECHECK;
+    let mut out = Vec::new();
+    assert!(watch.continue_stream(&mut out).unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(out.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn auth266_outage_closes_socketless_stream_without_any_frame() {
+    let mut watch = RevocationWatch::with_validator(
+        Some(VerifiedClientToken::test_token("fixture")),
+        |_| anyhow::bail!("unavailable"),
+    );
+    watch.last_check -= REVOCATION_RECHECK;
+    let mut out = Vec::new();
+    let grace = Duration::from_millis(20);
+    let start = std::time::Instant::now();
+    assert!(!watch.continue_with_grace(&mut out, grace).unwrap());
+    assert!(start.elapsed() >= grace);
+    assert!(out.is_empty());
 }

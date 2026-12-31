@@ -117,6 +117,8 @@ struct ProviderResponse {
     approval: Option<Value>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default, rename = "ultrafastPolicy")]
+    ultrafast_policy: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -207,7 +209,11 @@ fn sanitize_response(input: &Expect<'_>, digest: &str, value: Value) -> Value {
         }
         _ => false,
     };
-    if !note_ok {
+    let policy_ok = response.ultrafast_policy.as_ref().is_none_or(|policy| {
+        matches!(response.outcome, ProviderOutcome::Complete { .. })
+            && crate::agent_management::profile_scope::valid_ultrafast_outcome(policy)
+    });
+    if !note_ok || !policy_ok {
         return uncertain(input.action_id);
     }
     let valid = match response.outcome {
@@ -264,7 +270,7 @@ fn typed_payload_matches(
 }
 
 fn receipt_shape_matches(payload: &Value, input: &Expect<'_>) -> bool {
-    const FIELDS: &[&str] = &[
+    const REQUIRED_FIELDS: &[&str] = &[
         "schema",
         "action_id",
         "request_sha256",
@@ -276,8 +282,25 @@ fn receipt_shape_matches(payload: &Value, input: &Expect<'_>) -> bool {
     let Some(object) = payload.as_object() else {
         return false;
     };
-    if object.len() != FIELDS.len() || !FIELDS.iter().all(|field| object.contains_key(*field)) {
+    const ARCHIVE_FIELDS: &[&str] = &["archiveKind", "restorable"];
+    if !REQUIRED_FIELDS.iter().all(|field| object.contains_key(*field))
+        || object.keys().any(|field| {
+            !REQUIRED_FIELDS.contains(&field.as_str()) && !ARCHIVE_FIELDS.contains(&field.as_str())
+        })
+    {
         return false;
+    }
+    match (object.get("archiveKind"), object.get("restorable")) {
+        (None, None) => {}
+        (Some(kind), Some(restorable)) if matches!(input.operation, "close" | "replace") => {
+            if !matches!(
+                (kind.as_str(), restorable.as_bool()),
+                (Some("soft"), Some(true)) | (Some("active" | "permanent"), Some(false))
+            ) {
+                return false;
+            }
+        }
+        _ => return false,
     }
     let expected_result = match input.operation {
         "create" => "created",
@@ -447,6 +470,7 @@ const LEGACY_FIELDS: &[&str] = &["spec", "start_mode", "frozen_message"];
 const AGENT_FIELDS: &[&str] = &[
     "memoryInjection",
     "name",
+    "scope",
     "profile",
     "model",
     "reasoning",
@@ -468,7 +492,7 @@ const AGENT_FIELDS: &[&str] = &[
 /// do instead.
 fn dropped_field_hint(field: &str) -> Option<&'static str> {
     Some(match field {
-        "runtime_backend" => "runtime_backend was removed: it follows from the profile.",
+        "runtime_backend" => "runtime_backend was removed. It follows from the account.",
         "permissions" | "sandbox_mode" => "permissions / sandbox_mode were removed: use sandbox (or omit it to inherit yours).",
         "groups" => "groups was removed: the new agent joins your Agent Bus groups.",
         _ => return None,
@@ -523,7 +547,7 @@ fn invoke_sparse(args: Value, post: impl FnMut(&Value) -> anyhow::Result<Value>)
     };
     let refuse = |code: &str, reason: String| invalid(&action_id, code, &reason);
     let top: &[&str] = if operation == "create" {
-        &["task", "task_mode", "bootstrap_intent"]
+        &["task", "title", "task_mode", "bootstrap_intent"]
     } else {
         &["predecessor_cutex_session_id", "policy", "successor", "task", "task_mode", "bootstrap_intent"]
     };
@@ -547,7 +571,7 @@ fn invoke_sparse(args: Value, post: impl FnMut(&Value) -> anyhow::Result<Value>)
         Value::Object(
             object
                 .iter()
-                .filter(|(field, value)| AGENT_FIELDS.contains(&field.as_str()) && !value.is_null())
+                .filter(|(field, value)| AGENT_FIELDS.contains(&field.as_str()) && (field.as_str() == "scope" || !value.is_null()))
                 .map(|(field, value)| (field.clone(), value.clone()))
                 .collect(),
         )
@@ -560,7 +584,7 @@ fn invoke_sparse(args: Value, post: impl FnMut(&Value) -> anyhow::Result<Value>)
                 Value::Object(
                     successor
                         .iter()
-                        .filter(|(_, value)| !value.is_null())
+                        .filter(|(field, value)| field.as_str() == "scope" || !value.is_null())
                         .map(|(field, value)| (field.clone(), value.clone()))
                         .collect(),
                 )
@@ -583,7 +607,7 @@ fn invoke_sparse(args: Value, post: impl FnMut(&Value) -> anyhow::Result<Value>)
         "action_id": action_id,
         "operation": operation,
     });
-    for field in ["project_id", "task", "task_mode", "bootstrap_intent", "predecessor_cutex_session_id", "policy"] {
+    for field in ["project_id", "task", "title", "task_mode", "bootstrap_intent", "predecessor_cutex_session_id", "policy"] {
         if let Some(value) = object.get(field).filter(|value| !value.is_null()) {
             body[field] = value.clone();
         }
@@ -730,15 +754,16 @@ fn agent_fields(name: &str) -> serde_json::Map<String, Value> {
     let mut fields = serde_json::Map::new();
     fields.insert("memoryInjection".into(), json!({"type":"boolean","default":true,"description":"Inject project memory instructions, index and idle reminders. Default true. False supplies only a one-line instruction to leave project memory alone unless the owner personally and explicitly asks; AGENTS.md still applies. This is an instruction, not filesystem isolation."}));
     fields.insert("name".into(), string(name));
-    fields.insert("profile".into(), string("Profile (name or id) it runs on, or \"auto:<provider>\" (e.g. auto:anthropic) to pick the opted-in profile of that provider with the most quota left. Default: yours."));
-    fields.insert("model".into(), string("Model. Default: the profile's default model. A model the profile's model list does not show is refused (invalid_model) with the allowed models; a unique short form of a listed model (e.g. \"astra\" for gpt-6-astra) is used and reported as model_resolved, and a name that is also a profile or model here gets a name_warning."));
-    fields.insert("reasoning".into(), string("Reasoning effort. Default: the profile's default. An effort the model does not support is refused with the allowed list."));
+    fields.insert("scope".into(), json!({"type":["string","null"],"maxLength":80,"description":"Recommended for Directors. One line on what this member is for when routing work. Only the current Director can set it. It grants no permissions."}));
+    fields.insert("profile".into(), string("The `profile` field names a provider account by name or ID. A provider account is the login and quota pool an agent runs on, with its default model and runtime. Use \"auto:<provider>\" (e.g. auto:anthropic) to pick an opted-in account of that provider based on quota. If omitted, use the default account."));
+    fields.insert("model".into(), string("Uses the account's default model when omitted. A model absent from the account's list is refused (invalid_model) with the allowed models. A unique short form (e.g. \"astra\" for gpt-6-astra) is used and reported as model_resolved. An agent name matching an account is refused (name_is_profile). A name matching a model may get name_warning."));
+    fields.insert("reasoning".into(), string("Uses the account's default reasoning effort when omitted. An unsupported effort is refused with the allowed list."));
     fields.insert("sandbox".into(), json!({"type":"string","enum":["read-only","workspace-write","danger-full-access"],"description":"Default: yours; never more than yours."}));
     fields.insert("approval_policy".into(), json!({"type":"string","enum":["untrusted","on-request","never"],"description":"Default: yours; never less strict than yours."}));
     fields.insert("cwd".into(), string("Absolute working directory. Default: the project's workspace root (else yours); agents may share it."));
     fields.insert("pin".into(), json!({"type":"boolean","description":"Pin it in the owner's agent list. Default false."}));
-    fields.insert("variant".into(), string("Runtime variant of the profile (e.g. \"dsh\" for DSH on a DeepSeek profile). Default: the profile's default variant; the runtime is fixed at creation."));
-    fields.insert("allow_unlisted".into(), json!({"type":"boolean","description":"Allow a model the profile's model list does not show (a brand-new server model). Default false."}));
+    fields.insert("variant".into(), string("Runtime variant of the account (e.g. \"dsh\" for DSH on a DeepSeek account). Uses the account's default when omitted. The runtime is fixed at creation."));
+    fields.insert("allow_unlisted".into(), json!({"type":"boolean","description":"Allow a model missing from the account's list, such as a newly released server model. Default false."}));
     fields
 }
 
@@ -755,31 +780,32 @@ pub(super) fn tools() -> Vec<Value> {
         json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
     };
     const AUTHORITY: &str = "Your authority comes from your runtime, never from arguments. After response_uncertain, repeat the identical call (pass the action_id from the reply in a later turn).";
-    const LIMITS: &str = "A new agent never gets more than you have: a sandbox, approval policy, network access or writable roots beyond yours answers permission_exceeds_creator with the offending fields. A profile the owner marked as needing approval waits up to 2 minutes for the owner's decision; if none came it answers approval_required (approval_id): repeat the same call with the same action_id after the owner approves; do not poll.";
-    const DEFAULTS: &str = "Leave the other fields empty unless needed: profile, model, reasoning, sandbox and approval policy default to yours, cwd to the project's workspace.";
+    const LIMITS: &str = "A new agent never gets more than you have: a sandbox, approval policy, network access or writable roots beyond yours answers permission_exceeds_creator with the offending fields. An account the owner marked as needing approval waits up to 2 minutes for the owner's decision; if none came it answers approval_required (approval_id): repeat the same call with the same action_id after the owner approves; do not poll.";
+    const DEFAULTS: &str = "Leave the other fields empty unless needed. The account defaults to the project's usable default, then your account if allowed. Omitted settings use your sandbox and approval policy, the selected account's model and reasoning defaults, and the project's workspace.";
     let create_limits = LIMITS.replace("waits up to 2 minutes for the owner's decision; if none came it answers approval_required (approval_id)", "answers approval_required at once (receipt status awaitingApproval with approval_id)");
     let create_authority = "Your authority comes from your runtime, never from arguments. After response_uncertain, query action_status first; any explicit retry must keep the identical action_id and payload.";
     let mut create = agent_fields(name);
     create.insert("task".into(), task.clone());
+    create.insert("title".into(), json!({"type":"string","maxLength":80,"description":"Short title for the delegation created from task. Defaults to the brief’s first line."}));
     create.insert("task_mode".into(), task_mode.clone());
     for (field, schema) in [("action_id", &action_id), ("project_id", &project_id), ("bootstrap_intent", &bootstrap_intent)] {
         create.insert(field.into(), schema.clone());
     }
     let successor = json!({"type":"object","properties":agent_fields("Name of the successor agent (it may reuse the old name with close_before_create)."),
         "required":["name"],"additionalProperties":false,
-        "description":"The new agent: name, plus any field to change from your defaults (as in agent_create)."});
+        "description":"The new agent: name, plus any field to change from your defaults (as in agent_create). Scope defaults to the predecessor’s; the current Director can override it or clear it with null."});
     vec![
-        tool(AGENT_CREATE, format!("Example: {{\"name\":\"quokka\",\"task\":\"Review src/parser and report bugs\"}}. {DEFAULTS} (Director or operator) Create and start a persistent cutex agent in your project. The call waits up to 20 seconds and returns the finished result (the new agent and, with task, its delegation); a running receipt means it is still being handled: read action_status with tool=agent_create and the returned action_id; never submit a replacement action. It has its own conversation the owner can use. The profile, model and reasoning fields select its runtime configuration; omitted fields use the documented defaults. {create_limits} {create_authority}"),
+        tool(AGENT_CREATE, format!("Example: {{\"name\":\"quokka\",\"scope\":\"Parser bugs\",\"task\":\"Review src/parser and report bugs\"}}. Scope is optional and recommended for Directors. {DEFAULTS} (Director or Deputy) Create and start a persistent cutex agent in your project. The call waits up to 20 seconds and returns the finished result (the new agent and, with task, its delegation); a running receipt means it is still being handled: read action_status with tool=agent_create and the returned action_id; never submit a replacement action. It has its own conversation the owner can use. The `profile` field names a provider account. {create_limits} {create_authority}"),
             Value::Object(create),
             &["name"]),
-        tool(AGENT_ARCHIVE, format!("(Director or operator) Soft archive a member of your project; agent_restore restores the same session and native thread offline. {AUTHORITY}"),
+        tool(AGENT_ARCHIVE, format!("(Director or Deputy) Soft archive a member of your project; agent_restore restores the same session and native thread offline. {AUTHORITY}"),
             json!({"action_id":action_id,"project_id":project_id,"cutex_session_id":target("archive")}),
             &["cutex_session_id"]),
-        tool(MEMBER_RUNTIME, format!("(Director or operator) Bring a member of your project online, take it offline, or restart it; cutex resolves its launch contract (profile, model, permissions). {AUTHORITY}"),
+        tool(MEMBER_RUNTIME, format!("(Director or Deputy) Bring a member of your project online, take it offline, or restart it. Cutex resolves its account, model and permissions. {AUTHORITY} Use action_status with tool=member_runtime to read the original outcome before retrying."),
             json!({"action_id":action_id,"project_id":project_id,"cutex_session_id":target("change"),"change":{"type":"string","enum":["online","offline","restart"]},
-                "allow_unlisted":{"type":"boolean","description":"online / restart: start it even when its model is not on the profile's model list (a brand-new server model). Default false."}}),
+                "allow_unlisted":{"type":"boolean","description":"For online or restart, start even when the model is missing from the account's list. Default false."}}),
             &["cutex_session_id","change"]),
-        tool(MEMBER_REPLACE, format!("Example: {{\"predecessor_cutex_session_id\":\"quokka\",\"policy\":\"close_after_ready\",\"successor\":{{\"name\":\"quokka-2\"}},\"task\":\"Continue the parser review\"}}. {DEFAULTS} (Director or operator) Replace a member of your project with a new agent (successor). policy: close_before_create, close_after_ready (the old one is archived once the new one is ready) or keep_old. {LIMITS} {AUTHORITY}"),
+        tool(MEMBER_REPLACE, format!("Example: {{\"predecessor_cutex_session_id\":\"quokka\",\"policy\":\"close_after_ready\",\"successor\":{{\"name\":\"quokka-2\"}},\"task\":\"Continue the parser review\"}}. {DEFAULTS} (Director or Deputy) Replace a member of your project with a new agent (successor). policy: close_before_create, close_after_ready (the old one is archived once the new one is ready) or keep_old. {LIMITS} {AUTHORITY} Use action_status with tool=member_replace to read the original outcome before retrying."),
             json!({"action_id":action_id,"project_id":project_id,"predecessor_cutex_session_id":target("replace"),
                 "policy":{"type":"string","enum":["close_before_create","close_after_ready","keep_old"]},
                 "successor":successor,"task":task,"task_mode":task_mode,"bootstrap_intent":bootstrap_intent}),
@@ -815,6 +841,33 @@ mod tests {
 
     fn call(tool: &str, args: Value, post: impl FnMut(&Value) -> anyhow::Result<Value>) -> Value {
         invoke(operation_args(tool, args), post)
+    }
+
+    #[test]
+    fn member_lifecycle_receipt_accepts_archive_disposition_without_relaxing_binding() {
+        let input = Expect { action_id: "replace-a", project_id: Some("private"), operation: "replace" };
+        let digest = "0".repeat(64);
+        let response = json!({"schema":CONTRACT,"action_id":"replace-a","outcome":{"status":"complete","receipt":{
+            "schema":RECEIPT_SCHEMA,"action_id":"replace-a","project_id":"private","operation":"replace",
+            "request_sha256":digest,"completed_at":"2026-12-21T00:00:00Z","result":{"kind":"replaced"},
+            "archiveKind":"soft","restorable":true
+        }}});
+        let accepted = sanitize_response(&input, &digest, response.clone());
+        assert_eq!(accepted, response);
+
+        for (field, value) in [
+            ("request_sha256", json!("1".repeat(64))),
+            ("action_id", json!("foreign")),
+            ("project_id", json!("another")),
+            ("operation", json!("close")),
+            ("archiveKind", json!("permenent")),
+            ("restorable", json!(false)),
+            ("unexpected", json!(true)),
+        ] {
+            let mut changed = response.clone();
+            changed["outcome"]["receipt"][field] = value;
+            assert_eq!(sanitize_response(&input, &digest, changed)["outcome"]["status"], "response_uncertain", "{field}");
+        }
     }
 
     #[test]
@@ -1105,6 +1158,7 @@ mod tests {
             [AGENT_CREATE, AGENT_ARCHIVE, MEMBER_RUNTIME, MEMBER_REPLACE]
         );
         for tool in &tools {
+            assert!(tool["description"].as_str().unwrap().contains("Director or Deputy"));
             let schema = &tool["inputSchema"];
             assert!(is_tool(tool["name"].as_str().unwrap()));
             assert_eq!(schema["additionalProperties"], false);
@@ -1125,7 +1179,7 @@ mod tests {
         let create = &tools[0];
         assert_eq!(create["inputSchema"]["required"], json!(["name"]));
         let description = create["description"].as_str().unwrap();
-        assert!(description.starts_with("Example: {\"name\":\"quokka\",\"task\":"), "{description}");
+        assert!(description.starts_with("Example: {\"name\":\"quokka\",\"scope\":\"Parser bugs\",\"task\":"), "{description}");
         assert!(description.contains("Leave the other fields empty unless needed"), "{description}");
         // Prompt revision A2: what it creates, not which work it is for.
         assert!(description.contains("Create and start a persistent cutex agent in your project. The call waits up to 20 seconds and returns the finished result (the new agent and, with task, its delegation); a running receipt means it is still being handled: read action_status with tool=agent_create and the returned action_id; never submit a replacement action. It has its own conversation the owner can use."), "{description}");
@@ -1140,6 +1194,7 @@ mod tests {
             (AGENT_CREATE, &create["inputSchema"]["properties"]),
             (MEMBER_REPLACE, &replace["inputSchema"]["properties"]["successor"]["properties"]),
         ] {
+            assert!(properties["profile"]["description"].as_str().unwrap().starts_with("The `profile` field names a provider account"), "{tool}");
             for (field, schema) in properties.as_object().unwrap() {
                 assert!(schema["description"].as_str().is_some_and(|d| !d.is_empty()), "{tool}.{field}");
             }
@@ -1234,7 +1289,7 @@ mod tests {
     fn dropped_and_unknown_fields_are_refused_with_a_hint_before_transport() {
         for (args, hint) in [
             (json!({"name":"a","groups":["default"]}), "groups was removed"),
-            (json!({"name":"a","runtime_backend":"codex"}), "follows from the profile"),
+            (json!({"name":"a","runtime_backend":"codex"}), "follows from the account"),
             (json!({"name":"a","permissions":"full"}), "use sandbox"),
             (json!({"name":"a","sandbox_mode":"danger-full-access"}), "use sandbox"),
             (json!({"name":"a","principal":"root"}), "Unknown field `principal`"),

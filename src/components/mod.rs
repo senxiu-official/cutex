@@ -38,7 +38,7 @@ use crate::upgrade::layout::{valid_label, Layout};
 use crate::upgrade::manifest::{platform_key, Artifact, ReleaseManifest};
 use crate::upgrade::minisign::PublicKey;
 use crate::upgrade::service::Exec;
-use crate::upgrade::stage::{upgrade_error, UpgradeError};
+use crate::upgrade::stage::{space, upgrade_error, UpgradeError};
 
 pub const COMPONENT_SCHEMA: &str = "cutex/component/v1";
 pub const RECEIPT_SCHEMA: &str = "cutex/component-receipt/v1";
@@ -217,6 +217,24 @@ pub fn version_dir(layout: &Layout, name: &str, version: &str) -> PathBuf {
     components_dir(layout).join(name).join(version)
 }
 
+pub(crate) fn adapter_round(version: &str, prefix: &str) -> Option<u32> {
+    let label = version.split_once("-source-").map_or(version, |(label, _)| label);
+    let round = label.strip_prefix(prefix)?;
+    if let Some((number, rc)) = round.split_once("-rc") {
+        rc.parse::<u32>().ok()?;
+        return number.parse().ok();
+    }
+    round.parse().ok()
+}
+
+#[test]
+fn adapter_round_supports_numbered_release_candidates() {
+    assert_eq!(adapter_round("dsh-r8-rc1", "dsh-r"), Some(8));
+    assert_eq!(adapter_round("dsh-r8-rc1-source-0123456789ab", "dsh-r"), Some(8));
+    assert_eq!(adapter_round("dsh-r8-rc", "dsh-r"), None);
+    assert_eq!(adapter_round("dsh-r8-preview", "dsh-r"), None);
+}
+
 fn state_path(layout: &Layout) -> PathBuf {
     components_dir(layout).join("state.json")
 }
@@ -321,13 +339,13 @@ fn file_hashes(dir: &Path) -> anyhow::Result<BTreeMap<String, String>> {
 }
 
 fn dir_size(dir: &Path) -> u64 {
-    let mut total = 0;
+    let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
         for entry in std::fs::read_dir(&current).into_iter().flatten().flatten() {
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => stack.push(entry.path()),
-                Ok(_) => total += entry.metadata().map(|m| m.len()).unwrap_or(0),
+                Ok(_) => total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0)),
                 Err(_) => {}
             }
         }
@@ -335,7 +353,7 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-fn installed_versions(layout: &Layout, name: &str) -> Vec<String> {
+pub fn installed_versions(layout: &Layout, name: &str) -> Vec<String> {
     let mut versions: Vec<String> = std::fs::read_dir(components_dir(layout).join(name))
         .into_iter()
         .flatten()
@@ -413,6 +431,38 @@ fn cached_manifest_path(layout: &Layout, release: &str) -> PathBuf {
         .join(format!("{release}.json"))
 }
 
+/// Identify a local release-kit inventory using the service-install record.
+pub(crate) fn private_kit_release(layout: &Layout, release: &str) -> anyhow::Result<Option<crate::upgrade::integrity::ReleaseFiles>> {
+    use crate::upgrade::{integrity, manifest};
+    let path = layout.release_dir(release).join(crate::upgrade::stage::MANIFEST_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("read installed release manifest"),
+    };
+    let inventory: Value = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value) if value["schema"] == "cutex/private-kit-release-manifest/v1" => value,
+        _ => return Ok(None),
+    };
+    let record = integrity::read(layout, release)
+        .context("private release kit has no valid release file record")?;
+    let files: std::collections::BTreeMap<String, String> =
+        serde_json::from_value(inventory["files"].clone()).context("private kit file hashes")?;
+    ensure!(
+        record.source == integrity::SOURCE_SERVICE_INSTALL
+            && record.artifact_sha256.is_none()
+            && inventory["release"] == release
+            && record.manifest_sha256.as_deref() == Some(&manifest::sha256_hex(&bytes))
+            && files == record.files,
+        "private release kit inventory does not match its service-install record"
+    );
+    Ok(Some(record))
+}
+
+fn manifest_unverified(release: &str, e: anyhow::Error) -> anyhow::Error {
+    upgrade_error(409, "release_unverified", format!("the manifest of release {release} does not verify: {e:#}"))
+}
+
 /// The running release's verified manifest (its release dir, else the
 /// cached copy); `None` without one.
 pub fn release_manifest(
@@ -425,13 +475,10 @@ pub fn release_manifest(
         return Ok(None);
     }
     let release = layout.active_release()?;
-    let unverified = |e: anyhow::Error| {
-        upgrade_error(
-            409,
-            "release_unverified",
-            format!("the manifest of release {release} does not verify: {e:#}"),
-        )
-    };
+    let unverified = |e| manifest_unverified(&release, e);
+    if private_kit_release(layout, &release).map_err(unverified)?.is_some() {
+        return Ok(None);
+    }
     if layout
         .release_dir(&release)
         .join(crate::upgrade::stage::MANIFEST_FILE)
@@ -442,11 +489,14 @@ pub fn release_manifest(
             .map_err(unverified);
     }
     let cached = cached_manifest_path(layout, &release);
-    let (Ok(bytes), Ok(signature)) = (
+    let (bytes, signature) = match (
         std::fs::read(&cached),
         std::fs::read_to_string(cached.with_extension("json.minisig")),
-    ) else {
-        return Ok(None);
+    ) {
+        (Ok(bytes), Ok(signature)) => (bytes, signature),
+        (Err(a), Err(b)) if a.kind() == std::io::ErrorKind::NotFound
+            && b.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        (Err(e), _) | (_, Err(e)) => return Err(unverified(e.into())),
     };
     crate::upgrade::minisign::verify_text(keys, &bytes, &signature).map_err(unverified)?;
     let manifest = ReleaseManifest::parse(&bytes).map_err(unverified)?;
@@ -470,6 +520,14 @@ pub fn fetch_release_manifest(
     layout: &Layout,
     keys: &[PublicKey],
 ) -> anyhow::Result<Option<ReleaseManifest>> {
+    fetch_release_manifest_from(layout, keys, None)
+}
+
+fn fetch_release_manifest_from(
+    layout: &Layout,
+    keys: &[PublicKey],
+    source: Option<&crate::upgrade::source::Source>,
+) -> anyhow::Result<Option<ReleaseManifest>> {
     if !layout.is_managed() {
         return Ok(None);
     }
@@ -477,14 +535,30 @@ pub fn fetch_release_manifest(
         return Ok(Some(manifest));
     }
     let release = layout.active_release()?;
-    if dev_build(&release) || keys.is_empty() {
+    if private_kit_release(layout, &release)
+        .map_err(|e| manifest_unverified(&release, e))?
+        .is_some()
+        || dev_build(&release)
+        || keys.is_empty()
+    {
         return Ok(None);
     }
-    let settings = crate::upgrade::state::Settings::load(layout);
+    let settings = crate::upgrade::state::Settings::try_load(layout)?;
     let channel = settings.channel(layout);
+    let configured;
+    let source = match source {
+        Some(source) => source,
+        None => {
+            configured = match index::Policy::load(layout)?.explicit_source()? {
+                Some(source) => source,
+                None => settings.source()?,
+            };
+            &configured
+        }
+    };
     let tag = crate::upgrade::manifest::release_tag(&release);
     let (manifest, bytes, signature) =
-        crate::upgrade::stage::fetch_manifest(&settings.source()?, keys, channel, &tag, None)
+        crate::upgrade::stage::fetch_manifest(source, keys, channel, &tag, None)
             .map_err(|e| {
                 upgrade_error(
                     409,
@@ -538,6 +612,56 @@ fn staging_dir(layout: &Layout, name: &str) -> PathBuf {
     ))
 }
 
+fn archive_path(layout: &Layout, offer: &Offer) -> PathBuf {
+    components_dir(layout).join("archives").join(format!("{}.tar.gz", offer.artifact.sha256))
+}
+
+/// Check the actual staging and version parents before moving an incomplete
+/// installation aside. A rename cannot place the payload on another volume.
+fn require_placement(layout: &Layout, name: &str, required: u64) -> anyhow::Result<()> {
+    let staging = layout.staging_dir();
+    space::require_space(&staging, required)?;
+    space::require_atomic_placement(&staging, &components_dir(layout).join(name), required)
+}
+
+fn needs_placement(handler: &dyn Handler, target: &Path) -> bool {
+    !target.is_dir() || incomplete_reason(handler, target).is_some()
+}
+
+fn require_offer_space(
+    layout: &Layout,
+    handler: &dyn Handler,
+    offer: &Offer,
+    indexed: bool,
+) -> anyhow::Result<()> {
+    let name = &handler.metadata().name;
+    let target = version_dir(layout, name, &offer.version);
+    let spare = space::staging_budget(&[])?;
+    // State and receipts can be on different mounts. A complete cached
+    // version needs no extraction, but selection still writes both.
+    space::require_space(&components_dir(layout), spare)?;
+    space::require_space(&target, spare)?;
+    if needs_placement(handler, &target) {
+        require_placement(layout, name, space::staging_budget(&[offer.artifact.size])?)?;
+    }
+    if indexed {
+        // Canonical index archives and signatures persist outside staging.
+        let cache = components_dir(layout).join("archives");
+        let download = if archive_path(layout, offer).is_file() { 0 } else { offer.artifact.size };
+        let required = spare.checked_add(download).ok_or_else(|| {
+            upgrade_error(409, "disk_space_unverified", "component archive budget overflowed")
+        })?;
+        space::require_space(&cache, required)?;
+    }
+    Ok(())
+}
+
+fn unpack_component(archive: &Path, files: &Path) -> anyhow::Result<()> {
+    let budget = space::unpack_budget(files)?;
+    crate::upgrade::archive::unpack_tar_gz_file_with_budget(archive, files, budget)?;
+    Ok(())
+}
+
 fn place(
     handler: &dyn Handler,
     files: &Path,
@@ -564,9 +688,12 @@ fn place(
         files.join(RECEIPT_FILE),
         serde_json::to_vec_pretty(&receipt)?,
     )?;
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = target.parent().context("component destination has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    // Recheck after extraction or an unbounded local build, before publish.
+    let spare = space::staging_budget(&[])?;
+    space::require_space(files, spare)?;
+    space::require_atomic_placement(files, parent, spare)?;
     std::fs::rename(files, target)
         .with_context(|| format!("move {} to {}", files.display(), target.display()))
 }
@@ -661,6 +788,7 @@ pub fn fetch_with(
     source: Option<&crate::upgrade::source::Source>,
 ) -> anyhow::Result<PathBuf> {
     let name = &handler.metadata().name;
+    require_offer_space(layout, handler, offer, false)?;
     {
         let _commit = index::CommitLock::acquire(layout)?;
         index::check_legacy(layout, name, offer)?;
@@ -686,7 +814,7 @@ pub fn fetch_with(
         let source = match source {
             Some(source) => source,
             None => {
-                configured = crate::upgrade::state::Settings::load(layout).source()?;
+                configured = index::Policy::load(layout)?.source(layout)?;
                 &configured
             }
         };
@@ -699,7 +827,7 @@ pub fn fetch_with(
         )?;
         let files = staging.join("files");
         progress("unpack");
-        crate::upgrade::archive::unpack_tar_gz_file(&archive, &files)?;
+        unpack_component(&archive, &files)?;
         place(
             handler,
             &files,
@@ -720,6 +848,11 @@ fn fetch_source(
     checkout: &Path,
 ) -> anyhow::Result<(String, PathBuf)> {
     let name = handler.metadata().name.clone();
+    // Local builds have no declared archive size. Require headroom up front
+    // and verify it again before repairing or publishing a version.
+    let spare = space::staging_budget(&[])?;
+    space::require_space(&components_dir(layout), spare)?;
+    require_placement(layout, &name, spare)?;
     let staging = staging_dir(layout, &name);
     std::fs::create_dir_all(&staging)?;
     let result = (|| -> anyhow::Result<(String, PathBuf)> {
@@ -736,6 +869,8 @@ fn fetch_source(
             &crate::upgrade::manifest::sha256_hex(digest.as_bytes())[..12]
         );
         let target = version_dir(layout, &name, &version);
+        space::require_space(&target, spare)?;
+        space::require_space(&staging, spare)?;
         repair_incomplete(handler, &target, false)?;
         if !target.exists() {
             place(handler, &files, &target, ORIGIN_SOURCE, &version, None)?;
@@ -813,6 +948,30 @@ pub fn install_with(
     exec: &dyn Exec,
     lock: Lock,
 ) -> anyhow::Result<Value> {
+    install_with_policy(layout, keys, handler, request, exec, lock, None)
+}
+
+pub(crate) fn install_public(
+    layout: Option<&Layout>,
+    keys: &[PublicKey],
+    name: &str,
+    request: &InstallRequest,
+    exec: &dyn Exec,
+    snapshot: &index::public_runtime::Snapshot,
+) -> anyhow::Result<Value> {
+    ensure!(request.from_source.is_none() && request.version.is_some(), "public installs require an explicit version");
+    install_with_policy(layout, keys, handler(name)?.as_ref(), request, exec, Lock::Held, Some(snapshot))
+}
+
+fn install_with_policy(
+    layout: Option<&Layout>,
+    keys: &[PublicKey],
+    handler: &dyn Handler,
+    request: &InstallRequest,
+    exec: &dyn Exec,
+    lock: Lock,
+    public: Option<&index::public_runtime::Snapshot>,
+) -> anyhow::Result<Value> {
     supported(handler)?;
     let layout = managed(layout, keys)?;
     let name = handler.metadata().name.clone();
@@ -846,29 +1005,57 @@ pub fn install_with(
             (version, dir, ORIGIN_SOURCE)
         }
         None => {
-            let offer = if let Some(version) = &request.version {
-                index::resolve(layout, keys, &name, Some(version))?
+            let offer = if let Some(snapshot) = public {
+                snapshot.resolve(layout, keys, &name, request.version.as_deref().expect("public version"))?
+            } else if let Some(version) = &request.version {
+                let bound = index::BoundPolicy::load(layout)?;
+                index::public_runtime::ensure_fallback(layout, keys, &name, &bound)?;
+                index::resolve_from(layout, keys, &name, Some(version), &bound)?
             } else {
-                fetch_release_manifest(layout, keys)?.ok_or_else(|| {
-                    let candidate = index::resolve(layout, keys, &name, None).ok();
-                    match candidate {
-                        Some(candidate) => UpgradeError::boxed(409, "component_source_only",
-                            format!("this source build has no release manifest; choose verified component version {} explicitly", candidate.offer.version),
-                            json!({"name":name,"offeredVersion":candidate.offer.version,
-                                "suggestedRequest":{"version":candidate.offer.version}})),
-                        None => UpgradeError::boxed(409, "component_source_only",
-                            format!("this cutex release has no signed manifest (source install): use `cutex component install {name} --from-source <checkout>`"), json!({"name":name})),
+                let bound = index::BoundPolicy::load(layout)?;
+                let private = if layout.is_managed() {
+                    let release = layout.active_release()?;
+                    private_kit_release(layout, &release)
+                        .map_err(|e| manifest_unverified(&release, e))?
+                } else {
+                    None
+                };
+                let private_install = private.is_some();
+                let offer = if let Some(record) = private {
+                    let release = record.release;
+                    let files = crate::upgrade::integrity::file_hashes(layout, &release)
+                        .map_err(|e| manifest_unverified(&release, e))?;
+                    if files != record.files {
+                        return Err(manifest_unverified(
+                            &release,
+                            anyhow::anyhow!("installed binaries do not match the private release kit"),
+                        ));
                     }
-                })?;
-                let offer = index::legacy_resolve(layout, keys, &name)?;
+                    index::resolve_from(layout, keys, &name, None, &bound)?
+                } else {
+                    fetch_release_manifest_from(layout, keys, Some(&bound.source))?.ok_or_else(|| {
+                        let candidate = index::resolve_from(layout, keys, &name, None, &bound).ok();
+                        match candidate {
+                            Some(candidate) => UpgradeError::boxed(409, "component_source_only",
+                                format!("this source build has no release manifest; choose verified component version {} explicitly", candidate.offer.version),
+                                json!({"name":name,"offeredVersion":candidate.offer.version,
+                                    "suggestedRequest":{"version":candidate.offer.version}})),
+                            None => UpgradeError::boxed(409, "component_source_only",
+                                format!("this cutex release has no signed manifest (source install): use `cutex component install {name} --from-source <checkout>`"), json!({"name":name})),
+                        }
+                    })?;
+                    index::public_runtime::ensure_fallback(layout, keys, &name, &bound)?;
+                    index::legacy_resolve_from(layout, keys, &name, &bound)?
+                };
                 if let Some(previous) = &previous {
                     let provenance = read_receipt(&version_dir(layout, &name, &previous.selected))
                         .and_then(|r| r.selection_source);
-                    if provenance
+                    let independent_selection = provenance
                         .as_ref()
                         .and_then(|v| v["kind"].as_str())
-                        .is_some_and(|kind| kind != "releaseManifest")
-                        && previous.selected != offer.offer.version
+                        .is_some_and(|kind| kind != "releaseManifest");
+                    if previous.selected != offer.offer.version
+                        && (private_install || independent_selection)
                     {
                         return Err(upgrade_error(
                             409,
@@ -879,6 +1066,7 @@ pub fn install_with(
                 }
                 offer
             };
+            require_offer_space(layout, handler, &offer.offer, offer.release.is_some())?;
             if !request.dry_run {
                 let _commit = index::CommitLock::acquire(layout)?;
                 index::record_offer(layout, &name, &offer)?;
@@ -933,6 +1121,11 @@ pub fn install_with(
                 json!({"version":version,"origin":origin,"prepare":prepared,"outcome":"needsUser","selected":false}),
             );
         }
+        if !request.dry_run {
+            let spare = space::staging_budget(&[])?;
+            space::require_space(&ctx.dir, spare)?;
+            space::require_space(&components_dir(layout), spare)?;
+        }
         selection_exec.selecting.set(true);
         if !request.dry_run {
             progress("select");
@@ -945,8 +1138,12 @@ pub fn install_with(
             Some(index::CommitLock::acquire(layout)?)
         };
         let current = if let Some(initial) = &resolved {
-            let current = if request.version.is_some() {
+            let current = if let Some(snapshot) = public {
+                snapshot.resolve(layout, keys, &name, &version)?
+            } else if request.version.is_some() {
                 index::resolve(layout, keys, &name, Some(&version))?
+            } else if initial.provenance["kind"] != "releaseManifest" {
+                index::resolve(layout, keys, &name, None)?
             } else {
                 index::legacy_resolve(layout, keys, &name)?
             };
@@ -1205,10 +1402,13 @@ pub fn status_of(
     let entry = layout.and_then(|l| installed(l, &meta.name));
     let manifest = layout.map(|l| release_manifest(l, keys));
     let available = match &manifest {
+        Some(Ok(Some(m))) if !m.components.contains_key(&meta.name) => layout
+            .and_then(|l| index::legacy_resolve(l, keys, &meta.name).ok())
+            .map(|r| r.offer.version),
         Some(Ok(Some(m))) => offer(m, &meta.name).map(|o| o.version),
         _ => None,
     };
-    let in_manifest = matches!(&manifest, Some(Ok(Some(m))) if offer(m, &meta.name).is_some());
+    let in_manifest = available.is_some();
     let probe = match (layout, &entry) {
         (Some(l), Some(e)) if supported => cached_health(l, handler, e),
         _ => Value::Null,
@@ -1238,14 +1438,30 @@ pub fn status_of(
     } else {
         states::MISSING
     };
-    let pins = layout.map(|l| handler.pins(l)).unwrap_or_default();
+    let (pins, agent_counts) = match layout {
+        Some(layout) if matches!(meta.name.as_str(),
+            dsh_runtime::NAME | kimi_runtime::NAME | crate::runtime::antigravity::COMPONENT) =>
+        {
+            match dsh_runtime::component_pins(layout, &meta.name) {
+                Ok(counts) => (counts.total, Some((counts.active, counts.archived))),
+                Err(_) => (Default::default(), None),
+            }
+        }
+        Some(layout) => (handler.pins(layout), None),
+        None => (Default::default(), None),
+    };
     let versions: Vec<Value> = layout
         .map(|l| installed_versions(l, &meta.name))
         .unwrap_or_default()
         .into_iter()
         .map(|version| {
             let size = layout.map(|l| dir_size(&version_dir(l, &meta.name, &version))).unwrap_or(0);
-            json!({ "version": version, "pinnedBy": pins.get(&version).copied().unwrap_or(0), "sizeBytes": size })
+            let mut view = json!({ "version": version, "pinnedBy": pins.get(&version).copied().unwrap_or(0), "sizeBytes": size });
+            if let Some((active, archived)) = &agent_counts {
+                view["activeAgentCount"] = json!(active.get(&version).copied().unwrap_or(0));
+                view["archivedAgentCount"] = json!(archived.get(&version).copied().unwrap_or(0));
+            }
+            view
         })
         .collect();
     let mut view = json!({
@@ -1484,6 +1700,38 @@ fn independent_selection(layout: &Layout, name: &str, entry: &Entry) -> bool {
         .is_some_and(|kind| matches!(kind.as_str(), "componentIndex" | "privateKit"))
 }
 
+// Capacity planning and fetching must agree about which components the
+// backend owns. In particular, do not probe an independent installation.
+fn stage_candidates<'a>(
+    layout: &'a Layout,
+    manifest: &'a ReleaseManifest,
+) -> impl Iterator<Item = (Box<dyn Handler>, Offer)> + 'a {
+    load_state(layout).into_iter().filter_map(move |(name, entry)| {
+        let handler = handler(&name).ok()?;
+        if entry.origin != ORIGIN_SIGNED
+            || !handler.metadata().supported_here()
+            || independent_selection(layout, &name, &entry)
+        {
+            return None;
+        }
+        let offer = offer(manifest, &name)?;
+        (offer.version != entry.selected).then_some((handler, offer))
+    })
+}
+
+/// Destination parents and compressed bytes for the backend's per-volume
+/// preflight. A complete cached version needs no rename. Still pass it to
+/// fetch_with during staging to verify that its archive identity matches.
+pub fn stage_requirements(layout: &Layout, manifest: &ReleaseManifest) -> Vec<(PathBuf, u64)> {
+    stage_candidates(layout, manifest)
+        .filter_map(|(handler, offer)| {
+            let parent = components_dir(layout).join(&handler.metadata().name);
+            needs_placement(handler.as_ref(), &parent.join(&offer.version))
+                .then_some((parent, offer.artifact.size))
+        })
+        .collect()
+}
+
 /// `cutex upgrade stage`: download + verify (+ prepare later) the new
 /// versions of installed signed components. Never fetches components that
 /// are not installed. Best effort: failures are returned as notes.
@@ -1492,41 +1740,47 @@ pub fn stage_installed(
     manifest: &ReleaseManifest,
     source: Option<&crate::upgrade::source::Source>,
 ) -> Vec<String> {
+    stage_installed_checked(layout, manifest, source)
+        .unwrap_or_else(|error| vec![format!("{error:#}")])
+}
+
+/// Keep optional download failures as notes, but never let a failed space
+/// check or a late disk-full error admit an upgrade.
+pub fn stage_installed_checked(
+    layout: &Layout,
+    manifest: &ReleaseManifest,
+    source: Option<&crate::upgrade::source::Source>,
+) -> anyhow::Result<Vec<String>> {
     let mut notes = Vec::new();
-    for (name, entry) in load_state(layout) {
-        let Ok(handler) = handler(&name) else {
-            continue;
-        };
-        if entry.origin != ORIGIN_SIGNED
-            || !handler.metadata().supported_here()
-            || independent_selection(layout, &name, &entry)
-        {
-            continue;
-        }
-        let Some(offer) = offer(manifest, &name) else {
-            continue;
-        };
-        if offer.version == entry.selected {
-            continue;
-        }
+    for (handler, offer) in stage_candidates(layout, manifest) {
         if let Err(error) = fetch_with(layout, handler.as_ref(), &offer, source) {
+            if is_capacity_error(&error) {
+                return Err(error);
+            }
+            let name = &handler.metadata().name;
             notes.push(format!("{name} {}: {error:#}", offer.version));
         }
     }
-    notes
+    Ok(notes)
 }
 
-/// Bytes the next stage would download for installed components (disk check).
+fn is_capacity_error(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{CrossesDevices, QuotaExceeded, StorageFull};
+    matches!(
+        error.downcast_ref::<UpgradeError>().map(|e| e.code),
+        Some("disk_space_unverified" | "disk_space_insufficient" | "cross_volume_stage")
+    ) || matches!(
+        error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+        Some(StorageFull | QuotaExceeded | CrossesDevices)
+    )
+}
+
+/// Compatibility estimate only. Admission uses checked per-volume budgets.
 pub fn stage_bytes(layout: &Layout, manifest: &ReleaseManifest) -> u64 {
-    load_state(layout)
-        .iter()
-        .filter(|(name, e)| e.origin == ORIGIN_SIGNED && !independent_selection(layout, name, e))
-        .filter_map(|(name, e)| {
-            offer(manifest, name)
-                .filter(|o| o.version != e.selected)
-                .map(|o| o.artifact.size)
-        })
-        .sum()
+    stage_requirements(layout, manifest)
+        .into_iter()
+        .map(|(_, size)| size)
+        .fold(0, u64::saturating_add)
 }
 
 /// During an upgrade run's swap (upgrade.lock held): select the versions the
@@ -1752,11 +2006,21 @@ pub fn publish(params: Value) {
 /// `select`, `stop`, …). One operation runs at a time (upgrade.lock), so a
 /// single hook suffices.
 static PROGRESS: std::sync::Mutex<Option<fn(&str)>> = std::sync::Mutex::new(None);
+static DOWNLOAD_PROGRESS: std::sync::Mutex<Option<fn(u64, u64)>> = std::sync::Mutex::new(None);
 
 pub fn set_progress_hook(hook: Option<fn(&str)>) {
     if let Ok(mut slot) = PROGRESS.lock() {
         *slot = hook;
     }
+}
+
+pub(crate) fn set_download_progress_hook(hook: Option<fn(u64, u64)>) {
+    if let Ok(mut slot) = DOWNLOAD_PROGRESS.lock() { *slot = hook; }
+}
+
+fn download_progress(downloaded: u64, total: u64) {
+    let hook = DOWNLOAD_PROGRESS.lock().ok().and_then(|slot| *slot);
+    if let Some(hook) = hook { hook(downloaded, total); }
 }
 
 fn progress(step: &str) {

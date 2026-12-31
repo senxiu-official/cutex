@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -114,7 +115,7 @@ impl HostRoots {
 }
 
 fn root_collision(root: &Path, name: &str) -> Result<bool> {
-    let entries = match std::fs::read_dir(root) {
+    let entries = match checked_operation!(DirectoryScan, std::fs::read_dir(root)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(io(error)),
@@ -149,7 +150,7 @@ fn entries(root: &Path) -> (Vec<PathBuf>, bool) {
     {
         return (Vec::new(), false);
     }
-    let Ok(entries) = std::fs::read_dir(root) else {
+    let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(root)) else {
         return (Vec::new(), true);
     };
     let mut dirs = Vec::new();

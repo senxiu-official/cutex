@@ -44,13 +44,13 @@ pub fn session_online_agent_identity_env_with_id(
     let global_config = load_codez_config();
     let mut launch = launch
         .env_remove("CODEX_THREAD_ID")
-        .env_remove(CUTEX_AGENT_BUS_URL_ENV_VAR)
-        .env_remove(CUTEX_AGENT_BUS_TOKEN_ENV_VAR)
-        .env_remove(CUTEX_AGENT_ID_ENV_VAR)
-        .env_remove(CUTEX_AGENT_NAME_ENV_VAR)
-        .env_remove(CUTEX_AGENT_GROUPS_ENV_VAR)
-        .env_remove(CUTEX_AGENT_HOST_ID_ENV_VAR)
-        .env_remove(CUTEX_AGENT_HINT_ENV_VAR)
+        .env_unset(CUTEX_AGENT_BUS_URL_ENV_VAR)
+        .env_unset(CUTEX_AGENT_BUS_TOKEN_ENV_VAR)
+        .env_unset(CUTEX_AGENT_ID_ENV_VAR)
+        .env_unset(CUTEX_AGENT_NAME_ENV_VAR)
+        .env_unset(CUTEX_AGENT_GROUPS_ENV_VAR)
+        .env_unset(CUTEX_AGENT_HOST_ID_ENV_VAR)
+        .env_unset(CUTEX_AGENT_HINT_ENV_VAR)
         .env("CODEX_THREAD_ID", codex_session_id)
         .env(
             CUTEX_AGENT_BUS_URL_ENV_VAR,

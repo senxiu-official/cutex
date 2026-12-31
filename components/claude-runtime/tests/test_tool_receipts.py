@@ -74,3 +74,17 @@ async def test_facade_loss_keeps_key_and_never_relaunches(tmp_path, monkeypatch,
     assert receipt['action_id']==writes[0]['params']['arguments']['action_id']
     assert receipt['outcomeUnknown'] and not result.success and len(writes)==1
     assert 'secret' not in result.text
+
+
+@pytest.mark.parametrize('name, floor', [('browser', 250), ('browser_files', 250), ('browser_script', 300)])
+def test_browser_registry_outlives_host_budget(tmp_path, name, floor):
+    executable = tmp_path / 'facade'
+    executable.touch()
+    descriptor = tmp_path / 'tools.json'
+    descriptor.write_text(json.dumps({'executable': str(executable), 'tools': [
+        {'name': name, 'description': 'fixture', 'inputSchema': {'type': 'object'}}]}))
+    registry = ToolRegistry(SimpleNamespace(tool_timeout=30, max_tool_bytes=65536), include_builtins=False)
+    load(registry, descriptor)
+    assert registry.tools[name].timeout == floor
+    assert tool_timeout(name, 120, 600) == 600
+    assert tool_timeout('browser_read', None, 30) is None

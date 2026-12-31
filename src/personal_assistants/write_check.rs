@@ -432,12 +432,12 @@ pub fn run_command_hook() -> Result<()> {
         std::io::stdout().write_all(b"{}\n")?;
         return Ok(());
     }
-    let runtime = crate::role_revision::RuntimeAgentId::new(std::env::var("CUTEX_AGENT_ID")?)
+    let runtime = crate::role_revision::RuntimeAgentId::new(crate::config::env::var("CUTEX_AGENT_ID")?)
         .map_err(|_| fault("current_agent_required"))?;
-    let generation: u64 = std::env::var("CUTEX_RUNTIME_GENERATION")?.parse()?;
+    let generation: u64 = crate::config::env::var("CUTEX_RUNTIME_GENERATION")?.parse()?;
     require(generation > 0, "current_agent_required")?;
-    let token = std::env::var("CUTEX_AGENT_BUS_TOKEN")?;
-    let url = url::Url::parse(&std::env::var("CUTEX_AGENT_BUS_URL")?)?;
+    let token = crate::config::env::var("CUTEX_AGENT_BUS_TOKEN")?;
+    let url = url::Url::parse(&crate::config::env::var("CUTEX_AGENT_BUS_URL")?)?;
     require(
         url.scheme() == "http"
             && url.host_str() == Some("127.0.0.1")

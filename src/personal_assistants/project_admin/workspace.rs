@@ -75,6 +75,14 @@ impl DirectoryAnchor {
         confirm().map_err(|_| fault("project_workspace_changed"))
     }
 
+    pub(super) fn check_current_identity(&self, verified: &File) -> Result<()> {
+        let check = || -> Result<()> {
+            let current = open_directory(Path::new(&self.path))?;
+            require(identity(&current)? == identity(verified)?, "project_workspace_changed")
+        };
+        check().map_err(|_| fault("project_workspace_changed"))
+    }
+
     pub(crate) fn path(&self) -> &str {
         &self.path
     }
@@ -158,33 +166,6 @@ impl StagedWorkspace {
         #[cfg(unix)]
         parent.handle.sync_all()?;
         Ok(directory)
-    }
-}
-
-/// The default project root belongs to the daemon's home. Reopen the home
-/// by identity before creating its fixed child and refuse a replacement link.
-pub(crate) fn managed_project_root(home: &DirectoryAnchor) -> Result<DirectoryAnchor> {
-    let parent = ParentDirectory::open(home)?;
-    let name = "project-workspaces";
-    match parent.create_child(name) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    let child = parent.child(name)?;
-    home.reopen()?;
-    Ok(child)
-}
-
-pub(crate) fn existing_managed_project_root(
-    home: &DirectoryAnchor,
-) -> Result<Option<DirectoryAnchor>> {
-    let parent = ParentDirectory::open(home)?;
-    let name = "project-workspaces";
-    match std::fs::symlink_metadata(parent.path.join(name)) {
-        Ok(_) => Ok(Some(parent.child(name)?)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
     }
 }
 

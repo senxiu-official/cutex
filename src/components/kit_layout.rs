@@ -1,27 +1,48 @@
 //! Component-only adoption of an unmanaged base by a verified signed kit.
 //! This deliberately does not change backend upgrade Layout detection/records.
-use crate::upgrade::layout::Layout;
+use crate::config::identity::same_root;
+use crate::upgrade::layout::{checked_directory, Layout};
 use crate::upgrade::minisign::PublicKey;
 
 /// Locate the explicitly supplied or executable-derived base. Never choose a
 /// platform default, create a directory or infer backend updater ownership.
 pub fn candidate() -> Option<Layout> {
-    if let Some(base) = std::env::var_os(crate::upgrade::layout::INSTALL_BASE_ENV) {
-        let base = std::path::PathBuf::from(base);
-        return base.is_absolute().then(|| Layout::at(base));
+    // Component inventory also runs before backend ownership is established.
+    // Resolve only INSTALL_BASE here, with the same empty-value semantics.
+    let bases = crate::config::env::pair_os(crate::upgrade::layout::INSTALL_BASE_ENV);
+    let explicit = bases.iter().flatten().next().filter(|p| !p.is_empty());
+    let layout = match explicit {
+        Some(base) => Layout::at(base),
+        None => Layout::from_executable(&std::env::current_exe().ok()?)?,
+    };
+    // An absent target can be imported into, but a link or malformed path
+    // must not redirect component operations to a different installation.
+    checked_directory(&layout.base).ok()?;
+    if let [Some(current), Some(legacy)] = &bases {
+        if !current.is_empty() && !legacy.is_empty() && current != legacy {
+            let old = std::path::Path::new(legacy);
+            checked_directory(old).ok()?;
+            if !same_root(&layout.base, old).ok()? {
+                return None;
+            }
+        }
     }
-    let executable = std::env::current_exe().ok()?;
-    Layout::from_executable(&executable).filter(|layout| layout.base.is_absolute())
+    Some(layout)
 }
 
-/// Keep existing backend-managed installs unchanged, otherwise recognize only
-/// an absolute candidate with a currently trusted imported kit snapshot.
+/// A rejected backend installation cannot be adopted as a component-only
+/// kit. Only an absent backend record permits the signed kit fallback.
 pub fn detect() -> Option<Layout> {
-    Layout::detect().or_else(|| {
-        candidate().filter(|layout| managed(layout, &crate::upgrade::keys::trusted_keys()))
-    })
+    let layout = candidate()?;
+    match Layout::detect_runtime_checked().ok()? {
+        Some(backend) => (backend == layout).then_some(backend),
+        None => super::index::kit_managed(&layout, &crate::upgrade::keys::trusted_keys())
+            .then_some(layout),
+    }
 }
 
+/// Classify a caller-supplied layout. Discovery must use `detect` to verify
+/// the backend before treating its installation record as authoritative.
 pub fn managed(layout: &Layout, keys: &[PublicKey]) -> bool {
     layout.is_managed() || super::index::kit_managed(layout, keys)
 }
@@ -82,7 +103,11 @@ mod tests {
             std::fs::create_dir_all(&tmp).unwrap();
             let mut previous = Vec::new();
             for (name, value) in [
-                ("CUTEX_HOME", home.root().join(".cutex")),
+                // Use the test user's default instance. An independent selector
+                // is incompatible with the private test boundary.
+                ("TETHYS_UNE_HOME", PathBuf::new()),
+                ("CUTEX_HOME", PathBuf::new()),
+                ("TETHYS_UNE_TEST_PRIVATE_HOME", home.root().to_path_buf()),
                 ("CUTEX_TEST_PRIVATE_HOME", home.root().to_path_buf()),
                 ("TEMP", tmp.clone()),
                 ("TMP", tmp.clone()),
@@ -93,10 +118,11 @@ mod tests {
                     std::env::set_var(name, value);
                 }
             }
-            // These two variables are changed repeatedly by the tests below;
-            // capture their original values only once while holding HOME's lock.
+            // Do not inherit a preferred install base or a trusted test key.
             for name in [
+                crate::config::identity::INSTALL_BASE_ENV,
                 crate::upgrade::layout::INSTALL_BASE_ENV,
+                "TETHYS_UNE_UPGRADE_TEST_PUBKEY",
                 TEST_PUBLIC_KEY_ENV,
             ] {
                 previous.push((name, std::env::var_os(name)));
@@ -211,6 +237,11 @@ mod tests {
 
     #[test]
     fn signed_kit_adopts_only_components_without_creating_backend_install_record() {
+        if crate::test_support::test_runs_in_private_home(
+            "components::kit_layout::tests::signed_kit_adopts_only_components_without_creating_backend_install_record",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         assert_eq!(candidate().unwrap().base, f.layout.base);
         assert!(!managed(&f.layout, &[f.key.public()]));
@@ -232,6 +263,11 @@ mod tests {
 
     #[test]
     fn signed_kit_without_current_or_install_record_has_source_only_legacy_contract() {
+        if crate::test_support::test_runs_in_private_home(
+            "components::kit_layout::tests::signed_kit_without_current_or_install_record_has_source_only_legacy_contract",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         f.import();
         assert!(!f.layout.base.join("current").exists());
@@ -241,6 +277,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signed_kit_with_current_but_no_install_record_still_has_source_only_legacy_contract() {
+        if crate::test_support::test_runs_in_private_home(
+            "components::kit_layout::tests::signed_kit_with_current_but_no_install_record_still_has_source_only_legacy_contract",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         f.import();
         let release = f.layout.release_dir("0.2.1");
@@ -263,6 +304,11 @@ mod tests {
 
     #[test]
     fn backend_managed_attached_signed_manifest_retains_release_install_source() {
+        if crate::test_support::test_runs_in_private_home(
+            "components::kit_layout::tests::backend_managed_attached_signed_manifest_retains_release_install_source",
+        ) {
+            return;
+        }
         let environment = Environment::new();
         let layout = installed_layout("dev-r270-attached", 0);
         environment.base(&layout.base);
@@ -296,6 +342,11 @@ mod tests {
 
     #[test]
     fn corrupt_snapshot_signature_and_foreign_keys_do_not_adopt_a_base() {
+        if crate::test_support::test_runs_in_private_home(
+            "components::kit_layout::tests::corrupt_snapshot_signature_and_foreign_keys_do_not_adopt_a_base",
+        ) {
+            return;
+        }
         let f = Fixture::new();
         f.import();
         let other = TestKey::new(127);
@@ -338,6 +389,11 @@ mod tests {
 
     #[test]
     fn ordinary_managed_layout_detection_is_preserved_without_kit_trust() {
+        if crate::test_support::test_runs_in_private_home(
+            "components::kit_layout::tests::ordinary_managed_layout_detection_is_preserved_without_kit_trust",
+        ) {
+            return;
+        }
         let environment = Environment::new();
         let layout = installed_layout("0.2.1", 0);
         environment.base(&layout.base);
@@ -349,11 +405,113 @@ mod tests {
             crate::management::v2::upgrade_api::layout().unwrap().base,
             layout.base
         );
+        unsafe {
+            std::env::remove_var(crate::upgrade::layout::INSTALL_BASE_ENV);
+            std::env::set_var(crate::config::identity::INSTALL_BASE_ENV, &layout.base);
+        }
+        assert_eq!(detect(), Some(layout.clone()));
+        assert_eq!(Layout::detect_checked().unwrap(), Some(layout.clone()));
         assert!(!components_dir(&layout).join("index-state.json").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_detection_rejects_either_stable_program_drifting_from_the_release() {
+        let environment = Environment::new();
+        let release = "0.3.1";
+        let pair = crate::upgrade::program_pair::ProgramPair::for_release(release).unwrap();
+        for name in pair.names() {
+            let layout = installed_layout(release, 0);
+            environment.base(&layout.base);
+            assert_eq!(detect(), Some(layout.clone()));
+            let stable = layout.bin_dir().join(name);
+            let source = layout.release_dir(release).join(name);
+            let original = std::fs::read(&source).unwrap();
+            std::fs::write(&stable, b"mismatched program").unwrap();
+            assert!(Layout::detect_checked().is_err());
+            assert!(detect().is_none());
+            assert!(crate::management::v2::upgrade_api::layout().is_none());
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            assert_eq!(std::fs::read(&stable).unwrap(), b"mismatched program");
+        }
+    }
+
+    #[test]
+    fn signed_kit_accepts_either_base_spelling_but_rejects_conflicts() {
+        if crate::test_support::test_runs_in_private_home(
+            "components::kit_layout::tests::signed_kit_accepts_either_base_spelling_but_rejects_conflicts",
+        ) {
+            return;
+        }
+        let f = Fixture::new();
+        f.import();
+        let current = crate::config::identity::INSTALL_BASE_ENV;
+        let legacy = crate::upgrade::layout::INSTALL_BASE_ENV;
+        assert_eq!(detect(), Some(f.layout.clone()));
+        unsafe { std::env::set_var(current, &f.layout.base) };
+        assert_eq!(detect(), Some(f.layout.clone()));
+        f.environment.base(&f.layout.base.join("."));
+        assert_eq!(detect(), Some(f.layout.clone()));
+        unsafe { std::env::remove_var(legacy) };
+        assert_eq!(detect(), Some(f.layout.clone()));
+        let other = installed_layout("0.2.1", 0);
+        f.environment.base(&other.base);
+        assert!(candidate().is_none());
+        assert!(detect().is_none());
+        // Even a valid backend in the preferred key cannot mask a conflict.
+        f.environment.base(&f.layout.base);
+        unsafe { std::env::set_var(current, &other.base) };
+        assert!(candidate().is_none());
+        assert!(detect().is_none());
+        unsafe { std::env::set_var(current, "relative") };
+        assert!(candidate().is_none());
+        assert!(detect().is_none());
+        unsafe { std::env::set_var(current, "") };
+        assert_ne!(candidate(), Some(f.layout.clone()));
+        assert!(detect().is_none());
+        f.assert_backend_unmanaged();
+    }
+
+    #[test]
+    fn invalid_backend_record_cannot_fall_back_to_a_signed_kit() {
+        if crate::test_support::test_runs_in_private_home(
+            "components::kit_layout::tests::invalid_backend_record_cannot_fall_back_to_a_signed_kit",
+        ) {
+            return;
+        }
+        let f = Fixture::new();
+        f.import();
+        assert_eq!(detect(), Some(f.layout.clone()));
+        std::fs::write(f.layout.install_record_path(), b"{}").unwrap();
+        assert!(Layout::detect_checked().is_err());
+        assert!(detect().is_none());
+        assert_eq!(std::fs::read(f.layout.install_record_path()).unwrap(), b"{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_kit_does_not_follow_a_redirected_install_base() {
+        if crate::test_support::test_runs_in_private_home(
+            "components::kit_layout::tests::signed_kit_does_not_follow_a_redirected_install_base",
+        ) {
+            return;
+        }
+        let f = Fixture::new();
+        f.import();
+        let link = f.environment.root().join("linked-base");
+        std::os::unix::fs::symlink(&f.layout.base, &link).unwrap();
+        f.environment.base(&link);
+        assert!(candidate().is_none());
+        assert!(detect().is_none());
     }
 
     #[test]
     fn candidate_uses_only_absolute_explicit_or_executable_root_without_creation() {
+        if crate::test_support::test_runs_in_private_home(
+            "components::kit_layout::tests::candidate_uses_only_absolute_explicit_or_executable_root_without_creation",
+        ) {
+            return;
+        }
         let environment = Environment::new();
         environment.base(Path::new("relative-owner-base"));
         assert!(candidate().is_none());

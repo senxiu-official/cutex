@@ -16,6 +16,7 @@ pub mod external_recovery;
 pub mod journal;
 pub mod late_adoption;
 pub mod live_settings;
+pub mod maintenance_stop;
 pub mod manager;
 pub mod participants;
 pub mod presentation;
@@ -24,15 +25,20 @@ pub mod protocol;
 mod delta_coalesce;
 pub mod single_writer;
 pub mod runtime;
+pub mod startup;
+pub mod ultrafast;
+#[cfg(all(test, windows))]
+mod ultrafast_native_tests;
 pub mod turn_stall;
+pub mod work_state;
 
 /// One private diagnostic: static phase labels only, never payloads/credentials.
 #[cfg(feature = "stock-launch-test-hook")]
 pub fn private_restart_phase(phase: &'static str) {
-    if std::env::var("CUTEX_PRESENTATION_DIAGNOSTIC_PHASES").as_deref() != Ok("1") {
+    if crate::config::env::var("CUTEX_PRESENTATION_DIAGNOSTIC_PHASES").as_deref() != Ok("1") {
         return;
     }
-    let Ok(home) = std::env::var("CUTEX_TEST_PRIVATE_HOME") else {
+    let Ok(home) = crate::config::env::var("CUTEX_TEST_PRIVATE_HOME") else {
         return;
     };
     if std::env::var("HOME").as_deref() != Ok(home.as_str())

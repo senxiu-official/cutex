@@ -4,6 +4,68 @@
   "title": "Browser relay v1",
   "description": "Strict browser-only HTTP/SSE DTOs. Authority is carried in authenticated headers, never in model arguments. Only owner-turn-shot data persists. Image decoding, URL policy, byte budgets, exact matching, and monotonic deadlines remain runtime checks.",
   "$defs": {
+    "taskFileRef": {
+      "type": "string",
+      "pattern": "^(cutex:file/[A-Za-z0-9][A-Za-z0-9._-]{0,127}|cutex:artifact/af-[0-9a-f]{32}@[1-9][0-9]{0,19})$"
+    },
+    "taskDownloadId": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+    "taskFileName": {
+      "type": "string", "minLength": 1, "maxLength": 200,
+      "pattern": "^[^/\\\\:\\u0000-\\u001f\\u007f-\\u009f]+$",
+      "not": { "enum": [".", ".."] }
+    },
+    "taskFileBytes": { "type": "integer", "minimum": 0, "maximum": 1073741824 },
+    "taskFile": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "fileRef": { "$ref": "#/$defs/taskFileRef" },
+        "name": { "$ref": "#/$defs/taskFileName" },
+        "bytes": { "$ref": "#/$defs/taskFileBytes" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "required": ["fileRef", "name", "bytes", "sha256"]
+    },
+    "taskDownload": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "downloadId": { "$ref": "#/$defs/taskDownloadId" },
+        "name": { "$ref": "#/$defs/taskFileName" },
+        "receivedBytes": { "$ref": "#/$defs/taskFileBytes" },
+        "state": { "enum": ["pending", "transferring", "completed", "cancelled", "failed"] },
+        "file": {
+          "$ref": "#/$defs/taskFile",
+          "properties": { "fileRef": { "pattern": "^cutex:file/" } }
+        },
+        "reason": { "enum": ["cancelled", "interrupted", "transfer_failed", "permission_denied", "lease_revoked",
+          "deadline_exceeded", "too_large", "storage_unavailable", "invalid_file"] }
+      },
+      "required": ["downloadId", "name", "receivedBytes", "state"],
+      "if": { "properties": { "state": { "const": "completed" } } },
+      "then": { "required": ["file"] },
+      "else": { "not": { "required": ["file"] } }
+    },
+    "browser_filesArguments": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$" },
+        "guestId": { "$ref": "#/$defs/id" },
+        "mode": { "enum": ["set", "downloads", "cancelDownload"] },
+        "ref": { "$ref": "#/$defs/id" },
+        "fileRefs": { "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true, "items": { "$ref": "#/$defs/taskFileRef" } },
+        "checkOnly": { "type": "boolean" },
+        "downloadId": { "$ref": "#/$defs/taskDownloadId" }
+      },
+      "required": ["title", "guestId", "mode"],
+      "oneOf": [
+        { "properties": { "mode": { "const": "set" } }, "required": ["ref", "fileRefs"], "not": { "required": ["downloadId"] } },
+        { "properties": { "mode": { "const": "downloads" } }, "not": { "anyOf": [
+          { "required": ["ref"] }, { "required": ["fileRefs"] }, { "required": ["checkOnly"] }, { "required": ["downloadId"] }
+        ] } },
+        { "properties": { "mode": { "const": "cancelDownload" } }, "required": ["downloadId"], "not": { "anyOf": [
+          { "required": ["ref"] }, { "required": ["fileRefs"] }, { "required": ["checkOnly"] }
+        ] } }
+      ]
+    },
     "id": {
       "type": "string",
       "minLength": 1,
@@ -107,7 +169,39 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 64,
-              "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+              "description": "Check Enter/Return modifiers and batch position at runtime. The second list and ASCII letters require browser-edit-actions-v1. Letters and select-all require an editable target. Space must be last.",
+              "anyOf": [
+                {
+                  "enum": [
+                    "Tab",
+                    "Backspace",
+                    "Escape",
+                    "ArrowLeft",
+                    "ArrowUp",
+                    "ArrowRight",
+                    "ArrowDown"
+                  ]
+                },
+                {
+                  "enum": [
+                    "Home",
+                    "End",
+                    "Delete",
+                    "PageUp",
+                    "PageDown",
+                    "Space",
+                    "Ctrl+A",
+                    "Meta+A"
+                  ]
+                },
+                {
+                  "pattern": "^[A-Za-z]$"
+                },
+                {
+                  "pattern": "^[\\s\\uFEFF]*(?:[A-Za-z]+[\\s\\uFEFF]*\\+[\\s\\uFEFF]*)*(?:[Ee][Nn][Tt][Ee][Rr]|[Rr][Ee][Tt][Uu][Rr][Nn])[\\s\\uFEFF]*$"
+                }
+              ]
             }
           },
           "required": [
@@ -306,6 +400,29 @@
               "minLength": 1,
               "maxLength": 256,
               "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+            },
+            "dialog": {
+              "$ref": "#/$defs/clickDialog"
+            }
+          },
+          "required": [
+            "kind",
+            "ref"
+          ]
+        },
+        {
+          "type": "object",
+          "description": "One native double-click. Requires browser-edit-actions-v1 and must be last in a batch.",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dblclick"
+            },
+            "ref": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
             }
           },
           "required": [
@@ -457,7 +574,8 @@
           "minLength": 1,
           "maxLength": 256,
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
-        }
+        },
+        "content": {"$ref": "#/$defs/contentQuery"}
       },
       "required": [
         "title",
@@ -481,13 +599,139 @@
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
         },
         "query": {
-          "$ref": "#/$defs/findQuery"
+          "$ref": "#/$defs/locatorFindQuery"
         }
       },
       "required": [
         "title",
         "guestId",
         "query"
+      ]
+    },
+    "actionBatch": {
+      "description": "Requires browser-action-batch-v1. Validate the whole batch before input, including terminal actions and the 256 KiB total UTF-8 fill limit.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "items": { "$ref": "#/$defs/action" }
+    },
+    "evidenceFlags": {
+      "type": "object",
+      "properties": {
+        "downAck": { "const": true },
+        "upAck": { "const": true },
+        "trustedEvent": { "const": true },
+        "observed": { "const": true },
+        "changed": { "type": "boolean" },
+        "verified": { "type": "boolean" },
+        "redacted": { "const": true },
+        "navigation": { "enum": ["started", "same_document", "committed"] }
+      },
+      "if": { "required": ["redacted"] },
+      "then": { "not": { "required": ["changed"] } }
+    },
+    "evidenceValue": {
+      "oneOf": [
+        { "type": "string", "maxLength": 512 },
+        { "type": "boolean" },
+        {
+          "description": "The relay also checks the aggregate limit of 2048 UTF-8 bytes.",
+          "type": "array",
+          "maxItems": 100,
+          "items": { "type": "string", "maxLength": 512 }
+        }
+      ]
+    },
+    "actionEvidence": {
+      "description": "Present only with negotiated browser-action-evidence-v1.",
+      "$ref": "#/$defs/evidenceFlags",
+      "properties": {
+        "before": { "$ref": "#/$defs/evidenceValue" },
+        "after": { "$ref": "#/$defs/evidenceValue" }
+      },
+      "if": { "required": ["redacted"] },
+      "then": { "not": { "anyOf": [{ "required": ["before"] }, { "required": ["after"] }] } },
+      "unevaluatedProperties": false
+    },
+    "snapshotNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ref": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$" },
+        "role": { "type": "string", "maxLength": 256 },
+        "name": { "type": "string", "maxLength": 16384 },
+        "value": { "type": "string", "maxLength": 16384 },
+        "truncated": { "const": true },
+        "url": { "type": "string", "maxLength": 8192 },
+        "checked": { "oneOf": [{ "type": "boolean" }, { "const": "mixed" }] },
+        "disabled": { "type": "boolean" },
+        "editable": { "type": "boolean" },
+        "selected": { "type": "boolean" },
+        "expanded": { "type": "boolean" },
+        "level": { "type": "integer", "minimum": 1, "maximum": 64 }
+      },
+      "required": ["ref", "role", "name"]
+    },
+    "snapshotCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": { "const": "partial" },
+        "reason": { "const": "embedded_frames" }
+      },
+      "required": ["status", "reason"]
+    },
+    "batchStep": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": { "const": "done" },
+            "evidence": { "$ref": "#/$defs/actionEvidence" },
+            "value": {
+              "oneOf": [
+                { "type": "string", "maxLength": 512 },
+                { "type": "boolean" },
+                {
+                  "description": "At most 2048 UTF-8 bytes in total.",
+                  "type": "array",
+                  "maxItems": 100,
+                  "items": { "type": "string", "maxLength": 2048 }
+                }
+              ]
+            },
+            "dialog": {"$ref": "#/$defs/dialogReceipt"}
+          },
+          "required": ["status"],
+          "if": {
+            "required": ["evidence"],
+            "properties": { "evidence": { "required": ["redacted"] } }
+          },
+          "then": { "not": { "required": ["value"] } },
+          "not": {"required": ["value", "dialog"]}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": { "const": "failed" },
+            "evidence": { "$ref": "#/$defs/actionEvidence" },
+            "code": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z_]+$" },
+            "kind": { "$ref": "#/$defs/id" },
+            "ref": { "$ref": "#/$defs/id" },
+            "dialog": {"$ref": "#/$defs/dialogReceipt"}
+          },
+          "required": ["status", "code"],
+          "if": {"required": ["dialog"]},
+          "then": {"properties": {"kind": {"const": "click"}}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "status": { "const": "not_run" } },
+          "required": ["status"]
+        }
       ]
     },
     "browser_actArguments": {
@@ -508,13 +752,16 @@
         },
         "action": {
           "$ref": "#/$defs/action"
-        }
+        },
+        "actions": { "$ref": "#/$defs/actionBatch" },
+        "snapshot": { "type": "boolean" }
       },
-      "required": [
-        "title",
-        "guestId",
-        "action"
-      ]
+      "required": ["title", "guestId"],
+      "oneOf": [
+        { "required": ["action"] },
+        { "required": ["actions"] }
+      ],
+      "dependentRequired": { "snapshot": ["actions"] }
     },
     "browser_navigateArguments": {
       "type": "object",
@@ -577,6 +824,11 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "leaseId": {
+          "type": "string",
+          "pattern": "^bl-[0-9a-f]{32}$",
+          "description": "Original leaseId from browser_list. The lease must still belong to the caller and match guestId."
+        },
         "title": {
           "type": "string",
           "minLength": 1,
@@ -616,6 +868,9 @@
           "minLength": 1,
           "maxLength": 64,
           "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+        },
+        "visible": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -824,6 +1079,25 @@
         "ownerActivity": {
           "type": "boolean",
           "description": "True only for trusted owner input/focus since the preceding heartbeat. Receipt time is assigned by Management; no client timestamp is accepted."
+        },
+        "tabs": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["leaseId", "title", "pageGeneration", "loading", "controller", "availability"],
+            "properties": {
+              "leaseId": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[A-Za-z0-9_.:-]+$" },
+              "committedUrl": { "type": ["string", "null"], "maxLength": 4096 },
+              "pendingUrl": { "type": ["string", "null"], "maxLength": 4096 },
+              "title": { "type": "string", "maxLength": 200 },
+              "pageGeneration": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+              "loading": { "type": "boolean" },
+              "controller": { "enum": ["agent", "owner"] },
+              "availability": { "enum": ["background", "foreground_check_required", "busy", "paused", "unavailable"] }
+            }
+          }
         }
       },
       "required": []
@@ -971,6 +1245,15 @@
     },
     "agentCommand": {
       "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "requestId": { "$ref": "#/$defs/id" },
+            "tool": { "const": "browser_files" },
+            "arguments": { "$ref": "#/$defs/browser_filesArguments" }
+          },
+          "required": ["requestId", "tool", "arguments"]
+        },
         {
           "type": "object",
           "additionalProperties": false,
@@ -1176,6 +1459,25 @@
     "operation": {
       "oneOf": [
         {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "tab.files" }, "mode": { "const": "set" }, "ref": { "$ref": "#/$defs/id" },
+            "files": { "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true, "items": { "$ref": "#/$defs/taskFile" } },
+            "checkOnly": { "type": "boolean" }
+          },
+          "required": ["kind", "mode", "ref", "files"]
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "properties": { "kind": { "const": "tab.files" }, "mode": { "const": "downloads" } },
+          "required": ["kind", "mode"]
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "properties": { "kind": { "const": "tab.files" }, "mode": { "const": "cancelDownload" }, "downloadId": { "$ref": "#/$defs/taskDownloadId" } },
+          "required": ["kind", "mode", "downloadId"]
+        },
+        {
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -1193,6 +1495,9 @@
               "minLength": 1,
               "maxLength": 64,
               "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+            },
+            "visible": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -1206,7 +1511,8 @@
           "properties": {
             "kind": {
               "const": "tab.snapshot"
-            }
+            },
+            "content": {"$ref": "#/$defs/contentQuery"}
           },
           "required": [
             "kind"
@@ -1220,7 +1526,7 @@
               "const": "tab.find"
             },
             "query": {
-              "$ref": "#/$defs/findQuery"
+              "$ref": "#/$defs/locatorFindQuery"
             }
           },
           "required": [
@@ -1243,6 +1549,16 @@
             "kind",
             "action"
           ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "tab.actBatch" },
+            "actions": { "$ref": "#/$defs/actionBatch" },
+            "snapshot": { "const": true }
+          },
+          "required": ["kind", "actions"]
         },
         {
           "type": "object",
@@ -1568,45 +1884,13 @@
             "nodes": {
               "type": "array",
               "maxItems": 20000,
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "ref": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256,
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
-                  },
-                  "role": {
-                    "type": "string",
-                    "minLength": 0,
-                    "maxLength": 256
-                  },
-                  "name": {
-                    "type": "string",
-                    "minLength": 0,
-                    "maxLength": 16384
-                  },
-                  "value": {
-                    "type": "string",
-                    "minLength": 0,
-                    "maxLength": 16384
-                  },
-                  "truncated": {
-                    "const": true
-                  }
-                },
-                "required": [
-                  "ref",
-                  "role",
-                  "name"
-                ]
-              }
+              "items": { "$ref": "#/$defs/snapshotNode" }
             },
+            "coverage": { "$ref": "#/$defs/snapshotCoverage" },
             "truncated": {
               "type": "boolean"
-            }
+            },
+            "content": {"$ref": "#/$defs/contentChunk"}
           },
           "required": [
             "kind",
@@ -1615,7 +1899,38 @@
             "url",
             "nodes",
             "truncated"
-          ]
+          ],
+          "if": {"required": ["content"]},
+          "then": {
+            "properties": {
+              "nodes": {
+                "maxItems": 0
+              }
+            },
+            "if": {
+              "properties": {
+                "content": {
+                  "required": [
+                    "nextCursor"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "truncated": {
+                  "const": true
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "truncated": {
+                  "const": false
+                }
+              }
+            }
+          }
         },
         {
           "type": "object",
@@ -1643,45 +1958,13 @@
             "nodes": {
               "type": "array",
               "maxItems": 20000,
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "ref": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256,
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
-                  },
-                  "role": {
-                    "type": "string",
-                    "minLength": 0,
-                    "maxLength": 256
-                  },
-                  "name": {
-                    "type": "string",
-                    "minLength": 0,
-                    "maxLength": 16384
-                  },
-                  "value": {
-                    "type": "string",
-                    "minLength": 0,
-                    "maxLength": 16384
-                  },
-                  "truncated": {
-                    "const": true
-                  }
-                },
-                "required": [
-                  "ref",
-                  "role",
-                  "name"
-                ]
-              }
+              "items": { "$ref": "#/$defs/snapshotNode" }
             },
+            "coverage": { "$ref": "#/$defs/snapshotCoverage" },
             "truncated": {
               "type": "boolean"
-            }
+            },
+            "match": {"$ref": "#/$defs/locatorMatch"}
           },
           "required": [
             "kind",
@@ -1690,7 +1973,9 @@
             "url",
             "nodes",
             "truncated"
-          ]
+          ],
+          "if": {"required": ["match"]},
+          "then": {"properties": {"nodes": {"maxItems": 100}}}
         },
         {
           "type": "object",
@@ -1703,12 +1988,65 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 9007199254740991
+            },
+            "evidence": { "$ref": "#/$defs/actionEvidence" },
+            "dialog": {"$ref": "#/$defs/dialogReceipt"},
+            "navigation": {"enum": ["started", "same_document", "committed"]},
+            "newTab": {
+              "oneOf": [
+                {
+                  "const": true
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "blocked": {
+                      "enum": [
+                        "late_page_popup",
+                        "rate_limited",
+                        "address_not_allowed",
+                        "form_post",
+                        "invalid_url",
+                        "unavailable"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "blocked"
+                  ]
+                }
+              ]
             }
           },
           "required": [
             "kind",
             "pageGeneration"
           ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "tab.actBatch" },
+            "steps": {
+              "type": "array", "minItems": 1, "maxItems": 20,
+              "items": { "$ref": "#/$defs/batchStep" }
+            },
+            "page": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "pageGeneration": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                "url": { "$ref": "#/$defs/providerResult/oneOf/0/properties/url" }
+              },
+              "required": ["pageGeneration", "url"]
+            },
+            "stopReason": { "const": "navigation_started" },
+            "snapshot": { "$ref": "#/$defs/providerResult/oneOf/0",
+              "not": {"required": ["content"]} }
+          },
+          "required": ["kind", "steps"]
         },
         {
           "type": "object",
@@ -2038,10 +2376,135 @@
             "kind",
             "identities"
           ]
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "tab.files" }, "mode": { "const": "set" }, "multiple": { "type": "boolean" },
+            "count": { "type": "integer", "minimum": 1, "maximum": 8 }, "selected": { "type": "boolean" }
+          },
+          "required": ["kind", "mode", "multiple", "count", "selected"],
+          "if": { "properties": { "multiple": { "const": false } } },
+          "then": { "properties": { "count": { "const": 1 } } }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "tab.files" }, "mode": { "enum": ["downloads", "cancelDownload"] },
+            "downloads": { "type": "array", "maxItems": 32, "uniqueItems": true, "items": { "$ref": "#/$defs/taskDownload" } }
+          },
+          "required": ["kind", "mode", "downloads"]
         }
       ]
     },
+    "errorCode": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z_]+$" }
+      },
+      "required": ["code"]
+    },
+    "deviceError": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": { "$ref": "#/$defs/errorCode/properties/code" },
+        "detail": {
+          "type": "object",
+          "description": "The evidence field requires both browser-error-detail-v1 and browser-action-evidence-v1.",
+          "additionalProperties": false,
+          "properties": {
+            "stage": { "$ref": "#/$defs/errorDetailWord" },
+            "reason": { "$ref": "#/$defs/errorDetailWord" },
+            "field": { "$ref": "#/$defs/errorDetailWord" },
+            "rule": { "$ref": "#/$defs/errorDetailWord" },
+            "url": { "type": "string", "maxLength": 2048 },
+            "netError": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "code": { "type": "integer", "minimum": -999, "maximum": -1 },
+                "name": { "type": "string", "maxLength": 64, "pattern": "^ERR_[A-Z0-9_]*$" }
+              },
+              "required": ["code", "name"]
+            },
+            "evidence": { "$ref": "#/$defs/actionEvidence" }
+          }
+        }
+      },
+      "required": ["code"]
+    },
+    "errorDetailWord": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9_.]+$"
+    },
+    "retainedEvidence": {
+      "$ref": "#/$defs/evidenceFlags",
+      "unevaluatedProperties": false
+    },
+    "commandStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requestId": { "$ref": "#/$defs/id" },
+        "status": { "enum": ["accepted", "dispatched", "running", "succeeded", "failed", "cancelled", "outcome_unknown"] },
+        "resultRetained": { "type": "boolean" },
+        "dispatched": { "const": true },
+        "approvalId": { "type": "string", "maxLength": 64, "pattern": "^apr-[A-Za-z0-9-]+$" },
+        "error": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/errorCode" }] },
+        "details": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "stage": { "$ref": "#/$defs/errorDetailWord" },
+            "reason": { "$ref": "#/$defs/errorDetailWord" },
+            "field": { "$ref": "#/$defs/errorDetailWord" },
+            "rule": { "$ref": "#/$defs/errorDetailWord" }
+          }
+        },
+        "evidence": { "$ref": "#/$defs/retainedEvidence" },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "status": { "enum": ["done", "failed", "not_run"] },
+              "evidence": { "$ref": "#/$defs/retainedEvidence" }
+            },
+            "required": ["status"],
+            "if": { "properties": { "status": { "const": "not_run" } } },
+            "then": { "not": { "required": ["evidence"] } }
+          }
+        },
+        "dialog": {"$ref": "#/$defs/dialogReceipt"}
+      },
+      "required": ["status"],
+      "not": { "required": ["evidence", "steps"] },
+      "if": {"required": ["dialog"]},
+      "then": {"properties": {"status": {"const": "succeeded"}}}
+    },
     "deviceResult": {
+      "if": {
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "required": ["detail"],
+            "properties": { "detail": { "required": ["evidence"] } }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "operationKind": { "enum": ["tab.act", "tab.actBatch"] },
+          "status": { "enum": ["failed", "cancelled", "outcome_unknown"] }
+        }
+      },
       "oneOf": [
         {
           "type": "object",
@@ -2061,6 +2524,8 @@
                 "tab.snapshot",
                 "tab.find",
                 "tab.act",
+                "tab.actBatch",
+                "tab.files",
                 "tab.navigate",
                 "tab.screenshot",
                 "tabs.claim",
@@ -2100,6 +2565,8 @@
                 "tab.snapshot",
                 "tab.find",
                 "tab.act",
+                "tab.actBatch",
+                "tab.files",
                 "tab.navigate",
                 "tab.screenshot",
                 "tabs.claim",
@@ -2139,6 +2606,8 @@
                 "tab.snapshot",
                 "tab.find",
                 "tab.act",
+                "tab.actBatch",
+                "tab.files",
                 "tab.navigate",
                 "tab.screenshot",
                 "tabs.claim",
@@ -2152,21 +2621,7 @@
                 "outcome_unknown"
               ]
             },
-            "error": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "code": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 64,
-                  "pattern": "^[a-z_]+$"
-                }
-              },
-              "required": [
-                "code"
-              ]
-            }
+            "error": { "$ref": "#/$defs/deviceError" }
           },
           "required": [
             "dispatchSeq",
@@ -2194,6 +2649,8 @@
                 "tab.snapshot",
                 "tab.find",
                 "tab.act",
+                "tab.actBatch",
+                "tab.files",
                 "tab.navigate",
                 "tab.screenshot",
                 "tabs.claim",
@@ -2211,21 +2668,7 @@
             "metadataOnly": {
               "const": true
             },
-            "error": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "code": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 64,
-                  "pattern": "^[a-z_]+$"
-                }
-              },
-              "required": [
-                "code"
-              ]
-            }
+            "error": { "$ref": "#/$defs/deviceError" }
           },
           "required": [
             "dispatchSeq",
@@ -2323,7 +2766,7 @@
             "remainingMs": {
               "type": "integer",
               "minimum": 0,
-              "maximum": 30000
+              "maximum": 225000
             },
             "cutexSessionId": {
               "$ref": "#/$defs/id"
@@ -2371,7 +2814,22 @@
             "title",
             "operation",
             "purpose"
-          ]
+          ],
+          "if": { "properties": { "remainingMs": { "minimum": 30001 } } },
+          "then": {
+            "required": ["leaseId"],
+            "properties": {
+              "purpose": { "const": "agent" },
+              "operation": {
+                "required": ["kind", "mode"],
+                "properties": {
+                  "kind": { "const": "tab.files" },
+                  "mode": { "const": "set" },
+                  "checkOnly": { "const": false }
+                }
+              }
+            }
+          }
         },
         {
           "type": "object",
@@ -2623,6 +3081,497 @@
           ]
         }
       ]
+    },
+    "locatorQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "locator": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "by": {
+                    "type": "string",
+                    "enum": [
+                      "role"
+                    ]
+                  },
+                  "value": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "exact": {
+                    "type": "boolean"
+                  },
+                  "hasText": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "nth": {
+                    "type": "integer",
+                    "minimum": -1,
+                    "maximum": 9999
+                  }
+                },
+                "required": [
+                  "by",
+                  "value"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "by": {
+                    "type": "string",
+                    "enum": [
+                      "text",
+                      "label",
+                      "placeholder"
+                    ]
+                  },
+                  "value": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "exact": {
+                    "type": "boolean"
+                  },
+                  "hasText": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "nth": {
+                    "type": "integer",
+                    "minimum": -1,
+                    "maximum": 9999
+                  }
+                },
+                "required": [
+                  "by",
+                  "value"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "by": {
+                    "type": "string",
+                    "enum": [
+                      "css"
+                    ]
+                  },
+                  "value": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "pattern": "^(?:-?[a-zA-Z_][a-zA-Z0-9_-]*(?:[.#]-?[a-zA-Z_][a-zA-Z0-9_-]*|\\[(?:id|class|type|name|role|placeholder|title|alt|for|disabled|checked|selected|readonly|required|multiple|aria-(?:label|checked|expanded|selected|disabled|hidden)|data-(?:test|testid|test-id|cy|qa|id))(?:=(?:-?[a-zA-Z_][a-zA-Z0-9_-]*|\"[^\"\\\\\\x00-\\x1f\\x7f]*\"|'[^'\\\\\\x00-\\x1f\\x7f]*'))?\\]){0,8}|(?:[.#]-?[a-zA-Z_][a-zA-Z0-9_-]*|\\[(?:id|class|type|name|role|placeholder|title|alt|for|disabled|checked|selected|readonly|required|multiple|aria-(?:label|checked|expanded|selected|disabled|hidden)|data-(?:test|testid|test-id|cy|qa|id))(?:=(?:-?[a-zA-Z_][a-zA-Z0-9_-]*|\"[^\"\\\\\\x00-\\x1f\\x7f]*\"|'[^'\\\\\\x00-\\x1f\\x7f]*'))?\\]){1,8})(?: +(?:-?[a-zA-Z_][a-zA-Z0-9_-]*(?:[.#]-?[a-zA-Z_][a-zA-Z0-9_-]*|\\[(?:id|class|type|name|role|placeholder|title|alt|for|disabled|checked|selected|readonly|required|multiple|aria-(?:label|checked|expanded|selected|disabled|hidden)|data-(?:test|testid|test-id|cy|qa|id))(?:=(?:-?[a-zA-Z_][a-zA-Z0-9_-]*|\"[^\"\\\\\\x00-\\x1f\\x7f]*\"|'[^'\\\\\\x00-\\x1f\\x7f]*'))?\\]){0,8}|(?:[.#]-?[a-zA-Z_][a-zA-Z0-9_-]*|\\[(?:id|class|type|name|role|placeholder|title|alt|for|disabled|checked|selected|readonly|required|multiple|aria-(?:label|checked|expanded|selected|disabled|hidden)|data-(?:test|testid|test-id|cy|qa|id))(?:=(?:-?[a-zA-Z_][a-zA-Z0-9_-]*|\"[^\"\\\\\\x00-\\x1f\\x7f]*\"|'[^'\\\\\\x00-\\x1f\\x7f]*'))?\\]){1,8})){0,7}$"
+                  },
+                  "exact": {
+                    "type": "boolean"
+                  },
+                  "hasText": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "nth": {
+                    "type": "integer",
+                    "minimum": -1,
+                    "maximum": 9999
+                  }
+                },
+                "required": [
+                  "by",
+                  "value"
+                ]
+              }
+            ]
+          }
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "attached",
+            "detached",
+            "visible",
+            "hidden",
+            "enabled",
+            "actionable"
+          ]
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8000
+        }
+      },
+      "required": [
+        "locator"
+      ]
+    },
+    "locatorMatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "matched": {
+          "type": "boolean"
+        },
+        "elapsedMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "not_found",
+            "ambiguous",
+            "hidden",
+            "disabled",
+            "covered",
+            "unstable",
+            "outside_viewport",
+            "limit"
+          ]
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 4096
+        },
+        "blocker": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "role": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "name": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "role",
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "count",
+        "matched",
+        "elapsedMs"
+      ]
+    },
+    "locatorFindQuery": {"oneOf": [{"$ref": "#/$defs/findQuery"}, {"$ref": "#/$defs/locatorQuery"}]},
+    "clickDialog": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "alert",
+            "confirm",
+            "prompt"
+          ]
+        },
+        "response": {
+          "type": "string",
+          "enum": [
+            "accept",
+            "dismiss"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000
+        }
+      },
+      "required": [
+        "type",
+        "response"
+      ],
+      "if": {
+        "required": [
+          "text"
+        ]
+      },
+      "then": {
+        "properties": {
+          "type": {
+            "const": "prompt"
+          },
+          "response": {
+            "const": "accept"
+          }
+        }
+      }
+    },
+    "dialogReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dialogId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$"
+        },
+        "actualType": {
+          "type": "string",
+          "enum": [
+            "alert",
+            "confirm",
+            "prompt",
+            "beforeunload"
+          ]
+        },
+        "matched": {
+          "type": "boolean"
+        },
+        "handled": {
+          "type": "boolean"
+        },
+        "responseApplied": {
+          "type": "boolean"
+        },
+        "expired": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "not_opened",
+            "mismatch",
+            "expired",
+            "navigation",
+            "cancelled",
+            "response_failed",
+            "trigger_failed"
+          ]
+        }
+      },
+      "required": [
+        "matched",
+        "handled",
+        "responseApplied",
+        "expired"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "responseApplied": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "matched": {
+                "const": true
+              },
+              "handled": {
+                "const": true
+              },
+              "expired": {
+                "const": false
+              }
+            },
+            "not": {
+              "required": [
+                "reason"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "matched": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "actualType": {
+                "not": {
+                  "const": "beforeunload"
+                }
+              },
+              "reason": {
+                "not": {
+                  "enum": [
+                    "mismatch",
+                    "not_opened"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "reason": {
+                "const": "expired"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "expired": {
+                "const": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    "contentChunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "enum": [
+            "text",
+            "code",
+            "table",
+            "json"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 8192
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "nextCursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$"
+        }
+      },
+      "required": [
+        "format",
+        "text",
+        "offset"
+      ],
+      "if": {
+        "required": [
+          "nextCursor"
+        ]
+      },
+      "then": {
+        "properties": {
+          "text": {
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "contentQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "enum": [
+            "text",
+            "code",
+            "table",
+            "json"
+          ]
+        },
+        "within": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        },
+        "scope": {
+          "enum": [
+            "main",
+            "document"
+          ]
+        },
+        "heading": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$"
+        },
+        "maxChars": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 8192
+        }
+      },
+      "required": [
+        "format"
+      ],
+      "not": {
+        "required": [
+          "within",
+          "scope"
+        ]
+      }
     }
   }
 }

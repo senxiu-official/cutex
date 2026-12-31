@@ -1,5 +1,7 @@
 """Additional native v2 routes; SDK-only state stays behind the runtime owner."""
+from pathlib import Path
 from .errors import RpcError, require, text
+from .memory_writes import REWIND_PARAM, RewindWindow, directory as memory_directory
 from .runtime_tasks import stop_outcome
 from .session_ops import SessionOperations
 
@@ -12,6 +14,14 @@ class R8Protocol:
     async def dispatch(self, peer, method, params):
         server, engine = self.server, self.server.engine
         subscription = server.settings.backend == 'subscription'
+        if method == 'claude/thread/memoryRewindPreview':
+            require(subscription and getattr(peer, 'memory_rewind_controller', False),
+                    'managed memory rewind preview requires the host connection', -32601)
+            require(set(params) == {'threadId', 'beforeTurnId', 'directory'}, 'invalid memory rewind preview fields')
+            scope = memory_directory(params)
+            require(scope is not None, 'memory rewind preview requires an absolute directory')
+            return self.sessions.memory_rewind_preview(text(params['threadId'], 'threadId', limit=256),
+                text(params['beforeTurnId'], 'beforeTurnId', limit=256), scope), None
         structural = {'thread/fork', 'claude/thread/fork', 'thread/revert', 'claude/thread/revert', 'thread/delete'}
         if method in structural:
             feature = 'fork' if method.endswith('/fork') else ('historyRevert' if method.endswith('/revert') else 'threadDelete')
@@ -30,7 +40,7 @@ class R8Protocol:
             tid = text(params.get('threadId'), 'threadId', limit=256)
             if method.endswith('/fork'):
                 require(set(params) <= {'threadId', 'lastTurnId', 'beforeTurnId', 'excludeTurns', 'name',
-                                        'targetThreadId', 'targetStateDir', 'launchDefaults'}, 'unsupported fork fields')
+                                        'targetThreadId', 'targetStateDir', 'launchDefaults', 'targetCwd'}, 'unsupported fork fields')
                 require(type(params.get('excludeTurns', False)) is bool, 'excludeTurns must be a boolean')
                 require(method == 'claude/thread/fork' or not any(key in params for key in ('targetThreadId', 'targetStateDir')),
                         'cross-state export requires claude/thread/fork')
@@ -40,6 +50,11 @@ class R8Protocol:
                     require(type(launch) is dict and set(launch) == {'model', 'effort'}, 'launchDefaults must contain model and effort')
                     text(launch['model'], 'launchDefaults.model', limit=256)
                     require(launch['effort'] in (None, 'low', 'medium', 'high', 'xhigh', 'max'), 'invalid fork effort')
+                if 'targetCwd' in params:
+                    require(managed and method == 'claude/thread/fork' and params.get('targetStateDir'),
+                            'fork cwd requires a new Cutex-managed session')
+                    cwd = Path(text(params['targetCwd'], 'targetCwd', limit=32768))
+                    require(cwd.is_absolute() and cwd.is_dir(), 'targetCwd must be an existing absolute directory')
                 facts = await self.sessions.fork(tid, params)
                 if params.get('targetStateDir') is not None:
                     return facts, None
@@ -48,10 +63,28 @@ class R8Protocol:
                 result = {**server._thread_response(new_id, not params.get('excludeTurns', False)), **facts}
                 return result, lambda: engine.emit(new_id, 'thread/started', {'thread': server._thread_wire(new_id)})
             if method.endswith('/revert'):
-                require(set(params) <= {'threadId', 'beforeTurnId', 'rewindFiles'}, 'unsupported revert fields')
+                require(set(params) <= {'threadId', 'beforeTurnId', 'rewindFiles', REWIND_PARAM}, 'unsupported revert fields')
                 require(type(params.get('rewindFiles', False)) is bool, 'rewindFiles must be a boolean')
+                rewind_files = params.get('rewindFiles', False)
+                controller = getattr(peer, 'memory_rewind_controller', False)
+                window = None
+                if managed and rewind_files and (not controller or REWIND_PARAM not in params):
+                    raise RpcError(-32009, 'memory_rewind_overlap',
+                                   {'reason': 'memory_rewind_overlap', 'outcomeUnknown': False})
+                if REWIND_PARAM in params:
+                    require(method == 'claude/thread/revert' and controller and rewind_files,
+                            'memory rewind protection requires the host controller and rewindFiles')
+                    protection = params[REWIND_PARAM]
+                    if protection is not None:
+                        require(isinstance(protection, dict) and set(protection) == {'directory', 'protection', 'actionId'},
+                                'invalid memory rewind protection')
+                        scope = memory_directory(protection)
+                        require(scope is not None and protection['protection'] in ('snapshot', 'clear'),
+                                'invalid memory rewind protection')
+                        window = RewindWindow(scope, protection['protection'],
+                                              text(protection['actionId'], 'actionId', limit=256))
                 facts = await self.sessions.revert(tid, text(params.get('beforeTurnId'), 'beforeTurnId', limit=256),
-                                                  rewind_files=params.get('rewindFiles', False))
+                                                  rewind_files=rewind_files, memory_window=window)
                 thread = server._thread_wire(tid)
                 result = {**facts, 'thread': thread, 'turnsBackwardsCursor': None, 'itemsBackwardsCursor': None}
                 return result, lambda: engine.emit(tid, 'thread/reverted', {'threadId': tid})

@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     borrow::Cow,
     io,
@@ -94,7 +95,7 @@ fn signed_legacy_lineage(
     if target.cutex.release != release {
         return false;
     }
-    let Ok(entries) = std::fs::read_dir(layout.releases_dir()) else {
+    let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(layout.releases_dir())) else {
         return false;
     };
     let mut lineage = std::collections::BTreeMap::new();
@@ -952,6 +953,11 @@ mod tests {
 
     #[test]
     fn agent_route_reads_one_session_and_keeps_host_and_retirement_checks() {
+        if crate::test_support::test_runs_in_private_home(
+            "management::v2::text_rewrite::tests::agent_route_reads_one_session_and_keeps_host_and_retirement_checks",
+        ) {
+            return;
+        }
         use crate::session::{model::CutexSessionRecord, store};
         let _home = crate::profiles::lifecycle::tests::TestHome::new();
         let profiles: AccountsStore = serde_json::from_value(json!({

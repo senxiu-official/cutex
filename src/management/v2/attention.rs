@@ -12,10 +12,12 @@ use super::summary::PendingSummaryEvent;
 pub(super) const CHANGED: &str = "cutex/summary/attentionChanged";
 pub(super) const FENCE: &str = "attentionSourceFence";
 pub(super) const UNLISTED: &str = "attentionUnlistedNeeds";
+pub(super) const OWNER_BACKFILL: &str = "attentionOwnerBackfill";
 pub(super) const SNAPSHOT_PATH: &str = "/v2/attention";
 pub(super) const READ_PATH: &str = "/v2/attention/read";
 pub(super) const DISMISS_PATH: &str = "/v2/attention/dismiss";
 const TURN_LIMIT: i64 = 512;
+const OWNER_BACKFILL_LIMIT: i64 = 64;
 const DISMISS_LIMIT: i64 = 2_000;
 const RETAIN_SECONDS: i64 = 7 * 24 * 3600;
 const BATCH_LIMIT: usize = 100;
@@ -42,6 +44,11 @@ pub(super) fn initialize(db: &Connection) -> anyhow::Result<()> {
              UNIQUE(agent, thread, turn)
          );
          CREATE INDEX IF NOT EXISTS attention_turn_agent ON attention_turn(agent, seq);
+         CREATE INDEX IF NOT EXISTS attention_turn_agent_id ON attention_turn(agent, turn);
+         CREATE TABLE IF NOT EXISTS attention_owner_turn(
+             seq INTEGER PRIMARY KEY, agent TEXT NOT NULL, turn TEXT NOT NULL, UNIQUE(agent,turn)
+         );
+         CREATE INDEX IF NOT EXISTS attention_owner_turn_agent ON attention_owner_turn(agent,seq);
          CREATE TABLE IF NOT EXISTS attention_read(
              person TEXT NOT NULL, agent TEXT NOT NULL, through INTEGER NOT NULL,
              PRIMARY KEY(person, agent)
@@ -55,6 +62,7 @@ pub(super) fn initialize(db: &Connection) -> anyhow::Result<()> {
 }
 
 pub(super) enum SourceChange {
+    OwnerInput { agent: String, turn: String },
     Ended {
         agent: String,
         thread: String,
@@ -69,9 +77,60 @@ pub(super) enum SourceChange {
     },
 }
 
+#[derive(Default)]
+pub(super) struct OwnerEvidence {
+    turns: BTreeMap<(String, String), BTreeSet<String>>,
+}
+
+impl OwnerEvidence {
+    pub(super) fn turn(&mut self, agent: &str, turn: &str) {
+        self.turns.entry((agent.into(), turn.into())).or_default();
+    }
+
+    pub(super) fn lease(&mut self, event: &EventEnvelope) {
+        let Some(cutex) = &event.cutex else { return };
+        if event.source != EventSource::Cutex || cutex.method != super::input_ledger::DELIVERY_CHANGED_EVENT
+            || cutex.params["cutexSessionId"] != event.cutex_session_id
+        {
+            return;
+        }
+        let lease = &cutex.params["delivery"]["lease"];
+        if let (Some(turn), Some(ids)) = (lease["turnId"].as_str(), lease["inputIds"].as_array()) {
+            self.turns.entry((event.cutex_session_id.clone(), turn.into())).or_default()
+                .extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+    }
+
+    pub(super) fn resolve(self) -> anyhow::Result<Vec<SourceChange>> {
+        use super::input_ledger;
+        if self.turns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = crate::config::paths::runtime_dir()?.join("management-v2").join(input_ledger::DATABASE_FILE);
+        if !path.try_exists()? {
+            return Ok(Vec::new());
+        }
+        Ok(input_ledger::default_ledger()?.owner_turn_evidence(&self.turns)?
+            .into_iter().map(|(agent, turn)| SourceChange::OwnerInput { agent, turn }).collect())
+    }
+}
+
 pub(super) fn source_change(event: &EventEnvelope) -> Option<SourceChange> {
     let agent = event.cutex_session_id.clone();
+    if agent == super::services::HOST_EVENT_SESSION_ID {
+        return None;
+    }
     if let Some(cutex) = &event.cutex {
+        if event.source == EventSource::Cutex && cutex.method == super::input_ledger::STATE_CHANGED_EVENT {
+            let record = &cutex.params["record"];
+            let turn = record["turnId"].as_str().filter(|turn| !turn.is_empty())?;
+            if record["kind"] == "owner" && record["cutexSessionId"] == agent
+                && matches!(record["state"].as_str(), Some("accepted" | "inContext"))
+            {
+                return Some(SourceChange::OwnerInput { agent, turn: turn.into() });
+            }
+            return None;
+        }
         if event.source == EventSource::Cutex && cutex.method == super::history_revert::EVENT {
             return Some(SourceChange::Reverted {
                 agent,
@@ -132,6 +191,22 @@ pub(super) fn project(
     let mut changed = BTreeSet::new();
     for change in changes {
         match change {
+            SourceChange::OwnerInput { agent, turn } => {
+                tx.execute("INSERT OR IGNORE INTO attention_session VALUES(?,lower(hex(randomblob(16))))", [agent])?;
+                if tx.execute("INSERT OR IGNORE INTO attention_owner_turn(agent,turn) VALUES(?,?)", params![agent, turn])? > 0 {
+                    tx.execute(
+                        "DELETE FROM attention_owner_turn WHERE agent=?1 AND seq <= (
+                            SELECT seq FROM attention_owner_turn WHERE agent=?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2
+                         ) AND NOT EXISTS (
+                            SELECT 1 FROM attention_turn WHERE agent=?1 AND turn=attention_owner_turn.turn
+                         ) AND NOT EXISTS (
+                            SELECT 1 FROM agents WHERE id=?1
+                                AND json_extract(row,'$.attentionRunning.turnId')=attention_owner_turn.turn
+                         )", params![agent, TURN_LIMIT],
+                    )?;
+                    changed.insert(agent.clone());
+                }
+            }
             SourceChange::Ended {
                 agent,
                 thread,
@@ -177,6 +252,11 @@ pub(super) fn project(
                         delete.execute(params![agent, turn])?;
                     }
                 }
+                let mut owner = tx.prepare("DELETE FROM attention_owner_turn WHERE agent=?1 AND turn=?2
+                    AND NOT EXISTS(SELECT 1 FROM attention_turn WHERE agent=?1 AND turn=?2)")?;
+                for turn in removed {
+                    owner.execute(params![agent, turn])?;
+                }
                 if tx.execute(
                     "UPDATE attention_session SET epoch=lower(hex(randomblob(16))) WHERE agent=?",
                     [agent],
@@ -188,6 +268,14 @@ pub(super) fn project(
         }
     }
     Ok(changed)
+}
+
+/// Backfill only the retained attention window, in pages read outside the
+/// ledger lock. Ordinary event processing also records newer owner evidence.
+pub(super) fn owner_backfill_page(db: &Connection, after: i64) -> anyhow::Result<Vec<(i64, String, String)>> {
+    let mut query = db.prepare("SELECT seq,agent,turn FROM attention_turn WHERE seq>? ORDER BY seq LIMIT ?")?;
+    let rows = query.query_map(params![after, OWNER_BACKFILL_LIMIT], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Wire identity hashes the source occurrence and leaves display fields on the need.
@@ -249,6 +337,7 @@ pub(super) fn prune_removed_sessions(
     {
         tx.execute("DELETE FROM attention_read WHERE agent=?", [agent])?;
         tx.execute("DELETE FROM attention_turn WHERE agent=?", [agent])?;
+        tx.execute("DELETE FROM attention_owner_turn WHERE agent=?", [agent])?;
         tx.execute("DELETE FROM attention_session WHERE agent=?", [agent])?;
     }
     Ok(())
@@ -294,12 +383,14 @@ pub(super) fn visible_needs(
 ) -> anyhow::Result<(Vec<Value>, Vec<Value>, usize)> {
     let mut turns = db.prepare(
         "SELECT s.agent,s.epoch,t.turn,t.status,t.ended_at,t.token,
-             (SELECT count(*) FROM attention_turn x WHERE x.agent=s.agent AND x.seq>coalesce(r.through,0))
+             (SELECT count(*) FROM attention_turn x WHERE x.agent=s.agent AND x.seq>coalesce(r.through,0)),
+             (SELECT count(*) FROM attention_turn x JOIN attention_owner_turn o ON o.agent=x.agent AND o.turn=x.turn WHERE x.agent=s.agent AND x.seq>coalesce(r.through,0)),
+             EXISTS(SELECT 1 FROM attention_owner_turn WHERE agent=s.agent AND turn=t.turn)
          FROM attention_session s JOIN attention_turn t ON t.seq=(
              SELECT max(seq) FROM attention_turn WHERE agent=s.agent
          ) LEFT JOIN attention_read r ON r.agent=s.agent AND r.person=?",
     )?;
-    let turns: BTreeMap<String, (i64, Value)> = turns
+    let turns: BTreeMap<String, (i64, i64, Value)> = turns
         .query_map([person], |row| {
             let epoch: String = row.get(1)?;
             let token: String = row.get(5)?;
@@ -307,9 +398,11 @@ pub(super) fn visible_needs(
                 row.get(0)?,
                 (
                     row.get(6)?,
+                    row.get(7)?,
                     json!({
                         "turnId": row.get::<_, String>(2)?, "status": row.get::<_, String>(3)?,
-                        "endedAt": row.get::<_, String>(4)?, "through": format!("{epoch}/{token}")
+                        "endedAt": row.get::<_, String>(4)?, "through": format!("{epoch}/{token}"),
+                        "ownerInput": row.get::<_, bool>(8)?,
                     }),
                 ),
             ))
@@ -325,19 +418,25 @@ pub(super) fn visible_needs(
             .is_some_and(|key| !dismissed.contains(key))
     };
     let mut count = 0;
+    let mut owner_running = db.prepare("SELECT EXISTS(SELECT 1 FROM attention_owner_turn WHERE agent=? AND turn=?)")?;
     let agents = rows
         .iter()
         .map(|(id, row)| {
             let needs: Vec<_> = row_needs(row).filter(visible).cloned().collect();
             count += usize::from(!needs.is_empty());
-            let (unread, latest) = turns.get(id).cloned().unwrap_or((0, Value::Null));
-            json!({
-                "agentId": id, "unreadTurns": unread, "latest": latest,
-                "running": row["attentionRunning"], "lastTurnStartedAt": row["attentionLastTurnStartedAt"],
+            let (unread, owner_unread, latest) = turns.get(id).cloned().unwrap_or((0, 0, Value::Null));
+            let mut running = row["attentionRunning"].clone();
+            if let Some(turn) = running["turnId"].as_str() {
+                let owner: bool = owner_running.query_row(params![id, turn], |row| row.get(0))?;
+                running["ownerInput"] = json!(owner);
+            }
+            Ok::<_, rusqlite::Error>(json!({
+                "agentId": id, "unreadTurns": unread, "unreadOwnerTurns": owner_unread, "latest": latest,
+                "running": running, "lastTurnStartedAt": row["attentionLastTurnStartedAt"],
                 "needs": needs,
-            })
+            }))
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     let unlisted = unlisted
         .iter()
         .filter_map(|group| {

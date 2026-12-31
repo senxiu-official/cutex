@@ -184,7 +184,7 @@ pub fn handle_from_asks(ctx: &crate::asks::tools::ToolContext<'_>, args: Value, 
         .flatten()
         .and_then(|state| state.presence.get(ctx.caller).and_then(|presence| presence.turn_id.clone()));
     let (settings, evaluator) = Evaluator::current_with_owner();
-    let allowed = crate::agent_bus::tool_policy::owner_notify_allowed(ctx.caller, &settings.tool_audience);
+    let allowed = crate::agent_bus::tool_policy::owner_notify_allowed(ctx.caller, &settings);
     match OwnerNotifyStore::open_default() {
         Ok(store) => handle_with(
             &store,

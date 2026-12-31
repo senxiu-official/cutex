@@ -7,6 +7,11 @@ const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 /// test paths). Placeholders become `x`; a trailing `/` gets an `x` segment.
 fn v2_literals() -> Vec<String> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        // A private checkout may contain routes absent from this build's access table.
+        #[cfg(not(feature = "external-subagents"))]
+        if dir == std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/external_subagents") {
+            return;
+        }
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
@@ -53,6 +58,8 @@ fn v2_literals() -> Vec<String> {
 #[test]
 fn every_v2_route_literal_has_an_explicit_class_for_every_method() {
     let literals = v2_literals();
+    #[cfg(feature = "external-subagents")]
+    assert!(literals.iter().any(|path| path == super::super::external_subagents_api::PATH));
     assert!(literals.len() > 200, "the source scan found too few routes: {}", literals.len());
     let mut missing = Vec::new();
     for literal in &literals {
@@ -248,6 +255,9 @@ fn the_non_owner_surface_is_exactly_the_reviewed_table() {
         ("GET", "/v2/usage"),
         ("GET", "/v2/runtimes"),
         ("GET", "/v2/runtime-packages"),
+        ("GET", "/v2/file-attachments/usage"),
+        ("POST", "/v2/file-downloads"),
+        ("POST", "/v2/file-transfers"),
         ("POST", "/v2/human/agents"),
         ("POST", "/v2/host/sessions"),
         ("POST", "/v2/agent-management/project-mutations"),
@@ -295,11 +305,19 @@ fn cutex_and_native_method_tables_are_reviewed_snapshots() {
             "cutex/session/retire",
             "cutex/session/restore",
             "cutex/session/defaults/update",
+            "cutex/session/acpApproval/update",
+            "cutex/session/autoOnlineOnBoot/update",
+            "cutex/session/memberSettings/revert",
             "cutex/session/profile/set",
             "cutex/session/profile/clear",
             "cutex/session/metadata/update",
             "cutex/session/profile/switch",
             "cutex/session/history/revert",
+            "cutex/session/history/prepareRevert",
+            "cutex/session/history/confirmRevert",
+            "cutex/session/history/closeRevertReview",
+            "cutex/input/reviewIncoming",
+            "cutex/input/setIncomingHold",
             "cutex/session/files/revert",
             "cutex/session/delete",
             "cutex/session/fork",
@@ -333,6 +351,7 @@ fn cutex_and_native_method_tables_are_reviewed_snapshots() {
             "cutex/input/retry",
             "cutex/input/interruptSend",
             "cutex/input/hold",
+            "cutex/input/skipWait",
         ]
     );
     assert_eq!(native_need("turn/start"), Need::Owner);
@@ -351,6 +370,7 @@ fn cutex_and_native_method_tables_are_reviewed_snapshots() {
     }
     assert_eq!(cutex_need(""), Need::Owner);
     assert_eq!(cutex_need("cutex/input/hold"), Need::Owner);
+    assert_eq!(cutex_need("cutex/input/skipWait"), Need::Owner);
     for method in CUTEX_ASK {
         assert_eq!(cutex_need(method), Need::Ask, "{method}");
         assert!(super::super::asks::is_command(method), "{method}");
@@ -442,9 +462,11 @@ fn summary_and_project_filters_keep_only_the_grant() {
             {"id": "solo", "needs": []},
         ],
         "projects": [{"id": "p1"}, {"id": "p2"}],
+        "workflowNeeds": [{"title": "hidden workflow approval"}],
         "needsYouCount": 2,
     });
     filter_summary(&mut summary, &scope);
+    assert!(summary.get("workflowNeeds").is_none());
     assert_eq!(summary["agents"].as_array().unwrap().len(), 2);
     assert_eq!(summary["projects"], json!([{"id": "p1"}]));
     assert_eq!(summary["needsYouCount"], 1);

@@ -20,6 +20,9 @@ pub(crate) fn peer() -> store::Peer {
         mention_grant_revision: None,
         owner_pair_epoch: None,
         owner_pair_confirmed: false,
+        owner_pair_upgrade_pending_epoch: None,
+        own_host_undo: None,
+        own_host_revert_receipt: None,
         pa_scopes: Default::default(),
         pa_outgoing: Default::default(),
         pa_catalog: None,
@@ -34,6 +37,7 @@ pub(crate) fn peer() -> store::Peer {
         features: pair::FEATURES.iter().map(|s| s.to_string()).collect(),
         negotiated_features: pair::FEATURES.iter().map(|s| s.to_string()).collect(),
         last_successful_url: None,
+        relay_url: None,
         allow_loopback: true,
     }
 }
@@ -198,6 +202,7 @@ pub(super) fn remote_record() -> (AskState, AskRecord, store::Peer) {
         target_name: "worker".into(),
         request: model::Create {
             mention_grant_id: None,
+            assistant_member: None,
             requester: model::Requester {
                 cutex_session_id: "director".into(),
                 name: None,
@@ -223,6 +228,7 @@ pub(super) fn remote_record() -> (AskState, AskRecord, store::Peer) {
             failures: 0,
             accepted: false,
             admitted: false,
+            rate_limit: None,
         },
     });
     s.asks.insert(a.ask_id.clone(), a.clone().into());
@@ -348,6 +354,7 @@ fn incoming_state_change_and_outbox_are_one_store_write() {
         label: "alpha".into(),
     };
     a.peer_inbound = Some(model::Inbound {
+        hourly_exempt: false,
         dead_letters: vec![],
         queued_at: None,
         result_undeliverable: false,
@@ -390,6 +397,7 @@ fn operation_receipt_and_stop_are_atomic_and_replayable() {
         label: "alpha".into(),
     };
     a.peer_inbound = Some(model::Inbound {
+        hourly_exempt: false,
         dead_letters: vec![],
         queued_at: None,
         result_undeliverable: false,

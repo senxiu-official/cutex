@@ -241,6 +241,11 @@ impl Fixture {
 
 #[test]
 fn manifest_only_staged_verified_candidate_is_exposed_without_selecting_or_probing() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::external_contract_tests::manifest_only_staged_verified_candidate_is_exposed_without_selecting_or_probing",
+    ) {
+        return;
+    }
     for name in ["dsh-runtime", "kimi-runtime"] {
         for old_selected in [false, true] {
             let f = Fixture::new(name, old_selected);
@@ -296,6 +301,11 @@ fn manifest_only_staged_verified_candidate_is_exposed_without_selecting_or_probi
 
 #[test]
 fn staged_manifest_candidate_rejects_receipt_and_contract_metadata_tampering() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::external_contract_tests::staged_manifest_candidate_rejects_receipt_and_contract_metadata_tampering",
+    ) {
+        return;
+    }
     for name in ["dsh-runtime", "kimi-runtime"] {
         for corruption in [
             "archive-sha",
@@ -361,6 +371,11 @@ fn staged_manifest_candidate_rejects_receipt_and_contract_metadata_tampering() {
 
 #[test]
 fn selected_source_label_uses_verified_canonical_metadata_version_without_repinning() {
+    if crate::test_support::test_runs_in_private_home(
+        "components::external_contract_tests::selected_source_label_uses_verified_canonical_metadata_version_without_repinning",
+    ) {
+        return;
+    }
     for name in ["dsh-runtime", "kimi-runtime"] {
         let f = Fixture::new(name, false);
         let label = format!("{}-source-012345abcdef", f.version);
@@ -403,6 +418,11 @@ fn selected_source_label_uses_verified_canonical_metadata_version_without_repinn
 #[test]
 fn unselected_source_candidate_is_discovered_from_validated_saved_state_without_resetting_corruption(
 ) {
+    if crate::test_support::test_runs_in_private_home(
+        "components::external_contract_tests::unselected_source_candidate_is_discovered_from_validated_saved_state_without_resetting_corruption",
+    ) {
+        return;
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct RefuseExec(AtomicUsize);

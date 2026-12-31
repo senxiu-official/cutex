@@ -14,11 +14,13 @@ struct Target {
 struct Wake {
     target: Target,
     turn_ended: Option<Instant>,
+    admission: bool,
 }
 
 struct Pending {
     target: Option<Wake>,
     owner: Arc<()>,
+    spawned_by_admission: bool,
 }
 static PENDING: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
 
@@ -29,29 +31,52 @@ fn pending() -> &'static Mutex<HashMap<String, Pending>> {
 pub(super) fn defer(
     session: &str, generation: u64, thread: String, turn_ended: Option<Instant>,
 ) -> anyhow::Result<()> {
-    let target = Target { generation, thread };
+    enqueue(session, Wake { target: Target { generation, thread }, turn_ended, admission: false })
+}
+
+// Keep the projection worker available to other sessions while one recipient
+// waits for native history or submit. Reuse the event continuation, including
+// its generation fence, and never spawn a worker for an empty projection.
+const ADMISSION_LIMIT: usize = 4;
+
+pub(in crate::cli_app) fn defer_admission(session: &str) -> anyhow::Result<bool> {
+    let Some(status) = super::session_manager(session).status(session)? else { return Ok(false) };
+    if !status.connected { return Ok(false); }
+    let target = Target { generation: status.runtime_generation, thread: status.thread_id };
+    enqueue(session, Wake { target, turn_ended: None, admission: true })?;
+    Ok(true)
+}
+
+fn enqueue(session: &str, mut wake: Wake) -> anyhow::Result<()> {
     let mut entries = pending()
         .lock()
         .map_err(|_| anyhow::anyhow!("automatic flush coordination poisoned"))?;
-    let mut wake = Wake { target, turn_ended };
     if let Some(entry) = entries.get_mut(session) {
         if let Some(current) = &entry.target {
-            if current.target.generation > generation {
+            if current.target.generation > wake.target.generation {
                 return Ok(());
             }
             if current.target == wake.target {
                 wake.turn_ended = current.turn_ended.or(wake.turn_ended);
+                wake.admission |= current.admission;
             }
         }
         entry.target = Some(wake);
         return Ok(());
     }
+    // New admission work yields to the existing retry queue under load.
+    // Do not reject native events or an already coalesced continuation.
+    if wake.admission && entries.values().filter(|entry| entry.spawned_by_admission).count() >= ADMISSION_LIMIT {
+        return Err(cutex::asks::pause_admission::Deferred.into());
+    }
+    let admission = wake.admission;
     let owner = Arc::new(());
     entries.insert(
         session.into(),
         Pending {
             target: Some(wake),
             owner: Arc::clone(&owner),
+            spawned_by_admission: admission,
         },
     );
     let key = session.to_string();
@@ -68,6 +93,10 @@ pub(super) fn defer(
         })
     {
         entries.remove(session);
+        if admission {
+            eprintln!("could not spawn admission flush for {session}: {error}");
+            return Err(cutex::asks::pause_admission::Deferred.into());
+        }
         return Err(error.into());
     }
     Ok(())
@@ -187,23 +216,44 @@ fn run(session: &str) {
         FLUSH_TRACE.with(|slot| {
             *slot.borrow_mut() = Some(FlushTrace { turn_ended: target.turn_ended, ..Default::default() });
         });
-        let result = execute(
-            session,
-            &target.target,
-            || {
-                Ok(super::session_manager(session)
-                    .status(session)?
-                    .filter(|status| status.connected && status.active_turn_id.is_none())
-                    .map(|status| Target {
-                        generation: status.runtime_generation,
-                        thread: status.thread_id,
-                    }))
-            },
-            || super::flush_queued_in_reservation(session, false),
-        );
-        report_trace();
-        if let Err(error) = result {
-            eprintln!("deferred queued input for {session} was not flushed: {error:#}");
+        let flush = || {
+            let result = execute(
+                session,
+                &target.target,
+                target.admission,
+                || {
+                    Ok(super::session_manager(session)
+                        .status(session)?
+                        .filter(|status| status.connected && (target.admission || status.active_turn_id.is_none()))
+                        .map(|status| Target {
+                            generation: status.runtime_generation,
+                            thread: status.thread_id,
+                        }))
+                },
+                || {
+                    if target.admission && super::antigravity_verification_pending(session) {
+                        return Ok(false);
+                    }
+                    super::flush_automatic_in_reservation(session)
+                },
+            );
+            report_trace();
+            match result {
+                Ok(_) if target.admission => cutex::management::v2::admission::admission_settled(session),
+                Ok(_) => {}
+                Err(error) => {
+                    if cutex::management::v2::admission::retry_deferred(session, &error).is_none() {
+                        eprintln!("deferred queued input for {session} was not flushed: {error:#}");
+                    }
+                }
+            }
+        };
+        if target.admission {
+            cutex::asks::scheduler_health::ADMISSION.run_admission_session(session, flush, |id| {
+                cutex::management::v2::admission::retry_later(id);
+            });
+        } else {
+            flush();
         }
     }
 }
@@ -211,12 +261,22 @@ fn run(session: &str) {
 fn execute(
     session: &str,
     expected: &Target,
+    admission: bool,
     current: impl FnOnce() -> anyhow::Result<Option<Target>>,
     flush: impl FnOnce() -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     let lane = super::session_input_lock(session)?;
     let started = Instant::now();
-    let _reservation = lane.reserve()?;
+    let _reservation = if admission {
+        match lane.lock_with_timeout(Duration::from_millis(150)) {
+            Err(cutex::management::v2::session_coordination::ReservationError::WouldBlock) => {
+                return Err(cutex::asks::pause_admission::Deferred.into());
+            }
+            acquired => acquired?,
+        }
+    } else {
+        lane.reserve()?
+    };
     observe_lane(started);
     // Revalidate *after* admission. An event for a stopped/replaced runtime
     // cannot restart a queue in the next occurrence. No epoch/check/send gap:
@@ -235,6 +295,29 @@ mod tests {
         Arc,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn admission_wait_is_bounded_and_never_adopts_a_new_occurrence() {
+        let session = format!("cutex.flush-admission-{}", uuid::Uuid::new_v4());
+        let lane = super::super::session_input_lock(&session).unwrap();
+        let lifecycle = lane.reserve().unwrap();
+        let target = Target { generation: 1, thread: "prior".into() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let busy = execute(&session, &target, true, || panic!("contended"), || panic!("sent"));
+                tx.send(busy).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            drop(lifecycle);
+            result
+        });
+        assert!(result.unwrap().unwrap_err().is::<cutex::asks::pause_admission::Deferred>());
+        assert!(!execute(&session, &target, true,
+            || Ok(Some(Target { generation: 2, thread: "prior".into() })),
+            || panic!("submitted into replacement")).unwrap());
+        assert_eq!(lane.snapshot().unwrap().waiting, 0);
+    }
 
     #[test]
     fn event_worker_can_join_while_one_coalesced_continuation_waits_for_lifecycle() {
@@ -289,6 +372,7 @@ mod tests {
                     generation: 1,
                     thread: "old-thread".into(),
                 },
+                false,
                 || {
                     Ok(Some(Target {
                         generation: 2,

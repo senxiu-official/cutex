@@ -6,6 +6,7 @@ use std::sync::{mpsc, Condvar, OnceLock};
 
 #[derive(Default)]
 struct NativeHold {
+    command: Option<UserInputSubmitCommand>,
     entered: bool,
     released: bool,
     sends: usize,
@@ -15,9 +16,12 @@ static NATIVE_HOLD: OnceLock<(Mutex<NativeHold>, Condvar)> = OnceLock::new();
 
 #[test]
 fn queue_and_focus_reads_do_not_load_runtime_status_or_full_session_projection() {
-    let home=crate::cli_app::test_home::IsolatedTestHome::new_private("route-snapshot").unwrap();
+    if super::tests::test_runs_in_private_home("reservation_tests::queue_and_focus_reads_do_not_load_runtime_status_or_full_session_projection") {
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
     let session=format!("cutex.{}",Uuid::new_v4());
-    let mut record=cutex::session::model::CutexSessionRecord::new(session.clone(),None,current_host_name(),home.root().display().to_string(),None).unwrap();
+    let mut record=cutex::session::model::CutexSessionRecord::new(session.clone(),None,current_host_name(),home.display().to_string(),None).unwrap();
     record.registration_class=cutex::agent_bus::model::AgentRegistrationClass::LocalOnly;
     let mut store=cutex::session::model::CutexSessionStore::default();store.sessions.insert(session.clone(),record);
     cutex::session::store::save_cutex_session_store(&store).unwrap();
@@ -32,7 +36,7 @@ fn queue_and_focus_reads_do_not_load_runtime_status_or_full_session_projection()
     }
 }
 
-fn ordered_stop(session: &str, thread: &str, _owner_authorized: bool) -> Result<Option<String>, UserInputExecutionError> {
+fn ordered_stop(session: &str, thread: &str, _owner_authorized: bool, _expected_turn: Option<&str>) -> Result<Option<String>, UserInputExecutionError> {
     assert_eq!(thread, session.trim_start_matches("cutex."));
     let mut hold = NATIVE_HOLD.get().unwrap().0.lock().unwrap();
     assert!(hold.released && hold.sends == 1);
@@ -63,9 +67,10 @@ fn blocked_submit(
         |_, _| {
             Ok(json!({"thread":{"turns":[{"id":"busy-turn","status":"inProgress","items":[]}]}}))
         },
-        |_, method, _, disposition| {
+        |actual, method, _, disposition| {
             let (mutex, changed) = NATIVE_HOLD.get_or_init(Default::default);
             let mut hold = mutex.lock().unwrap();
+            hold.command = Some(actual.clone());
             hold.entered = true;
             hold.sends += 1;
             changed.notify_all();
@@ -93,14 +98,16 @@ fn blocked_submit(
 
 #[test]
 fn same_session_snapshot_reads_finish_during_native_rpc_and_duplicate_sends_once() {
-    let home =
-        crate::cli_app::test_home::IsolatedTestHome::new_private("reservation-http").unwrap();
+    use cutex::management::v2::{contract_validation, owner_ingress};
+    const TEST: &str = "reservation_tests::same_session_snapshot_reads_finish_during_native_rpc_and_duplicate_sends_once";
+    if super::tests::test_runs_in_private_home(TEST) { return; }
+    let home = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
     let session = format!("cutex.{}", Uuid::new_v4());
     let mut record = cutex::session::model::CutexSessionRecord::new(
         session.clone(),
         Some(session.trim_start_matches("cutex.").into()),
         current_host_name(),
-        home.root().display().to_string(),
+        home.display().to_string(),
         None,
     )
     .unwrap();
@@ -123,6 +130,9 @@ fn same_session_snapshot_reads_finish_during_native_rpc_and_duplicate_sends_once
     context.interrupt_active_turn = ordered_stop;
     let (mutex, changed) = NATIVE_HOLD.get_or_init(Default::default);
     *mutex.lock().unwrap() = NativeHold::default();
+    contract_validation::validate_cutex_request(&body).unwrap();
+    contract_validation::prepare_cutex_event_validation();
+    owner_ingress::spawn(context).unwrap();
     std::thread::scope(|scope| {
         let submit = scope.spawn(|| {
             super::control_load_tests::http_post_with_context(&path, body.clone(), context)
@@ -136,6 +146,7 @@ fn same_session_snapshot_reads_finish_during_native_rpc_and_duplicate_sends_once
             !timeout.timed_out() && hold.entered,
             "submit did not reach native barrier"
         );
+        let original = hold.command.clone().unwrap();
         drop(hold);
         let lane = session_input_lock(&session).unwrap();
         assert!(
@@ -163,6 +174,10 @@ fn same_session_snapshot_reads_finish_during_native_rpc_and_duplicate_sends_once
         let duplicate = scope.spawn(|| {
             super::control_load_tests::http_post_with_context(&path, body.clone(), context)
         });
+        // Replaying a durable HTTP receipt no longer takes the delivery
+        // lane. Independently replay that exact command at the dispatcher
+        // boundary: it and Stop must both wait for native settlement.
+        let dispatch_retry = scope.spawn(move || blocked_submit(original));
         let stop = scope.spawn(|| {
             super::control_load_tests::http_post_with_context(
                 &path,
@@ -178,6 +193,10 @@ fn same_session_snapshot_reads_finish_during_native_rpc_and_duplicate_sends_once
         let results: Vec<_> = (0..4)
             .map(|_| rx.recv_timeout(Duration::from_secs(5)))
             .collect();
+        while !(submit.is_finished() && duplicate.is_finished()) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let receipts_ready = submit.is_finished() && duplicate.is_finished();
         // Release before asserting, so a regression does not strand fixture IO.
         mutex.lock().unwrap().released = true;
         changed.notify_all();
@@ -189,6 +208,8 @@ fn same_session_snapshot_reads_finish_during_native_rpc_and_duplicate_sends_once
             let (method, response) = result.expect("snapshot read blocked behind native RPC");
             assert_eq!(response.0, 200, "{method}: {}", response.1);
         }
+        assert!(receipts_ready, "HTTP receipts waited for a blocked native send");
+        assert_eq!(dispatch_retry.join().unwrap().unwrap().disposition, UserInputDisposition::Deduplicated);
         let first = submit.join().unwrap();
         let replay = duplicate.join().unwrap();
         assert_eq!(first.0, 200, "{}", first.1);
@@ -196,6 +217,7 @@ fn same_session_snapshot_reads_finish_during_native_rpc_and_duplicate_sends_once
             replay, first,
             "same request must replay its durable receipt"
         );
+        assert_eq!(first.1["cutex"]["result"]["heldBy"], "ownerIngress");
         let stopped = stop.join().unwrap();
         assert_eq!(stopped.0, 200, "{}", stopped.1);
     });
@@ -214,6 +236,8 @@ fn same_session_snapshot_reads_finish_during_native_rpc_and_duplicate_sends_once
     retry["requestId"] = json!("new-request-same-client");
     let dedup = super::control_load_tests::http_post_with_context(&path, retry, context);
     assert_eq!(dedup.0, 200, "{}", dedup.1);
+    assert_eq!(owner_ingress::find(&session, "reserved-client").unwrap().unwrap()["state"],
+        owner_ingress::HANDED_OFF);
     assert_eq!(mutex.lock().unwrap().sends, 1);
     assert_eq!(mutex.lock().unwrap().stops, 1);
     let snapshot = session_input_lock(&session).unwrap().snapshot().unwrap();
@@ -271,6 +295,7 @@ fn ordered_raw_stop(
     session: &str,
     thread: &str,
     _owner_authorized: bool,
+    _expected_turn: Option<&str>,
 ) -> Result<Option<String>, UserInputExecutionError> {
     assert_eq!(thread, session.trim_start_matches("cutex."));
     let mut hold = NATIVE_HOLD.get().unwrap().0.lock().unwrap();
@@ -281,15 +306,17 @@ fn ordered_raw_stop(
 
 #[test]
 fn raw_native_mutation_serializes_with_stop_but_thread_reads_progress() {
-    let home =
-        crate::cli_app::test_home::IsolatedTestHome::new_private("reservation-raw-http").unwrap();
+    if super::tests::test_runs_in_private_home("reservation_tests::raw_native_mutation_serializes_with_stop_but_thread_reads_progress") {
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
     let session = format!("cutex.{}", Uuid::new_v4());
     let thread = session.trim_start_matches("cutex.");
     let mut record = cutex::session::model::CutexSessionRecord::new(
         session.clone(),
         Some(thread.into()),
         current_host_name(),
-        home.root().display().to_string(),
+        home.display().to_string(),
         None,
     )
     .unwrap();
@@ -383,10 +410,12 @@ fn recover_input_from_disk(
 
 #[test]
 fn restart_after_native_acceptance_before_receipt_never_authorizes_a_second_send() {
+    if super::tests::test_runs_in_private_home("reservation_tests::restart_after_native_acceptance_before_receipt_never_authorizes_a_second_send") {
+        return;
+    }
     use cutex::management::v2::request_idempotency::{BeginRequest, RequestIdempotencyRepository};
-    let home =
-        crate::cli_app::test_home::IsolatedTestHome::new_private("reservation-crash").unwrap();
-    let root = home.root().join("operation");
+    let home = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
+    let root = home.join("operation");
     let session = format!("cutex.{}", Uuid::new_v4());
     let request_body = json!({"requestId":"crash-request","method":"cutex/userInput/submit"});
     let receipt =
@@ -454,10 +483,11 @@ fn restart_after_native_acceptance_before_receipt_never_authorizes_a_second_send
 
 #[test]
 fn reopening_sending_reservation_refuses_retry_before_history_proves_absence() {
-    let home =
-        crate::cli_app::test_home::IsolatedTestHome::new_private("reservation-sending-crash")
-            .unwrap();
-    let root = home.root().join("input");
+    if super::tests::test_runs_in_private_home("reservation_tests::reopening_sending_reservation_refuses_retry_before_history_proves_absence") {
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").unwrap());
+    let root = home.join("input");
     let session = format!("cutex.{}", Uuid::new_v4());
     let command = crash_command(&session);
     let repository = UserInputRepository::open(&root).unwrap();
@@ -475,7 +505,7 @@ fn reopening_sending_reservation_refuses_retry_before_history_proves_absence() {
         .set_delivery(&session, "crash-client", None, Some(sending.clone()))
         .unwrap());
     drop(repository); // crash before forwarding, or before recording its result.
-    let recovered = recover_input_from_disk(&root, &home.root().join("restarted-input"));
+    let recovered = recover_input_from_disk(&root, &home.join("restarted-input"));
     let lane = session_input_lock(&session).unwrap();
     let _reservation = lane.reserve().unwrap();
     let pending = submit_v2_with_repository(

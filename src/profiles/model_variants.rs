@@ -251,14 +251,21 @@ pub fn reset_row(current: &Value, mut fresh: Value) -> Value {
 }
 
 /// Reset limits and native metadata without changing a configuration identity.
-pub(super) fn reset_catalog_row(account: &StoredAccount, state: &CatalogState, id: &str, catalog: &mut Value) -> anyhow::Result<()> {
+pub(super) fn reset_catalog_row(
+    account: &StoredAccount, state: &CatalogState, id: &str, catalog: &mut Value, upstream: Option<&[Value]>,
+) -> anyhow::Result<()> {
     let current = catalog["models"].as_array_mut().context("catalog models missing")?.iter().find(|row| row["slug"].as_str() == Some(id))
         .cloned().with_context(|| format!("model {id} is not in the catalog"))?;
     let base = current["request_model"].as_str().unwrap_or(id);
-    let native = (!catalog_api::discovery_supported(account)).then(|| crate::profiles::native_models::for_profile(account, Some(base)))
-        .transpose().map_err(anyhow::Error::msg)?;
-    let native_row = native.and_then(|models| models.rows.into_iter().find(|row| row["slug"].as_str() == Some(base)));
-    ensure!(catalog_api::discovery_supported(account) || native_row.is_some(), "the base model is not in the native catalog");
+    let discovered = catalog_api::discovery_supported(account);
+    let is_base = |row: &Value| row["slug"].as_str() == Some(base);
+    let native_row = match upstream {
+        Some(rows) => rows.iter().find(|row| is_base(row)).cloned(),
+        None if discovered => None,
+        None => crate::profiles::native_models::for_profile(account, Some(base))
+            .map_err(anyhow::Error::msg)?.rows.into_iter().find(is_base),
+    };
+    ensure!(discovered || native_row.is_some(), "the base model is not in the native catalog");
     // The preset's own row (DeepSeek, GLM, Kimi, MiniMax, xAI catalogs).
     let preset_row = state
         .snapshot

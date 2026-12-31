@@ -235,7 +235,7 @@ impl AgentSecurityConfig {
 /// Debug-build escape hatch: agents get the shared root token.
 pub fn debug_shared_bus_token() -> bool {
     cfg!(debug_assertions)
-        && std::env::var(DEBUG_SHARED_BUS_TOKEN_ENV).is_ok_and(|value| value == "1")
+        && crate::config::env::var(DEBUG_SHARED_BUS_TOKEN_ENV).is_ok_and(|value| value == "1")
 }
 
 #[cfg(test)]
@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn escape_hatch_is_off_without_the_variable() {
         // The variable is never set by the test harness.
-        if std::env::var(DEBUG_SHARED_BUS_TOKEN_ENV).is_err() {
+        if crate::config::env::var(DEBUG_SHARED_BUS_TOKEN_ENV).is_err() {
             assert!(!debug_shared_bus_token());
         }
     }

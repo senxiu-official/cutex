@@ -1,5 +1,6 @@
 //! A complete filename snapshot is reusable only while a recursive OS watch remains quiet.
 //! Failed watches and root replacement always fall back to discovery; no TTL grants authority.
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -130,7 +131,7 @@ fn lock<T>(mutex: &Mutex<T>) -> anyhow::Result<MutexGuard<'_, T>> {
         match mutex.try_lock() {
             Ok(guard) => return Ok(guard),
             Err(TryLockError::Poisoned(_)) => anyhow::bail!("filename inventory unavailable"),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            Err(TryLockError::WouldBlock) => checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(5))),
         }
     }
 }
@@ -145,7 +146,7 @@ fn walk_permit() -> anyhow::Result<MutexGuard<'static, ()>> {
                 WALK.clear_poison();
                 return Ok(error.into_inner());
             }
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            Err(TryLockError::WouldBlock) => checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(5))),
         }
     }
 }
@@ -273,7 +274,7 @@ fn prewarm_targets(
 ) -> anyhow::Result<Vec<PathBuf>> {
     let mut containers = vec![(home.join("native"), false)];
     if let Some(layout) = layout {
-        for kind in ["claude-runtime", "dsh-runtime", "kimi-runtime"] {
+        for &(_, kind) in crate::management::v2::runtime_prune_inventory::RUNTIME_COMPONENTS {
             containers.push((crate::components::components_dir(layout).join(kind), false));
         }
         containers.push((layout.runtimes_dir(), true));
@@ -281,7 +282,7 @@ fn prewarm_targets(
     let mut targets = Vec::new();
     for (container, legacy) in containers {
         visit(0)?;
-        let entries = match std::fs::read_dir(container) {
+        let entries = match checked_operation!(DirectoryScan, std::fs::read_dir(container)) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),

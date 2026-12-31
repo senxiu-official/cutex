@@ -1,5 +1,6 @@
 //! One-use, certificate-bound service channels. No browser-side control is an
 //! authorization boundary here: every channel is checked again by the daemon.
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use crate::http::server::SimpleHttpRequest;
 use crate::management::client_tokens::DeviceScope;
@@ -191,7 +192,7 @@ impl Policy {
             relay,
             services,
         };
-        if !policy.live() {
+        if !policy.try_live().map_err(|_| unavailable())? {
             bail!(forbidden());
         }
         Ok(policy)
@@ -238,20 +239,20 @@ impl Policy {
         self.live()
     }
     pub(crate) fn live(&self) -> bool {
-        self.token.scope.is_full()
+        // An upgraded channel can only close on loss of its authorization.
+        self.try_live().unwrap_or(false)
+    }
+    fn try_live(&self) -> anyhow::Result<bool> {
+        Ok(self.token.scope.is_full()
             && self.token.principal.is_owner()
-            && self.token.still_valid_at(&self.relay.tokens)
-            && self
-                .relay
-                .active(&self.binding.certificate_id)
-                .ok()
-                .flatten()
+            && self.token.still_valid_at(&self.relay.tokens)?
+            && self.relay.active(&self.binding.certificate_id)?
                 .is_some_and(|r| r.device_id == self.binding.device_id)
             && self.services.get(&self.binding.slug).is_ok_and(|r| {
                 !r.stopped
                     && !crate::services::control_ports::forbidden(r.port)
                     && record_stamp(&r) == self.binding.service_stamp
-            })
+            }))
     }
     pub(crate) fn watch(&self, stream: &TcpStream) -> std::io::Result<Watch> {
         let socket = stream.try_clone()?;
@@ -265,7 +266,7 @@ impl Policy {
                     let _ = socket.shutdown(Shutdown::Both);
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(250)));
             }
         });
         Ok(Watch {
@@ -282,7 +283,7 @@ impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = checked_operation!(ThreadWait, worker.join());
         }
     }
 }

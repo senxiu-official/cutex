@@ -1739,7 +1739,7 @@ fn default_projection_state_path() -> anyhow::Result<PathBuf> {
 #[test]
 #[ignore = "requires an explicitly marked, consistent release data copy"]
 fn release_data_copy_projector_migrate_validate_and_reopen() {
-    let root = PathBuf::from(std::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy root"));
+    let root = PathBuf::from(crate::config::env::var_os("CUTEX_RELEASE_DATA_COPY").expect("explicit copy root"));
     assert!(root.is_absolute() && root.join(".cutex-release-data-copy").is_file());
     let root = root.canonicalize().unwrap();
     let home = crate::config::paths::config_dir().unwrap().canonicalize().unwrap();
@@ -2061,7 +2061,7 @@ mod tests {
     #[test]
     #[ignore = "read-only evidence input; migrates only a private copy"]
     fn migrate_activity_snapshot_copy() {
-        let source = std::env::var_os("CUTEX_ACTIVITY_SNAPSHOT").expect("snapshot path");
+        let source = crate::config::env::var_os("CUTEX_ACTIVITY_SNAPSHOT").expect("snapshot path");
         let temp = TestDir::new();
         let path = temp.path().join("projector.json");
         fs::copy(source, &path).unwrap();

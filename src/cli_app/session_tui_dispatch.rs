@@ -173,7 +173,7 @@ fn dispatch_session_tui_intent_with_close_output(
         SessionTuiAction::RetireSession | SessionTuiAction::RestoreSession
     ) {
         root_wizard::set_codez_codex_home(true)
-            .context("Failed to prepare Cutex runtime environment for the selected action")?;
+            .context("Failed to prepare TethysUNE Core runtime environment for the selected action")?;
     }
     execute_dispatch_plan(plan, close_output)
 }
@@ -186,13 +186,13 @@ fn dispatch_plan_for_intent(
 ) -> anyhow::Result<SessionTuiDispatchPlan> {
     let record = store.sessions.get(&intent.key).cloned().ok_or_else(|| {
         anyhow!(
-            "selected Cutex session is no longer available: {}",
+            "selected TethysUNE Core session is no longer available: {}",
             intent.key
         )
     })?;
     if record.is_retired() && intent.action != SessionTuiAction::RestoreSession {
         anyhow::bail!(
-            "selected Cutex session is retired: {}; refresh the session list before acting",
+            "selected TethysUNE Core session is retired: {}; refresh the session list before acting",
             intent.key
         );
     }
@@ -205,7 +205,7 @@ fn dispatch_plan_for_intent(
     if intent.action == SessionTuiAction::RestoreSession {
         if !record.is_retired() {
             anyhow::bail!(
-                "selected Cutex session is already active; refresh the archive workspace"
+                "selected TethysUNE Core session is already active; refresh the archive workspace"
             );
         }
         return Ok(SessionTuiDispatchPlan::RestoreSession {
@@ -215,13 +215,13 @@ fn dispatch_plan_for_intent(
     if intent.action == SessionTuiAction::RetireSession
         && !cutex::session::service::cutex_session_is_managed(&record)
     {
-        anyhow::bail!("Retire session is only available for managed Cutex sessions");
+        anyhow::bail!("Retire session is only available for managed TethysUNE Core sessions");
     }
     if intent.action != SessionTuiAction::RetireSession
         && !available.iter().any(|item| item.action == intent.action)
     {
         anyhow::bail!(
-            "{} is no longer available for {}; reopen `cutex tui` to refresh actions",
+            "{} is no longer available for {}; reopen `tethys-une-core tui` to refresh actions",
             intent.action.label(),
             cutex_session_display_name(&record)
         );
@@ -287,7 +287,7 @@ fn dispatch_plan_for_intent(
         .unwrap_or(record.cutex_session_id.as_str())
         .to_string();
     let plan = match intent.action {
-        SessionTuiAction::RevertHistory => anyhow::bail!("open history editor from the Cutex TUI"),
+        SessionTuiAction::RevertHistory => anyhow::bail!("open history editor from the TethysUNE Core TUI"),
         SessionTuiAction::RecoverRuntime => SessionTuiDispatchPlan::RecoverRuntime {
             id: record.cutex_session_id.clone(),
         },
@@ -299,7 +299,7 @@ fn dispatch_plan_for_intent(
             let name = record
                 .alden_session_name
                 .clone()
-                .context("selected Cutex session has no cute-alden session name")?;
+                .context("selected TethysUNE Core session has no cute-alden session name")?;
             SessionTuiDispatchPlan::AttachExisting {
                 key: intent.key.clone(),
                 name,
@@ -393,7 +393,7 @@ fn execute_dispatch_plan(
                 receipt.stage == cutex::agent_management::StockRuntimeStage::Ready
                     && receipt.error.is_none()
                     && receipt.binding.is_some(),
-                "Runtime startup incomplete ({:?}): {}. Resume this action with: cutex human action {} --resume",
+                "Runtime startup incomplete ({:?}): {}. Resume this action with: tethys-une-core human action {} --resume",
                 receipt.stage,
                 receipt.error.as_deref().unwrap_or("runtime binding is missing"),
                 receipt.action_id

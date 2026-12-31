@@ -4,9 +4,12 @@
 //! - `GET  /v2/runtime-packages` → `{hostId, selected, selectedError, agents,
 //!   activeRun, lastRun, revertable}` (`revertable`: `{runId, agentIds}` of
 //!   the newest upgrade run while it has agents left to revert, else null):
-//!   every enabled, non-retired, persistent, local,
+//!   every enabled, persistent, local,
 //!   host-backend explicit-launch agent whose pinned bundle differs from the
 //!   selected deployment (`LocalDeployment::selected_package_differs`).
+//!   Archived agents are included (`archived: true`; permanently retired ones
+//!   are not): they move offline and their items give up the undo record
+//!   (`undoDiscarded`), so the old package can be cleaned up.
 //! - `POST /v2/runtime-packages/runs` `{agentIds: [..]}` | `{all: true}` →
 //!   202 `{run}`; 409 `run_in_progress` / `nothing_to_upgrade` /
 //!   `selected_unavailable`.
@@ -33,6 +36,7 @@
 //! `GET /v2/runtime-packages/runs/{runId}`). A record left `running` by an
 //! earlier daemon process becomes `interrupted` the first time it is read.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -207,6 +211,10 @@ pub struct RunItem {
     /// repair onto the selected package and cannot be reverted.
     #[serde(default)]
     pub repair: bool,
+    /// The owner gave up reverting this agent so runtime cleanup could remove its previous
+    /// package (`POST /v2/runtimes/prune` `discardUndo`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undo_discarded: bool,
 }
 
 impl RunItem {
@@ -229,6 +237,7 @@ impl RunItem {
             previous_contract: None,
             target_contract: None,
             repair: false,
+            undo_discarded: false,
         }
     }
 }
@@ -347,6 +356,12 @@ pub struct AgentSnapshot {
     /// The record still carries a runtime claim (pid, binding, runtime agent,
     /// launch claim or pending launch).
     pub has_claim: bool,
+    /// Archived (soft-retired): moved offline only, and its undo record is given up.
+    pub archived: bool,
+    /// Archived, and the archive migration moved its Native history to the archive location:
+    /// the review cannot validate the home (and a v3 move would break the archive binding), so
+    /// it is skipped until the agent is restored.
+    pub history_archived: bool,
 }
 
 impl AgentSnapshot {
@@ -558,6 +573,10 @@ fn upgrade_item(run: &mut Run, index: usize, selected: &SelectedSnapshot, ops: &
     if !agent.outdated {
         return finish_item(run, index, ops, ItemState::Skipped, Some("alreadyCurrent"), None);
     }
+    if agent.history_archived {
+        let reason = "its history is in the archive location; restore the agent, then upgrade it".to_string();
+        return finish_item(run, index, ops, ItemState::Skipped, Some("historyArchived"), Some(reason));
+    }
     if skip_busy(run, index, ops, &agent) {
         return;
     }
@@ -633,6 +652,8 @@ fn upgrade_item(run: &mut Run, index: usize, selected: &SelectedSnapshot, ops: &
         item.committed_at = Some(committed_at);
         item.previous_contract = Some(facts.current_contract.clone());
         item.target_contract = Some(facts.target_contract.clone());
+        // An archived agent keeps no revert input, so the old package can be cleaned up.
+        item.undo_discarded = agent.archived;
     });
     complete_moved(run, index, ops);
 }
@@ -888,7 +909,7 @@ impl Coordinator {
     pub fn runs(&self) -> Vec<Run> {
         let active = self.active.lock().ok().and_then(|active| active.clone());
         let mut runs = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+        let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(&self.dir)) else {
             return active.into_iter().collect();
         };
         let mut seen_active = false;
@@ -951,6 +972,25 @@ fn publish_event(params: &Value) {
     ) {
         eprintln!("runtime packages: could not publish event: {error:#}");
     }
+}
+
+/// Runtime cleanup `discardUndo` (under the runtime reference fence): the owner gives up
+/// reverting `session_id` in finished upgrade run `run_id`, so its previous package no longer
+/// keeps a version. Refused while any run is in progress.
+pub(crate) fn discard_undo(run_id: &str, session_id: &str) -> anyhow::Result<()> {
+    let coordinator = coordinator()?;
+    anyhow::ensure!(coordinator.active().is_none(), "a runtime package run is in progress");
+    let mut run = coordinator.get(run_id).ok_or_else(|| anyhow::anyhow!("runtime package run not found"))?;
+    anyhow::ensure!(run.kind == RunKind::Upgrade && run.state != RunState::Running, "not a finished upgrade run");
+    let mut changed = false;
+    for item in run.items.iter_mut().filter(|item| item.cutex_session_id == session_id && !item.undo_discarded) {
+        item.undo_discarded = true;
+        changed = true;
+    }
+    if changed {
+        coordinator.persist(&run)?;
+    }
+    Ok(())
 }
 
 static COORDINATOR: OnceLock<Arc<Coordinator>> = OnceLock::new();
@@ -1047,17 +1087,33 @@ fn parse_agent_ids(value: &Value) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// `{"agentIds": [...]}` or `{"all": true}`, exactly one; nothing else.
-pub fn parse_start_body(body: &[u8]) -> Result<Selection, String> {
+/// `{"agentIds": [...]}` or `{"all": true}`, exactly one, plus `includeArchived` (boolean) with
+/// `all`; nothing else. Named agents are included when archived (the client chose them).
+pub fn parse_start_body(body: &[u8]) -> Result<(Selection, Archived), String> {
     let object = body_object(body, false)?;
-    if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "agentIds" | "all")) {
+    if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "agentIds" | "all" | "includeArchived")) {
         return Err(format!("unsupported field: {key}"));
     }
+    let archived = match object.get("includeArchived") {
+        None | Some(Value::Bool(false)) => Archived::Exclude,
+        Some(Value::Bool(true)) => Archived::Include,
+        Some(_) => return Err("includeArchived must be a boolean".into()),
+    };
     match (object.get("agentIds"), object.get("all")) {
-        (Some(ids), None) => parse_agent_ids(ids).map(Selection::Ids),
-        (None, Some(Value::Bool(true))) => Ok(Selection::All),
+        (Some(_), None) if object.contains_key("includeArchived") => Err("includeArchived goes with all".into()),
+        (Some(ids), None) => parse_agent_ids(ids).map(|ids| (Selection::Ids(ids), Archived::Include)),
+        (None, Some(Value::Bool(true))) => Ok((Selection::All, archived)),
         (None, Some(_)) => Err("all must be true".into()),
         _ => Err("exactly one of agentIds or all is required".into()),
+    }
+}
+
+/// `GET /v2/runtime-packages?includeArchived=true`: archived agents in `agents` too.
+pub fn parse_overview_archived(path: &str) -> Result<Archived, String> {
+    match crate::http::query::query_value(path, "includeArchived").as_deref() {
+        None | Some("false") => Ok(Archived::Exclude),
+        Some("true") => Ok(Archived::Include),
+        Some(_) => Err("includeArchived must be true or false".into()),
     }
 }
 
@@ -1123,8 +1179,8 @@ pub fn revert_items(source: &Run, reverted: &HashSet<String>, selection: &Select
         else {
             continue;
         };
-        // A repair replaced a package that no longer exists.
-        if item.repair {
+        // A repair replaced a package that no longer exists; a discarded undo was given up.
+        if item.repair || item.undo_discarded {
             continue;
         }
         if !wanted(&item.cutex_session_id) || sources.contains_key(&item.cutex_session_id) {
@@ -1167,16 +1223,25 @@ fn revertable_overview(runs: &[Run]) -> Value {
 // ---------------------------------------------------------------------------
 // Daemon side
 
+/// Archived (soft-retired) agents are eligible: they stay offline, so a run only moves their pin and
+/// the old package can be cleaned up. Lists include them only when the client asks
+/// ([`Archived::Include`]); permanently retired agents are excluded by callers.
 fn eligible(record: &crate::session::model::CutexSessionRecord) -> bool {
     record.explicit_launch.as_ref().is_some_and(|contract| matches!(contract.version, 3 | 4))
         && record.agent_enabled
-        && !record.is_retired()
         && record.registration_class == crate::agent_bus::model::AgentRegistrationClass::Persistent
         && record.runtime_backend == crate::session::model::CutexSessionRuntimeBackend::Host
         && crate::runtime::lifecycle::cutex_session_host_is_local(
             &record.host_id,
             &crate::platform::host::current_host_name(),
         )
+}
+
+/// `eligible` and, for an archived agent, not permanently retired (one authority read).
+fn eligible_now(record: &crate::session::model::CutexSessionRecord) -> bool {
+    eligible(record)
+        && (!record.is_retired()
+            || crate::agent_management::ensure_agent_not_permanently_retired(record).is_ok())
 }
 
 fn agent_name(record: &crate::session::model::CutexSessionRecord) -> String {
@@ -1201,11 +1266,12 @@ fn snapshot(
     record: &crate::session::model::CutexSessionRecord,
     session: Option<&Value>,
     versions: Option<&crate::launch::version_registry::NativeVersionRegistry>,
+    eligible: bool,
 ) -> AgentSnapshot {
     let contract = record.explicit_launch.as_ref();
     AgentSnapshot {
         name: agent_name(record),
-        eligible: eligible(record),
+        eligible,
         outdated: crate::launch::local_deployment::LocalDeployment::selected_package_differs(record),
         contract: contract.and_then(|contract| serde_json::to_value(contract).ok()),
         contract_version: contract.map_or(0, |contract| contract.version),
@@ -1223,7 +1289,19 @@ fn snapshot(
             .map(str::to_string),
         thread_status: thread_status_type(session),
         has_claim: crate::session::archive::record_has_runtime_claim(record) || record.pending_launch_id.is_some(),
+        archived: record.is_retired(),
+        history_archived: history_archived(record),
     }
+}
+
+/// An archived agent whose Native history the archive migration moved to the archive location
+/// (EVA's automatic archive to HDD). Unreadable evidence counts as moved: skipped, not guessed.
+fn history_archived(record: &crate::session::model::CutexSessionRecord) -> bool {
+    record.is_retired()
+        && crate::config::paths::config_dir().map_or(true, |home| {
+            super::archive_records::record(&home, &record.cutex_session_id)
+                .map_or(true, |found| found.is_some_and(|found| found.side != super::archive_records::Side::Native))
+        })
 }
 
 fn outdated_agent_json(id: &str, agent: &AgentSnapshot) -> Value {
@@ -1240,11 +1318,22 @@ fn outdated_agent_json(id: &str, agent: &AgentSnapshot) -> Value {
         "activeTurnId": agent.active_turn_id,
         "threadStatus": agent.thread_status,
         "repair": !agent.current.missing.is_empty(),
+        "archived": agent.archived,
+        "historyArchived": agent.history_archived,
     })
 }
 
+/// Whether a list of outdated agents includes archived ones (`runtime-upgrade-archived-v1`): only
+/// when the client asks (`?includeArchived=true`, `{all, includeArchived}`, or names them in
+/// `agentIds`). Older clients and the upgrade follow-up keep the active-only list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Archived {
+    Exclude,
+    Include,
+}
+
 /// Outdated candidates, sorted by name.
-fn outdated_agents(context: ManagementRequestContext) -> anyhow::Result<Vec<(String, AgentSnapshot)>> {
+fn outdated_agents(context: ManagementRequestContext, archived: Archived) -> anyhow::Result<Vec<(String, AgentSnapshot)>> {
     let repository = super::repository::management_v2_repository()?;
     let store = crate::session::store::load_cutex_session_store()?;
     let registry = (context.load_registry)()?;
@@ -1262,15 +1351,25 @@ fn outdated_agents(context: ManagementRequestContext) -> anyhow::Result<Vec<(Str
         .filter_map(|session| Some((session.get("cutexSessionId")?.as_str()?.to_string(), session)))
         .collect::<HashMap<_, _>>();
     let versions = crate::launch::version_registry::load_relaxed();
+    // Read once, when archived agents are asked for; without it they are left out rather than guessed.
+    let authority = (archived == Archived::Include)
+        .then(|| crate::agent_management::archive_authority_snapshot_shared().ok())
+        .flatten();
+    let not_permanent = |record: &crate::session::model::CutexSessionRecord| {
+        !record.is_retired()
+            || authority.as_ref().is_some_and(|state| {
+                crate::agent_management::ensure_agent_not_permanently_retired_in(state, record).is_ok()
+            })
+    };
     let mut seen = HashSet::new();
     let mut agents = store
         .sessions
         .values()
-        .filter(|record| eligible(record) && seen.insert(record.cutex_session_id.clone()))
+        .filter(|record| eligible(record) && not_permanent(record) && seen.insert(record.cutex_session_id.clone()))
         .filter(|record| crate::launch::local_deployment::LocalDeployment::selected_package_differs(record))
         .map(|record| {
             let session = sessions.get(&record.cutex_session_id).copied();
-            (record.cutex_session_id.clone(), snapshot(record, session, versions.as_ref()))
+            (record.cutex_session_id.clone(), snapshot(record, session, versions.as_ref(), true))
         })
         .collect::<Vec<_>>();
     agents.sort_by(|left, right| left.1.name.cmp(&right.1.name).then_with(|| left.0.cmp(&right.0)));
@@ -1331,8 +1430,14 @@ impl DaemonOps {
     fn session(&self, id: &str) -> Result<Option<Value>, String> {
         let repository = super::repository::management_v2_repository().map_err(|e| format!("{e:#}"))?;
         let registry = (self.context.load_registry)().map_err(|e| format!("{e:#}"))?;
-        super::session::session_resource_including_hidden(id, &registry, self.context.load_runtime_status, repository)
-            .map_err(|e| format!("{e:#}"))
+        match super::session::session_resource_including_hidden(id, &registry, self.context.load_runtime_status, repository)
+            .map_err(|e| format!("{e:#}"))?
+        {
+            Some(session) => Ok(Some(session)),
+            // An archived agent (runtime-upgrade-archived-v1) is only in the retired projection:
+            // offline, so the run moves its pin only. Without this it was skipped as notFound.
+            None => super::session::retired_session_resource(id).map_err(|e| format!("{e:#}")),
+        }
     }
 
     fn runtime_mutation(&self, id: &str, request_id: &str, online: bool) -> Result<(), String> {
@@ -1351,6 +1456,10 @@ impl DaemonOps {
         };
         let owner = principal();
         let result = if online {
+            let _dispatch = crate::maintenance::reserve_recipient_dispatch(id).map_err(|error| {
+                let (_, _, code, message, _) = super::server::maintenance_dispatch_refusal(&error);
+                format!("{code}: {message}")
+            })?;
             let online_session = self.context.online_session;
             super::server::dispatch_runtime_mutation(
                 repository,
@@ -1392,7 +1501,7 @@ impl RunOps for DaemonOps {
             return Ok(None);
         };
         let versions = crate::launch::version_registry::load_relaxed();
-        Ok(Some(snapshot(record, Some(&session), versions.as_ref())))
+        Ok(Some(snapshot(record, Some(&session), versions.as_ref(), eligible_now(record))))
     }
 
     fn offline(&self, id: &str, request_id: &str) -> Result<(), String> {
@@ -1460,7 +1569,7 @@ impl RunOps for DaemonOps {
     }
 
     fn sleep(&self, duration: Duration) {
-        std::thread::sleep(duration);
+        checked_operation!(RetrySleep, std::thread::sleep(duration));
     }
 
     fn record(&self, run: &Run) {
@@ -1519,7 +1628,11 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: Mana
     };
     match route {
         Route::Overview => {
-            let agents = match outdated_agents(context) {
+            let archived = match parse_overview_archived(&request.path) {
+                Ok(archived) => archived,
+                Err(message) => return error(stream, 400, "invalid_request", &message, json!({})),
+            };
+            let agents = match outdated_agents(context, archived) {
                 Ok(agents) => agents,
                 Err(failure) => return unavailable(stream, &failure),
             };
@@ -1554,8 +1667,8 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: Mana
             None => run_not_found(stream, &run_id),
         },
         Route::StartRun => {
-            let selection = match parse_start_body(&request.body) {
-                Ok(selection) => selection,
+            let (selection, archived) = match parse_start_body(&request.body) {
+                Ok(parsed) => parsed,
                 Err(message) => return error(stream, 400, "invalid_request", &message, json!({})),
             };
             if let Some(active) = coordinator.active() {
@@ -1573,7 +1686,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: Mana
                     )
                 }
             };
-            let candidates = match outdated_agents(context) {
+            let candidates = match outdated_agents(context, archived) {
                 Ok(candidates) => candidates,
                 Err(failure) => return unavailable(stream, &failure),
             };

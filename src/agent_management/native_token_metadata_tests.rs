@@ -14,7 +14,8 @@ struct Fixture {
 
 fn private_dir(path: &Path) {
     #[cfg(unix)] use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(path).unwrap();
+    // The auth review checks the config and profiles ancestors as well.
+    crate::profiles::materialize::create_private_dir_all(path).unwrap();
     #[cfg(unix)] std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     #[cfg(windows)] crate::platform::private_fs::secure_directory(path).unwrap();
 }
@@ -50,7 +51,10 @@ fn bundle(home: &Path, bin: &Path) -> StockBundle {
 
 impl Fixture {
     fn new() -> Self {
-        let home = AutomaticStartHome::new();
+        Self::in_home(AutomaticStartHome::new())
+    }
+
+    fn in_home(home: AutomaticStartHome) -> Self {
         private_dir(&home.root);
         let config = crate::config::paths::config_dir().unwrap();
         let profile_id = uuid::Uuid::new_v4().to_string();
@@ -105,6 +109,136 @@ impl Fixture {
         let mut auth = crate::launch::chatgpt_auth_file::metadata_tests::auth();
         change(&mut auth);
         std::fs::write(&self.auth, serde_json::to_vec(&auth).unwrap()).unwrap();
+    }
+}
+
+mod owner_admission {
+    use super::*;
+    use crate::management::v2::server::{pa_runtime_admission_error, retry_owner_online_admission};
+
+    // An ordinary WAL writer permits readers. Exclusive locking reproduces
+    // SQLITE_BUSY on the separate zero-timeout read connection deterministically.
+    fn writer(store: &crate::personal_assistants::Store) -> rusqlite::Connection {
+        let db = store.connection().unwrap();
+        db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;
+            UPDATE pa_assistants SET body=body WHERE 0;").unwrap();
+        db
+    }
+
+    struct Runtime {
+        store: crate::personal_assistants::Store,
+        locked: Option<rusqlite::Connection>,
+        contend_after_claim: bool,
+        spawns: usize,
+        cleanups: usize,
+    }
+    impl StockRuntimeExecutor for Runtime {
+        fn publication(&mut self, receipt: &StockRuntimeReceipt) -> anyhow::Result<StockPublication> {
+            if receipt.stage == StockRuntimeStage::Claimed && std::mem::take(&mut self.contend_after_claim) {
+                self.locked = Some(writer(&self.store));
+            }
+            Ok(StockPublication { path: "fixture-lease".into(), device: 1, inode: 1 })
+        }
+        fn published_owner_absent(&mut self, _: &StockRuntimeReceipt) -> anyhow::Result<bool> {
+            panic!("fresh launch")
+        }
+        fn stop(&mut self, _: &CutexSessionRecord) -> anyhow::Result<()> { panic!("unexpected stop") }
+        fn spawn(&mut self, _: &CutexSessionRecord, _: &StockBundle, _: &StockRuntimeReceipt)
+            -> anyhow::Result<CutexAppServerRuntimeBinding> {
+            self.spawns += 1;
+            Ok(binding(4242))
+        }
+        fn connect(&mut self, _: &CutexSessionRecord, receipt: &StockRuntimeReceipt) -> anyhow::Result<()> {
+            // Register the synthetic child through the real session store.
+            with_locked_session_rows(&crate::session::store::cutex_sessions_path()?, |rows| {
+                let row = rows.session_mut(receipt.review.subject.cutex_session_id.as_str()).unwrap();
+                row.current_runtime_agent_id = Some(receipt.runtime_agent_id.clone());
+                row.runtime_generation = receipt.expected_generation;
+                rows.commit().map(drop)
+            })
+        }
+        fn cleanup_owned(&mut self) -> anyhow::Result<()> {
+            self.cleanups += 1;
+            Ok(())
+        }
+        fn retain_owner(&mut self) {}
+    }
+
+    #[test]
+    fn new_agent_online_recovers_from_pa_writer_before_and_after_claim() {
+        let home = AutomaticStartHome::new();
+        private_dir(&home.root);
+        // This store is opened before Fixture::in_home creates the profile.
+        #[cfg(unix)]
+        private_dir(&crate::config::paths::runtime_dir().unwrap());
+        let store = crate::personal_assistants::Store::open_default().unwrap();
+        let mut runtime = Runtime {
+            locked: Some(writer(&store)), store, contend_after_claim: true, spawns: 0, cleanups: 0,
+        };
+        let f = Fixture::in_home(home);
+        let id = f.id.as_str();
+        let lane = crate::management::v2::user_input::session_input_lock(id).unwrap();
+        let _request = lane.reserve().unwrap();
+        let mut attempts = 0;
+        let receipt = retry_owner_online_admission(id, || {
+            attempts += 1;
+            crate::agent_management::with_fence_first(Some(id), None, || {
+                let review = f.provider.review_stock_runtime(&f.path, &f.id, false).unwrap();
+                let action = AgentActionId::new(format!("owner-online-{attempts}")).unwrap();
+                f.provider.execute_stock_runtime(&HumanManagementPrincipal::authenticated(), &f.path,
+                    &action, &review, &mut runtime)
+            }).map_err(|error| {
+                let expected = if attempts == 1 { "stock_preclaim" } else { "stock_spawn_preflight" };
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+                let refusal = pa_runtime_admission_error(&error).unwrap();
+                assert!(refusal.retryable, "{error:#}");
+                drop(runtime.locked.take().unwrap());
+                refusal
+            })
+        }).unwrap();
+        assert_eq!((attempts, runtime.cleanups, runtime.spawns), (3, 1, 1));
+        assert_eq!(receipt.stage, StockRuntimeStage::Ready);
+        let row = crate::session::store::shared_session_row(id).unwrap().unwrap();
+        assert!(row.app_server_launch_claim_id.is_none());
+        assert_eq!(row.current_runtime_agent_id.as_ref(), Some(&receipt.runtime_agent_id));
+    }
+
+    #[test]
+    fn owner_online_retries_only_definite_admission_and_preserves_new_intent() {
+        let f = Fixture::new();
+        let id = f.id.as_str();
+        for (code, reason, retryable, unknown, edit, expected) in [
+            ("admission_busy", "pa_lifecycle_busy", true, false, false, 4),
+            ("admission_busy", "hostBusy", true, false, false, 4),
+            ("admission_busy", "pa_lifecycle_busy", true, false, true, 1),
+            ("admission_busy", "pa_lifecycle_busy", false, false, false, 1),
+            ("admission_busy", "pa_lifecycle_busy", true, true, false, 1),
+            ("admission_busy", "other", true, false, false, 1),
+            ("runtime_mutation_failed", "stock_claim_rollback_incomplete", false, false, false, 1),
+        ] {
+            let mut attempts = 0;
+            let error = retry_owner_online_admission::<()>(id, || {
+                attempts += 1;
+                if edit {
+                    with_locked_session_rows(&f.path, |rows| {
+                        rows.session_mut(id).unwrap().updated_at = "2030-01-01T00:00:01Z".into();
+                        rows.commit().map(drop)
+                    }).unwrap();
+                }
+                Err(crate::management::v2::user_input::UserInputExecutionError {
+                    stage: "runtime".into(), code: code.into(), message: "fixture".into(),
+                    retryable, details: json!({"reason": reason}), outcome_unknown: unknown,
+                })
+            }).unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(attempts, expected, "{reason}");
+            assert_eq!(error.details["reason"], reason);
+            if code == "admission_busy" {
+                assert_eq!(error.details["attempts"], expected);
+            } else {
+                assert!(error.details.get("attempts").is_none());
+            }
+        }
     }
 }
 

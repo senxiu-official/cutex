@@ -1,7 +1,7 @@
 //! Artifact byte downloads. Admission uses the bounded file-transfer lane;
 //! metadata connections are dropped before the first socket write.
 use super::*;
-use crate::artifacts::raw::SourceStamp;
+use crate::artifacts::{raw::SourceStamp, ArtifactSummary, ArtifactVersion};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -116,7 +116,7 @@ pub(crate) fn is_path(path: &str) -> bool {
     parts(path).is_some()
 }
 
-struct Download {
+pub(in crate::management::v2) struct Download {
     file: File,
     stamp: SourceStamp,
     length: u64,
@@ -153,16 +153,25 @@ fn prepare(host: &dyn ArtifactHost, path: &str) -> Result<Download, RouteError> 
     }
     let which = Which::parse(which).ok_or_else(|| invalid("version: a number from 1 or latest"))?;
     let store = host.store().map_err(unavailable_any)?;
-    let (_, version) = store
+    let (artifact, version) = store
         .version(id, which)
         .map_err(unavailable_any)?
         .ok_or_else(not_found)?;
+    prepare_version(&store, &artifact, &version)
+}
+
+pub(in crate::management::v2) fn prepare_version(
+    store: &ArtifactStore,
+    artifact: &ArtifactSummary,
+    version: &ArtifactVersion,
+) -> Result<Download, RouteError> {
+    let id = &artifact.artifact_id;
     let sha = version
         .sha256
         .clone()
         .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
     let external = version.storage == "external";
-    let workspace = external.then(|| crate::artifacts::paths::PrivateWorkspace::published(&version)).flatten();
+    let workspace = external.then(|| crate::artifacts::paths::PrivateWorkspace::published(&version, &artifact.scope)).flatten();
     let path = if external {
         PathBuf::from(&version.source_path)
     } else if version.storage == "blob" {
@@ -228,7 +237,7 @@ fn prepare(host: &dyn ArtifactHost, path: &str) -> Result<Download, RouteError> 
         .to_string();
     // Header values never contain control bytes, even for hand-written legacy DB rows.
     let media = if version.media_type.bytes().all(|b| (32..127).contains(&b)) {
-        version.media_type
+        version.media_type.clone()
     } else {
         "application/octet-stream".into()
     };
@@ -241,6 +250,80 @@ fn prepare(host: &dyn ArtifactHost, path: &str) -> Result<Download, RouteError> 
         media,
         filename,
     })
+}
+
+impl Download {
+    pub(in crate::management::v2) fn browser_name(&self) -> &str {
+        &self.filename
+    }
+
+    pub(in crate::management::v2) fn browser_window(
+        &mut self,
+        offset: u64,
+        maximum: usize,
+    ) -> std::io::Result<Vec<u8>> {
+        if offset > self.length || SourceStamp::of(&self.file)? != self.stamp {
+            return Err(std::io::Error::other("artifact source changed"));
+        }
+        let mut bytes = vec![0; (self.length - offset).min(maximum as u64) as usize];
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(&mut bytes)?;
+        if SourceStamp::of(&self.file)? != self.stamp {
+            return Err(std::io::Error::other("artifact source changed"));
+        }
+        Ok(bytes)
+    }
+
+    pub(in crate::management::v2) fn browser_block_digests(
+        &mut self,
+        block_bytes: usize,
+    ) -> std::io::Result<Option<Vec<[u8; 32]>>> {
+        use sha2::{Digest, Sha256};
+        if SourceStamp::of(&self.file)? != self.stamp {
+            return Err(std::io::Error::other("artifact source changed"));
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut digest = Sha256::new();
+        let mut block = vec![0; block_bytes];
+        let mut digests = Vec::new();
+        for offset in (0..self.length).step_by(block_bytes) {
+            let count = ((self.length - offset).min(block_bytes as u64)) as usize;
+            self.file.read_exact(&mut block[..count])?;
+            digest.update(&block[..count]);
+            digests.push(Sha256::digest(&block[..count]).into());
+        }
+        if SourceStamp::of(&self.file)? != self.stamp {
+            return Err(std::io::Error::other("artifact source changed"));
+        }
+        let actual = format!("{:x}", digest.finalize());
+        Ok((self.sha.as_deref() == Some(actual.as_str())).then_some(digests))
+    }
+
+    pub(in crate::management::v2) fn read_verified_browser_window(
+        &mut self,
+        digests: &[[u8; 32]],
+        block_bytes: usize,
+        offset: u64,
+        count: usize,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        use sha2::{Digest, Sha256};
+        let end = offset.checked_add(count as u64).filter(|end| *end <= self.length)
+            .ok_or_else(|| std::io::Error::other("invalid artifact window"))?;
+        let step = block_bytes as u64;
+        let mut out = Vec::with_capacity(count);
+        for index in (offset / step)..end.div_ceil(step) {
+            let block_start = index * step;
+            let block = self.browser_window(block_start, block_bytes)?;
+            let digest: [u8; 32] = Sha256::digest(&block).into();
+            if digests.get(index as usize) != Some(&digest) {
+                return Ok(None);
+            }
+            let start = offset.saturating_sub(block_start) as usize;
+            let stop = ((end - block_start) as usize).min(block.len());
+            out.extend(&block[start..stop]);
+        }
+        Ok(Some(out))
+    }
 }
 
 fn range(value: &str, length: u64) -> Option<(u64, u64)> {

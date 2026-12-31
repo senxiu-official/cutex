@@ -15,6 +15,7 @@ use anyhow::anyhow;
 use anyhow::Context;
 use chrono::Utc;
 use serde_json::Value;
+use crate::app_server::external_input::ImageCapability;
 
 use crate::agent_bus::audit::append_agent_bus_audit_record;
 use crate::agent_bus::groups::agent_from_register_request;
@@ -41,7 +42,8 @@ use crate::agent_bus::routing::AgentTargetResolutionError;
 use crate::agent_bus::store::agent_is_local_to_bus;
 use crate::agent_bus::store::persist_agent_bus_registry;
 use crate::agent_bus::store::prune_stale_agents;
-use crate::agent_bus::store::save_agent_bus_registry_locked;
+use crate::agent_bus::store::{save_registry, with_registry_writer};
+use crate::agent_bus::model::AgentBusRegistry;
 use crate::agent_bus::store::AgentBusState;
 use crate::agent_management::{
     AgentActionId, AgentManagementInvocation, AgentManagementOutcome, AgentManagementRequest,
@@ -125,9 +127,10 @@ pub fn notify_agent_bus_message_available() {
 
 #[derive(Clone, Copy)]
 pub struct AgentBusRequestHandlers {
-    pub pa_read_accepts_images: fn(&str,&str,u64)->bool,
+    pub pa_read_image_capability: fn(&str, &str, u64) -> ImageCapability,
     pub personal_assistant_project_activity: crate::personal_assistants::project_activity::Loader,
-    pub personal_assistant_runtime_status: fn(&str) -> anyhow::Result<Option<crate::app_server::manager::AppServerManagedRuntimeStatus>>,
+    pub personal_assistant_runtime_status: fn(&str) -> anyhow::Result<Option<crate::personal_assistants::runtime_policy::RuntimeObservation>>,
+    pub pa_management_context: fn() -> crate::management::server::ManagementRequestContext,
     pub personal_assistant_director_runtime: fn(
         &Arc<Mutex<AgentBusState>>,
         crate::personal_assistants::director_runtime::Authorization,
@@ -199,7 +202,7 @@ fn authenticated_pan_caller(
     // that row directly and check its current runtime/protocol occurrence;
     // resolving a thread against every session adds no authority here.
     let record = crate::session::store::shared_session_row(&principal.cutex_session_id).ok()??;
-    let roster = state.lock().ok()?.agents.get(&principal.runtime_agent_id)?.clone();
+    let roster = AgentBusState::roster(state, Some(&principal.runtime_agent_id)).ok()?.agents.get(&principal.runtime_agent_id)?.clone();
     (record.cutex_session_id == principal.cutex_session_id
         && record.archive_state == crate::session::model::CutexSessionArchiveState::Active
         && record.current_runtime_agent_id.as_deref() == Some(sender.runtime_agent_id.as_str())
@@ -217,8 +220,22 @@ pub fn handle_agent_bus_request(
     token: Option<&str>,
     job_service_token: Option<&str>,
     handlers: AgentBusRequestHandlers,
+    service_identity: Option<super::service_identity::ServiceIdentity>,
 ) -> anyhow::Result<()> {
     let request = read_simple_http_request(stream)?;
+    if let Some((path, query)) = request.path.split_once('?') {
+        if request.method == "GET" && matches!(path, super::service_identity::PROOF_PATH | super::service_identity::DAEMON_PROOF_PATH) {
+            if let (Some(identity), Some(token)) = (service_identity, token.filter(|value| !value.is_empty())) {
+                let local = stream.local_addr()?;
+                if local.ip().is_loopback() && stream.peer_addr()?.ip().is_loopback() {
+                    if let Some(proof) = identity.answer(token, query, local.port(), path) {
+                        return write_http_response(stream, 200, "OK", "text/plain", proof.as_bytes());
+                    }
+                }
+            }
+            return write_http_response(stream, 400, "Bad Request", "text/plain", b"Agent Bus identity proof unavailable");
+        }
+    }
     // Removed routes answer before authentication and before any state access.
     if let Some(message) = removed_route(&request.path) {
         return write_json_response(
@@ -281,6 +298,32 @@ pub fn handle_agent_bus_request(
             }
         }
     }
+    let completion_write = crate::maintenance::mcp::is_completion_write(path_only, &request.body);
+    let _maintenance_dispatch = if request.method == "POST"
+        && (request.agent().is_some() || request.headers.contains_key(crate::agent_bus::mcp::THREAD_HEADER))
+        && !crate::maintenance::mcp::is_delegation_delivery(path_only, &request.body)
+        && (completion_write || crate::maintenance::mcp::needs_dispatch_permit(path_only, &request.body))
+    {
+        let permit = if completion_write {
+            crate::maintenance::reserve_completion_write()
+        } else {
+            crate::maintenance::reserve_dispatch()
+        };
+        match permit {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                let hold = error.downcast_ref::<crate::maintenance::Hold>();
+                let (code, operation) = hold.map_or(("maintenance_supervisor_unavailable", None),
+                    |hold| ("maintenance_in_progress", hold.operation_id));
+                return write_json_response(stream, 200, "OK", &serde_json::json!({
+                    "ok": false, "status": "no_write", "code": code,
+                    "operationId": operation, "retryable": true,
+                }));
+            }
+        }
+    } else {
+        None
+    };
     if request.method == "POST" && path_only == crate::personal_assistants::tools::PATH {
         let caller = request.agent().map(|p| p.cutex_session_id.as_str());
         let verified = validate_mcp_caller_fence(&request, state).ok().flatten();
@@ -293,6 +336,7 @@ pub fn handle_agent_bus_request(
             .and_then(|s|s.parse::<u64>().ok()).unwrap_or(0);
         let thread = request.headers.get(crate::agent_bus::mcp::THREAD_HEADER).map(String::as_str).unwrap_or("");
         return match crate::personal_assistants::tools::call_body_current(invocation, generation, thread, &request.body, handlers.personal_assistant_runtime_status, handlers.personal_assistant_project_activity,
+            handlers.pa_management_context,
             handlers.plan_pa_project_director,
             handlers.personal_assistant_standalone_archive,
             |authority| (handlers.personal_assistant_director_runtime)(state, authority),
@@ -313,21 +357,27 @@ pub fn handle_agent_bus_request(
                 let mut blocks=Vec::new();
                 if value["ownerImages"].as_array().is_some_and(|items|!items.is_empty()) {
                     let call:Value=serde_json::from_slice(&request.body)?;
-                    if call["tool"]=="director_request_image_read" {
+                    if matches!(call["tool"].as_str(), Some("director_request_image_read" | "pa_communication_read")) {
                         let session=invocation.caller_cutex_session.as_str();
-                        if (handlers.pa_read_accepts_images)(session,thread,generation) {
+                        let capability = (handlers.pa_read_image_capability)(session, thread, generation);
+                        if let Some(code) = capability.reason_code() {
+                            value["imageReasonCode"] = serde_json::json!(code);
+                            value["imageStatus"] = serde_json::json!(match capability {
+                                ImageCapability::ModelUnsupported => "This model cannot view images.",
+                                ImageCapability::RuntimeUnsupported => "This runtime cannot transmit images.",
+                                ImageCapability::Unknown => "Image support is currently unknown.",
+                                ImageCapability::Supported => unreachable!(),
+                            });
+                        } else if call["tool"] == "director_request_image_read" {
                             let mut read=crate::personal_assistants::crosshost_requests::director_images::read_for_director(
                                 &crate::personal_assistants::Store::open_default()?,session,
                                 call["arguments"]["requestId"].as_str().unwrap_or_default(),
                                 call["arguments"]["imageIndex"].as_u64().unwrap_or(u64::MAX) as usize,true)?;
                             blocks=read["paImageBlocks"].as_array_mut().map(std::mem::take).unwrap_or_default();
-                        } else { value["imageStatus"]=serde_json::json!("此模型无法看图"); }
-                    } else if call["tool"]=="pa_communication_read" {
-                        let session=invocation.caller_cutex_session.as_str();
-                        if (handlers.pa_read_accepts_images)(session,thread,generation) {
+                        } else {
                             blocks=crate::personal_assistants::communications::read_image_blocks(session,
                                 call["arguments"]["communicationId"].as_str().unwrap_or_default())?;
-                        } else { value["imageStatus"]=serde_json::json!("此模型无法看图"); }
+                        }
                     }
                 }
                 let mut output=serde_json::json!({"ok":true,"result":value});
@@ -354,7 +404,8 @@ pub fn handle_agent_bus_request(
             if !matches!(request.caller(), crate::agent_bus::agent_auth::BusCaller::Root) {
                 return write_http_response(stream, 403, "Forbidden", "text/plain", b"root credential required");
             }
-            let mut body = serde_json::json!({"scope":"agent_bus_process","timing":crate::management::v2::control_timing::snapshot()});
+            let mut body = serde_json::json!({"scope":"agent_bus_process","timing":crate::management::v2::control_timing::snapshot(),
+                "asksStoreLocks":crate::asks::store::diagnostics::snapshot()});
             // Bus-row ledger writes of this process (054 S25); switch off: absent.
             if let Some(ledger) = crate::management::v2::input_ledger_timing::diagnostics() {
                 body["inputLedger"] = ledger;
@@ -369,9 +420,10 @@ pub fn handle_agent_bus_request(
                 }
                 let sessions = load_cutex_session_store_shared()?;
                 let boundary = crate::agent_bus::boundary::AgentBoundary::load()?;
-                let state = state.lock().map_err(|_| anyhow!("Bus unavailable"))?;
+                let state = AgentBusState::roster(state, Some(&invocation.caller_runtime_agent_id))?;
                 let mut agents = mcp_visible_agents(&state, &invocation, &boundary, &sessions);
                 agents.retain(|a| agent_is_local_to_bus(a, &current_host_name()));
+                drop(state);
                 let mut result = crate::agent_bus::mcp::list::project(
                     &invocation.caller_runtime_agent_id,
                     agents,
@@ -391,9 +443,7 @@ pub fn handle_agent_bus_request(
             let all_groups =
                 query_bool(&request.path, "all_groups") || query_bool(&request.path, "allGroups");
             let mut agents = {
-                let state = state
-                    .lock()
-                    .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
+                let state = AgentBusState::roster(state, requester.as_deref())?;
                 let mut agents =
                     visible_agents_for_request(&state, requester.as_deref(), all_groups);
                 agents.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
@@ -413,7 +463,39 @@ pub fn handle_agent_bus_request(
         // Role-filtered tool list for the MCP adapter (`tools/list`).
         ("POST", crate::agent_bus::agent_auth::TOOLSET_PATH) => {
             require_service_bridge_token(&request, token, "Agent Bus")?;
-            write_json_response(stream, 200, "OK", &mcp_toolset_response(&request))
+            let body = serde_json::from_slice::<serde_json::Value>(&request.body).ok();
+            let revision_only = body.as_ref().is_some_and(|body| {
+                body.as_object().is_some_and(|object| object.len() == 1)
+                    && body["catalogRevisionOnly"] == true
+            });
+            if body.is_some_and(|body| {
+                body.as_object().is_some_and(|object| object.len() == 1)
+                    && body["maintenanceGrantRevisionOnly"] == true
+            }) {
+                let revision = request.agent().and_then(|principal| {
+                    let store = crate::maintenance::Store::configured().ok().flatten()?;
+                    let state = store.read().ok()?;
+                    Some(state.grants.get(&principal.cutex_session_id).map_or(0, |grant| grant.revision))
+                });
+                let owner_variables = request.agent().is_some_and(|principal|
+                    crate::owner_variables::enabled(&principal.cutex_session_id)
+                        && crate::agent_bus::tool_policy::owner_variables_allowed(&principal.cutex_session_id));
+                return write_json_response(stream, 200, "OK", &serde_json::json!({
+                    "ok": request.agent().is_some(), "maintenanceGrantRevision": revision,
+                    "ownerVariablesEnabled": owner_variables,
+                }));
+            }
+            write_json_response(stream, 200, "OK", &mcp_toolset_response(&request, revision_only))
+        }
+        ("POST", crate::maintenance::mcp::PATH) => {
+            let caller = request.agent().and_then(|principal| {
+                let invocation = validate_mcp_caller_fence(&request, state).ok().flatten()?;
+                (invocation.caller_cutex_session.as_str() == principal.cutex_session_id)
+                    .then_some(principal.cutex_session_id.as_str())
+            });
+            write_json_response(stream, 200, "OK", &crate::maintenance::mcp::reply(
+                caller.map(|id| (id, id)), &request.body,
+            ))
         }
         // No relay state is touched in the Bus process. Management forwards
         // the original cxa1 bearer, never a privileged replacement credential.
@@ -432,6 +514,23 @@ pub fn handle_agent_bus_request(
                 })),
                 _ => write_json_response(stream,403,"Forbidden",&serde_json::json!({"error":{"code":"permission_denied"}})),
             }
+        }
+        // External inference has no legacy or root-token route. Read the
+        // current occurrence again after the live Management observation.
+        #[cfg(feature = "external-subagents")]
+        ("POST", crate::external_subagents::tools::PATH) => {
+            require_service_bridge_token(&request, token, "Agent Bus")?;
+            let denied = serde_json::json!({"ok":false,"code":"parent_required"});
+            let Some(invocation) = validate_mcp_caller_fence(&request,state).ok().flatten()
+                .filter(|_| request.agent().is_some() && !request.headers.contains_key(crate::agent_bus::native_subagent::CHILD_HEADER))
+            else { return write_json_response(stream,200,"OK",&denied); };
+            let generation=request.headers[crate::agent_bus::mcp::GENERATION_HEADER].parse()?;
+            let thread=&request.headers[crate::agent_bus::mcp::THREAD_HEADER];
+            let response=crate::external_subagents::tools::handle(
+                invocation.caller_cutex_session.as_str(),&invocation.caller_runtime_agent_id,
+                generation,thread,&request.body,handlers.personal_assistant_runtime_status,
+                ||validate_mcp_caller_fence(&request,state).ok().flatten().is_some());
+            write_json_response(stream,200,"OK",&response)
         }
         // Asks (委托) MCP tools (asks design §6): the fence gives the caller.
         ("POST", crate::asks::tools::PATH | crate::asks::short_ids::PATH | crate::agent_bus::native_subagent::PATH) => {
@@ -491,6 +590,20 @@ pub fn handle_agent_bus_request(
                             let world = crate::asks::scheduler::HostWorld::load();
                             timing.stage(ControlStage::Dispatch);
                             let send = |tell: &crate::asks::tools::TellSend<'_>| -> anyhow::Result<serde_json::Value> {
+                                let relayed_at = if let Some(source) = tell.owner_source {
+                                    let generation = request.headers.get(super::mcp::GENERATION_HEADER)
+                                        .and_then(|value| value.parse().ok()).unwrap_or(0);
+                                    let thread = request.headers.get(super::mcp::THREAD_HEADER)
+                                        .map(String::as_str).unwrap_or("");
+                                    if let Err(refused) = verify_tell_owner_source(
+                                        &invocation, generation, thread, source, handlers.personal_assistant_runtime_status,
+                                    ) {
+                                        return Ok(refused);
+                                    }
+                                    Some(chrono::Utc::now())
+                                } else {
+                                    None
+                                };
                                 let payload = crate::agent_bus::model::AgentBusSendRequest {
                                     to: tell.to.to_string(),
                                     all_groups: true,
@@ -525,12 +638,20 @@ pub fn handle_agent_bus_request(
                                         Some(refused) => Ok(refused),
                                         None => Err(error),
                                     },
-                                    sent => sent,
+                                    sent => {
+                                        if sent.as_ref().is_ok_and(|result| result["ok"] != false) {
+                                            if let Some(at) = relayed_at {
+                                                crate::asks::wake::note_owner_activity_at(tell.to, at);
+                                            }
+                                        }
+                                        sent
+                                    }
                                 }
                             };
                             let wake_chain = |from: &str, to: &str, turn: &str| {
+                                let owner_activity = store.latest_pair_owner_activity(from, to).ok()?;
                                 crate::management::v2::agent_bus_state::agent_bus_message_repository()
-                                    .and_then(|repository| repository.wake_into_turn(from, to, turn))
+                                    .and_then(|repository| repository.wake_into_turn(from, to, turn, owner_activity))
                                     .ok()
                                     .flatten()
                             };
@@ -560,9 +681,25 @@ pub fn handle_agent_bus_request(
                                 crate::asks::tools::handle_native_child_read(&ctx,&request.body)
                             } else if request.path == crate::asks::short_ids::PATH {
                                 timing.stage(ControlStage::ContextRead);
-                                crate::asks::short_ids::handle(&ctx, &request.body)
+                                let mut result = crate::asks::short_ids::handle(&ctx, &request.body);
+                                if result["ok"] != true {
+                                    if let Some((alias, replacement)) = crate::asks::tools::deprecated_alias(&request.body) {
+                                        super::deprecated_tools::annotate(&mut result, &caller, alias, replacement);
+                                    }
+                                }
+                                result
                             } else {
-                                let result = crate::asks::tools::handle(&ctx, &request.body);
+                                let mut result = crate::asks::tools::handle_with_relay_verifier(&ctx, &request.body, &|source| {
+                                    let generation = request.headers.get(super::mcp::GENERATION_HEADER)
+                                        .and_then(|v| v.parse().ok()).unwrap_or(0);
+                                    let thread = request.headers.get(super::mcp::THREAD_HEADER)
+                                        .map(String::as_str).unwrap_or("");
+                                    verify_tell_owner_source(&invocation, generation, thread, source,
+                                        handlers.personal_assistant_runtime_status).is_ok()
+                                });
+                                if let Some((alias, replacement)) = crate::asks::tools::deprecated_alias(&request.body) {
+                                    super::deprecated_tools::annotate(&mut result, &caller, alias, replacement);
+                                }
                                 attach_pa_director_start(state, handlers, &request, &invocation, result)
                             }
                         }
@@ -641,9 +778,7 @@ pub fn handle_agent_bus_request(
             anyhow::ensure!(!payload.id.starts_with("claude."), "Claude registration requires an exact occurrence");
             let now = now_epoch_secs();
             let agent = agent_from_register_request(payload, now);
-            let refresh = state
-                .lock()
-                .map_err(|_| anyhow!("agent bus state lock poisoned"))?
+            let refresh = AgentBusState::roster(state, Some(&agent.id))?
                 .agents
                 .get(&agent.id)
                 .is_some_and(|known| known.pid == agent.pid);
@@ -653,7 +788,7 @@ pub fn handle_agent_bus_request(
                 |agent, commit| super::ready_reconnect::consume(ready_reconnect_ticket, |permit| {
                     (handlers.reconcile_registration_agent)(agent, commit, permit)
                 }),
-                save_agent_bus_registry_locked,
+                save_registry,
             )?;
             if disposition == RegistrationDisposition::Deferred {
                 return write_json_response(
@@ -710,9 +845,7 @@ pub fn handle_agent_bus_request(
                 .context("Failed to parse agent heartbeat JSON")?;
             let now = now_epoch_secs();
             {
-                let mut state = state
-                    .lock()
-                    .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
+                let mut state = AgentBusState::roster(state, Some(&payload.id))?;
                 if let Some(agent) = state.agents.get_mut(&payload.id) {
                     agent.last_seen_epoch_secs = now;
                 }
@@ -725,23 +858,7 @@ pub fn handle_agent_bus_request(
             crate::app_server::private_restart_phase("bus.unregister.lock.begin");
             let payload: AgentBusUnregisterRequest = serde_json::from_slice(&request.body)
                 .context("Failed to parse agent unregister JSON")?;
-            let removed = {
-                let mut state = state
-                    .lock()
-                    .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
-                #[cfg(feature = "stock-launch-test-hook")]
-                crate::app_server::private_restart_phase("bus.unregister.lock.acquired");
-                let removed = if super::claude_occurrence::owned(&state, &payload.id) {
-                    false
-                } else {
-                    state.messages.remove(&payload.id);
-                    state.agents.remove(&payload.id).is_some()
-                };
-                if removed {
-                    save_agent_bus_registry_locked(&state)?;
-                }
-                removed
-            };
+            let removed = unregister_agent_transaction(state, &payload.id, save_registry)?;
             if removed {
                 notify_agent_bus_message_available();
             }
@@ -956,6 +1073,12 @@ pub fn handle_agent_bus_request(
             let payload: crate::agent_bus::job_completion::IncomingCompletion =
                 serde_json::from_slice(&request.body)
                     .context("strict Job Service completion parsing failed")?;
+            let Some(_dispatch) = crate::maintenance::reserve_background_dispatch()? else {
+                super::maintenance_delivery::hold_job(&payload)?;
+                return write_json_response(stream, 503, "Service Unavailable", &serde_json::json!({
+                    "ok": false, "code": "maintenance_in_progress", "retryable": true,
+                }));
+            };
             let principal = crate::agent_bus::identity::job_service_system_principal();
             let response = (handlers.job_service_completion)(state, &principal, payload)?;
             write_json_response(stream, 200, "OK", &serde_json::to_value(response)?)
@@ -1138,7 +1261,7 @@ pub fn handle_agent_bus_request(
                     // r274.1: the request's allow_unlisted holds for its launch
                     // review (`profiles::model_check`); member_runtime online /
                     // restart check the member's model here.
-                    let _model_scope = crate::profiles::model_check::RequestScope::enter(
+                    let _model_scope = crate::profiles::model_check::RequestScope::enter_agent(
                         sparse.as_ref().map_or_else(|| payload.operation.allow_unlisted(), |sparse| sparse.operation.agent().allow_unlisted),
                     );
                     if let (None, crate::agent_management::AgentOperation::Online { cutex_session_id, allow_unlisted }
@@ -1235,6 +1358,7 @@ pub fn handle_agent_bus_request(
                         .as_ref()
                         .and_then(|sparse| crate::agent_management::delegated_task(sparse, &payload))
                         .map(str::to_string);
+                    let title = sparse.as_ref().and_then(|s| s.operation.delegation_title());
                     let caller = invocation.caller_cutex_session.clone();
                     let action_id = payload.action_id.clone();
                     let facade = crate::asks::tools::facade_level(
@@ -1244,7 +1368,7 @@ pub fn handle_agent_bus_request(
                     let pending = match &delegated {
                         Some(task) => Some(crate::agent_management::AgentManagementStore::open_default().and_then(|store| {
                             crate::asks::create_task::remember_pending(&store, action_id.as_str(), crate::asks::create_task::PendingTask {
-                                caller: caller.as_str().to_owned(), task: task.clone(), facade,
+                                caller: caller.as_str().to_owned(), task: task.clone(), title: title.map(str::to_owned), facade,
                                 recorded_at: chrono::Utc::now().to_rfc3339() })?;
                             Ok(store)
                         })?),
@@ -1252,7 +1376,7 @@ pub fn handle_agent_bus_request(
                     };
                     let mut response = (handlers.agent_management)(state, invocation, payload)?;
                     if let Some(task) = delegated {
-                        crate::asks::create_task::attach(&mut response, caller.as_str(), &task, action_id.as_str(), facade);
+                        crate::asks::create_task::attach(&mut response, caller.as_str(), &task, title, action_id.as_str(), facade);
                     }
                     if let Some(store) = pending {
                         if let Err(error) = crate::asks::create_task::settle_pending(&store, action_id.as_str(), &response) {
@@ -1275,6 +1399,7 @@ pub fn handle_agent_bus_request(
                         }
                     }
                     attach_launch_approval_note(&mut response, approval_note);
+                    crate::agent_management::member_scope::attach_creation_hint(&mut response);
                     return write_control_response(stream, &mut timing, &response);
                 }
                 Err(_) => {
@@ -1335,12 +1460,21 @@ pub fn handle_agent_bus_request(
                 .as_deref()
                 .is_some_and(|value| matches!(value, "1" | "true" | "yes"));
             let wait = poll_wait_duration(&request.path);
-            let (agent_name, messages) =
-                poll_agent_messages_with_wait(state, &agent_id, ack_mode, wait)?;
-            if !messages.is_empty() {
+            let known = query_value(&request.path, "watermark").filter(|_| ack_mode && wait.is_zero());
+            let permit = if known.is_some() { crate::maintenance::reserve_background_dispatch()? } else { None };
+            let (agent_name, response, _dispatch) = if let (Some(known), Some(permit)) = (&known, permit) {
+                let (name, response) = poll_watermarked(state, &agent_id, known, query_bool(&request.path, "recheck"))?;
+                (name, response, Some(permit))
+            } else {
+                let (name, messages, dispatch) = poll_agent_messages_with_wait(state, &agent_id, ack_mode, wait)?;
+                (name, AgentBusPollResponse { messages, watermark: None, unchanged: false }, dispatch)
+            };
+            // A periodic Claude recheck can return the full batch without a
+            // new audit row when the watermark is unchanged.
+            if !response.messages.is_empty() && (known.is_none() || known != response.watermark) {
                 // Identical repeated polls (un-ACKed messages re-polled every
                 // few seconds) are coalesced (`agent_bus_audit`).
-                let message_ids = messages
+                let message_ids = response.messages
                     .iter()
                     .map(|message| message.id.clone())
                     .collect::<Vec<_>>();
@@ -1358,7 +1492,7 @@ pub fn handle_agent_bus_request(
                 stream,
                 200,
                 "OK",
-                &serde_json::to_value(AgentBusPollResponse { messages })?,
+                &serde_json::to_value(response)?,
             )
         }
         ("POST", "/api/messages/ack") => {
@@ -1428,12 +1562,34 @@ fn queued_management_starts(
 /// The durable session of a sending runtime agent: its registration, else the
 /// session record whose current runtime it is.
 fn sender_session_of(state: &Arc<Mutex<AgentBusState>>, agent: &str) -> Option<String> {
-    let registered = state.lock().ok()?.agents.get(agent).and_then(|agent| agent.cutex_session_id.clone());
+    let registered = AgentBusState::roster(state, Some(agent)).ok()?.agents.get(agent).and_then(|agent| agent.cutex_session_id.clone());
     registered.or_else(|| {
         let sessions = crate::session::store::load_cutex_session_store_shared().ok()?;
         let record = sessions.sessions.values().find(|record| record.current_runtime_agent_id.as_deref() == Some(agent))?;
         Some(record.cutex_session_id.clone())
     })
+}
+
+pub(crate) fn verify_tell_owner_source(
+    invocation: &AgentManagementInvocation,
+    generation: u64,
+    thread: &str,
+    source: &crate::personal_assistants::owner_instruction::SourceRef,
+    load_status: impl FnOnce(&str) -> anyhow::Result<Option<crate::personal_assistants::runtime_policy::RuntimeObservation>>,
+) -> Result<(), serde_json::Value> {
+    use crate::personal_assistants::{owner_instruction, project_admin::VerifiedCaller};
+    let verify = || -> anyhow::Result<()> {
+        let caller = VerifiedCaller::verify(invocation.clone(), generation, thread)?;
+        let current = load_status(caller.session_id().as_str())?
+            .filter(|status| status.cutex_session_id == caller.session_id().as_str()
+                && status.connected && status.runtime_generation == generation && status.thread_id == thread)
+            .and_then(|status| status.active_turn_id);
+        anyhow::ensure!(current.is_some() && current == source.turn_id, "owner source is outside the current turn");
+        let verified = owner_instruction::verify(&caller, source)?;
+        anyhow::ensure!(verified.runtime_generation() == Some(generation), "owner source is from another runtime generation");
+        Ok(())
+    };
+    verify().map_err(|_| crate::asks::tools::refuse_tell_owner_source())
 }
 
 /// 054 owner decision 2: a tell / send to a durable session without a runtime
@@ -1650,7 +1806,7 @@ fn session_for_declared_runtime(
 
 /// `POST /api/mcp/v1/toolset`: the caller's roles and the cutex tools it is
 /// shown (`agent_bus::tool_policy`).
-fn mcp_toolset_response(request: &crate::agent_bus::agent_auth::BusRequest) -> serde_json::Value {
+fn mcp_toolset_response(request: &crate::agent_bus::agent_auth::BusRequest, revision_only: bool) -> serde_json::Value {
     let session = match request.agent() {
         Some(principal) => Some(principal.cutex_session_id.clone()),
         None => session_for_declared_runtime(request).ok().flatten(),
@@ -1660,9 +1816,49 @@ fn mcp_toolset_response(request: &crate::agent_bus::agent_auth::BusRequest) -> s
     };
     match crate::agent_bus::tool_policy::roles_for_session(&session) {
         Ok(roles) => {
-            let mut result=crate::agent_bus::tool_policy::toolset_response(&session,roles);
-            if let Ok(Some(record))=crate::session::store::shared_session_row(&session) {
-                result["parentThreadId"]=serde_json::json!(record.app_server_thread_id());
+            let policy = crate::agent_bus::tool_policy::catalog_policy(&session, roles);
+            let record = crate::session::store::shared_session_row(&session).ok().flatten();
+            let grant = record.as_ref().and_then(|record| {
+                request.agent().filter(|principal| {
+                    record.agent_enabled
+                        && record.current_runtime_agent_id.as_deref() == Some(principal.runtime_agent_id.as_str())
+                        && crate::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, &current_host_name())
+                }).and_then(|_| crate::maintenance::mcp::catalog_grant(&session).ok())
+            });
+            #[cfg(feature = "external-subagents")]
+            let external = record.as_ref().filter(|rec| request.agent().is_some_and(|agent|
+                rec.current_runtime_agent_id.as_deref()==Some(agent.runtime_agent_id.as_str())))
+                .map(|rec| crate::external_subagents::tools::surface(rec,roles.director)).unwrap_or_default();
+            let version = crate::agent_bus::mcp::account::CATALOG_VERSION;
+            #[cfg(feature = "external-subagents")]
+            let catalog = if external.is_empty() {
+                serde_json::to_vec(&(version, &policy, grant))
+            } else {
+                serde_json::to_vec(&(version, &policy, grant, &external))
+            };
+            #[cfg(not(feature = "external-subagents"))]
+            let catalog = serde_json::to_vec(&(version, &policy, grant));
+            let catalog_revision = crate::asks::sha256_hex(&catalog.expect("catalog policy is serializable"));
+            if revision_only {
+                return serde_json::json!({"ok":true,"catalogRevision":catalog_revision,
+                    "maintenanceGrantRevision":grant.map(|(revision, _)| revision)});
+            }
+            let mut result = policy.listing(&session);
+            #[cfg(feature = "external-subagents")]
+            if let Some(tools) = result["tools"].as_array_mut() {
+                tools.extend(external.into_iter().map(serde_json::Value::from));
+            }
+            result["catalogRevision"] = serde_json::json!(catalog_revision);
+            if let Some((revision, visible)) = grant {
+                result["maintenanceGrantRevision"] = serde_json::json!(revision);
+                if visible {
+                    if let Some(tools) = result["tools"].as_array_mut() {
+                        tools.extend(crate::maintenance::mcp::NAMES.iter().map(|name| serde_json::json!(name)));
+                    }
+                }
+            }
+            if let Some(record) = record {
+                result["parentThreadId"] = serde_json::json!(record.app_server_thread_id());
                 match crate::personal_assistants::runtime_policy::normal_agent(&record) {
                     Ok(true)=>match crate::personal_assistants::runtime_policy::for_record(&record).and_then(|row|crate::personal_assistants::runtime_policy::workspace(&row)) {
                         Ok(path)=>result["personalAssistantWorkspace"]=serde_json::json!(path),
@@ -1858,7 +2054,7 @@ fn agent_launch_policy_refusal(
             format!(
                 "{} Offending fields: {}",
                 refusal.detail(),
-                serde_json::to_string(&refusal.violations).unwrap_or_default()
+                serde_json::to_string(&refusal.fields()).unwrap_or_default()
             ),
         );
     }
@@ -1872,7 +2068,7 @@ fn agent_launch_policy_refusal(
         {
             return no_write(
                 "unknown_profile",
-                crate::profiles::identity::unknown_profile_message(
+                crate::profiles::identity::unknown_account_message(
                     profile,
                     &crate::profiles::identity::available_profile_names(store),
                 ),
@@ -1885,7 +2081,7 @@ fn agent_launch_policy_refusal(
     };
     if !creator_write || !creator_exec {
         if profile.trim().is_empty() {
-            return no_write("permission_exceeds_creator", "Not created: without a profile, the child would get full tools and exceed your effective Claude tool permissions. Choose a profile with the restricted tools disabled, or ask the owner to create this agent.".into());
+            return no_write("permission_exceeds_creator", "Not created: without an account, the child would get full tools and exceed your effective Claude tool permissions. Choose an account with the restricted tools disabled, or ask the owner to create this agent.".into());
         }
         let Some(account) = store.as_ref().and_then(|store| crate::profiles::settings_api::find(store, profile)) else {
             return no_write("creator_permissions_unknown", "Not created: the target's tool permissions could not be verified. The owner can create this agent.".into());
@@ -1901,7 +2097,7 @@ fn agent_launch_policy_refusal(
         if child_exec && !creator_exec { fields.push("allow_exec"); }
         if !fields.is_empty() {
             return no_write("permission_exceeds_creator", format!(
-                "Not created: {} would exceed your effective Claude tool permissions. Choose a profile with these tools disabled, or ask the owner to create this agent.", fields.join(", ")));
+                "Not created: {} would exceed your effective Claude tool permissions. Choose an account with these tools disabled, or ask the owner to create this agent.", fields.join(", ")));
         }
     }
     let needs_approval = store
@@ -2078,34 +2274,25 @@ fn validate_mcp_caller_fence_for(
         .context("MCP generation missing")?
         .parse()?;
     let sender = agent_management_sender(request, state)?;
-    let roster = state
-        .lock()
-        .map_err(|_| anyhow!("Bus unavailable"))?
+    let roster = AgentBusState::roster(state, Some(sender.runtime_agent_id.as_str()))?
         .agents
         .get(sender.runtime_agent_id.as_str())
         .cloned()
         .context("MCP occurrence missing")?;
-    let sessions = load_cutex_session_store_shared()?;
-    let matches: Vec<_> = sessions
-        .sessions
-        .iter()
-        .filter(|(_, r)| r.app_server_thread_id() == Some(thread.as_str()))
-        .collect();
-    let [(key, record)] = matches.as_slice() else {
+    let Some(record) = crate::session::store::unique_protocol_thread(thread)? else {
         anyhow::bail!("MCP native mapping absent or ambiguous");
     };
     let caller_cutex_session =
         crate::role_revision::CutexSessionId::new(record.cutex_session_id.clone())
             .map_err(|_| anyhow!("invalid durable identity"))?;
-    if *key != &record.cutex_session_id
-        || sender.roster_session_id != *thread
+    if sender.roster_session_id != *thread
         || generation == 0
         || record.runtime_generation != generation
         || record.current_runtime_agent_id.as_deref() != Some(sender.runtime_agent_id.as_str())
         || crate::agent_management::agent_execution_blocked(&record)
         || (record.explicit_launch.is_some() && record.app_server_launch_claim_id.is_some())
-        || !(persistent_agent_occurrence(record, &roster)
-            || (owned_sessions && owned_session_occurrence(record, &roster)))
+        || !(persistent_agent_occurrence(&record, &roster)
+            || (owned_sessions && owned_session_occurrence(&record, &roster)))
     {
         anyhow::bail!("MCP occurrence is not the current persistent runtime");
     }
@@ -2151,9 +2338,7 @@ fn agent_management_sender(
         .ok_or_else(|| anyhow!("Agent Management sender header is missing"))?;
     let runtime_agent_id = RuntimeAgentId::new(sender_id.to_string())
         .map_err(|_| anyhow!("Agent Management sender is invalid"))?;
-    let roster = state
-        .lock()
-        .map_err(|_| anyhow!("Agent Bus state lock is unavailable"))?
+    let roster = AgentBusState::roster(state, Some(sender_id))?
         .agents
         .get(sender_id)
         .cloned()
@@ -2252,7 +2437,7 @@ fn register_agent_with_reconciliation(
     state: &Arc<Mutex<AgentBusState>>,
     agent: AgentBusAgent,
     reconcile_registration_agent: impl FnOnce(&mut AgentBusAgent) -> anyhow::Result<()>,
-    persist_registry: impl FnOnce(&AgentBusState) -> anyhow::Result<()>,
+    persist_registry: impl FnOnce(&AgentBusRegistry) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     register_agent_transaction(
         state,
@@ -2274,41 +2459,62 @@ fn register_agent_transaction(
         &mut AgentBusAgent,
         &mut RegistrationCommit<'_>,
     ) -> anyhow::Result<RegistrationDisposition>,
-    persist_registry: impl FnOnce(&AgentBusState) -> anyhow::Result<()>,
+    persist_registry: impl FnOnce(&AgentBusRegistry) -> anyhow::Result<()>,
 ) -> anyhow::Result<RegistrationDisposition> {
-    // The registration callback does not re-enter Agent Bus except through the
-    // one-shot commit continuation. Keeping the state lock across its store CAS
-    // and roster persistence prevents unregister or roster observation from
-    // entering the post-CAS/pre-visibility gap. The continuation also lets a
-    // borrowed session reservation remain alive through both commits.
+    // Serialize registry publications and fence observers of this runtime,
+    // but let unrelated heartbeats, polls and ACKs use their queues.
     #[cfg(feature = "stock-launch-test-hook")]
     crate::app_server::private_restart_phase("bus.register.lock.begin");
-    let mut state = state
-        .lock()
-        .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
-    #[cfg(feature = "stock-launch-test-hook")]
-    crate::app_server::private_restart_phase("bus.register.reconcile.begin");
-    let mut committed = false;
-    let mut persist_registry = Some(persist_registry);
-    let mut commit = |agent: &AgentBusAgent| {
-        anyhow::ensure!(!committed, "registration roster commit called more than once");
-        state.agents.insert(agent.id.clone(), agent.clone());
-        persist_registry
-            .take()
-            .expect("registration persistence is called once")(&state)?;
-        committed = true;
-        Ok(())
-    };
-    let disposition = reconcile_registration_agent(&mut agent, &mut commit)?;
-    #[cfg(feature = "stock-launch-test-hook")]
-    crate::app_server::private_restart_phase("bus.register.reconcile.end");
-    anyhow::ensure!(
-        committed == (disposition == RegistrationDisposition::Committed),
-        "registration reconciliation returned an inconsistent commit disposition"
-    );
-    #[cfg(feature = "stock-launch-test-hook")]
-    crate::app_server::private_restart_phase("bus.register.persist.end");
-    Ok(disposition)
+    let id = agent.id.clone();
+    with_registry_writer(state, Some(&id), || {
+        #[cfg(feature = "stock-launch-test-hook")]
+        crate::app_server::private_restart_phase("bus.register.reconcile.begin");
+        let mut committed = false;
+        let mut persist_registry = Some(persist_registry);
+        let mut commit = |candidate: &AgentBusAgent| {
+            anyhow::ensure!(candidate.id == id, "registration changed runtime identity");
+            let persist = persist_registry.take().context("registration roster commit called more than once")?;
+            let mut snapshot = state.lock().map_err(|_| anyhow!("agent bus state lock poisoned"))?.registry_snapshot();
+            snapshot.agents.insert(id.clone(), candidate.clone());
+            persist(&snapshot)?;
+            // Publish only this endpoint. Polling/heartbeat changes on other
+            // entries since the snapshot must not get overwritten.
+            state.lock().map_err(|_| anyhow!("agent bus state lock poisoned"))?
+                .agents.insert(id.clone(), candidate.clone());
+            committed = true;
+            Ok(())
+        };
+        let disposition = reconcile_registration_agent(&mut agent, &mut commit)?;
+        #[cfg(feature = "stock-launch-test-hook")]
+        crate::app_server::private_restart_phase("bus.register.reconcile.end");
+        anyhow::ensure!(
+            committed == (disposition == RegistrationDisposition::Committed),
+            "registration reconciliation returned an inconsistent commit disposition"
+        );
+        #[cfg(feature = "stock-launch-test-hook")]
+        crate::app_server::private_restart_phase("bus.register.persist.end");
+        Ok(disposition)
+    })
+}
+
+fn unregister_agent_transaction(
+    state: &Arc<Mutex<AgentBusState>>,
+    id: &str,
+    persist: impl FnOnce(&AgentBusRegistry) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    with_registry_writer(state, Some(id), || {
+        let snapshot = {
+            let mut bus = state.lock().map_err(|_| anyhow!("agent bus state lock poisoned"))?;
+            #[cfg(feature = "stock-launch-test-hook")]
+            crate::app_server::private_restart_phase("bus.unregister.lock.acquired");
+            if super::claude_occurrence::owned(&bus, id) { return Ok(false); }
+            bus.messages.remove(id);
+            if bus.agents.remove(id).is_none() { return Ok(false); }
+            bus.registry_snapshot()
+        };
+        persist(&snapshot)?;
+        Ok(true)
+    })
 }
 
 fn poll_wait_duration(path: &str) -> Duration {
@@ -2320,12 +2526,39 @@ fn poll_wait_duration(path: &str) -> Duration {
         .min(MAX_POLL_WAIT)
 }
 
+type PollResponse = (String, Vec<AgentBusMessage>, Option<crate::maintenance::DispatchPermit>);
+
+/// Compare and (if needed) clone one queue under the same lock. The normal
+/// poll path retains its long wait and destructive-poll compatibility.
+fn poll_watermarked(
+    state: &Arc<Mutex<AgentBusState>>, agent_id: &str, known: &str, recheck: bool,
+) -> anyhow::Result<(String, AgentBusPollResponse)> {
+    let (name, watermark, unchanged, polled) = {
+        let mut state = AgentBusState::roster(state, Some(agent_id))?;
+        let name = super::queue::touch_polling_agent(&mut state, agent_id, now_epoch_secs());
+        let inbox = state.messages.get(agent_id);
+        let watermark = inbox.map_or_else(|| "empty".into(), crate::agent_bus::store::AgentBusInbox::watermark);
+        let unchanged = !recheck && known == watermark;
+        let polled = if unchanged { Vec::new() } else { inbox.into_iter().flatten().cloned().collect() };
+        (name, watermark, unchanged, polled)
+    };
+    let messages = claim_poll_messages(polled)?;
+    Ok((name, AgentBusPollResponse { messages, watermark: Some(watermark), unchanged }))
+}
+
+pub fn start_maintenance_delivery(
+    state: Arc<Mutex<AgentBusState>>,
+    handlers: AgentBusRequestHandlers,
+) -> anyhow::Result<()> {
+    super::maintenance_delivery::start_job_worker(state, handlers.job_service_completion)
+}
+
 fn poll_agent_messages_with_wait(
     state: &Arc<Mutex<AgentBusState>>,
     agent_id: &str,
     ack_mode: bool,
     wait: Duration,
-) -> anyhow::Result<(String, Vec<AgentBusMessage>)> {
+) -> anyhow::Result<PollResponse> {
     let deadline = Instant::now() + wait;
     loop {
         let signal = agent_bus_poll_signal();
@@ -2333,13 +2566,35 @@ fn poll_agent_messages_with_wait(
             .generation
             .lock()
             .map_err(|_| anyhow!("agent bus poll signal lock poisoned"))?;
-        let result = poll_messages(state, agent_id, ack_mode)?;
-        if !result.1.is_empty() || wait.is_zero() || !agent_is_registered(state, agent_id)? {
-            return Ok(result);
+        let Some(dispatch) = crate::maintenance::reserve_background_dispatch()? else {
+            // Legacy destructive polls cannot supply the canonical receipt.
+            if !ack_mode {
+                return Ok((agent_id.to_owned(), Vec::new(), None));
+            }
+            let Some(agent) = AgentBusState::roster(state, Some(agent_id))?
+                .agents.get(agent_id).cloned() else {
+                return Ok((agent_id.to_owned(), Vec::new(), None));
+            };
+            let (Some(recipient), Some(thread)) = (agent.cutex_session_id.as_deref(), agent.session_id.as_deref())
+                else { return Ok((agent.name, Vec::new(), None)) };
+            let (_, messages) = poll_messages(state, agent_id, true)?;
+            for message in messages {
+                if let Some(permit) = super::maintenance_delivery::reserve_current_message(
+                    &message, recipient, agent_id, thread,
+                )? {
+                    return Ok((agent.name, vec![message], Some(permit)));
+                }
+            }
+            return Ok((agent.name, Vec::new(), None));
+        };
+        let (name, messages) = poll_messages(state, agent_id, ack_mode)?;
+        if !messages.is_empty() || wait.is_zero() || !agent_is_registered(state, agent_id)? {
+            return Ok((name, messages, Some(dispatch)));
         }
+        drop(dispatch);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Ok(result);
+            return Ok((name, messages, None));
         }
         let generation = signal
             .generation
@@ -2348,13 +2603,10 @@ fn poll_agent_messages_with_wait(
         if *generation != observed_generation {
             continue;
         }
-        let (_generation, wait_result) = signal
+        let (_generation, _wait_result) = signal
             .available
             .wait_timeout(generation, remaining)
             .map_err(|_| anyhow!("agent bus poll signal lock poisoned"))?;
-        if wait_result.timed_out() {
-            return poll_messages(state, agent_id, ack_mode);
-        }
     }
 }
 
@@ -2365,7 +2617,8 @@ fn poll_messages(
     agent_id: &str,
     ack_mode: bool,
 ) -> anyhow::Result<(String, Vec<AgentBusMessage>)> {
-    let (agent_name, messages) = poll_agent_messages(state, agent_id, true, now_epoch_secs())?;
+    let (agent_name, polled) = poll_agent_messages(state, agent_id, true, now_epoch_secs())?;
+    let messages = claim_poll_messages(polled)?;
     if !ack_mode && !messages.is_empty() {
         let ids = messages
             .iter()
@@ -2381,15 +2634,55 @@ fn poll_messages(
     Ok((agent_name, messages))
 }
 
+fn claim_poll_messages(polled: Vec<AgentBusMessage>) -> anyhow::Result<Vec<AgentBusMessage>> {
+    let mut messages = Vec::with_capacity(polled.len());
+    for message in polled {
+        if !crate::management::v2::incoming_review::claim_bus_poll(&message)? {
+            messages.push(message);
+        }
+    }
+    Ok(messages)
+}
+
 fn agent_is_registered(state: &Arc<Mutex<AgentBusState>>, agent_id: &str) -> anyhow::Result<bool> {
-    state
-        .lock()
+    AgentBusState::roster(state, Some(agent_id))
         .map(|state| state.agents.contains_key(agent_id))
         .map_err(|_| anyhow!("agent bus state lock poisoned"))
 }
 
 #[cfg(test)]
 mod tests {
+    mod director_dispatch_fixture {
+        use crate as cutex;
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/director_address/dispatch_route_test_fixture.rs"));
+    }
+
+    #[test]
+    fn pending_director_dispatches_do_not_read_display_state_for_offline_recipients() {
+        use crate::director_address::management::{self as da, ExtensionStateStore};
+        use crate::session::store::whole_store_copies_on_this_thread;
+        use crate::store::metrics::measure;
+
+        const TEST: &str = "agent_bus::server::tests::pending_director_dispatches_do_not_read_display_state_for_offline_recipients";
+        if !director_dispatch_fixture::private_child(TEST) { return; }
+
+        let seeded = director_dispatch_fixture::seed(512, None);
+        let notices = std::sync::Arc::new(da::MemoryExtensionStore::default());
+        da::set_default_store(notices.clone());
+        assert!(da::pending_dispatches(|_| false).unwrap().is_empty());
+        let (_, idle) = measure(|| da::pending_dispatches(|_| false).unwrap());
+        let (_, render) = measure(|| crate::short_ids::display(director_dispatch_fixture::id(1).as_str()));
+        assert!(render.sql_statements > 0, "the configured short ID path must hit the SQLite counter");
+        notices.update(&mut |ext| { *ext = seeded.clone(); Ok(true) }).unwrap();
+
+        let copies = whole_store_copies_on_this_thread();
+        let (due, work) = measure(|| da::pending_dispatches(|_| false).unwrap());
+        assert!(due.is_empty());
+        assert_eq!(work.sql_statements, idle.sql_statements, "offline notices must add no display-state queries");
+        assert_eq!(whole_store_copies_on_this_thread(), copies);
+        assert_eq!(notices.read().unwrap(), seeded);
+    }
+
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -2415,6 +2708,7 @@ mod tests {
                 assert!(response.starts_with(b"HTTP/1.1 200 "));
                 let body = http_json(&response);
                 assert_eq!(body["scope"], "agent_bus_process");
+                assert_eq!(body["asksStoreLocks"]["accounting"]["scope"], "process");
                 assert_eq!(body["timing"]["scope"], "process");
             } else { assert!(!response.starts_with(b"HTTP/1.1 200 ")); }
         }
@@ -2475,6 +2769,221 @@ mod tests {
         // A clock step backwards does not block redrives forever.
         assert!(registration_redrive_due_at(&last, true, 500));
         assert!(!registration_redrive_due_at(&last, true, 520));
+    }
+
+    #[test]
+    fn registration_io_leaves_other_queues_available_and_does_not_publish_failed_refresh() {
+        let state = Arc::new(Mutex::new(AgentBusState::default()));
+        for id in ["refresh", "other"] {
+            state.lock().unwrap().agents.insert(id.to_owned(), test_agent(id));
+        }
+        let probe = || {
+            let bus = state.try_lock().expect("registration held queue lock during I/O");
+            assert_eq!(bus.agents["refresh"].pid, 42);
+            assert!(bus.registry_busy());
+            drop(bus);
+            let (name, _) = poll_agent_messages(&state, "other", true, 1000).unwrap();
+            assert_eq!(name, test_agent("other").name);
+            assert_eq!(ack_agent_messages(&state, "other", &["unrelated".into()]).unwrap(), 0);
+        };
+        let mut refresh = test_agent("refresh");
+        refresh.pid = 99;
+        let result = register_agent_with_reconciliation(&state, refresh, |_| {
+            probe();
+            Ok(())
+        }, |snapshot| {
+            probe();
+            assert_eq!(snapshot.agents["refresh"].pid, 99);
+            anyhow::bail!("injected persistence failure")
+        });
+        assert!(result.unwrap_err().to_string().contains("injected persistence failure"));
+        let bus = state.lock().unwrap();
+        assert!(!bus.registry_busy());
+        assert_eq!(bus.agents["refresh"].pid, 42);
+        assert_eq!(bus.agents["other"].last_seen_epoch_secs, 1000);
+    }
+
+    #[test]
+    fn unrelated_routes_and_prune_see_only_published_rows_during_registration() {
+        use crate::agent_bus::routing::resolve_agent_target;
+        use crate::agent_bus::store::prune_stale_agents_with_checker;
+
+        let state = Arc::new(Mutex::new(AgentBusState::default()));
+        let mut other = test_agent("other");
+        other.last_seen_epoch_secs = 1000;
+        {
+            let mut bus = state.lock().unwrap();
+            bus.agents.insert("refresh".into(), test_agent("refresh"));
+            bus.agents.insert("other".into(), other);
+        }
+        let (entered, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let registering = state.clone();
+            scope.spawn(move || {
+                let pause = || {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                };
+                register_agent_with_reconciliation(&registering, test_agent("refresh"), |candidate| {
+                    candidate.pid = 99;
+                    candidate.name = "updated".into();
+                    candidate.last_seen_epoch_secs = 1000;
+                    pause();
+                    Ok(())
+                }, |snapshot| {
+                    assert_eq!(snapshot.agents["refresh"].pid, 99);
+                    pause();
+                    Ok(())
+                }).unwrap();
+            });
+            // Hold first the session reconciliation, then the registry write.
+            for _ in 0..2 {
+                ready.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(!prune_stale_agents_with_checker(&state, 1000, "host", |_| true).unwrap());
+                assert_eq!(resolve_agent_target(&state, "other").unwrap(), "other");
+                let bus = AgentBusState::roster(&state, None).unwrap();
+                assert_eq!(bus.agents["refresh"].pid, 42);
+                assert_eq!(bus.agents["refresh"].name, "refresh");
+                drop(bus);
+                release.send(()).unwrap();
+            }
+        });
+        let bus = AgentBusState::roster(&state, None).unwrap();
+        assert_eq!(bus.agents["refresh"].pid, 99);
+        assert_eq!(bus.agents["refresh"].name, "updated");
+    }
+
+    #[test]
+    fn registration_panic_releases_waiters_and_allows_the_next_publication() {
+        let state = Arc::new(Mutex::new(AgentBusState::default()));
+        let (entered, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (reading, started) = mpsc::channel();
+        let (seen, observed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let registering = state.clone();
+            let writer = scope.spawn(move || {
+                register_agent_with_reconciliation(&registering, test_agent("target"), |_| {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    panic!("injected registration panic")
+                }, |_| panic!("unreconciled registration persisted"))
+            });
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            let reader = state.clone();
+            scope.spawn(move || {
+                reading.send(()).unwrap();
+                seen.send(agent_is_registered(&reader, "target")).unwrap();
+            });
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+            let early = observed.recv_timeout(Duration::from_millis(100));
+            release.send(()).unwrap();
+            assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+            assert!(writer.join().is_err());
+            assert!(!observed.recv_timeout(Duration::from_secs(3)).unwrap().unwrap());
+        });
+        assert!(!state.lock().unwrap().registry_busy());
+        register_agent_with_reconciliation(&state, test_agent("target"), |_| Ok(()), |_| Ok(())).unwrap();
+        assert!(agent_is_registered(&state, "target").unwrap());
+    }
+
+    #[test]
+    fn registration_fences_durable_id_and_formal_name_until_publication() {
+        if crate::test_support::test_runs_in_private_home(
+            "agent_bus::server::tests::registration_fences_durable_id_and_formal_name_until_publication",
+        ) { return; }
+        use crate::agent_bus::routing::{resolve_agent_target, resolve_agent_target_for_sender_with_sessions};
+
+        const TARGET: &str = "cutex.018e0000-0000-7000-8000-0000a000037e";
+        const OTHER: &str = "cutex.018e0000-0000-7000-8000-0000a000037f";
+        const NATIVE: &str = "018e0000-0000-7000-8000-0000a000037e";
+        const NAME: &str = "Juniper";
+        let mut sessions = CutexSessionStore::default();
+        let mut record = active_route_session(TARGET, NATIVE, "runtime-new", 1, 2);
+        record.formal_agent_name = Some(NAME.into());
+        record.registration_class = AgentRegistrationClass::Persistent;
+        sessions.sessions.insert(TARGET.into(), record);
+        sessions.sessions.insert(OTHER.into(), active_route_session(
+            OTHER, "018e0000-0000-7000-8000-0000a000037f", "runtime-other", 1, 1,
+        ));
+        // Session reconciliation has committed. The roster still projects
+        // the old endpoint, including its durable session as a native alias.
+        crate::session::store::save_cutex_session_store(&sessions).unwrap();
+        let state = Arc::new(Mutex::new(AgentBusState::default()));
+        let mut old = active_route_roster("runtime-old", TARGET);
+        old.cutex_session_id = Some(TARGET.into());
+        state.lock().unwrap().agents.insert(old.id.clone(), old);
+        let other = active_route_roster("runtime-other", "018e0000-0000-7000-8000-0000a000037f");
+        state.lock().unwrap().agents.insert(other.id.clone(), other);
+        let (entered, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (started, attempts) = mpsc::channel();
+        let (done, results) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let registering = state.clone();
+            scope.spawn(move || {
+                register_agent_with_reconciliation(&registering, active_route_roster("runtime-new", NATIVE),
+                    |_| Ok(()), |_| {
+                        entered.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                        Ok(())
+                    }).unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            for target in [TARGET, NAME, "supplied-record"] {
+                let (reader, started, done) = (state.clone(), started.clone(), done.clone());
+                let sessions = &sessions;
+                scope.spawn(move || {
+                    started.send(()).unwrap();
+                    let result = if target == "supplied-record" {
+                        resolve_agent_target_for_sender_with_sessions(&reader, TARGET, None, true, Some(sessions))
+                    } else {
+                        resolve_agent_target(&reader, target)
+                    };
+                    done.send((target, result)).unwrap();
+                });
+            }
+            for _ in 0..3 { attempts.recv_timeout(Duration::from_secs(3)).unwrap(); }
+            assert_eq!(resolve_agent_target(&state, OTHER).unwrap(), "runtime-other");
+            let early = results.recv_timeout(Duration::from_millis(100));
+            release.send(()).unwrap();
+            assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)), "resolved before publication: {early:?}");
+            for _ in 0..3 {
+                let (target, result) = results.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert_eq!(result.unwrap(), "runtime-new", "wrong endpoint for {target}");
+            }
+        });
+    }
+
+    #[test]
+    fn registration_fences_same_runtime_read_until_publication() {
+        let state = Arc::new(Mutex::new(AgentBusState::default()));
+        let (entered, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (attempt, started) = mpsc::channel();
+        let (seen, observed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let registering = state.clone();
+            scope.spawn(move || {
+                register_agent_with_reconciliation(&registering, test_agent("target"), |_| Ok(()), |_| {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                }).unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            let reader = state.clone();
+            scope.spawn(move || {
+                attempt.send(()).unwrap();
+                seen.send(agent_is_registered(&reader, "target").unwrap()).unwrap();
+            });
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+            let early = observed.recv_timeout(Duration::from_millis(100));
+            release.send(()).unwrap();
+            assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+            assert!(observed.recv_timeout(Duration::from_secs(3)).unwrap());
+        });
     }
 
     #[test]
@@ -2692,7 +3201,7 @@ mod tests {
             });
         notify_agent_bus_message_available();
 
-        let (_, messages) = poller.join().expect("long poll thread");
+        let (_, messages, _) = poller.join().expect("long poll thread");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, "message-1");
         assert!(started.elapsed() < Duration::from_millis(500));
@@ -2721,7 +3230,7 @@ mod tests {
             .remove("target");
         notify_agent_bus_message_available();
 
-        let (_, messages) = poller.join().expect("long poll thread");
+        let (_, messages, _) = poller.join().expect("long poll thread");
         assert!(messages.is_empty());
         assert!(started.elapsed() < Duration::from_millis(500));
     }
@@ -2942,12 +3451,10 @@ mod tests {
         let (attempted_tx, attempted_rx) = mpsc::sync_channel(1);
         let unregister = std::thread::spawn(move || {
             attempted_tx.send(()).expect("signal unregister attempt");
-            let removed = unregister_state
-                .lock()
-                .expect("agent bus state")
-                .agents
-                .remove("target")
-                .is_some();
+            let removed = unregister_agent_transaction(&unregister_state, "target", |snapshot| {
+                assert!(!snapshot.agents.contains_key("target"));
+                Ok(())
+            }).expect("unregister through the production writer fence");
             order_tx
                 .send("unregistered")
                 .expect("record unregister completion");
@@ -3376,8 +3883,9 @@ mod tests {
     fn route_test_handlers() -> AgentBusRequestHandlers {
         AgentBusRequestHandlers {
             personal_assistant_project_activity: |_| anyhow::bail!("unused project activity fixture"),
-            pa_read_accepts_images: |_,_,_| false,
+            pa_read_image_capability: |_,_,_| ImageCapability::RuntimeUnsupported,
             personal_assistant_runtime_status: |_| Ok(None),
+            pa_management_context: || unreachable!("unused PA settings fixture"),
             personal_assistant_director_runtime: |_,_| anyhow::bail!("unused PA Director runtime fixture"),
             plan_pa_project_director: |_, _, _, _| anyhow::bail!("unused PA project Director planner"),
             personal_assistant_standalone_archive: |_, _| anyhow::bail!("unused PA standalone archive"),
@@ -3452,6 +3960,8 @@ mod tests {
     mod archive_bus_http_tests { include!("archive_bus_http_tests.rs"); }
     mod receipt_preflight_http_tests { include!("receipt_preflight_http_tests.rs"); }
     mod native_child_http_tests { include!("native_child_http_tests.rs"); }
+    #[cfg(feature = "external-subagents")]
+    mod external_subagents_http_tests { include!("../external_subagents/integration/bus_tests.rs"); }
     mod personal_assistants_http_tests { include!("personal_assistants_http_tests.rs"); }
 
     fn route_state() -> Arc<Mutex<AgentBusState>> {
@@ -3627,6 +4137,114 @@ mod tests {
         let queue = state.lock().unwrap().messages["runtime-withdraw-a"].clone();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].id, kept);
+    }
+
+    #[test]
+    fn watermarked_ack_poll_skips_unchanged_passive_batches_and_audit() {
+        if crate::test_support::test_runs_in_private_home(
+            "agent_bus::server::tests::watermarked_ack_poll_skips_unchanged_passive_batches_and_audit",
+        ) { return; }
+        let enqueue = |state: &Arc<Mutex<AgentBusState>>, target: &str, text: &str| {
+            crate::agent_bus::queue::enqueue_agent_bus_message_once(
+                state, "sender", target, target, text, AgentBusEnvelopeKind::Message,
+                AgentDeliveryMode::Passive, AgentMessageKind::Agent, None, None, None, None, None, None, 1,
+            ).unwrap().record.id
+        };
+        let poll = |state: &Arc<Mutex<AgentBusState>>, known: &str, recheck: bool| {
+            let raw = format!("GET /api/messages/poll?agent_id=target&ack=1&wait_ms=0&watermark={known}&recheck={recheck} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer route-token\r\nConnection: close\r\n\r\n");
+            serde_json::from_value::<AgentBusPollResponse>(http_json(&invoke_route(raw.into_bytes(), Arc::clone(state)))).unwrap()
+        };
+        let state = route_state();
+        let first = enqueue(&state, "target", "passive");
+        let initial = poll(&state, "", true);
+        let known = initial.watermark.as_deref().unwrap();
+        assert_eq!(initial.messages[0].id, first);
+        assert_eq!(initial.messages[0].delivery_mode, AgentDeliveryMode::Passive);
+
+        enqueue(&state, "other", "unrelated");
+        for _ in 0..4 {
+            let skipped = poll(&state, known, false);
+            assert!(skipped.unchanged && skipped.messages.is_empty());
+        }
+        let recheck = poll(&state, known, true);
+        assert!(!recheck.unchanged);
+        assert_eq!(recheck.messages[0].id, first);
+        assert_eq!(state.lock().unwrap().messages["target"].len(), 1);
+
+        let second = enqueue(&state, "target", "new");
+        let changed = poll(&state, known, false);
+        assert_ne!(changed.watermark, initial.watermark);
+        assert_eq!(changed.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), [first.as_str(), second.as_str()]);
+        let audit = std::fs::read_to_string(crate::agent_bus::audit::agent_bus_audit_log_path().unwrap()).unwrap();
+        let polls = audit.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line["event"] == "polled" && line["agent_id"] == "target").collect::<Vec<_>>();
+        assert_eq!(polls.len(), 2, "{audit}");
+        assert!(polls.iter().all(|line| line.get("suppressed_repeats").is_none()), "{audit}");
+
+        assert_eq!(ack_agent_messages(&state, "target", &[first]).unwrap(), 1);
+        let after_ack = poll(&state, changed.watermark.as_deref().unwrap(), false);
+        assert_eq!(after_ack.messages[0].id, second);
+        let restarted = route_state();
+        restarted.lock().unwrap().messages.entry("target".into()).or_default()
+            .push_back(after_ack.messages[0].clone());
+        let recovered = poll(&restarted, after_ack.watermark.as_deref().unwrap(), false);
+        assert_eq!(recovered.messages[0].id, second);
+        assert_ne!(recovered.watermark, after_ack.watermark);
+    }
+
+    #[test]
+    fn watermarked_poll_blocks_held_and_abandoned_incoming_messages() {
+        if crate::test_support::test_runs_in_private_home(
+            "agent_bus::server::tests::watermarked_poll_blocks_held_and_abandoned_incoming_messages",
+        ) { return; }
+        use crate::management::v2::agent_bus_state::{agent_bus_message_repository, AgentBusQueuedMessage};
+        use crate::management::v2::incoming_review::{Decision, HoldRequest, ItemRequest, Mode, NoteAuthor, Sender, Store};
+
+        let session = "cutex.watermarked-target";
+        let store = Store::open_default().unwrap();
+        store.set_hold(session, &HoldRequest {
+            mode: Mode::Sender, expected_revision: store.hold(session).unwrap().revision,
+            sender: Some(Sender {
+                host_id: crate::asks::routing_policy::integration::local_host_id(),
+                subject_id: "cutex.held-sender".into(),
+            }), action_id: "hold-sender".into(),
+        }).unwrap();
+        let state = route_state();
+        for (id, from) in [("to-hold", "cutex.held-sender"), ("visible", "cutex.other-sender")] {
+            let message = AgentBusMessage {
+                id: id.into(), kind: AgentBusEnvelopeKind::Message, from: from.into(), to: "target".into(),
+                from_cutex_session_id: Some(from.into()), to_cutex_session_id: Some(session.into()),
+                content: id.into(), delivery_mode: AgentDeliveryMode::Passive, trigger_turn: false,
+                created_at_epoch_secs: 1, sender_kind: AgentMessageKind::Agent, display_source: None,
+                submit_mode: None, control_type: None, control_payload: None, external_action_id: None,
+                external_message_id: None,
+            };
+            agent_bus_message_repository().unwrap().record_queued(AgentBusQueuedMessage {
+                owner_cutex_session_id: session.into(), message_id: id.into(),
+                from_cutex_session_id: Some(from.into()), to_cutex_session_id: session.into(),
+                from_runtime_agent_id: None, to_runtime_agent_id: Some("target".into()),
+                delivery_mode: "passive".into(), content: id.into(), queued_at: Utc::now(),
+                canonical_envelope: message.clone(), semantic_sha256: crate::role_revision::sha256_bytes(id.as_bytes()).as_str().into(),
+            }).unwrap();
+            state.lock().unwrap().messages.entry("target".into()).or_default().push_back(message);
+        }
+        let poll = |known: &str, recheck: bool| {
+            let raw = format!("GET /api/messages/poll?agent_id=target&ack=1&wait_ms=0&watermark={known}&recheck={recheck} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer route-token\r\nConnection: close\r\n\r\n");
+            serde_json::from_value::<AgentBusPollResponse>(http_json(&invoke_route(raw.into_bytes(), Arc::clone(&state)))).unwrap()
+        };
+        let initial = poll("empty", false);
+        assert_eq!(initial.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), ["visible"]);
+        let (items, _) = store.page(session, 0, 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["inputId"], "to-hold");
+        store.decide(session, &ItemRequest {
+            input_id: "to-hold".into(), expected_revision: items[0]["revision"].as_str().unwrap().into(),
+            action_id: "abandon".into(), decision: Decision::Abandon, owner_note: None,
+        }, &NoteAuthor { kind: "owner".into(), display_name: "Owner".into() }).unwrap();
+        let known = initial.watermark.as_deref().unwrap();
+        assert!(poll(known, false).unchanged);
+        let checked = poll(known, true);
+        assert_eq!(checked.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), ["visible"]);
     }
 
     #[test]
@@ -3826,6 +4444,7 @@ mod tests {
             Some("route-token"),
             Some("job-service-route-token"),
             handlers,
+            None,
         ) {
             write_http_response(
                 &mut server,

@@ -183,8 +183,9 @@
           "additionalProperties": false,
           "properties": {
             "state": {"type": "string", "enum": ["waiting", "ready", "limited", "paused"]},
-            "kind": {"type": "string", "enum": ["after", "children", "jobs"]},
+            "kind": {"type": "string", "enum": ["after", "children", "jobs", "command", "processExit", "file", "http", "interrupted"]},
             "since": {"type": ["string", "null"]},
+            "deadlineAt": {"type": ["string", "null"], "format": "date-time", "description": "UTC deadline for an external condition. Older hosts may omit this field."},
             "nextWakeAt": {"type": ["string", "null"]},
             "pauseReason": {"enum": ["stall", "quota"]},
             "blockedReason": {
@@ -527,6 +528,7 @@
         "ask": {
           "type": "object",
           "properties": {
+            "continuationWait": {"$ref": "#/$defs/askSummary/properties/continuationWait"},
             "admissionFailure": { "type": "string", "minLength": 1, "description": "Exact permanent pre-dispatch refusal code; no attempt is invented." },
             "crossHost": {"$ref": "#/$defs/crossHost"},
             "controller": { "type": ["string", "null"] },
@@ -555,6 +557,86 @@
         },
         "syncState": {
           "type": "string"
+        },
+        "rateLimit": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": [
+            "kind",
+            "scope",
+            "peerId",
+            "limit",
+            "count",
+            "retryAfterSecs",
+            "resetAt",
+            "receivedAt",
+            "settingsPath",
+            "settingsField"
+          ],
+          "description": "Receiver limit that last refused this delegation. Present only while the open delegation waits for it. crossHost.peer names the destination; peerId is this host's ID in the destination's records. PATCH settingsField at settingsPath on the destination. retryAfterSecs is relative to receivedAt. The delivery worker keeps its own retry schedule.",
+          "properties": {
+            "kind": {
+              "enum": [
+                "asksPerHour",
+                "maxOpenAsks"
+              ]
+            },
+            "scope": {
+              "enum": [
+                "peerSender",
+                "peer"
+              ]
+            },
+            "peerId": {
+              "type": "string"
+            },
+            "senderSessionId": {
+              "type": "string",
+              "description": "asksPerHour only."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "windowSecs": {
+              "const": 3600,
+              "description": "asksPerHour only."
+            },
+            "retryAfterSecs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 3600
+            },
+            "resetAt": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date-time",
+              "description": "Null for maxOpenAsks, which has no fixed reset time."
+            },
+            "receivedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "settingsPath": {
+              "type": "string"
+            },
+            "settingsField": {
+              "enum": [
+                "policy.inbound.asksPerHour",
+                "policy.inbound.maxOpenAsks"
+              ]
+            }
+          }
         },
         "lastError": {
           "type": [

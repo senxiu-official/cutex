@@ -23,12 +23,28 @@ pub const SOURCE_ID: &str = "cutex-peers";
 pub const EVENT_TYPE: &str = "peer_message";
 pub const MESSAGE_ID_PREFIX: &str = "ptell-";
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum ContactProof {
+    Mention(crate::mention_grants::peer_contact::Proof),
+    Assistant { member: crate::peers::pa_members::Proof, operation: String },
+}
+
+impl ContactProof {
+    fn target(&self) -> &str {
+        match self {
+            Self::Mention(proof) => &proof.target,
+            Self::Assistant { member, .. } => &member.target,
+        }
+    }
+}
+
 /// Provenance the receiving daemon established from the authenticated peer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerTellFacts {
     #[serde(default,skip_serializing_if="Option::is_none")]
-    pub(crate) grant_proof:Option<crate::mention_grants::peer_contact::Proof>,
+    pub(crate) grant_proof:Option<ContactProof>,
     /// The sending host's instance ID (`ci-…`).
     pub peer_id: String,
     /// This host's label for the sending host.
@@ -38,13 +54,23 @@ pub struct PeerTellFacts {
     #[serde(default)]
     pub sender_name: Option<String>,
     pub tell_id: String,
-    /// Set on a note that was sent as a wake but delivered as a note
-    /// (`rate_limited`: this host's hourly wake limit for the peer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) contact_wake_depth: Option<u32>,
+    /// Explains a wake delivered as a note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_downgraded: Option<String>,
 }
 
 impl PeerTellFacts {
+    pub(crate) fn wake_downgraded_reason(&self) -> Option<&'static str> {
+        use super::model::{WAKE_DOWNGRADE_LOOP_GUARD, WAKE_DOWNGRADE_RATE_LIMITED};
+        match self.wake_downgraded.as_deref()? {
+            WAKE_DOWNGRADE_LOOP_GUARD => Some(WAKE_DOWNGRADE_LOOP_GUARD),
+            WAKE_DOWNGRADE_RATE_LIMITED => Some(WAKE_DOWNGRADE_RATE_LIMITED),
+            _ => None,
+        }
+    }
+
     /// `<name>@<host>` (the remote session ID when it has no name).
     pub fn sender_label(&self) -> String {
         let name = self
@@ -153,8 +179,12 @@ pub(crate) fn validated_facts(message: &AgentBusMessage) -> anyhow::Result<PeerT
     );
     let facts = facts(message.control_payload.as_ref())?;
     if let Some(proof)=&facts.grant_proof {
-        ensure!(proof.kind==crate::mention_grants::peer_contact::Kind::Message && proof.operation_id==facts.tell_id
-            && proof.sender==facts.sender_id && message.to_cutex_session_id.as_deref()==Some(proof.target.as_str()),"grant tell recipient mismatch");
+        let matches = match proof {
+            ContactProof::Mention(grant) => grant.kind == crate::mention_grants::peer_contact::Kind::Message
+                && grant.operation_id == facts.tell_id && grant.sender == facts.sender_id,
+            ContactProof::Assistant { member, operation } => operation == &facts.tell_id && member.sender == facts.sender_id,
+        };
+        ensure!(matches && message.to_cutex_session_id.as_deref() == Some(proof.target()), "grant tell recipient mismatch");
     }
     ensure!(message.from == facts.sender_label(), "peer tell sender changed");
     Ok(facts)
@@ -168,14 +198,14 @@ pub(crate) fn check_local_policy(
     let peers = crate::peers::store::Store::open()?.snapshot()?;
     ensure!(peers.settings.enabled, "peerUnavailable");
     let peer = peers.peers.get(&facts.peer_id).context("grantRevoked")?;
-    crate::peers::asks::validate_inbound(peer, &proof.target)?;
+    crate::peers::asks::validate_inbound(peer, proof.target())?;
     if message.delivery_mode.trigger_turn() {
         let directory = crate::asks::directory::Directory::load()
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let target = directory.get(&proof.target).context("grantRevoked")?;
+        let target = directory.get(proof.target()).context("grantRevoked")?;
         let mut caps_error = None;
         let refused = crate::peers::tells::wake_refusal(peer, target, || {
-            match crate::asks::gate::GateInputs::load(None, &proof.target) {
+            match crate::asks::gate::GateInputs::load(None, proof.target()) {
                 Ok(inputs) => Some(crate::peers::policy::Caps::from(&inputs.target.caps)),
                 Err(error) => {
                     caps_error = Some(error);
@@ -198,6 +228,9 @@ pub fn model_text(message: &AgentBusMessage) -> anyhow::Result<(PeerTellFacts, S
     let display_label = super::delivery::sender_header_field(&label);
     let host = super::delivery::sender_header_field(&crate::peers::wire::sanitize_name(&facts.host));
     let id = super::delivery::sender_header_field(&crate::peers::wire::sanitize_name(&facts.sender_id));
+    let reply = if matches!(&facts.grant_proof, Some(ContactProof::Assistant { .. })) {
+        format!("{id}@{host}")
+    } else { label.clone() };
     let delivery = if message.delivery_mode == AgentDeliveryMode::AfterTurn {
         format!("Wake: {label}, an agent on another host, started this turn with this message (this host lets {host} wake its agents).\n")
     } else if facts.wake_downgraded.is_some() {
@@ -206,7 +239,7 @@ pub fn model_text(message: &AgentBusMessage) -> anyhow::Result<(PeerTellFacts, S
         String::new()
     };
     let text = format!(
-        "Message Type: MESSAGE\nSender: {display_label} (an agent on another host, {host}; its id there: {id})\nOrigin: {host} ({}). Paths and ids in this note refer to that host, not this machine.\n{delivery}Reply: agent_tell to=\"{label}\" (works only if that host lets you reach it)\nPayload:\n{}",
+        "Message Type: MESSAGE\nSender: {display_label} (an agent on another host, {host}; its id there: {id})\nOrigin: {host} ({}). Paths and ids in this note refer to that host, not this machine.\n{delivery}Reply: agent_tell to=\"{reply}\" (works only if that host lets you reach it)\nPayload:\n{}",
         facts.peer_id, message.content
     );
     Ok((facts, text))
@@ -235,6 +268,9 @@ pub fn view(
     }
     if facts.wake_downgraded.is_some() {
         data["wakeDowngraded"] = serde_json::json!(true);
+    }
+    if let Some(reason) = facts.wake_downgraded_reason() {
+        data["wakeDowngradedReason"] = serde_json::json!(reason);
     }
     if message.created_at_epoch_secs > 0 {
         data["occurredAtEpochSeconds"] = serde_json::json!(message.created_at_epoch_secs);
@@ -310,6 +346,27 @@ pub(super) mod tests {
         let sender = text.lines().nth(1).unwrap();
         assert!(sender.contains("an agent on another host"));
         assert!(!sender.contains(" · Director of your project"), "{sender}");
+    }
+
+    #[test]
+    fn pa_member_peer_reply_uses_the_delivered_session_not_a_reassignable_label() {
+        let mut note = message();
+        let proof = json!({
+            "operation":"ptl-1","member":{
+                "scope":{"assistantId":"pa","destination":"host","epoch":"epoch","revision":4},
+                "sender":"cutex.remote","target":"cutex.local","project":"blue","since":3
+            }
+        });
+        note.control_payload.as_mut().unwrap()["grantProof"] = proof.clone();
+        assert!(has_grant(&note));
+        let (facts, text) = model_text(&note).unwrap();
+        assert_eq!(serde_json::to_value(facts).unwrap()["grantProof"], proof);
+        assert!(text.contains("Reply: agent_tell to=\"cutex.remote@alpha\""), "{text}");
+        note.control_payload.as_mut().unwrap()["tellId"] = json!("ptl-2");
+        assert!(validated_facts(&note).is_err());
+        note.control_payload.as_mut().unwrap()["tellId"] = json!("ptl-1");
+        note.to_cutex_session_id = Some("cutex.other".into());
+        assert!(validated_facts(&note).is_err());
     }
 
     #[test]

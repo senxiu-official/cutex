@@ -185,60 +185,84 @@ impl Store {
         Ok(())
     }
     fn enqueue(&self, payload: &Value, target: &str) -> anyhow::Result<bool> {
-        let text = serde_json::to_string(payload)?;
-        ensure!(
-            text.len() <= MAX_PAYLOAD,
-            "notification payload exceeds bound"
-        );
-        let id = payload["eventId"].as_str().context("event ID missing")?;
-        if self
-            .db
-            .query_row("SELECT 1 FROM delivery WHERE id=?", [id], |_| Ok(()))
-            .optional()?
-            .is_some()
-        {
-            return Ok(false);
-        }
-        self.prune()?;
-        let count: i64 = self
-            .db
-            .query_row("SELECT COUNT(*) FROM delivery", [], |r| r.get(0))?;
-        if count >= MAX_ROWS {
-            self.db.execute("DELETE FROM delivery WHERE id IN (SELECT id FROM delivery WHERE state IN ('delivered','failed','cancelled') ORDER BY created LIMIT 1)",[])?;
-            let count: i64 = self
-                .db
-                .query_row("SELECT COUNT(*) FROM delivery", [], |r| r.get(0))?;
-            if count >= MAX_ROWS {
-                self.put(
-                    "lastError",
-                    "outbox_full: newest notification dropped; source event retained",
-                )?;
-                self.db.execute("INSERT INTO meta VALUES('dropped','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",[])?;
-                return Ok(false);
-            }
-        }
-        self.db.execute("INSERT OR IGNORE INTO delivery(id,payload,target,state,next_attempt,created) VALUES(?,?,?,'pending',?,?)",params![id,text,target,now(),now()])?;
-        Ok(true)
+        self.write_batch(None, std::slice::from_ref(payload), target)
     }
+
     fn ingest(
         &mut self,
         checkpoint: &EventCheckpoint,
         payloads: &[Value],
         target: &str,
     ) -> anyhow::Result<()> {
-        self.db.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| {
-            for payload in payloads {
-                self.enqueue(payload, target)?;
+        let checkpoint = serde_json::to_string(checkpoint)?;
+        self.write_batch(Some(&checkpoint), payloads, target)?;
+        Ok(())
+    }
+
+    fn write_batch(
+        &self,
+        checkpoint: Option<&str>,
+        payloads: &[Value],
+        target: &str,
+    ) -> anyhow::Result<bool> {
+        // Validate and encode before taking SQLite's single writer slot.
+        let prepared = payloads.iter().map(|payload| -> anyhow::Result<_> {
+            let text = serde_json::to_string(payload)?;
+            ensure!(text.len() <= MAX_PAYLOAD, "notification payload exceeds bound");
+            let id = payload["eventId"].as_str().context("event ID missing")?;
+            Ok((id, text))
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+
+        // A reader may keep COMMIT busy in DELETE mode. The transaction
+        // guard rolls back on that path too, before the next heartbeat.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db, rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let mut remaining = None;
+        let mut victims = None;
+        let mut inserted = false;
+        for (id, text) in prepared {
+            if tx.query_row("SELECT 1 FROM delivery WHERE id=?", [id], |_| Ok(()))
+                .optional()?.is_some()
+            {
+                continue;
             }
-            self.put("checkpoint", &serde_json::to_string(checkpoint)?)
-        })();
-        if result.is_ok() {
-            self.db.execute_batch("COMMIT")?;
-        } else {
-            self.db.execute_batch("ROLLBACK")?;
+            // No other writer can change capacity or terminal rows during
+            // the batch. Defer retention until the first non-duplicate.
+            if remaining.is_none() {
+                self.prune()?;
+                let count: i64 = tx.query_row("SELECT COUNT(*) FROM delivery", [], |r| r.get(0))?;
+                remaining = Some(MAX_ROWS - count);
+            }
+            let slots = remaining.as_mut().expect("initialized above");
+            if *slots <= 0 {
+                if victims.is_none() {
+                    let mut stmt = tx.prepare(
+                        "SELECT id FROM delivery WHERE state IN ('delivered','failed','cancelled') ORDER BY created LIMIT ?",
+                    )?;
+                    let ids = stmt.query_map([payloads.len() as i64], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    victims = Some(ids.into_iter());
+                }
+                if let Some(oldest) = victims.as_mut().and_then(Iterator::next) {
+                    *slots += tx.execute("DELETE FROM delivery WHERE id=?", [oldest])? as i64;
+                }
+                if *slots <= 0 {
+                    self.put("lastError", "outbox_full: newest notification dropped; source event retained")?;
+                    tx.execute("INSERT INTO meta VALUES('dropped','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",[])?;
+                    continue;
+                }
+            }
+            let at = now();
+            tx.execute("INSERT INTO delivery(id,payload,target,state,next_attempt,created) VALUES(?,?,?,'pending',?,?)", params![id,text,target,at,at])?;
+            *slots -= 1;
+            inserted = true;
         }
-        result
+        if let Some(checkpoint) = checkpoint {
+            self.put("checkpoint", checkpoint)?;
+        }
+        tx.commit()?;
+        Ok(inserted)
     }
     fn list(&self, state: Option<&str>) -> anyhow::Result<Value> {
         let mut stmt = self.db.prepare("SELECT id,state,attempts,created,last_error FROM delivery WHERE (?1 IS NULL OR state=?1) ORDER BY created DESC LIMIT 100")?;
@@ -376,8 +400,7 @@ fn post(c: &Config, payload: &str) -> anyhow::Result<()> {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
     // The error text never includes the URL's query or the token.
-    let response = request
-        .send(payload.as_bytes())
+    let response = crate::platform::lock_accounting::checked_operation!(Http, request.send(payload.as_bytes()))
         .map_err(|error| anyhow::anyhow!("webhook transport failed: {}", transport_error_kind(&error)))?;
     let code = response.status().as_u16();
     ensure!((200..300).contains(&code), "webhook HTTP {code}");
@@ -564,6 +587,12 @@ pub fn spawn_embedded_worker() -> anyhow::Result<()> {
             loop {
                 if let Err(error) = ingest_loop(&root) {
                     eprintln!("notification worker: {error:#}");
+                    if collector_busy(&error) {
+                        // Reopen and resume from the committed checkpoint.
+                        // This worker never sends a network request.
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
                 }
                 std::thread::sleep(Duration::from_secs(10));
             }
@@ -611,17 +640,24 @@ fn spawn_side_threads(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn collector_busy(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 /// Event journal -> outbox. Returns only on a store / repository error.
 fn ingest_loop(root: &Path) -> anyhow::Result<()> {
     let root = root.to_path_buf();
-    let mut store = Store::open(&root)?;
-    let repo = management_v2_repository()?;
+    let mut store = Store::open(&root).context("open notification outbox")?;
+    let repo = management_v2_repository().context("open event journal")?;
     let mut heartbeat = 0;
     loop {
         if now() - heartbeat >= 5 {
             heartbeat = now();
-            store.put("heartbeat", &heartbeat.to_string())?;
-            store.prune()?;
+            store.put("heartbeat", &heartbeat.to_string()).context("outbox heartbeat")?;
+            store.prune().context("outbox retention")?;
         }
         let result = (|| -> anyhow::Result<bool> {
             let c = read_config_at(&root)?;
@@ -721,7 +757,7 @@ fn ingest_loop(root: &Path) -> anyhow::Result<()> {
             store.put(
                 "lastError",
                 &e.to_string().chars().take(512).collect::<String>(),
-            )?;
+            ).context("record notification collector error")?;
         }
         if !matches!(result, Ok(true)) {
             std::thread::sleep(Duration::from_secs(1));
@@ -949,6 +985,48 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn busy_commit_rolls_back_the_batch_and_releases_the_writer() {
+        let temp = Temp::new();
+        let mut store = Store::open(&temp.0).unwrap();
+        let reader = Store::open(&temp.0).unwrap();
+        store.db.busy_timeout(Duration::from_millis(5)).unwrap();
+        let checkpoint = EventCheckpoint {
+            stream_id: "s".into(), sequence: 1, cursor: Some("c".into()),
+        };
+        reader.db.execute_batch("BEGIN; SELECT count(*) FROM delivery;").unwrap();
+        let error = store.ingest(&checkpoint, &[payload("retry")], "t").unwrap_err();
+        assert!(collector_busy(&error.context("batch")));
+        assert!(store.db.is_autocommit());
+        reader.db.execute_batch("ROLLBACK").unwrap();
+        assert!(store.meta("checkpoint").unwrap().is_none());
+        assert_eq!(store.list(None).unwrap()["deliveries"], json!([]));
+        assert!(reader.enqueue(&payload("other"), "t").unwrap());
+        store.ingest(&checkpoint, &[payload("retry")], "t").unwrap();
+        assert!(store.meta("checkpoint").unwrap().is_some());
+        assert_eq!(store.list(None).unwrap()["deliveries"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn retention_and_eviction_work_is_bounded_per_batch() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let temp = Temp::new();
+        let mut store = Store::open(&temp.0).unwrap();
+        store.db.execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2048) INSERT INTO delivery(id,payload,target,state,next_attempt,created) SELECT CAST(x AS TEXT),'{}','t',CASE WHEN x<=100 THEN 'failed' ELSE 'pending' END,0,? FROM n",[now()]).unwrap();
+        let events = (0..128).map(|i| payload(&format!("incoming-{i}"))).collect::<Vec<_>>();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = ticks.clone();
+        store.db.progress_handler(1000, Some(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        })).unwrap();
+        store.write_batch(None, &events, "t").unwrap();
+        let steps = ticks.load(Ordering::Relaxed);
+        assert!(steps < 100, "batch ran {steps}k VM steps");
+        assert_eq!(store.meta("dropped").unwrap().as_deref(), Some("28"));
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM delivery WHERE state='pending'", [], |r| r.get::<_, i64>(0)).unwrap(), MAX_ROWS);
+    }
+
     #[test]
     fn outbox_bound_and_retention_are_enforced() {
         let temp = Temp::new();

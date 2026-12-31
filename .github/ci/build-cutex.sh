@@ -10,6 +10,13 @@
 # land next to them in releases/<release>/ on every cutex since 0.1.0). The binaries carry the release identity (src/build_info.rs): `cutex --version`
 # prints `<version> (<release>, <commit7>)` and the channel is `release`.
 #
+#   cutex-bootstrap-<platform>[.exe]    the signed bootstrap launcher (docs/everflow-bootstrap.md), built
+#                                       from the same export and identity when the source has the
+#                                       `cutex-bootstrap` binary. Never in the archive and never run here
+#                                       (it installs). Sign release signs it and attaches it, with its
+#                                       .minisig, to the human release and to cutex-<release>, where the
+#                                       launcher and the desktop look for it.
+#
 #   bash .github/ci/build-cutex.sh <platform> <release> <out-dir>
 #
 # <platform>: linux-x64 | windows-x64 | darwin-arm64 (Git Bash on Windows, MSVC on PATH as on GitHub's runners).
@@ -84,7 +91,14 @@ fi
 # Symbols and debug info stripped at link time (both platforms; on Windows no PDB is written).
 export CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_PROFILE_RELEASE_DEBUG=0
 
-(cd "$src" && cargo "+$toolchain" build --locked --release --bin cutex --bin cutex-mcp)
+# The bootstrap launcher only where the source has it (cutex since 0.3.0).
+bins=(--bin cutex --bin cutex-mcp)
+bootstrap=""
+if [ -f "$src/src/bin/cutex-bootstrap.rs" ]; then
+  bins+=(--bin cutex-bootstrap)
+  bootstrap="cutex-bootstrap-$platform$exe"
+fi
+(cd "$src" && cargo "+$toolchain" build --locked --release "${bins[@]}")
 
 stage="$build_root/cutex-stage-$platform"
 rm -rf "${stage:?}"
@@ -142,6 +156,9 @@ PY
 )"
 [ "$capabilities" != "[]" ] || { echo "the schema export lists no capabilities" >&2; exit 1; }
 
+# The launcher is staged here so the leak check covers it; the tar below names its files.
+[ -z "$bootstrap" ] || cp "$src/target/release/cutex-bootstrap$exe" "$stage/$bootstrap"
+
 # Leak check: no path of the checkout, cargo's home, the toolchain or the user's home in the binaries.
 leaks=0
 for f in "$stage"/*; do
@@ -175,6 +192,11 @@ cat > "$out/BUILD-INFO-$platform.json" <<EOF
   "capabilities": $capabilities
 }
 EOF
-(cd "$out" && sha256sum "$name" > "SHA256SUMS-$platform")
+if [ -n "$bootstrap" ]; then
+  cp "$stage/$bootstrap" "$out/$bootstrap"
+  (cd "$out" && sha256sum "$name" "$bootstrap" > "SHA256SUMS-$platform")
+else
+  (cd "$out" && sha256sum "$name" > "SHA256SUMS-$platform")
+fi
 echo "built $out/$name"
 cat "$out/SHA256SUMS-$platform"

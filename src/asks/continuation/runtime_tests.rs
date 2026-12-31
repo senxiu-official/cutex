@@ -115,6 +115,9 @@ fn verified_delegation_child_finished_before_declaration_wakes_once(){
 }
 
 struct Fixture {
+    // Keep nonblocking admission probes on this fixture's own authority
+    // throughout its lifetime, including the first scheduler tick.
+    _authority: Box<dyn std::any::Any>,
     world: FakeWorld,
     runtime: FakeRuntime,
     store: AskStore,
@@ -160,6 +163,7 @@ fn claude_task_after_wait_captures_once_and_keeps_output_private() {
     let generation = f.wait_after_for_task();
     let first = task_notice("first", "turn-1");
     let second = task_notice("second", "turn-1");
+    let third = task_notice("third", "turn-1");
     let now = f.now + Duration::seconds(1);
     assert_eq!(capture_claude_task(&f.store, TARGET, generation + 1, &first, now).unwrap(), ClaudeTaskWake::Ordinary);
     assert_eq!(capture_claude_task(&f.store, TARGET, generation, &task_notice("foreign", "owner-turn"), now).unwrap(), ClaudeTaskWake::Ordinary);
@@ -176,7 +180,9 @@ fn claude_task_after_wait_captures_once_and_keeps_output_private() {
     assert_eq!(capture_claude_task(&f.store, TARGET, generation, &first, now).unwrap(), ClaudeTaskWake::Held);
     let reopened = AskStore::at(f.store.dir().to_owned());
     assert_eq!(capture_claude_task(&reopened, TARGET, generation + 1, &first, now).unwrap(), ClaudeTaskWake::Held);
-    assert_eq!(capture_claude_task(&reopened, TARGET, generation, &second, now).unwrap(), ClaudeTaskWake::Passive);
+    for companion in [&second, &third] {
+        assert_eq!(capture_claude_task(&reopened, TARGET, generation, companion, now).unwrap(), ClaudeTaskWake::Ordinary);
+    }
     f.tick(2);
     f.tick(901);
     assert_eq!(f.runtime.submitted.borrow().len(), 2);
@@ -194,6 +200,10 @@ fn claude_task_after_wait_captures_once_and_keeps_output_private() {
     observe::observe(&f.store, TARGET, "turn/started",
         &json!({"threadId":"t","turn":{"id":"turn-2","status":"inProgress","items":[]}}), now).unwrap();
     assert_eq!(capture_claude_task(&reopened, TARGET, generation, &first, now).unwrap(), ClaudeTaskWake::Captured);
+    assert_eq!(capture_claude_task(&reopened, TARGET, generation + 1, &first, now).unwrap(), ClaudeTaskWake::Captured);
+    for companion in [&second, &third] {
+        assert_eq!(capture_claude_task(&reopened, TARGET, generation, companion, now).unwrap(), ClaudeTaskWake::Ordinary);
+    }
 }
 
 #[test]
@@ -301,6 +311,8 @@ impl Fixture {
     fn new(tag: &str) -> Self {
         let (world, world_dir) = world(tag);
         let (store, store_dir) = temp_store(tag);
+        use crate::config::instance::{scoped_test_selection, Selection};
+        let authority = scoped_test_selection(Selection::Custom(store_dir.join("instance")));
         let runtime = FakeRuntime::idle(&[TARGET]);
         let now = Utc::now();
         let ask = store
@@ -315,6 +327,7 @@ impl Fixture {
         scheduler::tick(&world, &runtime, &store, now).unwrap();
         assert_eq!(runtime.submitted.borrow().len(), 1);
         Self {
+            _authority: Box::new(authority),
             world,
             runtime,
             store,
@@ -362,14 +375,124 @@ impl Fixture {
             .set(TARGET, |status| status.active_turn_id = None);
     }
     fn tick(&self, seconds: i64) {
-        scheduler::tick(
-            &self.world,
-            &self.runtime,
-            &self.store,
-            self.now + Duration::seconds(seconds),
-        )
-        .unwrap();
+        self.tick_at(self.now + Duration::seconds(seconds));
     }
+    fn tick_at(&self, now: DateTime<Utc>) {
+        scheduler::tick(&self.world, &self.runtime, &self.store, now).unwrap();
+    }
+}
+
+#[test]
+fn reconciled_completion_keeps_a_continuation_committed_during_history_read() {
+    let f = Fixture::new("bounded-reconcile-completion");
+    let at = f.now + Duration::minutes(2);
+    let lease = f.store.snapshot().unwrap().leases[TARGET].clone();
+    let turn_id = lease.turn_id.as_deref().unwrap();
+    let turn = json!({"id": turn_id, "status": "completed", "items": [
+        {"type": "agentMessage", "phase": "final_answer", "text": "Still integrating"}
+    ]});
+    f.runtime.turns.borrow_mut().insert(turn_id.into(), turn.clone());
+    f.runtime.set(TARGET, |status| status.active_turn_id = None);
+    let store = f.store.clone();
+    let ask_id = f.ask.clone();
+    let mut request = f.request(1);
+    request.wake = Some(WakeCondition::After { delay_seconds: 60 });
+    *f.runtime.read_turn_hook.borrow_mut() = Some(Box::new(move || {
+        let result = store.with_state(|state| declare_current(
+            state, TARGET, &ask_id, &request,
+            Guards { online: true, permission_valid: true, occurrence_valid: true, ..Default::default() },
+            at, None,
+        )).unwrap().unwrap();
+        assert_eq!(result["accepted"], true);
+        assert_eq!(result["continuation"]["state"], "declared");
+    }));
+    scheduler::reconcile_bound(&f.runtime, &f.store, &lease, &mut Default::default(), at).unwrap();
+    // The actual observer races behind history reconciliation and must not
+    // add an answer or a duplicate stage after the original lease is gone.
+    observe::observe(&f.store, TARGET, "turn/completed", &json!({"turn": turn}), at).unwrap();
+    f.store.inspect(|state| {
+        let ask = &state.asks[&f.ask];
+        assert_eq!(ask.execution, ExecutionState::Running);
+        assert!(ask.closed.is_none() && state.answers.is_empty() && state.deliveries.is_empty());
+        assert_eq!(ask.attempts[0].state, AttemptState::Yielded);
+        assert_eq!(ask.attempts[0].stage_note.as_deref(), Some("Still integrating"));
+        assert_eq!(ask.bounded_continuation.stages.len(), 1);
+        assert_eq!(ask.bounded_continuation.current.as_ref().unwrap().state, Phase::Waiting);
+    }).unwrap();
+    f.tick(180);
+    assert_eq!(f.runtime.submitted.borrow().len(), 2);
+    f.finish(2, at + Duration::seconds(61), "completed");
+    f.store.inspect(|state| {
+        assert_eq!(state.asks[&f.ask].execution, ExecutionState::Answered);
+        assert_eq!(state.answers.len(), 1);
+    }).unwrap();
+}
+
+#[test]
+fn history_that_cannot_prove_normal_completion_does_not_yield() {
+    use crate::session::model::CutexSessionRuntimeBackend::{Antigravity, ClaudeSubscription, Dsh, Host, Kimi};
+    for (backend, status) in [
+        (Some(Host), "interrupted"),
+        (Some(ClaudeSubscription), "interrupted"),
+        (Some(Dsh), "completed"),
+        (Some(Kimi), "completed"),
+        (Some(Antigravity), "completed"),
+        (None, "completed"),
+    ] {
+        let f = Fixture::new("bounded-history-unproven");
+        f.declare(1);
+        f.runtime.history_backend.set(backend);
+        let lease = f.store.snapshot().unwrap().leases[TARGET].clone();
+        let turn_id = lease.turn_id.as_deref().unwrap();
+        f.runtime.turns.borrow_mut().insert(turn_id.into(), json!({"id": turn_id, "status": status}));
+        f.runtime.set(TARGET, |target| target.active_turn_id = None);
+        let at = f.now + Duration::minutes(2);
+        scheduler::reconcile_bound(&f.runtime, &f.store, &lease, &mut Default::default(), at).unwrap();
+
+        f.store.inspect(|state| {
+            let ask = &state.asks[&f.ask];
+            assert!(ask.bounded_continuation.stages.is_empty(), "{backend:?}, {status}");
+            assert_eq!(ask.bounded_continuation.current.as_ref().unwrap().state, Phase::Cancelled);
+            assert!(!state.leases.contains_key(TARGET));
+        }).unwrap();
+    }
+}
+
+#[test]
+fn recovered_claude_completion_preserves_a_declared_continuation() {
+    let f = Fixture::new("bounded-claude-history");
+    f.declare(1);
+    f.runtime.history_backend.set(Some(crate::session::model::CutexSessionRuntimeBackend::ClaudeSubscription));
+    let lease = f.store.snapshot().unwrap().leases[TARGET].clone();
+    let turn_id = lease.turn_id.as_deref().unwrap();
+    f.runtime.turns.borrow_mut().insert(turn_id.into(), json!({"id": turn_id, "status": "completed"}));
+    f.runtime.set(TARGET, |status| status.active_turn_id = None);
+    scheduler::reconcile_bound(&f.runtime, &f.store, &lease, &mut Default::default(), f.now + Duration::minutes(2)).unwrap();
+    f.store.inspect(|state| {
+        let ask = &state.asks[&f.ask];
+        assert_eq!(ask.bounded_continuation.current.as_ref().unwrap().state, Phase::Waiting);
+        assert_eq!(ask.attempts[0].state, AttemptState::Yielded);
+        assert!(ask.is_open() && state.answers.is_empty());
+    }).unwrap();
+}
+
+#[test]
+fn explicitly_reopened_delegation_can_declare_after_a_cancelled_continuation() {
+    let f = Fixture::new("bounded-reopen-cancelled");
+    f.declare(1);
+    let at = f.now + Duration::minutes(2);
+    let lease = f.store.snapshot().unwrap().leases[TARGET].clone();
+    // Simulate an already affected record from the prior version.
+    observe::finalize_fenced(&f.store, TARGET, &f.ask, 1,
+        &json!({"id":lease.turn_id,"status":"completed"}),
+        Some(model::InterruptReason::RuntimeRestart), at, &lease).unwrap();
+    f.runtime.set(TARGET, |status| status.active_turn_id = None);
+    f.store.with_state(|state| {
+        assert_eq!(state.asks[&f.ask].bounded_continuation.current.as_ref().unwrap().state, Phase::Cancelled);
+        awaits::reopen(state, &f.ask, None, Some("Keep integrating"), at)
+    }).unwrap().unwrap();
+    f.tick(121);
+    assert_eq!(f.declare(2)["continuation"]["state"], "declared");
 }
 
 #[test]
@@ -1042,17 +1165,26 @@ fn progressing_after_loop_and_stall_use_the_same_observer_path() {
                 ask.current_attempt_mut().unwrap().progress.push(model::ProgressNote {
                     text: format!("Completed work for round {n}"),
                     at: crate::asks::now_rfc3339(at),
-                    steps: None,
+                    steps: Some(model::StepProgress { done: n, total: 36, current_step: None }),
                 });
             });
         }).unwrap();
         f.finish(n, at, "completed");
     }
     for n in 37..37 + STALL_WAKES {
-        let seconds = 35 * 3_600 + i64::from(n - 36) * i64::from(MIN_WAKE_SECONDS);
-        let at = f.now + Duration::seconds(seconds);
+        let at = f.store.shared().unwrap().asks[&f.ask].bounded_continuation.current.as_ref().unwrap().next_wake_at.unwrap();
+        let seconds = (at - f.now).num_seconds();
         f.tick(seconds);
         f.declare(n);
+        f.store.with_state(|state| {
+            state.update_ask(&f.ask, at, |ask| {
+                ask.current_attempt_mut().unwrap().progress.push(model::ProgressNote {
+                    text: format!("Same work, changed estimate {n}"),
+                    at: crate::asks::now_rfc3339(at),
+                    steps: Some(model::StepProgress { done: 36, total: n, current_step: Some(format!("phase {n}")) }),
+                });
+            });
+        }).unwrap();
         // A stage message and another continuation declaration are not progress.
         f.finish(n, at, "completed");
         f.finish(n, at, "completed");
@@ -1062,19 +1194,56 @@ fn progressing_after_loop_and_stall_use_the_same_observer_path() {
     assert_eq!(record.state, Phase::Paused);
     assert_eq!(record.empty_wakes, STALL_WAKES);
     assert_eq!(record.round_number, 36 + STALL_WAKES);
+    assert_eq!(record.last_progress_at, Some(f.now + Duration::hours(35)));
+    assert_eq!(stall::progress(&ask), Some(stall::ProgressEvidence::Steps { done: 36, total: 36 }));
+    let text = stall::prompt(&ask, record.paused_at.unwrap()).unwrap();
+    assert!(text.contains("advanced to 36 of 36"));
+    assert!(!text.contains("Completed work") && !text.contains("phase ") && !text.contains("changed estimate"));
+    assert_eq!(record.paused_at, record.declaration.yielded_at);
+    assert!(ask.bounded_continuation.stall_delivery_id.is_some());
     assert!(ask.is_open());
-    f.tick(36 * 3_600);
+    f.tick((record.declaration.yielded_at.unwrap() - f.now).num_seconds() + 3_600);
     assert_eq!(f.runtime.submitted.borrow().len(), (36 + STALL_WAKES) as usize);
+}
+
+#[test]
+fn stall_progress_reports_only_a_structured_event_after_reload() {
+    use stall::ProgressEvidence;
+    let f = Fixture::new("stall-event-summary");
+    f.declare(1);
+    f.store.with_state(|state| {
+        state.update_ask(&f.ask, f.now, |ask| {
+            let activity = &mut ask.current_attempt_mut().unwrap().activity;
+            observe_tool_progress(activity, &json!({
+                "status":"completed", "type":"fileChange", "changes":[{"path":"private-path"}]
+            }));
+        });
+    }).unwrap();
+    f.finish(1, f.now, "completed");
+    let at = f.now + Duration::minutes(1);
+    pause_fixture(&f, at);
+    let reopened = AskStore::at(f.store.dir());
+    let ask = reopened.shared().unwrap().asks[&f.ask].clone();
+    assert_eq!(stall::progress(&ask), Some(ProgressEvidence::ToolEffect));
+    let text = stall::prompt(&ask, at).unwrap();
+    assert!(text.contains("a file change completed") && !text.contains("private-path"));
+    assert!(!ProgressEvidence::Steps { done: 0, total: 1 }.valid());
+    assert!(!ProgressEvidence::Steps { done: 2, total: 1 }.valid());
+    assert!(!ProgressEvidence::Steps { done: 2, total: 10_001 }.valid());
+    assert!(serde_json::from_value::<ProgressEvidence>(json!({
+        "kind":"steps", "done":1, "total":2, "text":"untrusted"
+    })).is_err());
 }
 
 #[test]
 fn relative_time_polling_and_alternating_progress_notes_stall() {
     let f = Fixture::new("bounded-repeated-poll");
-    for n in 1..=2 + STALL_WAKES {
-        let seconds = i64::from(n - 1) * i64::from(MIN_WAKE_SECONDS);
-        let at = f.now + Duration::seconds(seconds);
+    for n in 1..=1 + STALL_WAKES {
+        let at = if n == 1 { f.now } else {
+            f.store.shared().unwrap().asks[&f.ask].bounded_continuation.current.as_ref().unwrap().next_wake_at.unwrap()
+        };
         if n != 1 {
-            f.tick(seconds);
+            f.tick((at - f.now).num_seconds());
         }
         f.declare(n);
         f.store.with_state(|state| {
@@ -1106,59 +1275,39 @@ fn relative_time_polling_and_alternating_progress_notes_stall() {
         }
         let state = f.store.shared().unwrap();
         let record = state.asks[&f.ask].bounded_continuation.current.as_ref().unwrap();
-        assert_eq!(record.empty_wakes, n.saturating_sub(2));
+        assert_eq!(record.empty_wakes, n - 1);
         assert_eq!(record.state, if record.empty_wakes == STALL_WAKES { Phase::Paused } else { Phase::Waiting });
     }
 }
 
 #[test]
-fn changing_mcp_poll_numbers_stall_but_status_and_new_lines_count() {
+fn changing_mcp_poll_output_does_not_reset_the_stall_counter() {
     let f = Fixture::new("bounded-mcp-poll");
     let samples = [
         ("pending at 2026-11-28T00:00:15Z, PID 51, attempt 1, duration 59s", 0),
         ("pending at 2026-11-28T00:01:15.200+00:00, PID 105, attempt 2, duration 1 minute", 1),
-        ("passed at 2026-11-28T00:02:15Z, PID 228, attempt 3, duration 70s", 0),
-        ("passed at 2026-11-28T00:03:15Z, PID 887, attempt 4, duration 72s", 1),
-        ("passed at 2026-11-28T00:04:15Z, PID 992, attempt 5, duration 75s\nArtifacts uploaded", 0),
+        ("passed at 2026-11-28T00:02:15Z, PID 228, attempt 3, duration 70s", 2),
+        ("passed at 2026-11-28T00:03:15Z, PID 887, attempt 4, duration 72s", 3),
+        ("passed at 2026-11-28T00:04:15Z, PID 992, attempt 5, duration 75s\nArtifacts uploaded", 4),
     ];
     for (index, (text, expected_empty_wakes)) in samples.into_iter().enumerate() {
         let n = index as u32 + 1;
-        let seconds = index as i64 * i64::from(MIN_WAKE_SECONDS);
+        let at = if n == 1 { f.now } else {
+            f.store.shared().unwrap().asks[&f.ask].bounded_continuation.current.as_ref().unwrap().next_wake_at.unwrap()
+        };
         if n != 1 {
-            f.tick(seconds);
+            f.tick((at - f.now).num_seconds());
         }
         f.declare(n);
         let tool = json!({"type": "mcpToolCall", "id": format!("poll-{n}"), "server": "github",
             "tool": "run_view", "status": "completed", "result": {"content": [{"type": "text", "text": text}]}});
         observe::observe(&f.store, TARGET, "turn/completed",
             &json!({"turn": {"id": format!("turn-{n}"), "status": "completed", "items": [tool]}}),
-            f.now + Duration::seconds(seconds)).unwrap();
+            at).unwrap();
         f.runtime.set(TARGET, |status| status.active_turn_id = None);
         let state = f.store.shared().unwrap();
         let record = state.asks[&f.ask].bounded_continuation.current.as_ref().unwrap();
         assert_eq!(record.empty_wakes, expected_empty_wakes, "round {n}");
-    }
-}
-
-#[test]
-fn quota_pause_uses_the_current_model_family_and_shared_windows() {
-    let snapshot = crate::management::v2::profile_quota_claude::ClaudeQuotaSnapshot {
-        fetched_at: Some(1_000),
-        windows: ["5h", "7d", "Opus 7d", "Sonnet 7d", "OAuth apps 7d"].into_iter().map(|label|
-            crate::management::v2::profile_quota_claude::StoredWindow {
-                label: label.into(), used_percent: 99.0, reset_at: None,
-            }).collect(),
-        ..Default::default()
-    };
-    let gauges = snapshot.gauges(1_001, 60);
-    for (model, expected) in [
-        (Some("claude-opus-4-8"), vec!["5h", "7d", "Opus 7d"]),
-        (Some("claude-sonnet-4-6"), vec!["5h", "7d", "Sonnet 7d"]),
-        (None, vec!["5h", "7d"]),
-    ] {
-        let labels = gauges.iter().filter(|gauge| quota_gauge_applies(gauge, model))
-            .filter_map(|gauge| gauge.window_label.as_deref()).collect::<Vec<_>>();
-        assert_eq!(labels, expected);
     }
 }
 
@@ -1184,6 +1333,31 @@ fn legacy_limited_continuation_resumes_without_an_approval_and_notifies_once() {
     assert!(ask.bounded_continuation.approval.is_none());
     assert_eq!(ask.bounded_continuation.current.as_ref().unwrap().limit_reason, None);
     assert_eq!(state.deliveries.values().filter(|d| d.ref_id.starts_with("continuationMigrated@")).count(), 1);
+}
+
+#[test]
+fn continuation_committed_during_quota_callback_takes_precedence_over_requeue() {
+    let f = Fixture::new("bounded-quota-requeue-race");
+    let called = std::cell::Cell::new(false);
+    observe::observe_with(&f.store, TARGET, "turn/completed", &json!({"turn": {
+        "id": "turn-1", "status": "failed",
+        "error": {"message": "usage limit", "codexErrorInfo": "usageLimitExceeded"}
+    }}), f.now, &|| {
+        assert!(!called.replace(true));
+        assert_eq!(f.declare(1)["continuation"]["state"], "declared");
+        true
+    }).unwrap();
+    assert!(called.get());
+    f.store.inspect(|state| {
+        let ask = &state.asks[&f.ask];
+        assert_eq!(ask.execution, ExecutionState::Running);
+        assert_eq!(ask.quota_requeues, 0);
+        assert_eq!(ask.attempts[0].state, AttemptState::Yielded);
+        let plan = ask.bounded_continuation.current.as_ref().unwrap();
+        assert_eq!(plan.state, Phase::Paused);
+        assert_eq!(plan.limit_reason, Some(LimitReason::Quota));
+        assert!(state.answers.is_empty() && !state.leases.contains_key(TARGET));
+    }).unwrap();
 }
 
 #[test]
@@ -1610,3 +1784,126 @@ fn archived_project_continuation_falls_back_to_owner_and_delivers_pause() {
         super::approval::decide(state, &id, Some(&ctx), &Actor::Owner, &request, at).unwrap();
     }).unwrap();
 }
+
+#[test]
+fn stall_prompt_is_durable_idempotent_and_delivered_only_after_receipt() {
+    use crate::asks::{delivery, returns, store::tests::REQUESTER};
+    let (f, at) = paused_approval_fixture("stall-notice-reload");
+    let reopened = AskStore::at(f.store.dir());
+    reopened.with_records(&[&f.ask], |state| {
+        changed_and_notice(state, &f.ask, None, at);
+        stall::enqueue(state, &f.ask, at);
+        let ask = &state.asks[&f.ask];
+        let notice = stall::current(ask).unwrap();
+        assert_eq!(notice.paused_at, at);
+        let id = ask.bounded_continuation.stall_delivery_id.clone().unwrap();
+        let d = &state.deliveries[&id];
+        assert!(!d.passive);
+        assert_eq!(state.deliveries.values().filter(|d| stall::is_stall(d)).count(), 1);
+        assert_eq!(delivery::recipient(state, d).as_deref(), Some(REQUESTER));
+        let item = returns::return_item(&reopened, state, d).unwrap();
+        let json = returns::item_json(&item);
+        assert_eq!(json["state"], "continuationPaused");
+        let (_, text) = crate::asks::render::return_text(&[item]);
+        assert!(text.contains("delegation_routing(") && text.contains("resume_continuation"));
+        assert!(text.contains("delegation_stop(") && text.contains("agent_delegate("));
+        assert!(!text.contains("delegation_resume(") && !text.contains("full stage from turn"));
+        assert!(text.contains("Last verified progress and its time are unknown"));
+        let status = |s: &AskState| stall::notification(s, &s.asks[&f.ask]).unwrap()["state"].clone();
+        let p = state.presence.entry(REQUESTER.into()).or_default();
+        p.online = false;
+        assert_eq!(status(state), "blocked");
+        let p = state.presence.get_mut(REQUESTER).unwrap();
+        p.online = true;
+        p.busy = true;
+        assert_eq!(status(state), "queued");
+        state.presence.get_mut(REQUESTER).unwrap().busy = false;
+        assert_eq!(status(state), "pending");
+        let event = delivery::coalesce_selected_into_event(state, REQUESTER, "stall-once", vec![id.clone()], at).unwrap();
+        assert_eq!(status(state), "queued");
+        assert!(delivery::claim_for_wait(state, REQUESTER, &[], "wait", at).is_empty());
+        delivery::acknowledge_event(state, &event, "turn", at);
+        assert_eq!(status(state), "delivered");
+        stall::enqueue(state, &f.ask, at);
+        assert_eq!(state.deliveries.values().filter(|d| stall::is_stall(d)).count(), 1);
+    }).unwrap();
+    let s = f.store.snapshot().unwrap();
+    assert_eq!(stall::notification(&s, &s.asks[&f.ask]).unwrap()["state"], "delivered");
+}
+
+#[test]
+fn stall_prompt_never_follows_handover_or_survives_approval() {
+    use crate::asks::{delivery, routing_policy::{RoutingActor, RoutingDecision}, store::tests::REQUESTER};
+    let (f, at) = paused_approval_fixture("stall-notice-handoff");
+    let ctx = continuation_approval_context(RoutingActor::Owner, Some("director-b"), 3);
+    f.store.with_state(|state| {
+        super::approval::sync_one(state, &f.ask, Some(&ctx), at);
+        let ask = &state.asks[&f.ask];
+        let id = ask.bounded_continuation.stall_delivery_id.clone().unwrap();
+        let request = decision_input(ask.bounded_continuation.approval.as_ref().unwrap(), RoutingDecision::Approve);
+        model::route::pin(&f.ask, model::route::Pin {
+            controller: Ok(Some("director-b".into())), history: vec![REQUESTER.into()], questions: None,
+        });
+        assert_eq!(stall::notification(state, ask).unwrap()["state"], "blocked");
+        assert_eq!(delivery::recipient(state, &state.deliveries[&id]), None);
+        assert!(!delivery::actionable(state, &state.deliveries[&id]));
+        assert!(delivery::claim_for_wait(state, REQUESTER, &[], "wait", at).is_empty());
+        assert!(delivery::claim_for_wait(state, "director-b", &[], "wait-b", at).is_empty());
+        super::approval::decide(state, &f.ask, Some(&ctx), &Actor::Owner, &request, at).unwrap();
+        assert!(stall::current(&state.asks[&f.ask]).is_none());
+        assert_eq!(state.deliveries[&id].settled_by.as_deref(), Some(delivery::SUPERSEDED));
+        assert!(!delivery::actionable(state, &state.deliveries[&id]));
+    }).unwrap();
+}
+
+#[test]
+fn stall_starts_one_requester_turn_even_with_passive_answers_and_rechecks_stop() {
+    if crate::asks::store::tests::run_with_private_hot_cache() {
+        return;
+    }
+    use crate::asks::{returns, store::tests::REQUESTER};
+    let f = Fixture::new("stall-requester-runtime");
+    f.declare(1);
+    f.finish(1, f.now, "completed");
+    let at = f.now + Duration::minutes(8);
+    f.store.with_state(|state| {
+        state.update_ask(&f.ask, at, |a| {
+            a.options.notify = model::Notify::Passive;
+            let record = a.bounded_continuation.current.as_mut().unwrap();
+            record.empty_wakes = STALL_WAKES - 1;
+            record.last_progress_at = Some(f.now);
+            a.bounded_continuation.record_wake_progress(false, false, None);
+        });
+        changed_and_notice(state, &f.ask, None, at);
+        assert_eq!(awaits::resume_now(state, &f.ask, Some(REQUESTER), None, at).unwrap_err().code,
+            "ask_not_waiting");
+        crate::asks::control::owner_pause(state, REQUESTER, at);
+    }).unwrap();
+    let runtime = FakeRuntime::idle(&[REQUESTER]);
+    let admit = || returns::admit_events(&f.world, &runtime, &f.store, &mut Default::default(), at).unwrap();
+    admit();
+    assert!(runtime.submitted.borrow().is_empty());
+    f.store.with_state(|state| crate::asks::control::owner_resume(state, REQUESTER, "resumed", at)).unwrap();
+    // The admission probes are nonblocking. A deferred tick must keep
+    // exactly the same pending intent, never silently mark it as sent.
+    let delivery = f.store.shared().unwrap().asks[&f.ask].bounded_continuation.stall_delivery_id.clone().unwrap();
+    for _ in 0..12 {
+        admit();
+        if !runtime.submitted.borrow().is_empty() { break; }
+        let state = f.store.shared().unwrap();
+        let item = &state.deliveries[&delivery];
+        assert!(crate::asks::delivery::actionable(&state, item));
+        assert!(item.unsubmitted && !item.passive && item.event_id.is_none());
+    }
+    let sent = runtime.submitted.borrow();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, REQUESTER);
+    assert!(sent[0].1.text.contains("8 consecutive wakes without progress"));
+    assert!(sent[0].1.text.contains("No progress for 480s"));
+    drop(sent);
+    admit();
+    assert_eq!(runtime.submitted.borrow().len(), 1);
+}
+
+#[path = "external/flow_tests.rs"]
+mod external_flow;

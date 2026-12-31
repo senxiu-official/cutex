@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-const key = 'sk-' + crypto.randomUUID();
+const key = 'sk-' + 'fake-kimi-startup-regression-a41d9';
 const packageRoot = fileURLToPath(new URL('../', import.meta.url));
 const provider = `
   import { createInterface } from 'node:readline';
@@ -22,7 +22,7 @@ const provider = `
   });
 `;
 
-function runEntry(t, name, config) {
+function runEntry(t, name, config, legacy = false) {
   const root = mkdtempSync(join(tmpdir(), 'cutex-startup-log-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const entry = fileURLToPath(new URL(`../../${name}-runtime/src/server.mjs`, import.meta.url));
@@ -44,23 +44,32 @@ function runEntry(t, name, config) {
       }), { mode: 0o600 });
     }
     // The daemon gives stdout and stderr the same append-only adapter log.
-    const child = spawnSync(process.execPath, [entry], {
+    const child = spawnSync(process.execPath, legacy ? [entry] : [entry, '--cutex-daemon-pipe'], {
       cwd: root,
       env: { DSH_CUTEX_CONFIG: configPath, DSH_INSTALL_ROOT: packageRoot, CUTEX_ACP_NODE_ROOT: packageRoot },
-      stdio: ['ignore', fd, fd],
+      stdio: ['pipe', fd, fd],
+      input: legacy ? undefined : 'a'.repeat(64),
+      windowsHide: true,
       timeout: 15000,
     });
     assert.ifError(child.error);
-    assert.equal(child.status, 1);
+    assert.equal(child.status, legacy ? 78 : 1);
   } finally {
     closeSync(fd);
   }
   assert.equal(existsSync(ready), false);
-  if (config) assert.equal(readFileSync(seen, 'utf8'), 'initialize');
+  if (config && !legacy) assert.equal(readFileSync(seen, 'utf8'), 'initialize');
+  else assert.equal(existsSync(seen), false);
   const output = readFileSync(log, 'utf8').trim();
   assert.equal(output.includes(key), false, 'synthetic key reached adapter.log');
   return output;
 }
+
+test('old daemons launching interactive ACP adapters receive an immediate upgrade diagnostic', async t => {
+  for (const name of ['antigravity', 'kimi', 'dsh']) {
+    await t.test(name, t => assert.match(runEntry(t, name, true, true), /^acp_daemon_transport_required:/));
+  }
+});
 
 test('Kimi config and ACP startup errors leave only stable diagnostics in adapter.log', async t => {
   await t.test('config file error', t => {

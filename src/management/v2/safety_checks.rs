@@ -18,7 +18,7 @@
 //! - `cutex/safetyCheck/grant {blockId}`: the adapter stores a grant for
 //!   exactly that (thread, tool, input), used once, valid 30 minutes; cutex
 //!   then hands the agent one owner input
-//!   「主人已批准一次：<command>（30 分钟内有效，仅此一次）」 (`auto`: a busy
+//!   with the code `safety_grant_once` (`auto`: a busy
 //!   agent reads it at its running turn's next step).
 //! - `cutex/safetyCheck/dismiss {blockId}`: closes the item, no grant.
 //!
@@ -32,13 +32,15 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use super::server::ValidatedCutexRequest;
+use crate::agent_bus::alarms::{self, Alarm};
+use crate::app_server::external_input::view::StructuredView;
 use super::user_input::UserInputExecutionError;
 use crate::http::server::{write_json_response, SimpleHttpRequest};
 use crate::management::control_plane::HumanManagementPrincipal;
 use crate::management::server::ManagementRequestContext;
 use crate::notification_levels::Evaluator;
 use crate::config::owner_notify::OwnerNotifySettings;
-use crate::owner_notify::store::{OwnerError, OwnerNotification, OwnerNotifyState, OwnerNotifyStore, SafetyBlock};
+use crate::owner_notify::store::{OwnerError, OwnerNotification, OwnerNotifyState, OwnerNotifyStore, SafetyBlock, SafetyStaleReason};
 
 /// Capability name (`GET /v2/capabilities`).
 pub const CAPABILITY: &str = "claude-safety-grants";
@@ -83,8 +85,75 @@ fn unavailable(e: anyhow::Error) -> UserInputExecutionError {
     error("owner_notify_unavailable", format!("owner notify store: {e:#}"), json!({}))
 }
 
-/// The owner input a grant hands to the agent.
+/// Keep the command verbatim and on its own line, including embedded newlines.
 pub fn grant_text(block: &SafetyBlock) -> String {
+    let minutes = (block.grant_seconds / 60).max(1);
+    let deadline = match &block.hard_expires_at {
+        Some(at) => format!(" of reading this notice and no later than {at}"),
+        None => String::new(),
+    };
+    let mut header = format!("[safety_grant_once] The owner approved this command for one use within {minutes} minutes{deadline}.");
+    if let Some(cwd) = &block.hook_cwd {
+        let directory = format!("\nRetry from the recorded working directory: {}.", json!(cwd));
+        if header.len() + directory.len() + 1 + block.command.len() <= 65536 {
+            header.push_str(&directory);
+        }
+    }
+    if header.len() + 1 + block.command.len() > 65536 {
+        // Near the existing alarm byte limit, preserve the full authorized command.
+        return match &block.hard_expires_at {
+            Some(at) => format!("[safety_grant_once] Owner approved once: {minutes}m from read, by {at}\n{}", block.command),
+            None => format!("[safety_grant_once] Owner approved once: {minutes}m\n{}", block.command),
+        };
+    }
+    format!("{header}\n{}", block.command)
+}
+
+fn grant_data(block: &SafetyBlock) -> Option<Value> {
+    let mut view = StructuredView {
+        schema: alarms::ALARM_VIEW_SCHEMA.into(),
+        data: json!({
+            "kind": "safetyGrant", "code": "safety_grant_once", "blockId": block.block_id,
+            "sourceName": alarms::ALARM_SYSTEM_SENDER,
+            "grantSeconds": block.grant_seconds, "validMinutes": (block.grant_seconds / 60).max(1),
+            "startsOnRead": block.hard_expires_at.is_some(), "hardExpiresAt": block.hard_expires_at,
+            "command": "", "commandTruncated": true,
+        }),
+    };
+    if let Some(cwd) = &block.hook_cwd {
+        let base = view.canonical_json().ok()?.len();
+        let (directory, truncated) = crate::agent_bus::projection::fit_json_string(cwd, 4096usize.min(16384usize.saturating_sub(base + 32)));
+        if !truncated {
+            view.data["hookCwd"] = json!(directory);
+        }
+    }
+    let base = view.canonical_json().ok()?.len();
+    let (command, truncated) = crate::agent_bus::projection::fit_json_string(&block.command, 16384usize.saturating_sub(base));
+    view.data["command"] = json!(command);
+    if !truncated {
+        view.data.as_object_mut()?.remove("commandTruncated");
+    }
+    Some(view.data)
+}
+
+/// Only called after durable alarm authentication. Never infer approval from text.
+pub fn grant_view(alarm: &Alarm) -> Option<StructuredView> {
+    if alarm.owner != alarms::APPROVAL_NOTICE_OWNER {
+        return None;
+    }
+    let data = alarm.system_notice_data.as_ref()?;
+    let key = alarms::safety_notice_key(data["blockId"].as_str()?);
+    if data["kind"] != "safetyGrant" || data["code"] != "safety_grant_once"
+        || alarm.alarm_id != key || alarm.message_id != alarms::safety_notice_message_id(&alarm.to, &key) {
+        return None;
+    }
+    let view = StructuredView { schema: alarms::ALARM_VIEW_SCHEMA.into(), data: data.clone() };
+    view.canonical_json().ok()?;
+    Some(view)
+}
+
+/// Used only for exact comparison with an existing pre-upgrade alarm.
+fn legacy_grant_text(block: &SafetyBlock) -> String {
     let minutes = (block.grant_seconds / 60).max(1);
     if block.hard_expires_at.is_some() {
         format!("主人已批准一次：{}（读到后 {minutes} 分钟内有效，且不晚于 {}；仅此一次）", block.command, block.hard_expires_at.as_deref().unwrap())
@@ -96,6 +165,13 @@ pub fn grant_text(block: &SafetyBlock) -> String {
 pub fn block_from_wire(runtime: &str, value: &Value) -> Option<SafetyBlock> {
     let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
     let block_id = text("blockId").filter(|id| !id.is_empty() && id.len() <= MAX_BLOCK_ID)?;
+    let stale_reason = value.get("staleReason").and_then(|reason| serde_json::from_value(reason.clone()).ok());
+    let stale_at = text("staleAt").filter(|at| crate::asks::parse_time(at).is_some());
+    let (stale_reason, stale_at) = if stale_reason.is_some() && stale_at.is_some() {
+        (stale_reason, stale_at)
+    } else {
+        (None, None)
+    };
     Some(SafetyBlock {
         block_id,
         runtime: runtime.to_string(),
@@ -104,6 +180,7 @@ pub fn block_from_wire(runtime: &str, value: &Value) -> Option<SafetyBlock> {
         item_id: text("itemId"),
         tool_name: text("toolName")?,
         tool_input: value.get("toolInput").cloned().unwrap_or(Value::Null),
+        hook_cwd: text("hookCwd"),
         command: text("command")?,
         reason: text("reason").unwrap_or_default(),
         state: text("state").filter(|state| {
@@ -115,6 +192,7 @@ pub fn block_from_wire(runtime: &str, value: &Value) -> Option<SafetyBlock> {
         used_at: text("usedAt"),
         grant_seconds: value.get("grantSeconds").and_then(Value::as_u64).unwrap_or(1800),
         notice_input_id: text("noticeInputId"), notice_read_at: text("noticeReadAt"), hard_expires_at: text("hardExpiresAt"),
+        stale_at, stale_reason,
     })
 }
 
@@ -137,7 +215,11 @@ pub fn apply_notification(
     };
     match method {
         BLOCKED_NOTIFICATION => {
-            state.record_safety_block(agent_id, agent_name, block, settings, evaluator, project, now).1
+            let created = state.record_safety_block(agent_id, agent_name, block, settings, evaluator, project, now).1;
+            if created {
+                state.refresh_safety_blocks(evaluator, now, true);
+            }
+            created
         }
         UPDATED_NOTIFICATION => {
             let Some(previous) = state.safety_record(agent_id, &block.block_id) else {
@@ -227,6 +309,9 @@ pub fn on_runtime_notification(cutex_session_id: &str, thread_id: &str, method: 
     if params.get("threadId").and_then(Value::as_str) != Some(thread_id) {
         return;
     }
+    if params.pointer("/block/threadId").and_then(Value::as_str) != Some(thread_id) {
+        return;
+    }
     let Ok(store) = OwnerNotifyStore::open_default() else {
         return;
     };
@@ -239,6 +324,43 @@ pub fn on_runtime_notification(cutex_session_id: &str, thread_id: &str, method: 
         Ok(true) if crate::app_server::single_writer::owner_role() => super::owner_notify::publish_pending_notices(&store),
         Ok(_) => {}
         Err(error) => eprintln!("safety checks: could not record {method} for {cutex_session_id}: {error:#}"),
+    }
+}
+
+fn refresh_open(store: &OwnerNotifyStore, deduplicate: bool) -> anyhow::Result<bool> {
+    // Do not apply default delivery when a saved configuration is temporarily unreadable.
+    let config = crate::config::store::load_codez_config_checked()?;
+    let owner = config.owner_notify.effective();
+    let evaluator = Evaluator::new(crate::notification_levels::registry(), &config.notification_levels, &owner);
+    let predicate = if deduplicate { "safety_id IS NOT NULL" } else { "safety_id IS NOT NULL AND safety_open=1" };
+    store.edit_selected(predicate, &[], None, |state| state.refresh_safety_blocks(&evaluator, Utc::now(), deduplicate))
+}
+
+/// Immediately recalculate open records after a notification settings write.
+pub(super) fn refresh_open_current() {
+    if cfg!(test) { return; }
+    let result = OwnerNotifyStore::open_default().and_then(|store| {
+        if refresh_open(&store, false)? {
+            super::owner_notify::publish_pending_notices(&store);
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        eprintln!("safety checks: could not apply notification settings: {error:#}");
+    }
+}
+
+/// First pass backfills old duplicates and age. Later passes catch timed expiry
+/// and direct config edits even while every agent is offline.
+pub(super) fn maintain(store: &OwnerNotifyStore) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.try_lock() else { return };
+    if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60)) {
+        return;
+    }
+    match refresh_open(store, last.is_none()) {
+        Ok(_) => *last = Some(std::time::Instant::now()),
+        Err(error) => eprintln!("safety checks: stale notification maintenance: {error:#}"),
     }
 }
 
@@ -408,9 +530,8 @@ pub(super) fn dispatch(
         request,
         |block, method, params| runtime_call(cutex_session_id, block, method, params),
         |block| {
-            let key = crate::agent_bus::alarms::safety_notice_key(&block.block_id);
-            let alarm = crate::agent_bus::alarms::set_system_notice(
-                crate::agent_bus::alarms::APPROVAL_NOTICE_OWNER, &key, cutex_session_id, &grant_text(block))
+            let alarm = alarms::set_safety_notice(
+                &block.block_id, cutex_session_id, &grant_text(block), grant_data(block).as_ref(), &legacy_grant_text(block))
                 .map_err(|e| error("approval_notice_unavailable", format!("{e:#}"), json!({})))?;
             Ok(json!({"inputId":alarm.message_id,"messageId":alarm.message_id}))
         },
@@ -445,6 +566,9 @@ pub(super) fn dispatch_with(
         return Err(error("safety_block_closed", format!("safety block {id} was already {}", current.state),
             json!({ "notification": record })));
     }
+    if grant && current.stale_reason.is_some_and(SafetyStaleReason::prevents_grant) {
+        return Err(error("safety_block_stale", "a later attempt made this safety block stale", json!({ "notification": record })));
+    }
     let now = Utc::now();
     let mut params = json!({ "threadId": current.thread_id, "blockId": id, "decidedBy": { "kind": "owner" } });
     if grant {
@@ -455,18 +579,23 @@ pub(super) fn dispatch_with(
         Ok(result) => result
             .get("block")
             .and_then(|block| block_from_wire(&current.runtime, block))
-            .filter(|block| block.block_id == id)
+            .filter(|block| block.block_id == id && block.thread_id == current.thread_id)
             .ok_or_else(|| error("app_server_unavailable", "the runtime answered without the block", json!({})))?,
         Err(RuntimeCallError::Refused { code, message, data }) => {
             // Someone else decided first (the attached TUI): take the runtime's state.
-            if let Some(block) = data.get("block").and_then(|block| block_from_wire(&current.runtime, block)) {
+            if let Some(block) = data.get("block").and_then(|block| block_from_wire(&current.runtime, block))
+                .filter(|block| block.block_id == id && block.thread_id == current.thread_id) {
                 let notification = store
                     .edit_record(&record.notification_id, |state| state.update_safety_block(cutex_session_id, block, now))
                     .map_err(unavailable)?
                     .map_err(owner_error)?
                     .0;
                 super::owner_notify::publish_pending_notices(store);
-                return Err(error(if code == "safety_block_closed" { "safety_block_closed" } else { "runtime_refused" },
+                return Err(error(match code.as_str() {
+                    "safety_block_closed" => "safety_block_closed",
+                    "safety_block_stale" => "safety_block_stale",
+                    _ => "runtime_refused",
+                },
                     message, json!({ "notification": notification })));
             }
             return Err(error("runtime_refused", message, json!({ "runtimeCode": code })));
@@ -495,7 +624,7 @@ pub(super) fn dispatch_with(
         .map_err(unavailable)?
         .map_err(owner_error)?
         .0;
-    let mut result = json!({ "notification": notification, "block": decided });
+    let mut result = json!({ "notification": notification, "block": notification.safety_block });
     if grant {
         // An authenticated system notice can join an active Ask turn. The grant
         // stands even if queueing fails; never retry the runtime grant implicitly.

@@ -35,6 +35,9 @@ pub struct LiveThreadSettings {
     pub observed_at: String,
     /// The permission fields of the native thread settings only.
     pub settings: Value,
+    /// Runtime settings shared with the agent directory. Old snapshots omit these.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub selection: Map<String, Value>,
 }
 
 /// `runtime/live-thread-settings` under the cutex home.
@@ -66,8 +69,7 @@ fn permission_part(settings: &Value) -> Option<Value> {
     (!kept.is_empty()).then_some(Value::Object(kept))
 }
 
-/// Write the live settings of a session's runtime into `dir`. Settings
-/// without permission fields leave an existing file alone.
+/// Write the live settings of a session's runtime into `dir`.
 pub fn record_at(
     dir: &Path,
     cutex_session_id: &str,
@@ -75,17 +77,28 @@ pub fn record_at(
     runtime_generation: u64,
     settings: &Value,
 ) -> anyhow::Result<()> {
-    let Some(settings) = permission_part(settings) else {
+    let mut selection: Map<String, Value> = ["model", "effort", "serviceTier"].into_iter()
+        .filter_map(|field| settings.get(field).map(|value| (field.into(), value.clone())))
+        .collect();
+    let permissions = permission_part(settings);
+    if permissions.is_none() && selection.is_empty() {
         return Ok(());
-    };
+    }
     let path = file_in(dir, cutex_session_id)
         .ok_or_else(|| anyhow::anyhow!("invalid cutex session id"))?;
-    if read(&path).is_some_and(|known| {
-        known.thread_id == thread_id
-            && known.runtime_generation == runtime_generation
-            && known.settings == settings
-    }) {
-        return Ok(());
+    let previous = read(&path).filter(|known| known.cutex_session_id == cutex_session_id
+        && known.thread_id == thread_id && known.runtime_generation == runtime_generation);
+    let settings = permissions.or_else(|| previous.as_ref().map(|known| known.settings.clone()))
+        .unwrap_or(Value::Null);
+    if let Some(previous) = previous {
+        if selection.get("model").is_none_or(|model| previous.selection.get("model") == Some(model)) {
+            for (key, value) in &previous.selection {
+                selection.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        if previous.settings == settings && previous.selection == selection {
+            return Ok(());
+        }
     }
     std::fs::create_dir_all(dir)?;
     crate::config::atomic::write_private_pretty_json_atomic(
@@ -96,6 +109,7 @@ pub fn record_at(
             runtime_generation,
             observed_at: chrono::Utc::now().to_rfc3339(),
             settings,
+            selection,
         },
         "live thread settings",
     )
@@ -117,11 +131,19 @@ fn read(path: &Path) -> Option<LiveThreadSettings> {
 /// only a file for the record's current runtime generation and thread
 /// counts (a stale one from an earlier runtime does not).
 pub fn current_at(dir: &Path, record: &CutexSessionRecord) -> Option<Value> {
-    let live = read(&file_in(dir, &record.cutex_session_id)?)?;
-    (live.cutex_session_id == record.cutex_session_id
-        && live.runtime_generation == record.runtime_generation
-        && Some(live.thread_id.as_str()) == record.app_server_thread_id())
-    .then_some(live.settings)
+    let live = current_snapshot(dir, &record.cutex_session_id, record.app_server_thread_id()?, record.runtime_generation)?;
+    (!live.settings.is_null()).then_some(live.settings)
+}
+
+fn current_snapshot(dir: &Path, session: &str, thread: &str, generation: u64) -> Option<LiveThreadSettings> {
+    let live = read(&file_in(dir, session)?)?;
+    (live.cutex_session_id == session && live.runtime_generation == generation && live.thread_id == thread)
+        .then_some(live)
+}
+
+pub(crate) fn runtime_selection(session: &str, thread: &str, generation: u64) -> Option<Map<String, Value>> {
+    let live = current_snapshot(&default_dir().ok()?, session, thread, generation)?;
+    (!live.selection.is_empty()).then_some(live.selection)
 }
 
 /// [`current_at`] in the default directory.
@@ -162,8 +184,17 @@ mod tests {
             Some(json!({"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"}}))
         );
         // Settings without permission fields keep the file.
-        record_at(&dir, &record.cutex_session_id, "thread-1", 3, &json!({"model":"other"})).unwrap();
-        assert!(current_at(&dir, &record).is_some());
+        record_at(&dir, &record.cutex_session_id, "thread-1", 3,
+            &json!({"model":"other","effort":"high","serviceTier":"ultrafast"})).unwrap();
+        assert_eq!(current_at(&dir, &record), Some(json!({"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"}})));
+        let selection = current_snapshot(&dir, &record.cutex_session_id, "thread-1", 3).unwrap().selection;
+        assert_eq!(selection["effort"], "high");
+        assert_eq!(selection["serviceTier"], "ultrafast");
+        assert!(current_snapshot(&dir, &record.cutex_session_id, "thread-1", 4).is_none());
+        record_at(&dir, &record.cutex_session_id, "thread-1", 3, &json!({"model":"next","serviceTier":null})).unwrap();
+        let switched = current_snapshot(&dir, &record.cutex_session_id, "thread-1", 3).unwrap().selection;
+        assert!(switched.get("effort").is_none());
+        assert_eq!(switched.get("serviceTier"), Some(&Value::Null));
         // Another runtime generation or thread: stale, not used.
         record.runtime_generation = 4;
         assert_eq!(current_at(&dir, &record), None);

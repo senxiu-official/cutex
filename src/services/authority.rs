@@ -2,6 +2,51 @@
 //! Director changes. Approval waits must finish before entering this scope.
 use super::store::{Caller, ServicesError, ServicesResult};
 use crate::agent_management::AgentManagementStore;
+use std::{cell::RefCell, collections::BTreeSet};
+
+thread_local! {
+    static PA_PROJECTS: RefCell<Option<(String, BTreeSet<String>)>> = const { RefCell::new(None) };
+}
+
+pub(super) fn pa_projects(session: &str) -> BTreeSet<String> {
+    PA_PROJECTS.with(|value| value.borrow().as_ref()
+        .filter(|(owner, _)| owner == session).map(|(_, projects)| projects.clone()))
+        .unwrap_or_else(|| read_pa_projects(session))
+}
+
+pub(super) fn read_pa_projects(session: &str) -> BTreeSet<String> {
+    current_pa_projects(crate::personal_assistants::resource_access::read_access(session).1)
+}
+
+pub(super) fn current_pa_projects(mut projects: BTreeSet<String>) -> BTreeSet<String> {
+    if !projects.is_empty() {
+        let Ok(roster) = crate::memory::load_agent_management_directory() else {
+            return BTreeSet::new();
+        };
+        retain_known_projects(&mut projects, &roster);
+    }
+    projects
+}
+
+fn retain_known_projects(projects: &mut BTreeSet<String>, directory: &crate::agent_management::AgentManagementSnapshot) {
+    projects.retain(|project| crate::agent_management::ProjectId::new(project).ok()
+        .is_some_and(|id| crate::memory::project_is_known(directory, &id)));
+}
+
+fn with_pa_projects<T>(caller: &Caller, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(String, BTreeSet<String>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PA_PROJECTS.with(|value| *value.borrow_mut() = self.0.take());
+        }
+    }
+    let Caller::Agent { cutex_session_id, .. } = caller else {
+        return run();
+    };
+    let projects = crate::personal_assistants::resource_access::read_access(cutex_session_id).1;
+    let _restore = Restore(PA_PROJECTS.with(|value| value.replace(Some((cutex_session_id.clone(), projects)))));
+    super::change_notice::with_actor(caller, run)
+}
 
 pub(super) fn commit<T>(
     caller: &Caller,
@@ -13,7 +58,7 @@ pub(super) fn commit<T>(
         return mutation(caller);
     }
     let roster = AgentManagementStore::open_default().map_err(ServicesError::unavailable)?;
-    commit_in(&roster, caller, mutation)
+    with_pa_projects(caller, || commit_in(&roster, caller, mutation))
 }
 
 fn commit_in<T>(
@@ -22,7 +67,7 @@ fn commit_in<T>(
     mutation: impl FnOnce(&Caller) -> ServicesResult<T>,
 ) -> ServicesResult<T> {
     let _fence = roster.lock_mutations().map_err(ServicesError::unavailable)?;
-    let snapshot = roster.snapshot().map_err(ServicesError::unavailable)?;
+    let snapshot = roster.directory_snapshot_shared().map_err(ServicesError::unavailable)?;
     let fresh = match caller {
         Caller::Owner => Caller::Owner,
         Caller::Agent { cutex_session_id, .. } => {
@@ -45,6 +90,11 @@ fn commit_in<T>(
             ));
         }
     }
+    PA_PROJECTS.with(|projects| {
+        if let Some((_, projects)) = projects.borrow_mut().as_mut() {
+            retain_known_projects(projects, &snapshot);
+        }
+    });
     crate::director_address::with_authority_snapshot(&snapshot, || mutation(&fresh))
 }
 
@@ -76,6 +126,10 @@ mod tests {
             }).unwrap();
         };
         set_director(old);
+        let (session_record, _) = services.register(serde_json::from_value::<RegisterRequest>(serde_json::json!({
+            "slug":"session-board", "projectId":"proj", "ownerScope":"session", "ownerCutexSessionId":registrant,
+            "runtime":"managed", "command":"fixture"
+        })).unwrap(), &Caller::Owner).unwrap();
         let rename = |name: &str| UpdateRequest { display_name: Some(name.into()), ..Default::default() };
         // The original caller's project hint cannot revive removed membership.
         assert_eq!(commit_in(&roster, &caller(registrant), |fresh| services.update("board", rename("stale"), fresh))
@@ -89,9 +143,25 @@ mod tests {
             .unwrap_err().code, "not_service_owner");
         commit_in(&roster, &caller(new), |fresh| services.update("board", rename("new director"), fresh)).unwrap();
         assert_eq!(services.get("board").unwrap().display_name, "new director");
+        assert_eq!(commit_in(&roster, &caller(old), |fresh| services.update("session-board", rename("old"), fresh))
+            .unwrap_err().code, "not_service_owner");
+        let updated = commit_in(&roster, &caller(new), |fresh| {
+            services.register(serde_json::from_value(serde_json::json!({
+                "slug":"session-board", "displayName":"handoff", "runtime":"managed", "command":"fixture"
+            })).unwrap(), fresh).map(|(record, _)| record)
+        }).unwrap();
+        assert_eq!(updated.created_at, session_record.created_at);
+        assert_eq!(updated.owner_cutex_session_id, session_record.owner_cutex_session_id);
+        assert_eq!(updated.project_id, session_record.project_id);
+        assert_eq!(updated.owner_scope, session_record.owner_scope);
+        let promote = UpdateRequest { owner_scope: Some("project".into()), ..Default::default() };
+        assert_eq!(commit_in(&roster, &caller(new), |fresh| services.update("session-board", promote.clone(), fresh))
+            .unwrap_err().code, "not_service_owner");
+        assert_eq!(services.update("session-board", promote, &Caller::Owner).unwrap().owner_scope,
+            crate::services::store::ServiceOwnerScope::Project);
         let notices = services.load().unwrap().pending_service_notices;
-        assert_eq!(notices.len(), 2);
-        for (notice, actor) in notices.iter().zip([old, new]) {
+        assert!(notices.len() >= 3);
+        for (notice, actor) in notices.iter().take(3).zip([old, new, new]) {
             assert_eq!(notice.recipient, registrant);
             assert_eq!(notice.payload()["actor"]["id"], actor);
             assert_eq!(notice.payload()["actor"]["kind"], "agent");

@@ -306,7 +306,18 @@ struct ConfigScope {
 }
 impl ConfigScope {
     fn at(path: &Path, base: &Path) -> Self {
+        // Selection is thread-local, but service and upgrade code reads these
+        // process-wide selectors. No parent test may publish a fixture there.
+        assert!(
+            crate::config::env::var("CUTEX_PRIVATE_TEST_CHILD")
+                .is_ok_and(|name| name.starts_with("management::v2::runtime_prune::tests::")),
+            "ConfigScope requires a private test process"
+        );
         let mut previous = Vec::new();
+        for alias in ["TETHYS_UNE_HOME", "TETHYS_UNE_INSTALL_BASE"] {
+            previous.push((alias, std::env::var_os(alias)));
+            unsafe { std::env::remove_var(alias) };
+        }
         for (name, value) in [("CUTEX_HOME", path), ("CUTEX_INSTALL_BASE", base)] {
             previous.push((name, std::env::var_os(name)));
             unsafe {
@@ -339,6 +350,11 @@ impl Drop for ConfigScope {
 
 #[test]
 fn post_rechecks_a_selection_changed_after_preview() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::runtime_prune::tests::post_rechecks_a_selection_changed_after_preview",
+    ) {
+        return;
+    }
     let _processes = super::super::runtime_prune_processes::test_inspection(Ok(vec![]));
     let f = Fixture::new();
     let _scope = ConfigScope::at(f.home.parent().unwrap(), &f.layout.base);
@@ -358,6 +374,11 @@ fn post_rechecks_a_selection_changed_after_preview() {
 
 #[test]
 fn reviewed_id_refuses_a_replacement_at_the_same_path() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::runtime_prune::tests::reviewed_id_refuses_a_replacement_at_the_same_path",
+    ) {
+        return;
+    }
     let _processes = super::super::runtime_prune_processes::test_inspection(Ok(vec![]));
     let f = Fixture::new();
     let _scope = ConfigScope::at(f.home.parent().unwrap(), &f.layout.base);
@@ -372,6 +393,11 @@ fn reviewed_id_refuses_a_replacement_at_the_same_path() {
 
 #[test]
 fn owner_action_deletes_and_a_repeated_id_is_not_found() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::runtime_prune::tests::owner_action_deletes_and_a_repeated_id_is_not_found",
+    ) {
+        return;
+    }
     let _processes = super::super::runtime_prune_processes::test_inspection(Ok(vec![]));
     let f = Fixture::new();
     let _scope = ConfigScope::at(f.home.parent().unwrap(), &f.layout.base);
@@ -417,6 +443,7 @@ fn component_and_legacy_provider_versions_are_discovered_and_selected_pins_win()
         ("claude", "claude-runtime"),
         ("dsh", "dsh-runtime"),
         ("kimi", "kimi-runtime"),
+        ("antigravity", "antigravity-runtime"),
     ] {
         let version = format!("{kind}-r1");
         let path = crate::components::version_dir(&f.layout, name, &version);
@@ -435,7 +462,7 @@ fn component_and_legacy_provider_versions_are_discovered_and_selected_pins_win()
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::write(&source, b"adapter").unwrap();
     let list = f.versions(&CutexSessionStore::default(), vec![]);
-    for kind in ["native", "claude", "dsh", "kimi"] {
+    for kind in ["native", "claude", "dsh", "kimi", "antigravity"] {
         assert!(list.iter().any(|v| v.kind == kind && v.can_prune), "{kind}");
     }
     assert!(list
@@ -452,6 +479,93 @@ fn component_and_legacy_provider_versions_are_discovered_and_selected_pins_win()
         .unwrap()
         .blocked_reasons
         .contains(&"selected".into()));
+}
+
+#[test]
+fn antigravity_prune_keeps_defaults_and_repin_bindings() {
+    let f = Fixture::new();
+    let component = crate::runtime::antigravity::COMPONENT;
+    let adapter = |version: &str| {
+        let path = crate::components::version_dir(&f.layout, component, version);
+        write(&path.join("receipt.json"), json!({
+            "schema": "cutex/component-receipt/v1", "name": component, "version": version,
+            "origin": "signed", "files": {}, "unpackedAt": "2026-11-04T00:00:00Z"
+        }));
+        path.join("src/server.mjs")
+    };
+    let selected = adapter("antigravity-r1");
+    let archived = adapter("antigravity-r2");
+    let pending_target = adapter("antigravity-r3");
+    adapter("antigravity-r4");
+    let pending_old = adapter("antigravity-r5");
+    let rollback = adapter("antigravity-r6");
+    let pin = |version: &str, adapter: &Path| json!({
+        "version": version, "adapter": adapter, "node": "node", "cli": "agy",
+        "install_root": f.home.join("node-modules"), "rg": null,
+    });
+    // Also honor the recorded default before component state is published.
+    write(&f.home.join("antigravity/deployment.json"), json!({"adapter": selected}));
+    let mut session = f.pin(f.manifest("unrelated-native", &f.target));
+    session.explicit_launch = None;
+    session.archive_state = CutexSessionArchiveState::Retired;
+    session.dsh_session = Some(serde_json::from_value(json!({
+        "flavor": "antigravity", "thread_id": "fixture", "deployment_version": "antigravity-r2",
+        "state_dir": f.home.join("antigravity/state"), "node": "node", "adapter": archived,
+        "dsh_cli": "agy", "patch": "", "install_root": f.home.join("node-modules")
+    })).unwrap());
+    let mut store = CutexSessionStore::default();
+    store.sessions.insert(session.cutex_session_id.clone(), session);
+    let pending_path = f.home.join("acp-repins/pending.json");
+    let previous_path = f.home.join("acp-repin-previous/previous.json");
+    write(&pending_path, json!({
+        "sessionId": "cutex.pending", "requestId": "fixture", "previous": "antigravity-r5",
+        "target": "antigravity-r3", "requestedAt": "2026-11-04T00:00:00Z",
+        "oldPin": pin("antigravity-r5", &pending_old),
+        "targetPin": pin("antigravity-r3", &pending_target),
+    }));
+    write(&previous_path, json!({
+        "session_id": "cutex.finished", "flavor": "antigravity",
+        "old_pin": pin("antigravity-r6", &rollback),
+        "new_pin": pin("antigravity-r1", &selected),
+    }));
+    // Inventory from this fixture must still protect readable repin pins
+    // when an unrelated session has malformed state.
+    std::fs::write(f.home.join("acp-repins/unreadable.json"), b"{invalid").unwrap();
+    std::fs::write(f.home.join("acp-repin-previous/unreadable.json"), b"{invalid").unwrap();
+    let list = f.versions(&store, vec![]);
+    let version = |release| list.iter().find(|v| v.kind == "antigravity" && v.release == release).unwrap();
+    for (release, reason) in [
+        ("antigravity-r1", "selected"), ("antigravity-r2", "pinned_archived_only"),
+        ("antigravity-r3", "pinned"), ("antigravity-r5", "pinned"), ("antigravity-r6", "pinned"),
+    ] {
+        let item = version(release);
+        assert!(!item.can_prune, "{item:?}");
+        assert!(item.blocked_reasons.iter().any(|value| value == reason), "{item:?}");
+    }
+    assert!(version("antigravity-r4").can_prune);
+    // Only the finished repin's undo record keeps r6; the owner may give it up.
+    let r6 = version("antigravity-r6");
+    for reason in ["repin_undo", "undo_only"] {
+        assert!(r6.blocked_reasons.iter().any(|value| value == reason), "{r6:?}");
+    }
+    assert_eq!(r6.reference_count, 1);
+    assert_eq!((r6.references[0].cutex_session_id.as_str(), r6.references[0].via), ("cutex.finished", "undo"));
+    assert!(matches!(r6.undo.as_slice(), [inventory::UndoRecord::AcpPrevious { session_id, file }]
+        if session_id == "cutex.finished" && file == &previous_path), "{:?}", r6.undo);
+    // A pending repin is a live pin, never an undo record.
+    let r5 = version("antigravity-r5");
+    assert!(!r5.blocked_reasons.iter().any(|value| value == "undo_only"), "{r5:?}");
+    // The archived agent's own pin names it.
+    let r2 = version("antigravity-r2");
+    assert!(r2.references.iter().any(|reference| reference.archived && reference.via == "pin"), "{r2:?}");
+    assert!(!r2.blocked_reasons.iter().any(|value| value == "undo_only"), "{r2:?}");
+    // The old and rollback versions have no other references.
+    std::fs::remove_file(pending_path).unwrap();
+    std::fs::remove_file(previous_path).unwrap();
+    let list = f.versions(&store, vec![]);
+    for release in ["antigravity-r5", "antigravity-r6"] {
+        assert!(list.iter().any(|item| item.release == release && item.can_prune));
+    }
 }
 
 #[test]
@@ -533,6 +647,11 @@ fn runtime_prune_scale_inventory_600_30() {
 }
 #[test]
 fn runtime_prune_scale_http_600_30() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::runtime_prune::tests::runtime_prune_scale_http_600_30",
+    ) {
+        return;
+    }
     use std::io::{Read, Write};
     let (f, store) = scale_fixture_600_30();
     // Real installations include dependency trees, not just 30 standalone
@@ -753,4 +872,189 @@ fn session_writer_contention_during_post_has_a_bounded_recheck() {
         .is::<inventory::budget::DeadlineExceeded>());
     assert!(start.elapsed() < Duration::from_secs(1));
     assert!(f.target.exists());
+}
+
+fn component_version(f: &Fixture, name: &str, version: &str) -> PathBuf {
+    let path = crate::components::version_dir(&f.layout, name, version);
+    write(&path.join("receipt.json"), json!({
+        "schema": "cutex/component-receipt/v1", "name": name, "version": version,
+        "origin": "signed", "files": {}, "unpackedAt": "2026-11-04T00:00:00Z"
+    }));
+    std::fs::create_dir_all(path.join("src")).unwrap();
+    std::fs::write(path.join("src/server.mjs"), b"adapter payload").unwrap();
+    path
+}
+
+fn acp_previous(f: &Fixture, session: &str, old: &Path) -> PathBuf {
+    let pin = |adapter: &Path| json!({
+        "version": "antigravity-r6", "adapter": adapter, "node": "node", "cli": "agy",
+        "install_root": f.home.join("node-modules"), "rg": null,
+    });
+    let path = f.home.join("acp-repin-previous").join(format!("{session}.json"));
+    write(&path, json!({
+        "session_id": session, "flavor": "antigravity",
+        "old_pin": pin(&old.join("src/server.mjs")), "new_pin": pin(&f.home.join("elsewhere/src/server.mjs")),
+    }));
+    path
+}
+
+#[test]
+fn discard_undo_releases_a_version_only_an_undo_record_keeps() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::runtime_prune::tests::discard_undo_releases_a_version_only_an_undo_record_keeps",
+    ) {
+        return;
+    }
+    let _processes = super::super::runtime_prune_processes::test_inspection(Ok(vec![]));
+    let f = Fixture::new();
+    let _scope = ConfigScope::at(f.home.parent().unwrap(), &f.layout.base);
+    let old = component_version(&f, crate::runtime::antigravity::COMPONENT, "antigravity-r6");
+    let record = acp_previous(&f, "cutex.finished", &old);
+    let version = f.versions(&CutexSessionStore::default(), vec![])
+        .into_iter().find(|v| v.kind == "antigravity").unwrap();
+    assert!(version.blocked_reasons.contains(&"undo_only".into()), "{version:?}");
+    let kept = execute(&[version.id.clone()]).unwrap();
+    assert_eq!(kept["results"][0]["status"], "refused", "{kept}");
+    assert!(old.exists() && record.exists());
+    let released = execute_with(&[version.id], true).unwrap();
+    assert_eq!(released["results"][0]["status"], "deleted", "{released}");
+    assert_eq!(released["results"][0]["undoDiscarded"], true);
+    assert!(!old.exists() && !record.exists());
+}
+
+#[test]
+fn discard_undo_never_releases_a_version_an_agent_pins() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::runtime_prune::tests::discard_undo_never_releases_a_version_an_agent_pins",
+    ) {
+        return;
+    }
+    let _processes = super::super::runtime_prune_processes::test_inspection(Ok(vec![]));
+    let f = Fixture::new();
+    let _scope = ConfigScope::at(f.home.parent().unwrap(), &f.layout.base);
+    let old = component_version(&f, crate::runtime::antigravity::COMPONENT, "antigravity-r6");
+    let record = acp_previous(&f, "cutex.finished", &old);
+    // A pending repin is a live pin of the same version.
+    write(&f.home.join("acp-repins/pending.json"), json!({
+        "sessionId": "cutex.pending", "requestId": "fixture", "previous": "antigravity-r6",
+        "target": "antigravity-r7", "requestedAt": "2026-11-04T00:00:00Z",
+        "oldPin": {"version": "antigravity-r6", "adapter": old.join("src/server.mjs"), "node": "node",
+            "cli": "agy", "install_root": f.home.join("node-modules"), "rg": null},
+    }));
+    let version = f.versions(&CutexSessionStore::default(), vec![])
+        .into_iter().find(|v| v.kind == "antigravity").unwrap();
+    assert!(!version.blocked_reasons.contains(&"undo_only".into()), "{version:?}");
+    let result = execute_with(&[version.id], true).unwrap();
+    assert_eq!(result["results"][0]["status"], "refused", "{result}");
+    assert!(result["results"][0].get("undoDiscarded").is_none());
+    assert!(old.exists() && record.exists());
+}
+
+#[test]
+fn uninstall_removes_only_an_unused_selected_component_version() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::runtime_prune::tests::uninstall_removes_only_an_unused_selected_component_version",
+    ) {
+        return;
+    }
+    let _processes = super::super::runtime_prune_processes::test_inspection(Ok(vec![]));
+    let f = Fixture::new();
+    let _scope = ConfigScope::at(f.home.parent().unwrap(), &f.layout.base);
+    let dir = component_version(&f, "kimi-runtime", "kimi-r5");
+    let state = f.layout.base.join("components/state.json");
+    write(&state, json!({"kimi-runtime":{"selected":"kimi-r5","origin":"signed","installed_at":"2026-11-04T00:00:00Z"}}));
+    let checked = uninstall_component("kimi", &dir, None).unwrap();
+    assert_eq!(checked["id"].as_str().map(str::len), Some(64));
+    let mut deselect = || {
+        write(&state, json!({}));
+        Ok(())
+    };
+    let removed = uninstall_component("kimi", &dir, Some(&mut deselect)).unwrap();
+    assert_eq!(removed["status"], "deleted", "{removed}");
+    assert!(!dir.exists());
+    let error = uninstall_component("kimi", &dir, None).unwrap_err();
+    assert_eq!(error.downcast_ref::<crate::upgrade::stage::UpgradeError>().unwrap().code, "version_changed");
+}
+
+#[test]
+fn uninstall_refuses_a_version_an_agent_or_undo_record_keeps() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::runtime_prune::tests::uninstall_refuses_a_version_an_agent_or_undo_record_keeps",
+    ) {
+        return;
+    }
+    let _processes = super::super::runtime_prune_processes::test_inspection(Ok(vec![]));
+    let f = Fixture::new();
+    let _scope = ConfigScope::at(f.home.parent().unwrap(), &f.layout.base);
+    let component = crate::runtime::antigravity::COMPONENT;
+    let dir = component_version(&f, component, "antigravity-r6");
+    write(&f.layout.base.join("components/state.json"),
+        json!({(component):{"selected":"antigravity-r6","origin":"signed","installed_at":"2026-11-04T00:00:00Z"}}));
+    acp_previous(&f, "cutex.finished", &dir);
+    let mut deselect = || -> anyhow::Result<()> { panic!("a refused uninstall must not unselect") };
+    let error = uninstall_component("antigravity", &dir, Some(&mut deselect)).unwrap_err();
+    let error = error.downcast_ref::<crate::upgrade::stage::UpgradeError>().unwrap();
+    assert_eq!(error.code, "in_use_by_agents");
+    assert_eq!(error.details["referenceCount"], 1);
+    assert_eq!(error.details["references"][0]["cutexSessionId"], "cutex.finished");
+    assert!(dir.exists());
+}
+
+#[test]
+fn the_plan_sizes_version_directories_within_its_allowance() {
+    let _processes = super::super::runtime_prune_processes::test_inspection(Ok(vec![]));
+    inventory::sizes::forget();
+    let f = Fixture::new();
+    let dir = component_version(&f, "dsh-runtime", "dsh-r3");
+    std::fs::write(dir.join("src/extra.bin"), vec![0u8; 1000]).unwrap();
+    let expected = inventory::tree_bytes(&dir).unwrap();
+    let store = CutexSessionStore::default();
+    let references = crate::session::store::runtime_references_from_store(&store);
+    let dsh = |preview| {
+        inventory::inspect_reference_snapshot(&f.home, Some(&f.layout), &references, Some(Ok(vec![])), preview)
+            .unwrap().versions.into_iter().find(|v| v.kind == "dsh").unwrap()
+    };
+    let walked_none = dsh(false);
+    assert!(walked_none.bytes_estimated && walked_none.bytes == 0, "{walked_none:?}");
+    let sized = dsh(true);
+    assert!(!sized.bytes_estimated, "{sized:?}");
+    assert_eq!(sized.bytes, expected);
+    // A later plan answers from the identity cache.
+    std::fs::write(dir.join("src/late.bin"), vec![0u8; 10]).unwrap();
+    assert_eq!(dsh(true).bytes, expected);
+}
+
+#[test]
+fn discard_undo_rereads_a_claude_previous_deployment_it_removed() {
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::runtime_prune::tests::discard_undo_rereads_a_claude_previous_deployment_it_removed",
+    ) {
+        return;
+    }
+    let _processes = super::super::runtime_prune_processes::test_inspection(Ok(vec![]));
+    let f = Fixture::new();
+    let _scope = ConfigScope::at(f.home.parent().unwrap(), &f.layout.base);
+    let old = f.layout.runtimes_dir().join("claude-r12");
+    write(&old.join("runtime-receipt.json"), json!({"runtime":"claude-r12"}));
+    write(&old.join("adapter/src/cute_claude/__main__.py"), json!("adapter"));
+    let deployment = |root: &Path| json!({"python":root.join("python"),"adapter_source":root.join("adapter"),
+        "claude_cli":root.join("cli"),"tui_binary":root.join("tui"),"claude_home":f.home.join("claude-login")});
+    let state_dir = f.home.join("claude-state");
+    let previous = state_dir.join(crate::runtime::claude_pin::PREVIOUS_FILE);
+    write(&previous, deployment(&old));
+    let mut record = f.pin(f.manifest("unused-native", &f.target));
+    record.explicit_launch = None;
+    record.claude_session = Some(serde_json::from_value(json!({
+        "deployment": deployment(&f.layout.runtimes_dir().join("claude-r13")),
+        "thread_id":"fixture-claude","state_dir":state_dir,"model":"test"
+    })).unwrap());
+    let mut store = CutexSessionStore::default();
+    store.sessions.insert(record.cutex_session_id.clone(), record);
+    crate::session::store::save_cutex_session_store_to_path(&crate::session::store::cutex_sessions_path().unwrap(), &store).unwrap();
+    let version = f.versions(&store, vec![]).into_iter().find(|v| v.release == "claude-r12").unwrap();
+    assert!(version.blocked_reasons.contains(&"undo_only".into()), "{version:?}");
+    let released = execute_with(&[version.id], true).unwrap();
+    assert_eq!(released["results"][0]["status"], "deleted", "{released}");
+    assert_eq!(released["results"][0]["undoDiscarded"], true);
+    assert!(!old.exists() && !previous.exists());
 }

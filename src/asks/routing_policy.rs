@@ -10,6 +10,7 @@
 //! grant consumption additionally binds its one use to a stable action+request.
 
 mod approvals;
+pub(crate) mod settlement;
 mod grants;
 pub mod integration;
 #[cfg(test)]
@@ -33,6 +34,9 @@ pub struct RoutingState {
     pub grants: BTreeMap<String, DelegationGrant>,
     #[serde(default)]
     pub approvals: BTreeMap<String, RoutingApproval>,
+    // Internal upgrade checkpoint, never part of a list or decision payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) closed_review_sweep: Option<settlement::Sweep>,
 }
 
 impl RoutingState {

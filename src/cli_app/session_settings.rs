@@ -29,9 +29,9 @@ pub(crate) fn cmd_session_defaults(command: SessionDefaultsCommand) -> anyhow::R
         SessionDefaultsCommand::Show { id } => {
             let store = load_cutex_session_store()?;
             let key = cutex_session_key_for_user_id(&store, &id)
-                .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
+                .ok_or_else(|| anyhow!("TethysUNE Core session is not known: {id}"))?;
             let record = store.sessions.get(&key).ok_or_else(|| {
-                anyhow!("cutex session disappeared while showing defaults: {key}")
+                anyhow!("TethysUNE Core session disappeared while showing defaults: {key}")
             })?;
             println!(
                 "{}",
@@ -80,7 +80,7 @@ pub(crate) fn cmd_session_defaults(command: SessionDefaultsCommand) -> anyhow::R
             let outcome = update_cutex_session_runtime_defaults(&mut store, &id, patch)?;
             let record = store.sessions.get(&outcome.key).ok_or_else(|| {
                 anyhow!(
-                    "cutex session disappeared while showing defaults: {}",
+                    "TethysUNE Core session disappeared while showing defaults: {}",
                     outcome.key
                 )
             })?;
@@ -120,10 +120,10 @@ pub(crate) fn cmd_session_defaults_edit(id: &str) -> anyhow::Result<()> {
     loop {
         let store = load_cutex_session_store()?;
         let key = cutex_session_key_for_user_id(&store, id)
-            .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
+            .ok_or_else(|| anyhow!("TethysUNE Core session is not known: {id}"))?;
         let record =
             store.sessions.get(&key).cloned().ok_or_else(|| {
-                anyhow!("cutex session disappeared while editing defaults: {key}")
+                anyhow!("TethysUNE Core session disappeared while editing defaults: {key}")
             })?;
         println!();
         println!(
@@ -240,11 +240,11 @@ pub(crate) fn cmd_session_cwd(command: SessionCwdCommand) -> anyhow::Result<()> 
         SessionCwdCommand::Show { id } => {
             let store = load_cutex_session_store()?;
             let key = cutex_session_key_for_user_id(&store, &id)
-                .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
+                .ok_or_else(|| anyhow!("TethysUNE Core session is not known: {id}"))?;
             let record = store
                 .sessions
                 .get(&key)
-                .ok_or_else(|| anyhow!("cutex session disappeared while showing cwd: {key}"))?;
+                .ok_or_else(|| anyhow!("TethysUNE Core session disappeared while showing cwd: {key}"))?;
             session_presenter::print_session_cwd_summary(record)?;
             Ok(())
         }
@@ -267,7 +267,7 @@ fn cmd_session_cwd_set(id: &str, managed_cwd: Option<String>) -> anyhow::Result<
     let outcome = set_cutex_session_managed_cwd(&mut store, id, managed_cwd)?;
     let record = store.sessions.get(&outcome.key).ok_or_else(|| {
         anyhow!(
-            "cutex session disappeared while summarizing cwd: {}",
+            "TethysUNE Core session disappeared while summarizing cwd: {}",
             outcome.key
         )
     })?;

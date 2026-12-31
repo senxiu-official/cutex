@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct DesktopIdentity {
     pub id: String,
-    pub valid: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub valid: Arc<dyn Fn() -> anyhow::Result<bool> + Send + Sync>,
 }
 impl DesktopIdentity {
     pub fn check(&self) -> Result<()> {
-        if (self.valid)() {
+        if matches!((self.valid)(), Ok(true)) {
             Ok(())
         } else {
             Err(RelayError::new("permission_denied"))
@@ -34,6 +34,7 @@ pub(crate) struct Device {
     key: String,
     pub seen: Instant,
     pub owner_activity: Option<Instant>,
+    pub tab_observations: Option<(Instant, HashMap<String, TabObservation>)>,
     registered: Instant,
     identity_due: Instant,
     claimed: bool,
@@ -49,6 +50,8 @@ pub(crate) struct Lease {
     pub page_generation: Option<u64>,
     pub identity: Option<super::results::TabIdentity>,
     pub refs: std::collections::HashSet<String>,
+    pub locator_refs: bool,
+    pub(super) cursors: super::content::Cursors,
     /// The browser_claim approval this owner selection consumed.
     pub claim: Option<String>,
     /// browser-popup-grant: the opener lease whose agent click opened this tab.
@@ -101,6 +104,7 @@ impl State {
 pub struct Relay {
     pub(crate) state: Mutex<State>,
     pub(crate) changed: Condvar,
+    pub(super) file_host: bool,
 }
 pub struct DeviceStream {
     pub receiver: mpsc::Receiver<Value>,
@@ -125,6 +129,7 @@ impl Relay {
         Self {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
+            file_host: super::files::host_supports(crate::management::v2::capabilities::MANAGEMENT_FEATURES),
         }
     }
     pub fn register(
@@ -135,7 +140,13 @@ impl Relay {
         offline_ms: u64,
     ) -> Result<Value> {
         registration.validate()?;
-        registration.capabilities.retain(|value| value == super::model::IDENTITIES_V1);
+        let task_files = self.file_host && super::files::negotiated(&registration);
+        let transfer_deadline = task_files && super::files::host_supports_transfer_deadline();
+        registration.capabilities.retain(|value| matches!(value.as_str(),
+            IDENTITIES_V1 | LOCATOR_V1 | CLICK_DIALOG_V1 | ACTION_BATCH_V1 | ACTION_BATCH_READBACK_V1 | TAB_OBSERVATION_V1 | OPEN_VISIBILITY_V1
+            | ACTION_EVIDENCE_V1 | ERROR_DETAIL_V1 | super::content::CAPABILITY | super::edit_actions::CAPABILITY)
+                || task_files && value == super::files::CAPABILITY
+                || transfer_deadline && value == super::files::TRANSFER_DEADLINE);
         identity.check()?;
         let mut state = self
             .state
@@ -171,6 +182,7 @@ impl Relay {
                 key,
                 seen: Instant::now(),
                 owner_activity: None,
+                tab_observations: None,
                 registered: Instant::now(),
                 identity_due: Instant::now(),
                 claimed: false,
@@ -227,6 +239,15 @@ impl Relay {
         offline: Duration,
         owner_activity: bool,
     ) -> Result<()> {
+        self.heartbeat_observation(binding, offline, owner_activity, None)
+    }
+    pub fn heartbeat_observation(
+        &self,
+        binding: &Binding<'_>,
+        offline: Duration,
+        owner_activity: bool,
+        tabs: Option<Vec<TabObservation>>,
+    ) -> Result<()> {
         binding.identity.check()?;
         let mut state = self
             .state
@@ -238,7 +259,27 @@ impl Relay {
             self.changed.notify_all();
             return Err(RelayError::new("browser_unavailable"));
         }
+        let observations = if let Some(tabs) = tabs.filter(|tabs| tabs.len() <= 256
+            && device.registration.capabilities.iter().any(|cap| cap == TAB_OBSERVATION_V1)) {
+            let mut observations = HashMap::new();
+            for mut tab in tabs {
+                if !identifier(&tab.lease_id) || tab.title.chars().count() > 200 || tab.title.chars().any(char::is_control)
+                    || tab.page_generation == 0 || tab.page_generation > 9_007_199_254_740_991 {
+                    continue;
+                }
+                if state.leases.get(&tab.lease_id).is_none_or(|lease| lease.view.target.device_id != binding.device_id
+                    || lease.generation != binding.generation || lease.view.state != "active") {
+                    continue; // Release and heartbeat can cross. A stale sample grants no authority.
+                }
+                let safe = |value: String| (value.len() <= 4096).then(|| safe_url(&value)).filter(|url| !url.is_empty());
+                tab.committed_url = tab.committed_url.and_then(safe);
+                tab.pending_url = tab.pending_url.and_then(safe);
+                observations.insert(tab.lease_id.clone(), tab);
+            }
+            Some(observations)
+        } else { None };
         let device = state.devices.get_mut(binding.device_id).unwrap();
+        if let Some(observations) = observations { device.tab_observations = Some((Instant::now(), observations)); }
         device.seen = Instant::now();
         if owner_activity {
             device.owner_activity = Some(device.seen);
@@ -333,7 +374,9 @@ impl Relay {
         // Token file I/O must never run while the relay state mutex is held.
         let invalid: Vec<_> = checks
             .into_iter()
-            .filter(|(_, _, identity)| !(identity.valid)())
+            // Only a confirmed revocation destroys leases. Retry read errors
+            // on the next sweep. Dispatch still requires positive validation.
+            .filter(|(_, _, identity)| matches!((identity.valid)(), Ok(false)))
             .map(|(id, g, _)| (id, g))
             .collect();
         if let Ok(mut state) = self.state.lock() {
@@ -433,17 +476,16 @@ impl Relay {
         // device connection (never a pending, other-agent or other-generation one).
         let inherited = match &request.source {
             GrantSource::Popup { opener_lease_id } => {
-                let opener = state
-                    .leases
-                    .get(opener_lease_id)
-                    .filter(|lease| {
-                        lease.view.state == "active"
-                            && lease.generation == binding.generation
-                            && lease.view.target.device_id == request.device_id
-                            && lease.view.cutex_session_id == request.cutex_session_id
-                            && lease.view.target.guest_id.as_deref() != Some(request.guest_id.as_str())
-                    })
-                    .ok_or(RelayError::new("permission_denied"))?;
+                let opener = active_opener(
+                    &state,
+                    opener_lease_id,
+                    binding,
+                    &request.cutex_session_id,
+                )
+                .filter(|lease| {
+                    lease.view.target.guest_id.as_deref() != Some(request.guest_id.as_str())
+                })
+                .ok_or(RelayError::new("permission_denied"))?;
                 Some((opener.view.origin.clone(), opener.identity.clone()))
             }
             _ => None,
@@ -483,6 +525,8 @@ impl Relay {
                 page_generation: None,
                 identity: identity.flatten(),
                 refs: Default::default(),
+                locator_refs: false,
+                cursors: Default::default(),
                 claim,
                 opener,
                 granted: Instant::now(),
@@ -500,17 +544,28 @@ impl Relay {
         validate_binding(&state, binding)?;
         let lease = state
             .leases
-            .get_mut(lease_id)
+            .get(lease_id)
             .ok_or(RelayError::new("lease_revoked"))?;
         if lease.view.target.device_id != binding.device_id
             || lease.generation != binding.generation
         {
             return Err(RelayError::new("permission_denied"));
         }
-        if lease.view.state == "pending" && Instant::now() >= lease.pending_until {
+        // Pending popups must still have the same active opener when they activate.
+        if lease.view.state == "pending"
+            && (Instant::now() >= lease.pending_until
+                || lease.opener.as_deref().is_some_and(|id| {
+                    active_opener(&state, id, binding, &lease.view.cutex_session_id).is_none()
+                }))
+        {
             revoke_lease(&mut state, lease_id, "lease_revoked");
+            self.changed.notify_all();
             return Err(RelayError::new("lease_revoked"));
         }
+        let lease = state
+            .leases
+            .get_mut(lease_id)
+            .ok_or(RelayError::new("lease_revoked"))?;
         lease.view.state = "active".into();
         lease.touched = Instant::now();
         let view = lease.view.clone();
@@ -571,6 +626,20 @@ impl Relay {
         Ok(())
     }
 }
+fn active_opener<'a>(
+    state: &'a State,
+    id: &str,
+    binding: &Binding<'_>,
+    session_id: &str,
+) -> Option<&'a Lease> {
+    state.leases.get(id).filter(|lease| {
+        lease.view.state == "active"
+            && lease.generation == binding.generation
+            && lease.view.target.device_id == binding.device_id
+            && lease.view.cutex_session_id == session_id
+    })
+}
+
 pub(crate) fn validate_binding<'a>(state: &'a State, binding: &Binding<'_>) -> Result<&'a Device> {
     let device = state
         .devices
@@ -617,6 +686,9 @@ pub(crate) fn revoke_lease(state: &mut State, id: &str, reason: &str) {
     );
     if let Some(lease) = state.leases.remove(id) {
         let device_id = &lease.view.target.device_id;
+        if let Some((_, tabs)) = state.devices.get_mut(device_id).and_then(|device| device.tab_observations.as_mut()) {
+            tabs.remove(id);
+        }
         let delivered = state
             .devices
             .get(device_id)
@@ -669,7 +741,7 @@ mod tests {
     fn identity() -> DesktopIdentity {
         DesktopIdentity {
             id: "client:test".into(),
-            valid: Arc::new(|| true),
+            valid: Arc::new(|| Ok(true)),
         }
     }
     #[test]
@@ -689,7 +761,7 @@ mod tests {
                     "identity I/O under state mutex"
                 );
                 called.fetch_add(1, Ordering::SeqCst);
-                flag.load(Ordering::SeqCst)
+                Ok(flag.load(Ordering::SeqCst))
             }),
         };
         let registration = relay
@@ -911,6 +983,49 @@ mod tests {
         assert!(parse::<GrantSource>(br#"{"kind":"popup","openerLeaseId":"bl-1","owner":true}"#).is_err());
     }
     #[test]
+    fn pending_popup_cannot_activate_after_opener_is_revoked() {
+        let r = Arc::new(Relay::new());
+        let i = identity();
+        let v = r.register(i.clone(), reg("d"), 10000, 30000).unwrap();
+        let b = binding(&i, &v);
+        let stream = r.attach(&b, None).unwrap();
+        stream.receiver.recv().unwrap();
+        let request = GrantRequest {
+            device_id: "d".into(),
+            guest_id: "opener".into(),
+            cutex_session_id: "cutex.s".into(),
+            title: "page".into(),
+            url: "http://localhost/".into(),
+            source: GrantSource::Owner {},
+        };
+        let opener = r.grant_checked(&b, request.clone(), "Agent".into()).unwrap();
+        r.activate(&b, &opener.lease_id).unwrap();
+        let before = Instant::now();
+        let child = r
+            .grant_checked(
+                &b,
+                GrantRequest {
+                    guest_id: "popup".into(),
+                    source: GrantSource::Popup {
+                        opener_lease_id: opener.lease_id.clone(),
+                    },
+                    ..request
+                },
+                "Agent".into(),
+            )
+            .unwrap();
+        assert_eq!(child.state, "pending");
+        r.owner_revoke(&b, &opener.lease_id).unwrap();
+        assert_eq!(
+            r.activate(&b, &child.lease_id).unwrap_err().code,
+            "lease_revoked"
+        );
+        assert!(!r.state.lock().unwrap().leases.contains_key(&child.lease_id));
+        assert!(r
+            .await_popup(&opener.lease_id, before, Duration::ZERO)
+            .is_none());
+    }
+    #[test]
     fn leases_ended_by_a_desktop_restart_say_so_to_the_agent() {
         use super::super::{auth::AgentContext, commands::AgentCommand};
         let r = Arc::new(Relay::new());
@@ -1022,6 +1137,8 @@ mod tests {
                 page_generation: None,
                 identity: None,
                 refs: Default::default(),
+                locator_refs: false,
+                cursors: Default::default(),
                 claim: None,
                 opener: None,
                 granted: now,
@@ -1177,13 +1294,54 @@ mod tests {
         assert!(state.leases.is_empty());
     }
     #[test]
+    fn auth266_sweep_preserves_active_lease_on_read_error_but_denies_access() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let relay = Arc::new(Relay::new());
+        let status = Arc::new(AtomicUsize::new(0));
+        let read = status.clone();
+        let desktop = DesktopIdentity {
+            id: "client:test".into(),
+            valid: Arc::new(move || match read.load(Ordering::SeqCst) {
+                0 => Ok(true),
+                1 => anyhow::bail!("unavailable"),
+                _ => Ok(false),
+            }),
+        };
+        let registration = relay.register(desktop.clone(), reg("d"), 10000, 30000).unwrap();
+        let binding = binding(&desktop, &registration);
+        let _stream = relay.attach(&binding, None).unwrap();
+        let grant = relay.grant_checked(&binding, GrantRequest {
+            device_id: "d".into(),
+            guest_id: "g".into(),
+            cutex_session_id: "cutex.s".into(),
+            title: "Page".into(),
+            url: "about:blank".into(),
+            source: GrantSource::Owner {},
+        }, "Agent".into()).unwrap();
+        relay.activate(&binding, &grant.lease_id).unwrap();
+        let now = Instant::now();
+        let sweep = |secs| relay.sweep(now + Duration::from_secs(secs), Duration::from_secs(30), Duration::ZERO);
+        status.store(1, Ordering::SeqCst);
+        sweep(2);
+        assert!(relay.check_binding(&binding).is_err());
+        assert!(relay.state.lock().unwrap().leases.contains_key(&grant.lease_id));
+        status.store(0, Ordering::SeqCst);
+        sweep(4);
+        relay.check_binding(&binding).unwrap();
+        status.store(2, Ordering::SeqCst);
+        sweep(6);
+        let state = relay.state.lock().unwrap();
+        assert!(state.devices.is_empty() && state.leases.is_empty());
+    }
+
+    #[test]
     fn stored_credential_revocation_is_rechecked_without_watch_tick() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let valid = Arc::new(AtomicBool::new(true));
         let validator = Arc::clone(&valid);
         let i = DesktopIdentity {
             id: "client:test".into(),
-            valid: Arc::new(move || validator.load(Ordering::SeqCst)),
+            valid: Arc::new(move || Ok(validator.load(Ordering::SeqCst))),
         };
         let r = Arc::new(Relay::new());
         let v = r.register(i.clone(), reg("d"), 10000, 30000).unwrap();

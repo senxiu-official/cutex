@@ -157,7 +157,7 @@ fn render(frame: &mut ratatui::Frame, model: &mut Model) {
         Paragraph::new(theme::tabs(PrimaryPanel::Jobs, frame.area().width)),
         areas[0],
     );
-    frame.render_widget(Paragraph::new(theme::heading("Cutex","Jobs")),areas[1]);
+    frame.render_widget(Paragraph::new(theme::heading(cutex::cli::CORE_PRODUCT,"Jobs")),areas[1]);
     let panes = theme::inspector_panes(areas[2], !model.hide_details);
     let (left, right) = panes.map(|(l, r)| (l, Some(r))).unwrap_or((areas[2], None));
     if !model.detail || right.is_some() {

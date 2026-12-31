@@ -433,7 +433,7 @@ fn private_peer_name_fixture() {
         .join(crate::config::paths::PRIVATE_HOME_MARKER)
         .is_file());
     let input = std::path::PathBuf::from(
-        std::env::var_os("CUTEX_PEER_NAME_FIXTURE").expect("fixture path"),
+        crate::config::env::var_os("CUTEX_PEER_NAME_FIXTURE").expect("fixture path"),
     );
     assert!(input
         .canonicalize()
@@ -484,6 +484,19 @@ fn private_peer_name_fixture() {
                 }
                 Ok((state,(),true))
             }).unwrap();
+            if let Some(session) = fixture["assistant"].as_str() {
+                let name = fixture["agents"].as_array().unwrap().iter()
+                    .find(|agent| agent["id"] == session).unwrap()["name"].as_str().unwrap();
+                let store = crate::personal_assistants::Store::open_default().unwrap();
+                let row = store.begin("owner", "seed-pa-contact", crate::personal_assistants::Config {
+                    name: name.into(),
+                    profile: "synthetic-profile".into(),
+                    home_instance_id: super::instance_id(),
+                    project_ids: Default::default(),
+                }, |_| Ok(())).unwrap();
+                store.bind(&row.id, session).unwrap();
+                std::fs::write(root.join("assistant-id"), &row.id).unwrap();
+            }
         } else if fixture["mode"] == "archive" {
             let path = crate::session::store::cutex_sessions_path().unwrap();
             crate::session::store::update_session_row(
@@ -577,6 +590,38 @@ fn private_peer_name_fixture() {
                 serde_json::to_vec_pretty(&output).unwrap(),
             )
             .unwrap();
+        } else if fixture["mode"] == "pa-tool" {
+            let store = crate::personal_assistants::Store::open_default().unwrap();
+            let result = crate::personal_assistants::tools::call(
+                &store, fixture["caller"].as_str().unwrap(), fixture["tool"].as_str().unwrap(), &fixture["args"],
+            ).unwrap();
+            std::fs::write(root.join("fixture-result.json"), serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        } else if fixture["mode"] == "pair-epoch" {
+            let peer = super::store::Store::open().unwrap().get(fixture["peer"].as_str().unwrap()).unwrap();
+            let result = peer.owner_pair_epoch.filter(|_| peer.owner_pair_confirmed);
+            std::fs::write(root.join("fixture-result.json"), serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        } else if fixture["mode"] == "peer-message" {
+            let repository = crate::management::v2::agent_bus_state::agent_bus_message_repository().unwrap();
+            let result = repository.peer_tell_by_external_id(
+                fixture["externalId"].as_str().unwrap(), fixture["peer"].as_str().unwrap(),
+                fixture["sender"].as_str().unwrap(), fixture["recipient"].as_str().unwrap(),
+            ).unwrap();
+            std::fs::write(root.join("fixture-result.json"), serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        } else if fixture["mode"] == "wake-turn" {
+            let repository = crate::management::v2::agent_bus_state::agent_bus_message_repository().unwrap();
+            let recipient = fixture["recipient"].as_str().unwrap();
+            let sender = fixture["sender"].as_str().unwrap();
+            let message = fixture["messageId"].as_str().unwrap();
+            let turn = fixture["turn"].as_str().unwrap();
+            repository.record_context_injected(recipient, message, turn).unwrap();
+            let depth = repository.wake_into_turn(sender, recipient, turn, None).unwrap().unwrap();
+            let asks = crate::asks::store::AskStore::open_default().unwrap();
+            asks.with_state(|state| {
+                state.presence.insert(recipient.into(), crate::asks::store::Presence {
+                    online: true, busy: false, turn_id: Some(turn.into()), ..Default::default()
+                });
+            }).unwrap();
+            std::fs::write(root.join("fixture-result.json"), serde_json::to_vec(&depth).unwrap()).unwrap();
         } else if fixture["mode"] == "message" {
             let repository =
                 crate::management::v2::agent_bus_state::agent_bus_message_repository().unwrap();
