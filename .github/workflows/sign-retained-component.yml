@@ -1,0 +1,199 @@
+# Sign and publish the original claude-r83 component archives once (0.3.0; docs/release/RUNBOOK.md,
+# "0.3.0 release order"). Build binaries stages them with fetch-retained-components.py, which needs
+# the published archives and their detached signatures; sign-and-upload.sh never signs them itself.
+#
+# The owner first creates the draft release component-claude-runtime-claude-r83, targeting the v0.3.0
+# commit, with exactly the two archives. This run, from the default branch only:
+#   1. checks the draft (one draft, that tag, the v0.3.0 commit, only the expected assets) and the
+#      archives against the SHA-256 pins in .github/ci/fetch-retained-components.py, before the key
+#      is loaded;
+#   2. signs both archives with the release key and verifies them with .github/ci/cutex-release.pub;
+#   3. dry_run (default): stops there, uploads and publishes nothing;
+#      otherwise uploads the two .minisig files to the draft, checks all four assets again, publishes
+#      the release with latest=false, checks that /releases/latest did not move, and downloads the
+#      published files anonymously to verify them once more.
+name: Sign retained component
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: check and sign in the runner, upload and publish nothing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sign-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sign:
+    if: github.repository == 'senxiu-official/tethys-une-core' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 30
+    env:
+      TAG: component-claude-runtime-claude-r83
+      COMPONENT: claude-runtime
+      VERSION: claude-r83
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install minisign
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign
+          minisign -v
+      - name: Check the draft and the pinned archives before loading the key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/retained"
+          mkdir -p "$work"
+          python3 - "$work" <<'PY'
+          import hashlib, json, os, re, runpy, subprocess, sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          repo, tag = os.environ["GITHUB_REPOSITORY"], os.environ["TAG"]
+          component, version = os.environ["COMPONENT"], os.environ["VERSION"]
+
+          def gh(*args, out=None):
+              return subprocess.run(["gh", *args], check=True, stdout=out or subprocess.PIPE).stdout
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          pins = {}
+          for name, ver, platform, _commit, digest, size, _sig, _prov in runpy.run_path(
+                  ".github/ci/fetch-retained-components.py", run_name="pins")["PACKAGES"]:
+              if (name, ver) == (component, version):
+                  pins[f"{tag}-{platform}.tar.gz"] = (digest, size)
+          if len(pins) != 2:
+              fail(f"expected two pinned {component} {version} archives, found {sorted(pins)}")
+
+          releases = [r for page in json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
+                      for r in page if r["tag_name"] == tag]
+          if len(releases) != 1:
+              fail(f"expected exactly one release {tag}, found {len(releases)}")
+          rel = releases[0]
+          if not rel["draft"]:
+              fail(f"{tag} is already published; this workflow only finishes a draft")
+          ref = json.loads(gh("api", f"repos/{repo}/git/ref/tags/v0.3.0"))["object"]
+          if ref["type"] != "commit":
+              fail("tag v0.3.0 is not a lightweight commit tag")
+          if rel["target_commitish"] != ref["sha"]:
+              fail(f"the draft targets {rel['target_commitish']}, not the v0.3.0 commit {ref['sha']}")
+
+          assets = {a["name"]: a for a in rel["assets"]}
+          sigs = {n + ".minisig" for n in pins}
+          if not (set(pins) <= set(assets) <= set(pins) | sigs):
+              fail(f"the draft must hold exactly the two archives (and, on a retry, their signatures): {sorted(assets)}")
+          for name, (digest, size) in sorted(pins.items()):
+              a = assets[name]
+              path = work / name
+              with path.open("xb") as f:
+                  gh("api", f"repos/{repo}/releases/assets/{a['id']}", "-H", "Accept: application/octet-stream", out=f)
+              got = hashlib.sha256(path.read_bytes()).hexdigest()
+              if got != digest or a.get("digest") != "sha256:" + digest or (size is not None and path.stat().st_size != size):
+                  fail(f"{name} is {got}, not the pinned original {digest}")
+              print(f"{name}: {got} (pinned original)")
+          (work / "release.json").write_text(json.dumps({"id": rel["id"], "existing": sorted(set(assets) & sigs)}) + "\n")
+          PY
+      - name: Write the signing key
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$MINISIGN_SECRET_KEY" ] || { echo "::error::secret MINISIGN_SECRET_KEY is not set"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/minisign-retained.key"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          line=$(sed -n 2p "$key")
+          [ -n "$line" ] && echo "::add-mask::$line"
+          head -n 1 "$key" | grep -q '^untrusted comment: ' || { echo "::error::invalid minisign key file"; exit 1; }
+      - name: Sign and verify with the public key
+        env:
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          password="$MINISIGN_PASSWORD"
+          [ -n "$password" ] || { echo "::error::signing passphrase missing"; exit 1; }
+          unset MINISIGN_PASSWORD
+          key="$RUNNER_TEMP/minisign-retained.key"
+          cd "$RUNNER_TEMP/retained"
+          files=("$TAG-linux-x64.tar.gz" "$TAG-windows-x64.tar.gz")
+          # Same stdin/SIGPIPE handling as the release signer.
+          ( trap '' PIPE; printf '%s\n' "$password" 2> /dev/null || true ) | minisign -S -s "$key" -m "${files[@]}"
+          unset password
+          rm -f "$key"
+          for f in "${files[@]}"; do
+            minisign -V -q -p "$GITHUB_WORKSPACE/.github/ci/cutex-release.pub" -m "$f"
+            echo "$f.minisig verifies with .github/ci/cutex-release.pub"
+          done
+      - name: Upload the signatures and publish (not latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/retained"
+          files=("$TAG-linux-x64.tar.gz" "$TAG-windows-x64.tar.gz")
+          before="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          if [ "$DRY_RUN" != false ]; then
+            {
+              echo "### Dry run: nothing uploaded or published"
+              echo "Both archives match their pins and their new signatures verify with cutex-release.pub."
+              echo '```'
+              for f in "${files[@]}"; do echo "gh release upload $TAG -R $GITHUB_REPOSITORY $f.minisig"; done
+              echo "gh release edit $TAG -R $GITHUB_REPOSITORY --draft=false --latest=false"
+              echo '```'
+              echo "/releases/latest is $before and must stay so."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # A retry may find signatures from an earlier attempt in the draft: keep them only if they verify.
+          for f in "${files[@]}"; do
+            if python3 -c 'import json,sys; sys.exit(0 if sys.argv[1] in json.load(open("release.json"))["existing"] else 1)' "$f.minisig"; then
+              mkdir -p existing
+              gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$f.minisig" -D existing
+              minisign -V -q -p "$GITHUB_WORKSPACE/.github/ci/cutex-release.pub" -m "$f" -x "existing/$f.minisig"
+              echo "$f.minisig: already in the draft and verifies; not uploaded again"
+            else
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "$f.minisig"
+            fi
+          done
+          rm -rf check && mkdir check
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D check
+          [ "$(ls check | wc -l)" = 4 ] || { echo "::error::the draft does not hold exactly four files"; ls check; exit 1; }
+          for f in "${files[@]}"; do
+            cmp "$f" "check/$f"
+            minisign -V -q -p "$GITHUB_WORKSPACE/.github/ci/cutex-release.pub" -m "check/$f" -x "check/$f.minisig"
+          done
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest=false
+          after="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          [ "$after" = "$before" ] || { echo "::error::/releases/latest moved from $before to $after"; exit 1; }
+          rm -rf public && mkdir public
+          for f in "${files[@]}" "${files[@]/%/.minisig}"; do
+            curl -fsSL -o "public/$f" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$f"
+          done
+          for f in "${files[@]}"; do
+            cmp "$f" "public/$f"
+            minisign -V -q -p "$GITHUB_WORKSPACE/.github/ci/cutex-release.pub" -m "public/$f" -x "public/$f.minisig"
+          done
+          echo "### $TAG published (not latest; /releases/latest is still $after); anonymous download verified" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Delete the signing key and temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/minisign-retained.key" "$RUNNER_TEMP/retained"

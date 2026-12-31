@@ -5,7 +5,7 @@
   "sourceCommit": null,
   "sourceCommitNote": "withheld: kept in the private export record next to the export directory",
   "license": "Apache-2.0",
-  "fileCount": 2475,
+  "fileCount": 2476,
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -246,6 +246,11 @@
       "path": ".github/workflows/sign-release.yml",
       "sha256": "9b57ef14ac0d199daabfb3bde65542486fc0972bd93680bccf2d9e3dbecc051d",
       "size": 14535
+    },
+    {
+      "path": ".github/workflows/sign-retained-component.yml",
+      "sha256": "48816f7d4170d48ce12373117d46149636f0301bde2837ea7140e8774b257c4a",
+      "size": 9956
     },
     {
       "path": ".github/workflows/upgrade-e2e.yml",
