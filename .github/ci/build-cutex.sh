@@ -124,9 +124,10 @@ done
   --out "$(winpath "$stage/THIRD_PARTY_NOTICES.md")"
 chmod 0644 "$stage/LICENSE" "$stage/NOTICE" "$stage/THIRD_PARTY_NOTICES.md"
 line="$("$stage/cutex$exe" --version)"
-expected_line="cutex $release ($release, ${commit:0:7})"
-if [ "$line" != "$expected_line" ]; then
-  echo "expected '$expected_line' from cutex --version, got '$line'" >&2
+# 0.3.0 renamed the program in its own output (`tethys-une-core 0.3.0 (...)`); older sources print `cutex`.
+expected_tail="$release ($release, ${commit:0:7})"
+if [ "$line" != "tethys-une-core $expected_tail" ] && [ "$line" != "cutex $expected_tail" ]; then
+  echo "expected 'tethys-une-core $expected_tail' (or 'cutex $expected_tail') from cutex --version, got '$line'" >&2
   exit 1
 fi
 echo "$line"

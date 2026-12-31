@@ -5,7 +5,7 @@
   "sourceCommit": null,
   "sourceCommitNote": "withheld: kept in the private export record next to the export directory",
   "license": "Apache-2.0",
-  "fileCount": 2474,
+  "fileCount": 2475,
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -19,8 +19,8 @@
     },
     {
       "path": ".github/ci/build-cutex.sh",
-      "sha256": "07fc546c0048874b201f96b7ddb62cdd665f9cd19d20b5ab13b5d9d8592f7dd8",
-      "size": 10119
+      "sha256": "68966c2c978f364ff2eedde14bad160c462789d7d90de002f41b23a3b7b6c175",
+      "size": 10322
     },
     {
       "path": ".github/ci/component-e2e-pythons.sh",
@@ -131,6 +131,11 @@
       "path": ".github/ci/release-meta/0.2.9.json",
       "sha256": "49bb6aae05625a63622c28947df17d9473028eae46e400f83444b3110b2facff",
       "size": 4391
+    },
+    {
+      "path": ".github/ci/release-meta/0.3.0.json",
+      "sha256": "c062959608a1690751bc52bca512d20044b233a3a66032a3e9c92a7861fc90b9",
+      "size": 6371
     },
     {
       "path": ".github/ci/release-meta/capabilities-0.1.0.json",
