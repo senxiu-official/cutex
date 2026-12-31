@@ -45,7 +45,7 @@ impl Host for Predecessor<'_> {
         self.host.start_fenced_with(self.exec, self)
     }
     fn wait_ready(&self, _: Duration) -> Result<()> {
-        self.verify_binding("0.3.0")
+        self.verify_binding("0.3.1")
     }
     fn verify_binding(&self, release: &str) -> Result<()> {
         let task = task::verify(self.layout, &self.name, self.exec)?;
@@ -136,8 +136,8 @@ pub(in crate::upgrade) fn interrupt(
 ) -> Result<()> {
     let mut run = Run::new(
         RunKind::Apply,
-        "0.3.0",
         "0.3.1",
+        "0.3.2",
         Mode::Full,
         MigrationClass::ReloadSafe,
         60,

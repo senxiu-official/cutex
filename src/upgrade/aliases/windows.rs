@@ -542,7 +542,7 @@ fn windows_fresh_hard_links_reverse_swap_rollback_and_uninstall() -> Result<()> 
     with_test_home(&root.0, || {
         let layout = Layout::at(root.0.join("install"));
         let switch = |i: usize| -> Result<()> {
-            let version = ["0.3.0", "0.3.1"][i];
+            let version = ["0.3.1", "0.3.2"][i];
             let release = layout.release_dir(version);
             fs::create_dir_all(&release)?;
             fs::create_dir_all(layout.bin_dir())?;

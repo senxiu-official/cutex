@@ -2343,14 +2343,14 @@ pub enum UpgradeCommand {
     },
     /// Activate the staged release (waits for idle agents; never interrupts a turn)
     ///
-    /// If the runner exits during a reversible 0.3.0 to 0.3.1 program switch,
+    /// If the runner exits during a reversible 0.3.1 to 0.3.2 program switch,
     /// bootstrap can recover the same run automatically while following it.
     /// Check upgrade status first. If both processes have exited and the
-    /// same switch is still pending, run this with the 0.3.1 executable.
+    /// same switch is still pending, run this with the 0.3.2 executable.
     ///
-    /// tethys-une-core upgrade apply 0.3.1
+    /// tethys-une-core upgrade apply 0.3.2
     ///
-    /// Recovery rolls back to 0.3.0 even if 0.3.1 already serves requests.
+    /// Recovery rolls back to 0.3.1 even if 0.3.2 already serves requests.
     /// Check the run's displaced/ directory for data moved aside.
     Apply {
         release: Option<String>,

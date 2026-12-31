@@ -5,8 +5,8 @@ use cutex::upgrade::state::{Run, RunKind};
 fn interrupted(phase: Phase) -> Run {
     let mut run = Run::new(
         RunKind::Apply,
-        "0.3.0",
         "0.3.1",
+        "0.3.2",
         Mode::Full,
         MigrationClass::RollbackSafe,
         60,

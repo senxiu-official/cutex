@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn managed_detection_rejects_either_stable_program_drifting_from_the_release() {
         let environment = Environment::new();
-        let release = "0.3.1";
+        let release = "0.3.2";
         let pair = crate::upgrade::program_pair::ProgramPair::for_release(release).unwrap();
         for name in pair.names() {
             let layout = installed_layout(release, 0);

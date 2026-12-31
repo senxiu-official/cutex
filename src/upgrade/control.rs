@@ -1533,7 +1533,7 @@ mod tests {
         let (layout, _, root) = staged_setup(MigrationClass::RollbackSafe);
         // A legacy run without an identity reservation reaches reconciliation.
         let mut run = Run::new(
-            RunKind::Apply, "0.3.0", "0.3.1", Mode::Full,
+            RunKind::Apply, "0.3.1", "0.3.2", Mode::Full,
             MigrationClass::RollbackSafe, 60, PackageRun::None,
         );
         run.enter(Phase::Swapping, None);
@@ -1543,7 +1543,7 @@ mod tests {
         prior.run_id.push_str("-prior");
         assert!(reconcile_lost_run_with(&auth, &layout, Some(&prior)).is_none());
         let mut changed = run.clone();
-        changed.to_release = "0.3.2".into();
+        changed.to_release = "0.3.3".into();
         assert!(reconcile_lost_run_with(&auth, &layout, Some(&changed)).is_none());
         assert_eq!(active_run(&layout, &run.run_id).unwrap(), run);
         assert!(state::history(&layout, 1).is_empty());

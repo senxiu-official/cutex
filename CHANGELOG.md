@@ -1,4 +1,8 @@
-## 0.3.0 "Everflow"
+## 0.3.1 "Everflow"
+
+0.3.1 is the first public release of TethysUNE Core 0.3. Version 0.3.0 was prepared but never released: its files are on the Releases page, but no update channel ever offered it, and it should not be installed. 0.3.1 contains everything below.
+
+0.3.1 是 TethysUNE Core 0.3 的首个公开版本。0.3.0 已准备好但从未发布：发布页上有它的文件，但没有任何更新渠道提供过它，请不要安装。下面列出的内容都包含在 0.3.1 里。
 
 ### Added
 
@@ -20,13 +24,13 @@
   删除普通会话后，若其 Native 目录不再被引用且没有剩余的生成图片或历史，cutex 会自动回收该目录；存储清理还可按类别预览 Native 缓存和较早回退的备份，确认后再删除。
 - Personal assistants receive authorized messages from agents and from assistants on your paired hosts, an offline assistant is started to read them, and a pairing between two of your own hosts can be upgraded in place with consent on both hosts or have its own-host settings reverted.
   个人助理可以接收来自智能体和配对主机上其他个人助理的已授权消息，离线的个人助理会被启动来读取；两台自有主机之间的配对可在双方同意后原地升级，也可撤销已应用的自有主机设置。
-- For desktops too old to upgrade the backend themselves, a bootstrap installer for Windows x64 and Linux x64 (systemd user services) installs cutex 0.3.0 on a host without cutex data (the backend only, not the Codex runtime or the desktop) or upgrades a managed install on the release channel; it is signed with minisign, not with a Windows code signature, so verify its `.minisig` before running it and expect a SmartScreen prompt on Windows.
-  为桌面版本太旧、无法在应用内升级后端的用户新增引导安装器（Windows x64、使用 systemd 用户服务的 Linux x64）：在还没有 cutex 数据的主机上安装 cutex 0.3.0（只装后端，不装 Codex 运行时和桌面），或升级 release 通道上的托管安装；它使用 minisign 签名，没有 Windows 代码签名，运行前请先验证 `.minisig`，Windows 上会出现 SmartScreen 提示。
+- For desktops too old to upgrade the backend themselves, a bootstrap installer for Windows x64 and Linux x64 (systemd user services) installs TethysUNE Core 0.3.1 on a host without cutex data (the backend only, not the Codex runtime or the desktop) or upgrades a managed install on the release channel when the upgrade can be rolled back; it refuses a one-way upgrade, which includes every upgrade from 0.2.x, so update those hosts in the desktop's Settings › Updates › Host backend updates or with `cutex upgrade apply --confirm-one-way 0.3.1`. It is signed with minisign, not with a Windows code signature, so verify its `.minisig` before running it and expect a SmartScreen prompt on Windows.
+  为桌面版本太旧、无法在应用内升级后端的用户新增引导安装器（Windows x64、使用 systemd 用户服务的 Linux x64）：在还没有 cutex 数据的主机上安装 TethysUNE Core 0.3.1（只装后端，不装 Codex 运行时和桌面），或在可回退时升级 release 通道上的托管安装；它拒绝单向升级，而从 0.2.x 升级都是单向的，这类主机请在桌面的「设置 › 更新 › 主机后端更新」中升级，或运行 `cutex upgrade apply --confirm-one-way 0.3.1`。它使用 minisign 签名，没有 Windows 代码签名，运行前请先验证 `.minisig`，Windows 上会出现 SmartScreen 提示。
 - When an API key is added, the host can check it before it is saved and show the provider's balance when the provider reports one; a custom gateway is checked only at a public HTTPS address it reaches without a proxy.
   添加 API key 时，主机可在保存前验证密钥，服务商提供余额时一并显示；自定义网关只在无需代理即可访问的公开 HTTPS 地址上验证。
 
-- The backend is now called TethysUNE Core. After installation, `tethys-une-core` runs the same installation as `cutex` (existing `cutex` commands and scripts keep working without a warning), and an optional short command `tethys1` is added when that name is free. Fresh installs use the data directory `~/.tethys-une` (Windows `%USERPROFILE%\.tethys-une`) and `TETHYS_UNE_HOME`; upgrades keep `~/.cutex`, `CUTEX_HOME`, the existing services and the scheduled task. The program files, release asset names and MCP keys keep their `cutex` names in 0.3.0.
-  后端更名为 TethysUNE Core。安装后，`tethys-une-core` 与 `cutex` 运行同一套安装（原有的 `cutex` 命令和脚本继续可用，不提示弃用）；名字未被占用时还会加一个可选的短命令 `tethys1`。全新安装使用数据目录 `~/.tethys-une`（Windows 为 `%USERPROFILE%\.tethys-une`）和 `TETHYS_UNE_HOME`；升级则保留 `~/.cutex`、`CUTEX_HOME`、原有服务和计划任务。0.3.0 的程序文件、发布资产名和 MCP 键仍沿用 `cutex`。
+- The backend is now called TethysUNE Core. After installation, `tethys-une-core` runs the same installation as `cutex` (existing `cutex` commands and scripts keep working without a warning), and an optional short command `tethys1` is added when that name is free. Fresh installs use the data directory `~/.tethys-une` (Windows `%USERPROFILE%\.tethys-une`) and `TETHYS_UNE_HOME`; upgrades keep `~/.cutex`, `CUTEX_HOME`, the existing services and the scheduled task. The program files, release asset names and MCP keys keep their `cutex` names in 0.3.1.
+  后端更名为 TethysUNE Core。安装后，`tethys-une-core` 与 `cutex` 运行同一套安装（原有的 `cutex` 命令和脚本继续可用，不提示弃用）；名字未被占用时还会加一个可选的短命令 `tethys1`。全新安装使用数据目录 `~/.tethys-une`（Windows 为 `%USERPROFILE%\.tethys-une`）和 `TETHYS_UNE_HOME`；升级则保留 `~/.cutex`、`CUTEX_HOME`、原有服务和计划任务。0.3.1 的程序文件、发布资产名和 MCP 键仍沿用 `cutex`。
 - An opt-in quota guard for Claude subscription agents pauses an agent at its next tool call when its account reaches the agent's threshold (default 98%) of the 5-hour window, and resumes it after that window resets; weekly windows never trip it. While the agent is paused, a light request every 50 minutes keeps its prompt cache warm (on by default once the guard is on), and its running subagents stop at their next tool call. With the Claude runtime in this release set, the guard reads the 5-hour window while a guarded agent is in a turn, and otherwise from the stored usage reading.
   新增可选的额度守卫，适用于 Claude 订阅账号的智能体：账号用量达到该智能体设定的 5 小时窗口阈值（默认 98%）时，智能体会在下一次工具调用时暂停，等这个窗口重置后再恢复；周窗口不会触发。暂停期间每 50 分钟发一次轻量请求保持提示缓存（开启守卫后默认开启），正在运行的子智能体会在下一次工具调用时停止。配合本发布组合中的 Claude 运行时，守卫在受守护的智能体执行一轮时读取 5 小时窗口，其他时候使用已保存的用量读数。
 - When the owner allows it in an assistant's settings, a personal assistant can work with the agendas, memos and recurring schedules of the projects in its scope, change the settings, runtime and pause state of members there and rename them, and read the host's backend update status. Permanently deleting a memo or a schedule waits for the owner's approval. An assistant reads the quota of every local account by default, and the owner can exclude accounts.
@@ -68,6 +72,10 @@
 
 ### Fixed
 
+- On Linux hosts with systemd user services, upgrades, new installs and `service` commands no longer stop with `missing EnvironmentFiles`: systemd leaves that line out when the list is empty, and TethysUNE Core now treats a missing line as an empty list.
+  在使用 systemd 用户服务的 Linux 主机上，升级、全新安装和 `service` 命令不再因 `missing EnvironmentFiles` 中止：列表为空时 systemd 不输出这一行，TethysUNE Core 现在把缺少这一行视为空列表。
+- On Fedora and other distributions that ship a drop-in for every user service, service mode is no longer refused: a `*.conf` file directly in a type-level `service.d` directory is allowed when it and every directory above it are owned by root and not writable by group or others. Drop-ins for the TethysUNE Core units themselves, symbolic links and anything a user can write are still refused, the error names the drop-in, and every verified service property is still checked.
+  在 Fedora 等为所有用户服务提供 drop-in 的发行版上，不再拒绝服务模式：类型级 `service.d` 目录里的 `*.conf` 文件，只要它和上面每一级目录都归 root 所有、组和其他用户不可写，就允许。TethysUNE Core 自身服务单元的 drop-in、符号链接以及用户可写的文件仍会被拒绝，报错会点名该 drop-in；所有被核对的服务属性照常检查。
 - On Linux, securing the notes, owner pins and several other databases no longer drops SQLite's locks, which could let two writers use the same database at once.
   在 Linux 上，为笔记、主人置顶等数据库设置私有权限时不再丢失 SQLite 锁；此前可能导致两个写入方同时使用同一数据库。
 - Kimi accounts stay signed in after a failed or concurrent token refresh, unless Kimi itself rejects the refresh token.
@@ -103,12 +111,18 @@
   `tethys-une-core service install` 和新安装会在默认实例的服务单元里清除 `TETHYS_UNE_HOME` 和 `CUTEX_HOME`，因此通过 systemd 用户环境（environment.d）或 launchd 指定的数据目录不再对服务生效；需要别的目录时请使用独立实例。
 - Before rolling back to 0.2.10 or earlier, let pending merged service-change notices be delivered, and keep a consistent offline backup of the data directory from before the update.
   回滚到 0.2.10 或更早版本前，请先让待投递的合并服务变更通知送达；升级前请保留数据目录完整一致的离线备份。
+- On Fedora, masking `10-timeout-abort.conf` with a symbolic link to `/dev/null` in `/etc/systemd/user/service.d/` makes service mode refuse to install or start, and the error names that path; remove the mask.
+  在 Fedora 上，如果在 `/etc/systemd/user/service.d/` 里用指向 `/dev/null` 的符号链接屏蔽了 `10-timeout-abort.conf`，服务模式会拒绝安装或启动，报错会点名这个路径；请删除这个屏蔽链接。
+- After a refused `service install`, fix the reported cause, then run `cutex service uninstall` and `cutex service install`. Running `service install` again reports success but leaves the services not enabled.
+  `service install` 被拒后，先处理报错指出的原因，再依次运行 `cutex service uninstall` 和 `cutex service install`。直接再次运行 `service install` 会显示成功，但服务没有启用。
+- Install and manage service mode on the host itself, not inside a container or a rootless user namespace, where file ownership cannot be checked.
+  请在主机本身上安装和管理服务模式，不要在容器或无 root 的用户命名空间里操作，那里无法核对文件所有者。
 
 ### Upgrade notes
 
-Back up the data directory offline before updating. After the update, `tethys-une-core` and `cutex` both work, and an existing installation keeps its data directory, service names and scheduled task. New sessions default to Native 0.177.3-r86 and Claude runtime claude-r83. By default, after an in-app full upgrade, idle agents on an older runtime are moved to the new one in small batches; existing agents keep their runtime only when Settings › Updates › Host backend updates › Upgrade existing agents is set to Don't upgrade, or when the bootstrap installer performs the upgrade.
+Back up the data directory offline before updating. Every update from 0.2.x to 0.3.1 is one-way: confirm it by typing the release name in Settings › Updates › Host backend updates, or run `cutex upgrade apply --confirm-one-way 0.3.1`; returning to 0.2.x requires restoring that backup. After the update, `tethys-une-core` and `cutex` both work, and an existing installation keeps its data directory, service names and scheduled task. New sessions default to Native 0.177.3-r86 and Claude runtime claude-r83. By default, after an in-app full upgrade, idle agents on an older runtime are moved to the new one in small batches; existing agents keep their runtime only when Settings › Updates › Host backend updates › Upgrade existing agents is set to Don't upgrade, or when the bootstrap installer performs the upgrade.
 
-升级前请离线备份数据目录。升级后 `tethys-une-core` 和 `cutex` 都可以使用，已有安装保留原数据目录、服务名和计划任务。新会话默认使用 Native 0.177.3-r86 和 Claude 运行时 claude-r83。默认情况下，应用内完整升级后，运行时版本落后的空闲智能体会分批换到新运行时；只有在「设置 › 更新 › 主机后端更新 › 升级已有智能体」选择「不自动升级」，或用引导安装器升级时，已有智能体才保留原运行时。
+升级前请离线备份数据目录。从 0.2.x 升级到 0.3.1 都是单向的：请在「设置 › 更新 › 主机后端更新」中输入版本名确认，或运行 `cutex upgrade apply --confirm-one-way 0.3.1`；退回 0.2.x 须恢复这份备份。升级后 `tethys-une-core` 和 `cutex` 都可以使用，已有安装保留原数据目录、服务名和计划任务。新会话默认使用 Native 0.177.3-r86 和 Claude 运行时 claude-r83。默认情况下，应用内完整升级后，运行时版本落后的空闲智能体会分批换到新运行时；只有在「设置 › 更新 › 主机后端更新 › 升级已有智能体」选择「不自动升级」，或用引导安装器升级时，已有智能体才保留原运行时。
 
 ## 0.2.10 "Beautiful World"
 

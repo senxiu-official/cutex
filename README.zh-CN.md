@@ -26,9 +26,9 @@ DeepSeek Harness、Google Antigravity。后台服务保存所有状态：智能�
 后端支持 Linux x64 和 Windows x64 主机。在 macOS 上，TethysUNE 桌面端连接运行在 Windows 或 Linux 上的 TethysUNE Core 主机。
 可选的 Job Service（长时间作业和 NCI 远程作业）只能装在 Linux 主机上。
 
-本文对应 0.3.0「Everflow」发布组合（TethysUNE 桌面端 0.3.0，TethysUNE Core 0.3.0）。
+本文对应 0.3.1「Everflow」发布组合（TethysUNE 桌面端 0.3.1，TethysUNE Core 0.3.1）。桌面端和 TethysUNE Core 的 0.3.0 都已准备但从未发布，由 0.3.1 取代。
 
-## 0.3.0 的命令
+## 0.3.1 的命令
 
 安装后使用 `tethys-une-core`。旧脚本里的 `cutex` 继续可用，不会提示弃用。
 两者指向同一套安装，参数、工作目录、退出码和中断行为都保持一致。
@@ -110,10 +110,10 @@ cute-codex、可选组件和桌面端，人照着做或者交给编程助手执�
 **[AGENT-INSTALL.md](https://github.com/senxiu-official/tethys-une/blob/release/docs/install/AGENT-INSTALL.md)**
 （在 tethys-une 仓库里，英文）
 
-**签名引导安装器（全新安装）。** `cutex-0.3.0` 发布附带 `cutex-bootstrap-windows-x64.exe` 和
+**签名引导安装器（全新安装）。** `cutex-0.3.1` 发布附带 `cutex-bootstrap-windows-x64.exe` 和
 `cutex-bootstrap-linux-x64`（各带 `.minisig`）时可以使用，适用于 Windows，以及使用 systemd 用户服务的 Linux。在还没有后端数据的主机上，
 它会装上托管的 TethysUNE Core 并启动服务；它不安装桌面端，也不安装 Codex 运行时。主机上已有后端数据、又不是托管安装时，它会拒绝安装，
-所以手动部署的主机继续用原有方式升级。在使用 `release` 通道的旧版托管安装上，它会改为把后端完整升级到自己的版本（新会话默认使用新的 Codex 运行时，已安装的组件随之更新），只是不把已有智能体换到新运行时。运行前先验证 `.minisig`（见下），并在主机本机、用将要拥有这套安装的账户运行
+所以手动部署的主机继续用原有方式升级。在使用 `release` 通道的旧版托管安装上，它会改为把后端完整升级到自己的版本（新会话默认使用新的 Codex 运行时，已安装的组件随之更新），只是不把已有智能体换到新运行时；但只在这次升级可以回退时才做：遇到单向升级，它在改动任何东西之前就拒绝，而从 0.2.x 升到 0.3.1 都是单向的。这类主机请在桌面端的「设置 › 更新 › 主机后端更新」中输入版本名确认升级，或在主机上运行 `cutex upgrade apply --confirm-one-way 0.3.1`。运行前先验证 `.minisig`（见下），并在主机本机、用将要拥有这套安装的账户运行
 （安装指南 B.2a 节）。
 
 **发布的二进制。** 每个[后端发布版本](https://github.com/senxiu-official/tethys-une-core/releases)都附有
@@ -126,7 +126,7 @@ minisign -Vm <文件> -P RWRH9INhAb2gACJAg/h5EBjbudos2LXj6K+5hRBEGeVLDKaKzE+FICm
 ```
 
 Linux 和 Windows 可按指南 B 节设置托管安装，之后通过 `tethys-une-core upgrade` 或桌面端的「设置 › 更新 › 主机后端更新」更新。本发布组合：TethysUNE Core
-0.3.0，配套 cute-codex Native 0.177.3-r86；可选组件 Claude 运行时 claude-r83 和
+0.3.1，配套 cute-codex Native 0.177.3-r86；可选组件 Claude 运行时 claude-r83 和
 Job Service 0.1.5。Windows 和 macOS 的桌面应用没有用付费证书做代码签名，第一次启动时 Windows SmartScreen 和 macOS Gatekeeper
 会提示（指南写了该点哪里）；这里的命令行程序不受影响。
 
@@ -134,13 +134,13 @@ Job Service 0.1.5。Windows 和 macOS 的桌面应用没有用付费证书做代
 工具链（安装指南第 4 节）：
 
 ```sh
-git clone --branch v0.3.0 https://github.com/senxiu-official/tethys-une-core.git cutex
+git clone --branch v0.3.1 https://github.com/senxiu-official/tethys-une-core.git cutex
 cd cutex
 cargo +<工具链> build --locked --release --bin cutex --bin cutex-mcp
 ./target/release/cutex --version
 ```
 
-0.3.0 保留原有 Cargo 构建目标和程序文件名。安装命令入口前，直接运行构建出的文件。请配套使用同一版本的两个文件。
+0.3.1 保留原有 Cargo 构建目标和程序文件名。安装命令入口前，直接运行构建出的文件。请配套使用同一版本的两个文件。
 `cutex` 是后台服务、命令行和 TUI，`cutex-mcp` 是智能体使用的 MCP 服务。之后的步骤（数据目录、
 `tethys-une-core service install`，以及智能体运行所需的 cute-codex 或其他智能体程序）见安装指南。
 
@@ -148,7 +148,7 @@ cargo +<工具链> build --locked --release --bin cutex --bin cutex-mcp
 即可安装 Claude 运行时。在 Linux 上需要长时间作业时，运行 `tethys-une-core component install job-service`。
 也可以在桌面端点击「安装」。
 
-**桌面下载。** TethysUNE 0.3.0 的桌面包仍叫 `cutex-desktop-0.3.0-*`。
+**桌面下载。** TethysUNE 0.3.1 的桌面包仍叫 `cutex-desktop-0.3.1-*`。
 桌面程序也可能叫 `cutex` 或 `cutex.exe`（macOS 上为 `Cutex.app`）。运行命令前请核对安装路径。
 
 ## 运行模型
@@ -193,7 +193,7 @@ cargo +<工具链> build --locked --release --bin cutex --bin cutex-mcp
 
 ## 现状
 
-0.3.0「Everflow」是测试版。作者每天都在用，但其他用户还不多。
+0.3.1「Everflow」是测试版。作者每天都在用，但其他用户还不多。
 
 - **远程访问默认在你自己的网络里。** 接口默认只监听本机回环地址。访问其他机器请通过 SSH 或你信任的私有 tailnet，
   不要把管理接口或智能体总线的端口暴露到公网。
@@ -201,8 +201,9 @@ cargo +<工具链> build --locked --release --bin cutex --bin cutex-mcp
 - **升级。** 托管安装（`tethys-une-core service install`，或发布附带时用签名引导安装器装的）通过桌面端的「设置 › 更新 › 主机后端更新」或 `tethys-une-core upgrade` 应用签名的发布版本
   （见 [docs/backend-upgrade.md](docs/backend-upgrade.md)），已安装的可选组件随之更新。旧版托管安装上这种更新不能用或失败、
   而新版本附带签名引导安装器时，可以用它做同样的完整升级，只是已有智能体不会换到新运行时。
-  如果切换到 0.3.1 时中断，请先查看[恢复步骤](docs/backend-upgrade.md#interrupted-switch-from-030-to-031)。
-  即使 0.3.1 已经开始服务，恢复时也可能回滚到 0.3.0。
+  引导安装器拒绝单向升级，从 0.2.x 升到 0.3.1 都是单向的：这类主机请用桌面端的更新（输入版本名确认），或运行 `cutex upgrade apply --confirm-one-way 0.3.1`。
+  如果切换到 0.3.2 时中断，请先查看[恢复步骤](docs/backend-upgrade.md#interrupted-switch-from-031-to-032)。
+  即使 0.3.2 已经开始服务，恢复时也可能回滚到 0.3.1。
   手动部署的主机继续用原有方式升级；从源码构建的安装也可以继续从源码升级。
 - **第三方智能体程序。** Claude Code、Kimi Code、Google Antigravity 等第三方智能体程序的遥测，TethysUNE Core 无法验证，因此不会显示为已关闭。
   见[已知问题](docs/KNOWN-ISSUES.md)。

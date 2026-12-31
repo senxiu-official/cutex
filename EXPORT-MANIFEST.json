@@ -1,11 +1,11 @@
 {
   "project": "cutex",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "exportDate": "2026-12-31",
   "sourceCommit": null,
   "sourceCommitNote": "withheld: kept in the private export record next to the export directory",
   "license": "Apache-2.0",
-  "fileCount": 2476,
+  "fileCount": 2477,
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -138,6 +138,11 @@
       "size": 6371
     },
     {
+      "path": ".github/ci/release-meta/0.3.1.json",
+      "sha256": "e83103b43fcd1034f42b11b57beb458650db9a0349d38213739bc676b4398736",
+      "size": 6756
+    },
+    {
       "path": ".github/ci/release-meta/capabilities-0.1.0.json",
       "sha256": "f83570231bb57bb445e8b1c3bf790f3133ab809871fd7af6aa2311bc78f73396",
       "size": 8902
@@ -264,17 +269,17 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "2561e50344028bb0997f608137d4f399d26635aefceef082f0588a50745734af",
-      "size": 39115
+      "sha256": "dca2731c6ed6da8a4c55875391a9d71547ed63cec2053b317606e03530756074",
+      "size": 43099
     },
     {
       "path": "Cargo.lock",
-      "sha256": "ee6ac5046bc6fd2a55972433c8f5cbc1c6f2bfab62aab028f3a1f69106617072",
+      "sha256": "19829e4513359aaba91462fe904d51b6ddb5cc64ac7da59f04db3903ff476995",
       "size": 105435
     },
     {
       "path": "Cargo.toml",
-      "sha256": "ee6b071dd6733cf6381f5b61ecbdbda5995e20c37685a68439acbe68bfe7afd7",
+      "sha256": "2b3953de5a5e24c9da23a40abf163aa362cc460c4a43f706d8447862d30c5cea",
       "size": 4540
     },
     {
@@ -289,13 +294,13 @@
     },
     {
       "path": "README.md",
-      "sha256": "92401e84114f8a615a5a81ae8da7c607aa3f3acae07b44d62995a8ec2b55673a",
-      "size": 22457
+      "sha256": "d89f03666abf6d0b389c94e67d6316e63ed48ad1f925b159a26ec5fc1aac7d2e",
+      "size": 23157
     },
     {
       "path": "README.zh-CN.md",
-      "sha256": "a089c92d489d8b21ae4a996eea76b944265e2b50549fc129b6f613a24e6969f5",
-      "size": 21409
+      "sha256": "112f178918b22faca29d044220ae0c36511d19e78d9f9c8bea24b29ab873fca2",
+      "size": 22031
     },
     {
       "path": "assets/logo.png",
@@ -2094,13 +2099,13 @@
     },
     {
       "path": "docs/INSTANCES.md",
-      "sha256": "c9353978978a95d712a797718dcd4b7b538cd59d57b94a89bc101407f388a1dd",
-      "size": 13013
+      "sha256": "02bc8b7f1a2a251d0ae49d3700e90b95fce522acb5be2e8fc104bc36d59c6bbd",
+      "size": 13015
     },
     {
       "path": "docs/KNOWN-ISSUES.md",
-      "sha256": "c8d1985871825655b8f5e6d44c2933ce64f32e4d554fff34ad9e80e59955c061",
-      "size": 2197
+      "sha256": "2820b4980bf102d9c531d84b7810191fe56a579be03e2047c279764e14cd0d96",
+      "size": 3499
     },
     {
       "path": "docs/LOCAL-RUNTIME-DEPLOYMENT.md",
@@ -2194,8 +2199,8 @@
     },
     {
       "path": "docs/backend-upgrade.md",
-      "sha256": "5ee4ae095274ee3bbce2810ddc28d9847520fab05a6767cf99381f2e5b4f8307",
-      "size": 30194
+      "sha256": "4c8354a69900bd6c19abd7c0fb95f96fbb8fba6478afb6819b371c1bcf2f81ab",
+      "size": 30465
     },
     {
       "path": "docs/contracts/component-external-ui-v1.md",
@@ -4414,7 +4419,7 @@
     },
     {
       "path": "src/cli/args.rs",
-      "sha256": "a915a7e3c272ca7e0d53a312689eea2464e5daa89e0304aa67990b41ce6d211c",
+      "sha256": "785b06ac51a82b821b954e1d7780e612668ff373efa0498bf5aa8ab2120071b2",
       "size": 89838
     },
     {
@@ -5344,7 +5349,7 @@
     },
     {
       "path": "src/cli_app/upgrade_cli_recovery_tests.rs",
-      "sha256": "54ea79acef0e00682e150a0ed790c430ee9186ab4a44087c19557865409d723e",
+      "sha256": "208e754de2c2587307c29dc629915f1c32c6265fc48560f84f09c9fc5a118544",
       "size": 9501
     },
     {
@@ -5469,7 +5474,7 @@
     },
     {
       "path": "src/components/kit_layout.rs",
-      "sha256": "cf2330933e05b40d6312cb26ccff7cd90d93063e3f916dee6d4875bd152ae233",
+      "sha256": "b6ebd84f5afb268aac60030a71752e3e60c12e956c17b36c049705241fed2d2c",
       "size": 22617
     },
     {
@@ -11534,7 +11539,7 @@
     },
     {
       "path": "src/upgrade/aliases/tests.rs",
-      "sha256": "97733d67a220f8bb81d9bc6cc765c51a25becdd2c00df3bd4713e16b271f522f",
+      "sha256": "212d089d3868b6f2708b84e0525e08c60652bfa6355b9d8f07faa383656f2df2",
       "size": 39759
     },
     {
@@ -11544,7 +11549,7 @@
     },
     {
       "path": "src/upgrade/aliases/windows.rs",
-      "sha256": "78eee5b11d7df09969039dd0340ee2df691bad16438e7304f59ba01a1a22d3c7",
+      "sha256": "a64d9fefa2031d212407771ff2e365b137a9107c667ac6cb8cee8711514aa2dd",
       "size": 23567
     },
     {
@@ -11574,7 +11579,7 @@
     },
     {
       "path": "src/upgrade/bootstrap.rs",
-      "sha256": "512c64a431a9d36cd1dca98168699e62cb9c1f6e93f533206325195751fde8e9",
+      "sha256": "780b0f4fab134d6c11587d332a6f21e218240618801158ba9e1e7d3ee2bd86e6",
       "size": 57339
     },
     {
@@ -11589,8 +11594,8 @@
     },
     {
       "path": "src/upgrade/bootstrap/tests/installation.rs",
-      "sha256": "bd99c87303292f018dd731f0ebbdb14b219ade00e9b63e468c4eaed7428b0e9d",
-      "size": 38202
+      "sha256": "6b85531106a7a4fbbdda02a08508087efe45a1f1ab712f5cd89e8b21cc87f641",
+      "size": 38221
     },
     {
       "path": "src/upgrade/bootstrap/tests/online.rs",
@@ -11599,7 +11604,7 @@
     },
     {
       "path": "src/upgrade/control.rs",
-      "sha256": "0ad3517a10cc156183bbac1019c532f765375546fc366d3ba0a5da0d78a6c0b6",
+      "sha256": "1fdfb1f1b1bdb8515468ba621986530dde30dfca559ab360c59cbd5efb85e37d",
       "size": 88001
     },
     {
@@ -11609,7 +11614,7 @@
     },
     {
       "path": "src/upgrade/control/windows_recovery.rs",
-      "sha256": "9763e8d9c430706d13713c3503af86029c085e75be7dd2b9ddf4f5d1a8de2adb",
+      "sha256": "0c1d714a8ca48e773379a3f8b00bf42cf10d193a28886775c59d37f80c66ec0b",
       "size": 10322
     },
     {
@@ -11739,8 +11744,8 @@
     },
     {
       "path": "src/upgrade/program_pair.rs",
-      "sha256": "5bff1f9b04ccb696b07ac4ef819bab307b30d5fa90462068e7f30bc8a7c4bc0d",
-      "size": 10582
+      "sha256": "75723f0ff3e702cb77d12baf7592c79607a5e78806e19e493d8d165ce56d1df2",
+      "size": 10793
     },
     {
       "path": "src/upgrade/r264_rollback.rs",
@@ -11769,13 +11774,13 @@
     },
     {
       "path": "src/upgrade/service_identity.rs",
-      "sha256": "11c17621ac037ccbdd456e3695d8b9d680c0ca68d3d8454ec63cbb4658f4cdda",
-      "size": 30162
+      "sha256": "3dbc58e3448bb9b49fc6a7537bfe9eb06ce079ac165959fc353cfc86fd0b8b0a",
+      "size": 30269
     },
     {
       "path": "src/upgrade/service_identity/manager.rs",
-      "sha256": "a0328ce32e1ac5476fc759f56c1eea3e0e5a0ef605de09cefbbed740ee05b097",
-      "size": 13386
+      "sha256": "fac7af8f8d4b7c02293c12a47ae09d6c7e055e6a32b15a32975b08558861521c",
+      "size": 18831
     },
     {
       "path": "src/upgrade/service_identity/startup.rs",
@@ -11784,17 +11789,17 @@
     },
     {
       "path": "src/upgrade/service_identity/tests.rs",
-      "sha256": "2de31a337d3ff803013e3f084141afb8cc03fd1e2dd47c453ea97fe0f42eeea0",
-      "size": 63329
+      "sha256": "dbc74899f5589996715184e055cffd878d72cf772061c5dd9d7497846ddae1e1",
+      "size": 83245
     },
     {
       "path": "src/upgrade/service_identity/tests/home.rs",
-      "sha256": "d6e28464be41f7a2b151254724cab124eabcb114b9d2826648ca52820f2e77c5",
+      "sha256": "34b37fe79fae673b1b58f29a942138c40d5afbed425ba210841f7850fe0b2e41",
       "size": 11176
     },
     {
       "path": "src/upgrade/service_identity/tests/recovery.rs",
-      "sha256": "9c8a4e0f355a0615d752d70e59636797c49d64ada86e939981d5ddcd2184753d",
+      "sha256": "3ea49450c691552230cef37ce85ac8c644802d54463bcdf2cab8c71e045053b4",
       "size": 9660
     },
     {
@@ -11809,7 +11814,7 @@
     },
     {
       "path": "src/upgrade/stage.rs",
-      "sha256": "9a1da5395197c1571e5949e713c1eb770103774640b3e6bb68fd14b26298d599",
+      "sha256": "0397b251f828b09fe96aedb85906773362dfa1d179fe1c5b7f5a3e9fd36d7157",
       "size": 58670
     },
     {
@@ -11839,12 +11844,12 @@
     },
     {
       "path": "src/upgrade/supervisor/task.rs",
-      "sha256": "5426e1a92e4f9fc71e572e9163f9c55d6f9b87d37b2e49a44399b039b7522449",
+      "sha256": "57b2065e8b1021eeb42b8a954eebfc9493f700876c87ba4a4cd056fe7e9f6945",
       "size": 18586
     },
     {
       "path": "src/upgrade/supervisor/task/fixtures.rs",
-      "sha256": "04f64d3a78aa3f34897bf9a2ba27af887caaba6113fc7f74101929855398b07e",
+      "sha256": "7f530b0bb2e5714a7a56eb9561cbab44a45d32199acaba75fd670137f6291f62",
       "size": 25935
     },
     {
@@ -11859,7 +11864,7 @@
     },
     {
       "path": "src/upgrade/swap.rs",
-      "sha256": "95a02e989d3b54ed9f634869089fc302d0a1ff419fc924ad96cc2336fb9c2594",
+      "sha256": "fd0311123bd5c1354daa0bc0fc8d98fb204898c0c75ba9cb56de14eeda43a119",
       "size": 21818
     },
     {
@@ -12164,13 +12169,13 @@
     },
     {
       "path": "tools/channel_rehearsal.md",
-      "sha256": "b7bc0649ac51ceccb9221ebdc13eaaa9eb5820ddd5cd94914d62b1da5c83d317",
-      "size": 11377
+      "sha256": "3c7e849e89f3875a70bf867af00b9e94d59836d0d01dd0d26433cb7730d0f235",
+      "size": 11449
     },
     {
       "path": "tools/channel_rehearsal.py",
-      "sha256": "77d70fea267009c2aef760e16936b19725441864daa93f47a9950dd06ba5295f",
-      "size": 30730
+      "sha256": "f757527a60467941c7a6d53a99d89e96d39f89e96194d3441411e3cc39041856",
+      "size": 30779
     },
     {
       "path": "tools/ipad-services/.gitignore",
@@ -12334,8 +12339,8 @@
     },
     {
       "path": "tools/test_channel_rehearsal.py",
-      "sha256": "aedef0a8f6cf37c4f64475ef0b2cf96194e8e70c860cf3855448032ebabc5c16",
-      "size": 22826
+      "sha256": "70a2bb074800310fe65e1bc866e34361569398911fc979b5bcf60c17a216a546",
+      "size": 22830
     },
     {
       "path": "tools/test_kit_activation_preflight.py",

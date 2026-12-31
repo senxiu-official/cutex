@@ -1061,19 +1061,19 @@ mod tests {
         use crate::upgrade::archive::writer::{tar_gz, Item};
         use crate::upgrade::program_pair::ProgramPair;
 
-        let old = ProgramPair::for_release("0.3.0").unwrap();
-        let new = ProgramPair::for_release("0.3.1").unwrap();
+        let old = ProgramPair::for_release("0.3.1").unwrap();
+        let new = ProgramPair::for_release("0.3.2").unwrap();
         for (release, names) in [
-            ("0.3.0", new.names().to_vec()),
-            ("0.3.1", old.names().to_vec()),
-            ("0.3.1", vec![new.main_name()]),
-            ("0.3.1", vec![new.facade_name()]),
+            ("0.3.1", new.names().to_vec()),
+            ("0.3.2", old.names().to_vec()),
+            ("0.3.2", vec![new.main_name()]),
+            ("0.3.2", vec![new.facade_name()]),
             (
-                "0.3.1",
+                "0.3.2",
                 vec![new.main_name(), new.facade_name(), old.main_name()],
             ),
             (
-                "0.3.1",
+                "0.3.2",
                 vec![new.main_name(), new.facade_name(), new.main_name()],
             ),
         ] {
@@ -1114,12 +1114,12 @@ mod tests {
 
     #[test]
     fn renamed_bootstrap_rechecks_both_programs_after_probing() {
-        fixture_for("0.3.1", |t, root, _, m| {
+        fixture_for("0.3.2", |t, root, _, m| {
             let pair = m.cutex_program_pair().unwrap();
             let probe = |exe: &Path, args: &[&str]| -> Result<String> {
                 assert_eq!(exe.file_name().unwrap(), pair.main_name());
                 if args == ["--version"] {
-                    return Ok(format!("TethysUNE Core (0.3.1, {})", &t.commit[..7]));
+                    return Ok(format!("TethysUNE Core (0.3.2, {})", &t.commit[..7]));
                 }
                 assert_eq!(args, ["upgrade", "selftest", "--json"]);
                 fs::write(exe.with_file_name(pair.facade_name()), b"replaced")?;

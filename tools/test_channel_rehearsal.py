@@ -228,9 +228,9 @@ class Graph(unittest.TestCase):
     def test_bridge(self):
         report = self.run_check()
         rows = {r["path"]: r for r in report["files"] if r["repo"] == "cutex"}
-        self.assertEqual(report["steps"]["cutex"], [["0.2.1", "0.3.0"]])
+        self.assertEqual(report["steps"]["cutex"], [["0.2.1", "0.3.1"]])
         self.assertEqual(rows["retained/old.tar.gz"]["parents"][0]["platform"], "darwin-arm64")
-        for rel in ("cutex-0.3.0/manifest.json", "fixed/job.tar.gz", "component-claude-runtime-r1/claude.tar.gz",
+        for rel in ("cutex-0.3.1/manifest.json", "fixed/job.tar.gz", "component-claude-runtime-r1/claude.tar.gz",
                     "cutex-0.2.1/native-linux-x64.tar.gz", "native-explicit/native-windows-x64.tar.gz"):
             self.assertEqual(rows[rel]["keyId"], "fixture")
             self.assertEqual(rows[rel]["url"], c.url("cutex", rel))
@@ -242,22 +242,22 @@ class Graph(unittest.TestCase):
         steps = self.run_check()["steps"]
         self.assertEqual(steps["cutex"][-1][-1], c.BRIDGE)
         self.assertEqual(steps["tethys-une-core"][-1], [c.BRIDGE, c.NEXT])
-        self.change(self.d, "latest.json", lambda a: a.update(tag_name="v0.3.1"))
+        self.change(self.d, "latest.json", lambda a: a.update(tag_name="v" + c.NEXT))
         with self.assertRaisesRegex(ValueError, "wrong latest"):
             self.run_check()
 
     def test_missing(self):
         for root, rel in (
                 (self.old, "channel-release/channel.json.minisig"),
-                (self.old, "cutex-0.3.0/manifest.json.minisig"),
-                (self.old, "cutex-0.3.0/capabilities.json.minisig"),
+                (self.old, "cutex-0.3.1/manifest.json.minisig"),
+                (self.old, "cutex-0.3.1/capabilities.json.minisig"),
                 (self.old, "cutex-0.2.1/cutex-bootstrap-windows-x64.exe.minisig"),
                 (self.old, "retained/old.tar.gz"),
                 (self.old, "fixed/job.tar.gz.minisig"),
                 (self.new, "kept/job.tar.gz.minisig"),
                 (self.new, "native-explicit/native-windows-x64.tar.gz"),
                 (self.d, "release/docs/install/AGENT-INSTALL.md"),
-                (self.d, "v0.3.0/SHA256SUMS.minisig"),
+                (self.d, "v0.3.1/SHA256SUMS.minisig"),
                 (self.d, "modules-release/test-1.tar.gz"),
                 (self.nextd, "portrait-collections/portraits.json.minisig"),
                 (self.nextd, "fonts-zh-1/cutex-fonts-zh-1.tar")):
@@ -279,7 +279,7 @@ class Graph(unittest.TestCase):
     def test_altered_bootstrap(self):
         name = "cutex-bootstrap-linux-x64"
         for ext in ("", ".minisig"):
-            shutil.copyfile(self.old / "cutex-0.3.0" / (name + ext), self.old / "cutex-0.2.1" / (name + ext))
+            shutil.copyfile(self.old / "cutex-0.3.1" / (name + ext), self.old / "cutex-0.2.1" / (name + ext))
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
             self.run_check()
 
@@ -306,7 +306,7 @@ class Graph(unittest.TestCase):
                     self.run_check()
 
     def test_equal_bytes_under_wrong_tag(self):
-        shutil.copytree(self.old / "cutex-0.3.0", self.old / "alt")
+        shutil.copytree(self.old / "cutex-0.3.1", self.old / "alt")
         self.change(self.old, "channel-release/channel.json", lambda head: head.update(tag="alt"))
         with self.assertRaisesRegex(ValueError, "pointer tag"):
             self.run_check()
@@ -381,7 +381,7 @@ class Graph(unittest.TestCase):
         self.run_check()
 
     def test_one_way(self):
-        rel = "cutex-0.3.0/manifest.json"
+        rel = "cutex-0.3.1/manifest.json"
         sha = self.change(self.old, rel, lambda doc: doc["cutex"].update(
             migrations=[{"id": "m", "class": "one-way", "since": c.BRIDGE}]))
         self.plan["core"][-1]["manifestSha256"] = sha
@@ -423,8 +423,8 @@ class Graph(unittest.TestCase):
             self.run_check()
 
     def test_duplicate_sum(self):
-        path = self.d / "v0.3.0/SHA256SUMS"
-        self.plan["desktop"][c.BRIDGE] = put(self.d, "v0.3.0/SHA256SUMS", path.read_bytes() * 2)
+        path = self.d / "v0.3.1/SHA256SUMS"
+        self.plan["desktop"][c.BRIDGE] = put(self.d, "v0.3.1/SHA256SUMS", path.read_bytes() * 2)
         with self.assertRaisesRegex(ValueError, "duplicate SHA256SUMS"):
             self.run_check()
 
@@ -451,8 +451,8 @@ class Graph(unittest.TestCase):
                 ("latest.json", dict(status=301), "cold response"),
                 ("release/docs/known-issues.json", dict(redirectOrigins=["https://github.com"]), "API/raw"),
                 ("latest.json", dict(cachedSha256="0"*64), "ETag"),
-                ("v0.3.0/SHA256SUMS", dict(redirectOrigins=["https://github.com"]*6), "bad download"),
-                ("v0.3.0/SHA256SUMS", dict(redirectOrigins=["https://github.com.invalid"]), "bad download")):
+                ("v0.3.1/SHA256SUMS", dict(redirectOrigins=["https://github.com"]*6), "bad download"),
+                ("v0.3.1/SHA256SUMS", dict(redirectOrigins=["https://github.com.invalid"]), "bad download")):
             with self.subTest(change=change):
                 record = records[c.url("cutex-desktop", rel)]
                 with patch.dict(record, change), self.assertRaisesRegex(ValueError, why):

@@ -31,7 +31,7 @@ impl Fixture {
     }
 
     pub(super) fn switch(&self, i: usize) -> Result<()> {
-        let version = ["0.3.0", "0.3.1"][i];
+        let version = ["0.3.1", "0.3.2"][i];
         let release = self.layout.release_dir(version);
         fs::create_dir_all(&release)?;
         let exe = release.join(COMMANDS[i]);
@@ -290,8 +290,8 @@ fn planned_switch(f: &Fixture) -> Result<(PathBuf, Receipt)> {
     f.switch(1)?;
     let mut record = f.layout.read_install()?;
     record.os = std::env::consts::OS.into();
-    record.previous_release = Some("0.3.0".into());
-    let facade = f.layout.release_dir("0.3.1").join("cutex-mcp");
+    record.previous_release = Some("0.3.1".into());
+    let facade = f.layout.release_dir("0.3.2").join("cutex-mcp");
     fs::write(&facade, b"facade")?;
     fs::set_permissions(facade, fs::Permissions::from_mode(0o755))?;
     f.layout.write_install(&record)?;
@@ -360,10 +360,10 @@ fn swapping_cli_plan_rejects_replaced_original_unrelated_link_and_wrong_selector
     fs::rename(&original, &entry)?;
     check()?;
     let mut record = f.layout.read_install()?;
-    record.previous_release = Some("0.3.1".into());
+    record.previous_release = Some("0.3.2".into());
     f.layout.write_install(&record)?;
     assert!(check().is_err());
-    record.previous_release = Some("0.3.0".into());
+    record.previous_release = Some("0.3.1".into());
     f.layout.write_install(&record)?;
     platform::change(&scope, &mut receipt.entries, false)?;
     save(&path, &receipt)?;
@@ -684,7 +684,7 @@ fn unproven_group_skips_optional_entries_but_still_checks_primary_and_receipts()
                 verify(layout)?;
                 assert!(uninstall_preview(layout, &f.home)?.is_empty());
                 uninstall(layout, &f.home)?;
-                let program = layout.release_dir("0.3.1").join(COMMANDS[1]);
+                let program = layout.release_dir("0.3.2").join(COMMANDS[1]);
                 fs::set_permissions(&program, fs::Permissions::from_mode(0o600))?;
                 assert!(preflight(layout).is_err());
                 assert!(apply(layout, "upgrade").is_err());
@@ -813,7 +813,7 @@ fn alias_directory_access_under_umask_002() -> Result<()> {
         f.home.clone(),
         f.layout.base.clone(),
         f.layout.releases_dir(),
-        f.layout.release_dir("0.3.0"),
+        f.layout.release_dir("0.3.1"),
     ] {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }

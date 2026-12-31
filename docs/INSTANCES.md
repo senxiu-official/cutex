@@ -9,7 +9,7 @@ if another program already uses the name.
 
 ## 1. Selecting an instance
 
-In 0.3.0 the backend reads `TETHYS_UNE_HOME` first and consults `CUTEX_HOME` only
+From 0.3.0 the backend reads `TETHYS_UNE_HOME` first and consults `CUTEX_HOME` only
 when the new key is **unset**. There is no `--home` flag. The selected path is
 the data directory itself, separate from the OS user home and the install base.
 

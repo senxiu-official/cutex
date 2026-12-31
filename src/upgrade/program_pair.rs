@@ -7,9 +7,10 @@ use anyhow::{ensure, Context};
 const LEGACY_MAIN: &str = "cutex";
 const RENAMED_MAIN: &str = "tethys-une-core";
 const FACADE: &str = "cutex-mcp";
-// From 0.3.1 onward only the main executable changes. The MCP name stays
-// fixed, and historical non-product release identifiers keep their layout.
-const FIRST_RENAMED: (u64, u64, u64) = (0, 3, 1);
+// From 0.3.2 onward only the main executable changes (0.3.1 shipped the
+// systemd fix without the rename). The MCP name stays fixed, and historical
+// non-product release identifiers keep their layout.
+const FIRST_RENAMED: (u64, u64, u64) = (0, 3, 2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProgramPair {
@@ -192,7 +193,7 @@ mod tests {
         let root = crate::upgrade::stage::fixtures::temp("linked-pair");
         let actual = root.join("real");
         std::fs::create_dir(&actual).unwrap();
-        let pair = ProgramPair::for_release("0.3.1").unwrap();
+        let pair = ProgramPair::for_release("0.3.2").unwrap();
         for name in pair.names() {
             std::fs::write(actual.join(name), b"synthetic").unwrap();
         }
@@ -205,7 +206,15 @@ mod tests {
 
     #[test]
     fn version_selects_the_program_pair_on_both_platforms() {
-        for legacy in ["0.2.9", "0.3.0", "v0.3.0", "r362", "dev-5f30a7c"] {
+        for legacy in [
+            "0.2.9",
+            "0.3.0",
+            "v0.3.0",
+            "0.3.1",
+            "v0.3.1",
+            "r362",
+            "dev-5f30a7c",
+        ] {
             assert_eq!(
                 ProgramPair::for_platform(legacy, false).unwrap().names(),
                 ["cutex", "cutex-mcp"]
@@ -215,7 +224,7 @@ mod tests {
                 ["cutex.exe", "cutex-mcp.exe"]
             );
         }
-        for release in ["0.3.1", "0.3.2", "0.3.10", "0.4.0", "1.0.0"] {
+        for release in ["0.3.2", "0.3.3", "0.3.10", "0.4.0", "1.0.0"] {
             let unix = ProgramPair::for_platform(release, false).unwrap();
             let windows = ProgramPair::for_platform(release, true).unwrap();
             assert_eq!(unix.names(), ["tethys-une-core", "cutex-mcp"]);
@@ -227,12 +236,13 @@ mod tests {
                 .is_err());
         }
         for unsupported in [
-            "v0.3.1",
+            "v0.3.2",
             "0.3.1-rc1",
+            "0.3.2-rc1",
             "0.4.0-rc1",
             "0.03.2",
             "0.3.2.1",
-            "../0.3.1",
+            "../0.3.2",
         ] {
             assert!(
                 ProgramPair::for_platform(unsupported, false).is_err(),
@@ -250,7 +260,7 @@ mod tests {
             // receipt, without a signed manifest or archive digest.
             let layout = installed_layout(release, 41);
             let result = integrity::verify_executable_path(&layout, &[], release);
-            if release == "0.3.0" {
+            if matches!(release, "0.3.0" | "0.3.1") {
                 assert_eq!(result.unwrap(), layout.release_executable(release));
             } else {
                 let error = result.unwrap_err();
@@ -262,7 +272,7 @@ mod tests {
 
     #[test]
     fn archive_names_cannot_supply_a_fallback_or_ambiguous_pair() {
-        let pair = ProgramPair::for_platform("0.3.1", true).unwrap();
+        let pair = ProgramPair::for_platform("0.3.2", true).unwrap();
         for extra in [
             "cutex.exe",
             "tethys-une-core.exe",

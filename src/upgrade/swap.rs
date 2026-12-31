@@ -197,8 +197,8 @@ mod windows_bin {
         #[test]
         fn renamed_main_copy_is_not_an_untouched_windows_pair() {
             let bin = temp("interrupted-main");
-            let before = ProgramPair::for_release("0.3.0").unwrap();
-            let target = ProgramPair::for_release("0.3.1").unwrap();
+            let before = ProgramPair::for_release("0.3.1").unwrap();
+            let target = ProgramPair::for_release("0.3.2").unwrap();
             let original = bin.join(before.main_name());
             let new_main = bin.join(target.main_name());
             std::fs::write(&original, b"original").unwrap();
@@ -379,20 +379,20 @@ mod tests {
     #[test]
     fn renamed_release_switches_and_rolls_back_without_old_name_in_archive() {
         use crate::upgrade::{minisign::test_key::TestKey, source::Source, stage::{self, fixtures::{publish, temp}}};
-        let layout = installed_layout("0.3.0", 40);
+        let layout = installed_layout("0.3.1", 40);
         let root = temp("swap-rename");
         let key = TestKey::new(1);
-        publish(&root, &key, "0.3.1", 41, None, |_| {});
+        publish(&root, &key, "0.3.2", 41, None, |_| {});
         let source = Source::Dir { root: root.clone() };
         let keys = [key.public()];
-        assert!(stage::stage(&layout, &source, &keys, "release", "0.3.1", &Default::default()).unwrap().preflight_ok);
-        let new = ProgramPair::for_release("0.3.1").unwrap();
-        let old = ProgramPair::for_release("0.3.0").unwrap();
+        assert!(stage::stage(&layout, &source, &keys, "release", "0.3.2", &Default::default()).unwrap().preflight_ok);
+        let new = ProgramPair::for_release("0.3.2").unwrap();
+        let old = ProgramPair::for_release("0.3.1").unwrap();
 
-        assert_eq!(activate(&layout, "0.3.1").unwrap(), "0.3.0");
+        assert_eq!(activate(&layout, "0.3.2").unwrap(), "0.3.1");
         assert!(layout.current_link().join(new.main_name()).is_file());
         assert!(!layout.current_link().join(old.main_name()).exists());
-        assert_eq!(activate(&layout, "0.3.0").unwrap(), "0.3.1");
+        assert_eq!(activate(&layout, "0.3.1").unwrap(), "0.3.2");
         assert!(layout.current_link().join(old.main_name()).is_file());
 
         // Exercise the Windows swap sequence on this host, with the same
@@ -400,24 +400,24 @@ mod tests {
         let bin = layout.bin_dir();
         std::fs::create_dir(&bin).unwrap();
         for name in old.names() {
-            std::fs::copy(layout.release_dir("0.3.0").join(name), bin.join(name)).unwrap();
+            std::fs::copy(layout.release_dir("0.3.1").join(name), bin.join(name)).unwrap();
         }
         let old_main = bin.join(old.main_name());
         let new_main = bin.join(new.main_name());
         std::fs::copy(&old_main, &new_main).unwrap();
-        assert!(windows_bin::replace(&layout, "0.3.0", "0.3.1").is_err());
+        assert!(windows_bin::replace(&layout, "0.3.1", "0.3.2").is_err());
         assert_eq!(std::fs::read(&new_main).unwrap(), std::fs::read(&old_main).unwrap());
         std::fs::remove_file(&new_main).unwrap();
         std::fs::hard_link(&old_main, &new_main).unwrap();
-        let swap = windows_bin::replace(&layout, "0.3.0", "0.3.1").unwrap();
+        let swap = windows_bin::replace(&layout, "0.3.1", "0.3.2").unwrap();
         assert_ne!(std::fs::read(&new_main).unwrap(), std::fs::read(&old_main).unwrap());
         swap.restore().unwrap();
         assert_eq!(std::fs::read(&new_main).unwrap(), std::fs::read(&old_main).unwrap());
-        windows_bin::replace(&layout, "0.3.0", "0.3.1").unwrap().discard_backups();
+        windows_bin::replace(&layout, "0.3.1", "0.3.2").unwrap().discard_backups();
         std::fs::remove_file(&old_main).unwrap();
         std::fs::hard_link(&new_main, &old_main).unwrap();
-        windows_bin::replace(&layout, "0.3.1", "0.3.0").unwrap().discard_backups();
-        assert_eq!(std::fs::read(&old_main).unwrap(), std::fs::read(layout.release_dir("0.3.0").join(old.main_name())).unwrap());
+        windows_bin::replace(&layout, "0.3.2", "0.3.1").unwrap().discard_backups();
+        assert_eq!(std::fs::read(&old_main).unwrap(), std::fs::read(layout.release_dir("0.3.1").join(old.main_name())).unwrap());
         for path in [layout.base, root] {
             std::fs::remove_dir_all(path).unwrap();
         }

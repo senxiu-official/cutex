@@ -796,23 +796,23 @@ mod tests {
 
     #[test]
     fn bridge_stages_next_program_by_signed_version_and_rejects_mcp_replacement() {
-        let layout = installed_layout("0.3.0", 40);
+        let layout = installed_layout("0.3.1", 40);
         let root = temp("renamed-source");
         let key = TestKey::new(4);
         let keys = [key.public()];
-        let published = publish(&root, &key, "0.3.1", 41, None, |_| {});
+        let published = publish(&root, &key, "0.3.2", 41, None, |_| {});
         assert!(published.manifest.cutex_artifact().unwrap().name.starts_with("tethys-une-core-"));
         let source = Source::Dir { root: root.clone() };
         let local = LocalRuntimes::default();
-        assert_eq!(check(&layout, &source, &keys, "release", &local).unwrap().unwrap().release, "0.3.1");
-        let staged = stage(&layout, &source, &keys, "release", "0.3.1", &local).unwrap();
+        assert_eq!(check(&layout, &source, &keys, "release", &local).unwrap().unwrap().release, "0.3.2");
+        let staged = stage(&layout, &source, &keys, "release", "0.3.2", &local).unwrap();
         assert!(staged.preflight_ok, "{:?}", staged.preflight);
-        let pair = ProgramPair::for_release("0.3.1").unwrap();
-        let path = crate::upgrade::integrity::verify_executable_path(&layout, &keys, "0.3.1").unwrap();
-        assert_eq!(path, layout.release_dir("0.3.1").join(pair.main_name()));
-        assert!(crate::upgrade::integrity::verify_executable(&layout, &keys, "0.3.0").is_ok());
-        std::fs::write(layout.release_dir("0.3.1").join(pair.facade_name()), b"substituted facade").unwrap();
-        assert!(crate::upgrade::integrity::verify_executable(&layout, &keys, "0.3.1").is_err());
+        let pair = ProgramPair::for_release("0.3.2").unwrap();
+        let path = crate::upgrade::integrity::verify_executable_path(&layout, &keys, "0.3.2").unwrap();
+        assert_eq!(path, layout.release_dir("0.3.2").join(pair.main_name()));
+        assert!(crate::upgrade::integrity::verify_executable(&layout, &keys, "0.3.1").is_ok());
+        std::fs::write(layout.release_dir("0.3.2").join(pair.facade_name()), b"substituted facade").unwrap();
+        assert!(crate::upgrade::integrity::verify_executable(&layout, &keys, "0.3.2").is_err());
         std::fs::remove_dir_all(layout.base).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -820,11 +820,11 @@ mod tests {
     #[test]
     fn signed_archive_with_missing_old_or_duplicate_program_entries_is_refused() {
         use crate::upgrade::archive::writer::{tar_gz, Item};
-        let layout = installed_layout("0.3.0", 40);
+        let layout = installed_layout("0.3.1", 40);
         let key = TestKey::new(4);
         let keys = [key.public()];
-        let new = ProgramPair::for_release("0.3.1").unwrap();
-        let old = ProgramPair::for_release("0.3.0").unwrap();
+        let new = ProgramPair::for_release("0.3.2").unwrap();
+        let old = ProgramPair::for_release("0.3.1").unwrap();
         let local = LocalRuntimes::default();
         for names in [
             vec![new.main_name()],
@@ -833,7 +833,7 @@ mod tests {
             vec![new.main_name(), new.facade_name(), new.main_name()],
         ] {
             let root = temp("invalid-program-pair");
-            let mut published = publish(&root, &key, "0.3.1", 41, None, |_| {}).manifest;
+            let mut published = publish(&root, &key, "0.3.2", 41, None, |_| {}).manifest;
             let entries: Vec<_> = names.iter().map(|name| Item::File { path: name, data: b"synthetic", mode: 0o755 }).collect();
             let bytes = tar_gz(&entries);
             let release_dir = root.join(published.tag());
@@ -843,10 +843,10 @@ mod tests {
             artifact.size = bytes.len() as u64;
             sign_manifest(&root, &key, &published);
             let source = Source::Dir { root: root.clone() };
-            let error = stage(&layout, &source, &keys, "release", "0.3.1", &local).unwrap_err();
+            let error = stage(&layout, &source, &keys, "release", "0.3.2", &local).unwrap_err();
             assert!(format!("{error:#}").contains("backend program"), "{error:#}");
-            assert!(!layout.release_dir("0.3.1").exists());
-            assert_eq!(layout.active_release().unwrap(), "0.3.0");
+            assert!(!layout.release_dir("0.3.2").exists());
+            assert_eq!(layout.active_release().unwrap(), "0.3.1");
             std::fs::remove_dir_all(root).unwrap();
         }
         std::fs::remove_dir_all(layout.base).unwrap();
@@ -863,18 +863,18 @@ mod tests {
 
     #[test]
     fn unverified_disk_blocks_staging_and_preflight_probes() {
-        let layout = installed_layout("0.3.0", 40);
+        let layout = installed_layout("0.3.1", 40);
         let root = temp("disk-source");
         let key = TestKey::new(1);
         let keys = [key.public()];
         let local = LocalRuntimes::default();
         let source = Source::Dir { root: root.clone() };
-        publish(&root, &key, "0.3.1", 41, None, |_| {});
+        publish(&root, &key, "0.3.2", 41, None, |_| {});
         std::fs::write(layout.staging_dir(), b"file in place of the staging directory").unwrap();
-        let error = stage(&layout, &source, &keys, "release", "0.3.1", &local).unwrap_err();
+        let error = stage(&layout, &source, &keys, "release", "0.3.2", &local).unwrap_err();
         assert_eq!(error.downcast_ref::<UpgradeError>().unwrap().code, "disk_space_unverified");
-        assert!(!layout.release_dir("0.3.1").exists());
-        let installed = manifest::fixtures::manifest("0.3.0", 40);
+        assert!(!layout.release_dir("0.3.2").exists());
+        let installed = manifest::fixtures::manifest("0.3.1", 40);
         let checks = preflight(&layout, &keys, &installed, None);
         assert_eq!(checks.iter().map(|check| (check.name.as_str(), check.ok)).collect::<Vec<_>>(),
             vec![("integrity", true), ("disk", false)]);
@@ -887,7 +887,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn unverified_component_destination_blocks_before_the_release_is_published() {
         use crate::components;
-        let layout = installed_layout("0.3.0", 40);
+        let layout = installed_layout("0.3.1", 40);
         let root = temp("component-volume-source");
         let source = Source::Dir { root: root.clone() };
         let key = TestKey::new(1);
@@ -901,7 +901,7 @@ mod tests {
         })].into_iter().collect()).unwrap();
         let destination = components::components_dir(&layout).join(component);
         std::fs::write(&destination, b"file in place of the component directory").unwrap();
-        publish(&root, &key, "0.3.1", 41, None, |manifest| {
+        publish(&root, &key, "0.3.2", 41, None, |manifest| {
             manifest.components.insert(component.into(), manifest::ComponentPart {
                 version: "2.0.0".into(),
                 artifacts: [(manifest::platform_key(), manifest::Artifact {
@@ -912,9 +912,9 @@ mod tests {
                 })].into_iter().collect(),
             });
         });
-        let error = stage(&layout, &source, &keys, "release", "0.3.1", &LocalRuntimes::default()).unwrap_err();
+        let error = stage(&layout, &source, &keys, "release", "0.3.2", &LocalRuntimes::default()).unwrap_err();
         assert_eq!(error.downcast_ref::<UpgradeError>().unwrap().code, "disk_space_unverified");
-        assert!(!layout.release_dir("0.3.1").exists());
+        assert!(!layout.release_dir("0.3.2").exists());
         assert_eq!(std::fs::read(destination).unwrap(), b"file in place of the component directory");
         for path in [layout.base, root] {
             std::fs::remove_dir_all(path).unwrap();
@@ -932,21 +932,21 @@ mod tests {
         let other_source = Source::Dir { root: other.clone() };
         let local = LocalRuntimes::default();
         publish(&first, &key, "0.2.9", 41, None, |_| {});
-        publish(&first, &key, "0.3.0", 42, None, |_| {});
-        publish(&first, &key, "0.3.1", 43, None, |manifest| {
-            manifest.cutex.upgrade_floor = Some("0.3.0".into());
+        publish(&first, &key, "0.3.1", 42, None, |_| {});
+        publish(&first, &key, "0.3.2", 43, None, |manifest| {
+            manifest.cutex.upgrade_floor = Some("0.3.1".into());
         });
         check(&layout, &first_source, &keys, "release", &local).unwrap();
-        publish(&other, &key, "0.3.0", 42, None, |_| {});
+        publish(&other, &key, "0.3.1", 42, None, |_| {});
         let code = |error: anyhow::Error| error.downcast_ref::<UpgradeError>().unwrap().code;
         assert_eq!(code(check(&layout, &other_source, &keys, "release", &local).unwrap_err()), "channel_rollback");
-        publish(&other, &key, "0.3.1", 43, None, |_| {});
+        publish(&other, &key, "0.3.2", 43, None, |_| {});
         assert_eq!(code(check(&layout, &other_source, &keys, "release", &local).unwrap_err()), "channel_sequence_conflict");
-        assert_eq!(code(stage(&layout, &other_source, &keys, "release", "0.3.1", &local).unwrap_err()), "channel_sequence_conflict");
-        publish(&other, &key, "0.3.1", 44, None, |_| {});
+        assert_eq!(code(stage(&layout, &other_source, &keys, "release", "0.3.2", &local).unwrap_err()), "channel_sequence_conflict");
+        publish(&other, &key, "0.3.2", 44, None, |_| {});
         assert_eq!(code(check(&layout, &other_source, &keys, "release", &local).unwrap_err()), "channel_sequence_conflict");
         assert_eq!(code(stage(&layout, &first_source, &keys, "release", "0.2.9", &local).unwrap_err()), "channel_rollback");
-        assert!(stage(&layout, &first_source, &keys, "release", "0.3.0", &local).unwrap().preflight_ok);
+        assert!(stage(&layout, &first_source, &keys, "release", "0.3.1", &local).unwrap().preflight_ok);
         assert_eq!(State::load(&layout).available.unwrap().sequence, 43);
         let retried = check(&layout, &first_source, &keys, "release", &local).unwrap().unwrap();
         assert_eq!(retried.sequence, 43);
@@ -957,27 +957,27 @@ mod tests {
 
     #[test]
     fn a_wrong_cache_signature_fails_closed_until_a_verified_check_replaces_it() {
-        let layout = installed_layout("0.3.0", 40);
+        let layout = installed_layout("0.3.1", 40);
         let root = temp("cache-source");
         let key = TestKey::new(1);
         let keys = [key.public()];
         let local = LocalRuntimes::default();
         let source = Source::Dir { root: root.clone() };
-        publish(&root, &key, "0.3.1", 41, None, |_| {});
+        publish(&root, &key, "0.3.2", 41, None, |_| {});
         check(&layout, &source, &keys, "release", &local).unwrap();
-        let path = cache_dir(&layout, "0.3.1").join("release")
+        let path = cache_dir(&layout, "0.3.2").join("release")
             .join(source_trust::source_sha256(&source)).join("signed-manifest.json");
         let mut entry: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let other_key = TestKey::new(2);
         entry["signature"] = serde_json::json!(other_key.sign(entry["manifest"].as_str().unwrap().as_bytes(), false, "file:manifest.json"));
         std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
         for _ in 0..2 {
-            let error = stage(&layout, &source, &keys, "release", "0.3.1", &local).unwrap_err();
+            let error = stage(&layout, &source, &keys, "release", "0.3.2", &local).unwrap_err();
             assert_eq!(error.downcast_ref::<UpgradeError>().unwrap().code, "signature_invalid");
-            assert!(!layout.release_dir("0.3.1").exists());
+            assert!(!layout.release_dir("0.3.2").exists());
         }
         check(&layout, &source, &keys, "release", &local).unwrap();
-        assert!(stage(&layout, &source, &keys, "release", "0.3.1", &local).unwrap().preflight_ok);
+        assert!(stage(&layout, &source, &keys, "release", "0.3.2", &local).unwrap().preflight_ok);
         for root in [layout.base, root] {
             std::fs::remove_dir_all(root).unwrap();
         }
@@ -985,20 +985,20 @@ mod tests {
 
     #[test]
     fn an_unreadable_channel_state_cannot_reset_the_watermark() {
-        let layout = installed_layout("0.3.0", 40);
+        let layout = installed_layout("0.3.1", 40);
         let root = temp("channel-state-source");
         let key = TestKey::new(1);
         let keys = [key.public()];
         let local = LocalRuntimes::default();
         let source = Source::Dir { root: root.clone() };
-        publish(&root, &key, "0.3.1", 41, None, |_| {});
+        publish(&root, &key, "0.3.2", 41, None, |_| {});
         check(&layout, &source, &keys, "release", &local).unwrap();
         let bad = b"{\"verifiedChannelHead:release\": ";
         std::fs::write(layout.state_path(), bad).unwrap();
         assert!(check(&layout, &source, &keys, "release", &local).is_err());
-        assert!(stage(&layout, &source, &keys, "release", "0.3.1", &local).is_err());
+        assert!(stage(&layout, &source, &keys, "release", "0.3.2", &local).is_err());
         assert_eq!(std::fs::read(layout.state_path()).unwrap(), bad);
-        assert!(!layout.release_dir("0.3.1").exists());
+        assert!(!layout.release_dir("0.3.2").exists());
         for path in [layout.base, root] {
             std::fs::remove_dir_all(path).unwrap();
         }

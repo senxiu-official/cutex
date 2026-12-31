@@ -1,11 +1,32 @@
 # TethysUNE known issues
 
-Applies to **TethysUNE 0.3.0** and the TethysUNE Core backend and Native runtime released with it.
+Applies to **TethysUNE 0.3.1** and the TethysUNE Core 0.3.1 backend and Native runtime released with it.
 Update the desktop and each host separately. The [backend upgrade guide](backend-upgrade.md)
 covers backend upgrades and backups.
 
 These entries also appear in TethysUNE under **Settings → About & known issues**.
 They cover problems in released features; platform support is described in the README.
+
+## Fedora: masking the user-service timeout drop-in blocks service mode
+
+Fedora ships `/usr/lib/systemd/user/service.d/10-timeout-abort.conf` for every user service. TethysUNE Core 0.3.1 accepts that file, but if it is masked with a symbolic link to `/dev/null` in `/etc/systemd/user/service.d/`, service install and start are refused, and the error names that path.
+
+- Workaround: Remove the mask (the symbolic link), then retry as described in the next entry.
+- Fix schedule: planned for 0.3.2.
+
+## A plain re-install after a refused service install leaves the services disabled
+
+When `service install` is refused (for example by a drop-in it names), the unit files and the install record are already written. Running `service install` again reports success but does not enable or start the services.
+
+- Workaround: Fix the reported cause, then run `cutex service uninstall` followed by `cutex service install`.
+- Fix schedule: planned for 0.3.2.
+
+## Service mode inside containers or rootless namespaces
+
+Service mode checks that systemd drop-ins are owned by root. Inside a container or a rootless user namespace, ownership is not what it is on the host, so service mode may be refused there.
+
+- Workaround: Install and manage service mode on the host itself.
+- Fix schedule: not scheduled.
 
 ## Codex sandbox on Linux needs bubblewrap installed
 

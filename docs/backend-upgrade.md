@@ -79,7 +79,7 @@ unit / supervisor state.
   written (no `systemctl` at all). A hint to run `loginctl enable-linger <user>` is printed when
   `Linger=no` (without it the services stop at logout). The default service clears both
   `TETHYS_UNE_HOME` and `CUTEX_HOME` while keeping the OS home.
-- **macOS** does not support fresh managed backend installations of 0.3.1 or later: these need the
+- **macOS** does not support fresh managed backend installations of 0.3.2 or later: these need the
   official bootstrap installer to verify the release archive, and it is available only for Linux
   x64 and Windows x64. The experimental launchd templates still start `current/cutex` and use the
   labels `dev.tethysune.agent-bus` and `dev.tethysune.management-api`; existing labels include
@@ -124,10 +124,12 @@ and `runtimes` (owner only, else null):
 
 When a release carries a signed bootstrap installer (`cutex-bootstrap-windows-x64.exe` /
 `cutex-bootstrap-linux-x64`), it sets up a managed TethysUNE Core on a host that has no backend
-data, and upgrades the backend on an older managed install that uses the `release` channel. It runs
-on Windows x64 and on Linux x64 with systemd user services. A fresh install does not include the
-Codex runtime or the optional components. It refuses a host that has backend data but is not a
-managed install.
+data, and upgrades the backend on an older managed install that uses the `release` channel when that
+upgrade can be rolled back. It refuses a one-way upgrade before changing anything, and every upgrade
+from 0.2.x to 0.3.1 is one-way: update such a host in the desktop (type the release name to confirm)
+or with `cutex upgrade apply --confirm-one-way 0.3.1`. It runs on Windows x64 and on Linux x64
+with systemd user services. A fresh install does not include the Codex runtime or the optional
+components. It refuses a host that has backend data but is not a managed install.
 
 ## 2. Release source and signatures
 
@@ -146,9 +148,9 @@ The stager unpacks every regular file of an archive and requires only the execut
 (cutex: `cutex` + `cutex-mcp`; native: app server, code-mode host, schema), so files next to them,
 such as the license files, land in `releases/<release>/` / `natives/<version>/`.
 
-The 0.3.0 official source is `https://github.com/senxiu-official/tethys-une-core/releases/download`
-(GitHub release assets). Older clients reach 0.3.0 through the legacy release channel. Signed tags,
-asset names (including `cutex-0.3.0-<platform>.tar.gz`), schemas and verification keys keep their
+From 0.3.0 the official source is `https://github.com/senxiu-official/tethys-une-core/releases/download`
+(GitHub release assets). Older clients reach 0.3.1 through the legacy release channel. Signed tags,
+asset names (including `cutex-0.3.1-<platform>.tar.gz`), schemas and verification keys keep their
 original identities. Explicit custom sources stay selected. A signature failure stops the update. Do
 not switch repositories to bypass verification.
 
@@ -210,29 +212,29 @@ rollback step or a one-way upgrade that fails after the swap requires owner inte
 (`needs-owner`, with `needsOwner.commands`). If the runner exits unexpectedly, check the original
 run before taking action.
 
-### Interrupted switch from 0.3.0 to 0.3.1
+### Interrupted switch from 0.3.1 to 0.3.2
 
-**Recovery can roll back a running 0.3.1 service.** If the upgrade runner
+**Recovery can roll back a running 0.3.2 service.** If the upgrade runner
 exits during a reversible program-name switch in `swapping`, `starting` or
 `waiting-ready`, recovery checks the original run and the active installation.
 Once it confirms the switch and the rollback evidence, it returns the service
-to 0.3.0, even if 0.3.1 has already accepted requests. A responding service
+to 0.3.1, even if 0.3.2 has already accepted requests. A responding service
 does not mean the upgrade has reached `committed`.
 
 1. If bootstrap is still following the upgrade, let it finish. When the lock
    is free, bootstrap automatically attempts recovery for the matching pending
    run. The `switch_interrupted` message may say “manual rollback” even
    when bootstrap initiated recovery. Do not start a second upgrade alongside it.
-2. For manual recovery, use the **0.3.1** executable from the same installation.
+2. For manual recovery, use the **0.3.2** executable from the same installation.
    The legacy `cutex` entry may point elsewhere or be dangling during the
-   switch. Check `tethys-une-core --version` for the 0.3.1 release label and
+   switch. Check `tethys-une-core --version` for the 0.3.2 release label and
    `tethys-une-core upgrade status --json` for the original `runId`, `kind`
    (`apply`), `fromRelease`, `toRelease` and `phase`. If the runner and bootstrap
    have exited and that switch is still pending, keep the original source
    and channel and run the same target once.
 
    ```sh
-   tethys-une-core upgrade apply 0.3.1
+   tethys-une-core upgrade apply 0.3.2
    ```
 
 3. Check the same run in `tethys-une-core upgrade history --json` or its
@@ -245,7 +247,7 @@ does not mean the upgrade has reached `committed`.
 Check `run.displaced` and `<base>/upgrade/runs/<runId>/displaced/` before
 resuming work. Rollback preserves data it moves aside, including writes made
 after the switch to newly introduced stores and any displaced runtime selection
-files. Those writes may no longer be visible in 0.3.0. Keep the directory and
+files. Those writes may no longer be visible in 0.3.1. Keep the directory and
 backup private for review. Rollback does not rewind the entire session store
 or automatically merge displaced data into the old release.
 

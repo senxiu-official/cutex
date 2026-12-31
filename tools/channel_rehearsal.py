@@ -1,4 +1,4 @@
-"""Read-only rehearsal of the 0.3.0 release graph. See channel_rehearsal.md."""
+"""Read-only rehearsal of the 0.3.1 release graph (0.3.0 was never published; 0.3.1 is the bridge). See channel_rehearsal.md."""
 import argparse
 import base64
 from datetime import datetime
@@ -12,7 +12,7 @@ import subprocess
 import tarfile
 import zipfile
 
-BRIDGE, NEXT = "0.3.0", "0.3.1"
+BRIDGE, NEXT = "0.3.1", "0.3.2"
 CORE = ("cutex", "tethys-une-core")
 DESKTOP = ("cutex-desktop", "tethys-une")
 BOOT = ("linux-x64", "windows-x64")

@@ -71,11 +71,13 @@ pub(super) fn observe(
     let (template, _) = template;
     let fields=query(exec,"systemctl",&["--user","show",name,"--all","--no-pager",
         "--property=Id,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ExecStart,Environment,EnvironmentFiles,UnsetEnvironment,Restart,KillMode,Wants,After,UnitFileState,ActiveState,MainPID,ControlGroup"])?;
+    let fields = complete_environment_files(fields);
     if let Some((old, stale)) = cached {
         if fields.lines().any(|line| line == "NeedDaemonReload=yes") {
             // Keep all ownership and effective property checks. Only the
             // previous command is allowed in the manager's stale definition.
-            let result = systemd_with_reload(&old, path, name, bus, template, &fields, "yes")?;
+            let result =
+                systemd_with_reload(&old, path, name, bus, template, &fields, "yes", &real_node)?;
             ensure!(
                 !result.running && !result.enabled,
                 "stale service is not withdrawn"
@@ -87,6 +89,141 @@ pub(super) fn observe(
     systemd(program, path, name, bus, template, &fields)
 }
 
+/// `systemctl show` prints EnvironmentFiles through its own formatter: one line
+/// per entry, and nothing at all for an empty list, even with `--all`. Every
+/// systemd release does this (v249, v252, v255 and v259 sources; observed on
+/// 259.5). A missing line is therefore the empty list. A non-empty list always
+/// prints a line, which the parser refuses (a value, or a repeated key), and the
+/// loaded definition is pinned by the fragment text, FragmentPath, an empty
+/// DropInPaths and NeedDaemonReload. No user D-Bus session is needed: `systemctl
+/// --user` also works through the manager's private socket.
+pub(super) fn complete_environment_files(show: String) -> String {
+    if show.lines().any(|line| line.starts_with("EnvironmentFiles=")) {
+        return show;
+    }
+    let mut show = show;
+    if !show.is_empty() && !show.ends_with('\n') {
+        show.push('\n');
+    }
+    show.push_str("EnvironmentFiles=\n");
+    show
+}
+
+/// What `check_drop_ins` needs to know about one path component, read
+/// without following links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Node {
+    pub uid: u32,
+    pub mode: u32,
+    pub kind: NodeKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NodeKind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+}
+
+#[cfg(unix)]
+pub(super) fn real_node(path: &Path) -> std::io::Result<Node> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    let kind = meta.file_type();
+    Ok(Node {
+        uid: meta.uid(),
+        mode: meta.mode(),
+        kind: if kind.is_symlink() {
+            NodeKind::Symlink
+        } else if kind.is_dir() {
+            NodeKind::Dir
+        } else if kind.is_file() {
+            NodeKind::File
+        } else {
+            NodeKind::Other
+        },
+    })
+}
+
+#[cfg(not(unix))]
+pub(super) fn real_node(_: &Path) -> std::io::Result<Node> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "systemd drop-ins exist only on Unix",
+    ))
+}
+
+/// Accept only type-level drop-ins that are as trusted as systemd itself.
+/// Some distributions ship one for every user service (Fedora 44/45:
+/// `/usr/lib/systemd/user/service.d/10-timeout-abort.conf`), so the list is
+/// never empty there. An entry passes only if it is a `*.conf` directly in a
+/// directory named exactly `service.d`, and every component from `/` down to
+/// the file is owned by root, not writable by group or others, and not a
+/// link. Ownership decides, not a fixed path, because XDG variables move the
+/// user manager's search path. Unit-name or prefix directories
+/// (`<unit>.service.d`, `tethys-.service.d`) and anything a user can write are
+/// refused. The caller still checks every effective property, so an allowed
+/// drop-in cannot change what is verified. The refusal names the drop-in;
+/// systemd prints the list space-separated, so a path with a space fails as
+/// fragments.
+pub(super) fn check_drop_ins(
+    value: &str,
+    name: &str,
+    node: &dyn Fn(&Path) -> std::io::Result<Node>,
+) -> Result<()> {
+    for entry in value.split_whitespace() {
+        let path = Path::new(entry);
+        if let Err(reason) = trusted_drop_in(path, node) {
+            anyhow::bail!("unverified or overridden service {name}: drop-in {path:?} {reason}");
+        }
+    }
+    Ok(())
+}
+
+fn trusted_drop_in(
+    path: &Path,
+    node: &dyn Fn(&Path) -> std::io::Result<Node>,
+) -> std::result::Result<(), &'static str> {
+    use std::path::Component;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err("is not a plain absolute path");
+    }
+    let file = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+    let parent = path.parent().and_then(Path::file_name).and_then(|f| f.to_str());
+    if parent != Some("service.d") {
+        return Err("is not a type-level service.d drop-in");
+    }
+    if !file.ends_with(".conf") || file == ".conf" {
+        return Err("is not a .conf file");
+    }
+    let mut chain: Vec<&Path> = path.ancestors().collect();
+    chain.reverse();
+    for (i, part) in chain.iter().enumerate() {
+        let last = i + 1 == chain.len();
+        let Ok(found) = node(part) else {
+            return Err("cannot be inspected");
+        };
+        match found.kind {
+            NodeKind::Symlink => return Err("goes through a symbolic link"),
+            NodeKind::Dir if !last => {}
+            NodeKind::File if last => {}
+            _ => return Err("is not a regular file in plain directories"),
+        }
+        if found.uid != 0 {
+            return Err("is not owned by root");
+        }
+        if found.mode & 0o022 != 0 {
+            return Err("is writable by group or others");
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn systemd(
     program: &Path,
     path: &Path,
@@ -95,9 +232,24 @@ pub(super) fn systemd(
     template: &str,
     show: &str,
 ) -> Result<Observation> {
-    systemd_with_reload(program, path, name, bus, template, show, "no")
+    systemd_with_reload(program, path, name, bus, template, show, "no", &real_node)
 }
 
+/// `systemd` with the drop-in inspector supplied (tests).
+#[cfg(test)]
+pub(super) fn systemd_with_nodes(
+    program: &Path,
+    path: &Path,
+    name: &str,
+    bus: &str,
+    template: &str,
+    show: &str,
+    node: &dyn Fn(&Path) -> std::io::Result<Node>,
+) -> Result<Observation> {
+    systemd_with_reload(program, path, name, bus, template, show, "no", node)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn systemd_with_reload(
     program: &Path,
     path: &Path,
@@ -106,6 +258,7 @@ fn systemd_with_reload(
     template: &str,
     show: &str,
     reload: &str,
+    node: &dyn Fn(&Path) -> std::io::Result<Node>,
 ) -> Result<Observation> {
     let mut fields = BTreeMap::new();
     for (key, value) in show.lines().filter_map(|line| line.split_once('=')) {
@@ -123,9 +276,12 @@ fn systemd_with_reload(
     ensure!(
         get("Id")? == name
             && get("LoadState")? == "loaded"
-            && Path::new(get("FragmentPath")?) == path
-            && get("DropInPaths")?.is_empty()
-            && get("NeedDaemonReload")? == reload
+            && Path::new(get("FragmentPath")?) == path,
+        "unverified or overridden service {name}"
+    );
+    check_drop_ins(get("DropInPaths")?, name, node)?;
+    ensure!(
+        get("NeedDaemonReload")? == reload
             && get("EnvironmentFiles")?.is_empty()
             && get("UnsetEnvironment")?.is_empty(),
         "unverified or overridden service {name}"

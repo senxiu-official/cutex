@@ -31,10 +31,11 @@ The backend supports Linux x64 and Windows x64 hosts. On macOS, the TethysUNE de
 TethysUNE Core host running on Windows or Linux. The optional Job Service (long-running jobs and NCI remote jobs)
 runs only on Linux hosts.
 
-This README belongs to the 0.3.0 "Everflow" release set (TethysUNE desktop 0.3.0, TethysUNE Core
-0.3.0).
+This README belongs to the 0.3.1 "Everflow" release set (TethysUNE desktop 0.3.1, TethysUNE Core
+0.3.1). Version 0.3.0 was prepared but never released, for the desktop or for TethysUNE Core; 0.3.1
+replaces it.
 
-## Commands in 0.3.0
+## Commands in 0.3.1
 
 Use `tethys-une-core` after installation. Existing `cutex` scripts continue to work
 without deprecation warnings. Both names use one installation, with the same arguments, working
@@ -151,15 +152,18 @@ manual or agent-assisted installation:
 **[AGENT-INSTALL.md](https://github.com/senxiu-official/tethys-une/blob/release/docs/install/AGENT-INSTALL.md)**
 (in the tethys-une repository)
 
-**Signed bootstrap installer (fresh installs).** When the release `cutex-0.3.0` carries
+**Signed bootstrap installer (fresh installs).** When the release `cutex-0.3.1` carries
 `cutex-bootstrap-windows-x64.exe` and `cutex-bootstrap-linux-x64` (each with a `.minisig`), you can
 use it on Windows, or on Linux with systemd user services. On a host without backend data it sets up
 a managed TethysUNE Core and starts its services; it does not install the desktop or the Codex
 runtime. It refuses a host that already has backend data and is not a managed install, so a
 hand-deployed host keeps its own upgrade path. On an older managed install that uses the `release`
-channel it upgrades the backend to its release instead. That is a full upgrade (the new Codex runtime
-becomes the default for new sessions and installed components move with it), except that existing
-agents stay on their current runtime. Verify the `.minisig` before you run it (below), and run it on
+channel it upgrades the backend to its release instead, but only when that upgrade can be rolled back:
+it refuses a one-way upgrade before changing anything, and every upgrade from 0.2.x to 0.3.1 is
+one-way. Update such a host in the desktop's Settings › Updates › Host backend updates, where you type
+the release name to confirm, or with `cutex upgrade apply --confirm-one-way 0.3.1` on the host. An
+upgrade by the installer is a full upgrade (the new Codex runtime becomes the default for new sessions
+and installed components move with it), except that existing agents stay on their current runtime. Verify the `.minisig` before you run it (below), and run it on
 the host itself with the account that will own the installation (guide, section B.2a).
 
 **Release binaries.** Each [backend release](https://github.com/senxiu-official/tethys-une-core/releases)
@@ -175,7 +179,7 @@ minisign -Vm <file> -P RWRH9INhAb2gACJAg/h5EBjbudos2LXj6K+5hRBEGeVLDKaKzE+FICmS
 
 On Linux and Windows, section B of the guide sets up a managed install with updates through
 `tethys-une-core upgrade` or the desktop's Settings › Updates › Host backend updates. This release
-set: TethysUNE Core 0.3.0 with cute-codex Native 0.177.3-r86; optional components Claude runtime
+set: TethysUNE Core 0.3.1 with cute-codex Native 0.177.3-r86; optional components Claude runtime
 claude-r83 and Job Service 0.1.5. The desktop apps for Windows and macOS are not code-signed with a
 paid certificate, so Windows SmartScreen and macOS Gatekeeper warn on the first start (the guide says
 what to click); the command-line binaries here are not affected.
@@ -184,13 +188,13 @@ what to click); the command-line binaries here are not affected.
 cute-codex's `codex-rs/rust-toolchain.toml` names (guide, section 4):
 
 ```sh
-git clone --branch v0.3.0 https://github.com/senxiu-official/tethys-une-core.git cutex
+git clone --branch v0.3.1 https://github.com/senxiu-official/tethys-une-core.git cutex
 cd cutex
 cargo +<toolchain> build --locked --release --bin cutex --bin cutex-mcp
 ./target/release/cutex --version
 ```
 
-The Cargo targets and physical files keep their names in 0.3.0. Run the built file directly
+The Cargo targets and physical files keep their names in 0.3.1. Run the built file directly
 until you install the command. Keep both binaries from the same release together.
 `cutex` is the daemon, CLI and TUI. `cutex-mcp` is the MCP server agents use. The guide continues
 with the data directory, `tethys-une-core service install`, and the cute-codex build or other agent
@@ -201,7 +205,7 @@ program that agents run on.
 `tethys-une-core component install job-service` for long-running jobs on Linux.
 You can also use **Install** in the desktop app.
 
-**Desktop downloads.** TethysUNE 0.3.0 still ships as `cutex-desktop-0.3.0-*`.
+**Desktop downloads.** TethysUNE 0.3.1 still ships as `cutex-desktop-0.3.1-*`.
 The desktop executable can also be named `cutex` or `cutex.exe` (`Cutex.app` on
 macOS). Verify the installation path before running commands.
 
@@ -255,7 +259,7 @@ not stop it. Archiving a session keeps its native history.
 
 ## Status
 
-0.3.0 "Everflow" is a beta. Its author uses it every day, but few others do yet.
+0.3.1 "Everflow" is a beta. Its author uses it every day, but few others do yet.
 
 - **Remote access assumes your own network.** The API listens on loopback by default. Reach
   another machine over SSH or a private tailnet that you trust; do not expose the Management or
@@ -267,10 +271,12 @@ not stop it. Archiving a session keeps its native history.
   Updates › Host backend updates or with `tethys-une-core upgrade` (see
   [docs/backend-upgrade.md](docs/backend-upgrade.md)); installed optional components move with
   it. When that update can't be used or fails on an older managed install and the new release
-  carries the signed bootstrap installer, it can run the same full upgrade, except that existing
-  agents stay on their current runtime. If the switch to 0.3.1 is interrupted, read the
-  [recovery steps](docs/backend-upgrade.md#interrupted-switch-from-030-to-031) before retrying.
-  Recovery can roll back a running service to 0.3.0. A hand-deployed host keeps its own upgrade
+  carries the signed bootstrap installer, the installer can run the same full upgrade, except that
+  existing agents stay on their current runtime. It refuses a one-way upgrade, which includes every
+  upgrade from 0.2.x to 0.3.1; for those, use the desktop's update, where you type the release name
+  to confirm, or `cutex upgrade apply --confirm-one-way 0.3.1`. If the switch to 0.3.2 is
+  interrupted, read the [recovery steps](docs/backend-upgrade.md#interrupted-switch-from-031-to-032)
+  before retrying. Recovery can roll back a running service to 0.3.1. A hand-deployed host keeps its own upgrade
   path; a source build can also be updated from source.
 - **Third-party agent programs.** TethysUNE Core cannot verify the telemetry of Claude Code, Kimi
   Code, Google Antigravity and other third-party agent programs, so it does not report it as off.

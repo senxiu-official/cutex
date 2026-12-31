@@ -29,7 +29,7 @@ fn legacy_default_takeover_with_explicit_home() -> Result<()> {
     let data = user.join(".cutex");
     // 0.2.11-r362 (adb960770), with its original installation and service names.
     let old = "r362";
-    let bridge = "0.3.0";
+    let bridge = "0.3.1";
     let (mut req, layout) = identity::test_install(&user, old)?;
     let original = roots::Root::open(&data)?;
     let names = ServiceNames::default();

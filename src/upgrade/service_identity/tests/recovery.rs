@@ -258,7 +258,7 @@ pub(super) fn fail_readiness(host: &RealHost, layout: &Layout, exec: &dyn Exec) 
         stops: Default::default(),
         ready: false,
     };
-    target.verify_binding("0.3.1").unwrap();
+    target.verify_binding("0.3.2").unwrap();
     assert!(target.wait_ready(Duration::ZERO).is_err());
 }
 
@@ -267,11 +267,11 @@ pub(super) fn fail_readiness(host: &RealHost, layout: &Layout, exec: &dyn Exec) 
 pub(super) fn assert_plists(layout: &Layout, names: &ServiceNames, converted: usize) {
     let home = Path::new("");
     let mut forward = layout.read_install().unwrap();
-    forward.active_release = "0.3.1".into();
-    forward.previous_release = Some("0.3.0".into());
+    forward.active_release = "0.3.2".into();
+    forward.previous_release = Some("0.3.1".into());
     let mut reverse = forward.clone();
-    reverse.active_release = "0.3.0".into();
-    reverse.previous_release = Some("0.3.1".into());
+    reverse.active_release = "0.3.1".into();
+    reverse.previous_release = Some("0.3.2".into());
     for i in 0..2 {
         let definition = Definition {
             layout,

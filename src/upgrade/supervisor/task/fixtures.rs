@@ -355,10 +355,10 @@ fn next_release_requires_the_same_main_file_under_the_old_command() {
     let exec = Scheduler::default();
     exec.tasks.borrow_mut().push(registration(&l.base, TASK_NAME));
     let mut record = l.read_install().unwrap();
-    record.active_release = "0.3.1".into();
+    record.active_release = "0.3.2".into();
     l.write_install(&record).unwrap();
-    let pair = crate::upgrade::program_pair::ProgramPair::for_release("0.3.1").unwrap();
-    let release = l.release_dir("0.3.1");
+    let pair = crate::upgrade::program_pair::ProgramPair::for_release("0.3.2").unwrap();
+    let release = l.release_dir("0.3.2");
     fs::create_dir(&release).unwrap();
     fs::write(release.join(pair.main_name()), CUTEX_EXE).unwrap();
     fs::write(release.join(pair.facade_name()), FACADE_EXE).unwrap();
@@ -387,8 +387,8 @@ fn rollback_before_supervisor_restart_requires_the_original_task_and_current_mai
     exec.exit_on_disable.set(true);
     let mut run = Run::new(
         RunKind::Apply,
-        "0.3.0",
         "0.3.1",
+        "0.3.2",
         Mode::Full,
         MigrationClass::ReloadSafe,
         60,

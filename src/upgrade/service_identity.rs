@@ -311,7 +311,8 @@ fn adopted(template: String, mac: bool, had_home: bool) -> String {
 }
 
 fn aliases_required(release: &str) -> bool {
-    matches!(release, "0.3.0" | "v0.3.0")
+    // 0.3.0 and 0.3.1 already generate the new service template (`TETHYS_UNE_HOME`).
+    matches!(release, "0.3.0" | "v0.3.0" | "0.3.1" | "v0.3.1")
         || ProgramPair::for_release(release).is_ok_and(ProgramPair::is_renamed)
 }
 

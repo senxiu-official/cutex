@@ -105,7 +105,7 @@ fn launchd_validates_both_generations_of_the_complete_plist() {
         let legacy = legacy_template(&expected(&layout, &old, Some(home), bus, true), true);
         let record:InstallRecord=serde_json::from_value(serde_json::json!({
             "schema":layout::INSTALL_SCHEMA,"os":"macos","serviceManager":"launchd","createdAt":"then",
-            "channel":"release","activeRelease":"0.3.0","previousRelease":"r1"
+            "channel":"release","activeRelease":"0.3.1","previousRelease":"r1"
         })).unwrap();
         let modern = Definition {
             layout: &layout,
@@ -132,7 +132,7 @@ fn launchd_validates_both_generations_of_the_complete_plist() {
         assert_eq!(prior.select(&upgraded, false, &record).unwrap(), upgraded);
         let rollback = InstallRecord {
             active_release: "r1".into(),
-            previous_release: Some("0.3.0".into()),
+            previous_release: Some("0.3.1".into()),
             ..record
         };
         assert_eq!(prior.select(&upgraded, true, &rollback).unwrap(), legacy);
@@ -294,6 +294,67 @@ fn conflicts_and_incomplete_programs_deny_control_before_mutation() {
     assert!(f.exec.calls.lock().unwrap().is_empty());
 }
 
+/// Opt-in on a host with a systemd user manager (`CUTEX_REAL_SYSTEMD_TEST=1`;
+/// point XDG_RUNTIME_DIR at a private manager where possible): three throwaway
+/// transient units with zero, one and two EnvironmentFiles. Checks the premise of
+/// `complete_environment_files`: no line for the empty list, one line per entry.
+/// Never touches an installed service.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a real systemd user manager; set CUTEX_REAL_SYSTEMD_TEST=1"]
+fn real_systemd_prints_one_environment_files_line_per_entry_and_none_when_empty() {
+    use std::process::Command;
+    if std::env::var_os("CUTEX_REAL_SYSTEMD_TEST").is_none() {
+        return;
+    }
+    let tag = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let dir = std::env::temp_dir().join(format!("cutex-envfiles-{tag}"));
+    fs::create_dir_all(&dir).unwrap();
+    let files = ["one.env", "two.env"].map(|name| {
+        let path = dir.join(name);
+        fs::write(&path, "PROBE=1\n").unwrap();
+        path
+    });
+    let units = ["none", "one", "two"].map(|n| format!("cutex-envfiles-probe-{tag}-{n}.service"));
+    struct Stop(Vec<String>, PathBuf);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            for unit in &self.0 {
+                let _ = Command::new("systemctl").args(["--user", "stop", unit]).status();
+            }
+            let _ = fs::remove_dir_all(&self.1);
+        }
+    }
+    let _stop = Stop(units.to_vec(), dir.clone());
+    for (count, unit) in units.iter().enumerate() {
+        let mut start = Command::new("systemd-run");
+        start.args(["--user", "--collect", "--quiet", &format!("--unit={unit}")]);
+        for file in &files[..count] {
+            start.arg(format!("--property=EnvironmentFile={}", file.display()));
+        }
+        assert!(start.args(["sleep", "300"]).status().unwrap().success(), "systemd-run {unit}");
+    }
+    let exec = crate::upgrade::service::RealExec;
+    for (count, unit) in units.iter().enumerate() {
+        let show = exec
+            .run("systemctl", &["--user", "show", unit, "--all", "--no-pager", "--property=Id,EnvironmentFiles,UnsetEnvironment,ActiveState"].map(String::from))
+            .unwrap();
+        eprintln!("systemctl show {unit}: {show:?}");
+        let lines = |text: &str| text.lines().filter_map(|l| l.strip_prefix("EnvironmentFiles=")).map(str::to_owned).collect::<Vec<_>>();
+        let printed = lines(&show);
+        assert_eq!(printed.len(), count, "{show:?}");
+        for (line, file) in printed.iter().zip(&files) {
+            assert!(line.starts_with(&file.display().to_string()), "{show:?}");
+        }
+        let completed = lines(&manager::complete_environment_files(show));
+        if count == 0 {
+            assert_eq!(completed, [""]);
+        } else {
+            assert_eq!(completed, printed, "a printed list is left as it is");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn effective_unit_must_match_every_registered_property() {
@@ -332,6 +393,8 @@ fn effective_unit_must_match_every_registered_property() {
         ("TETHYS_UNE_HOME=", "TETHYS_UNE_HOME=/other"),
         ("FragmentPath=", "FragmentPath=/other"),
         ("EnvironmentFiles=", "EnvironmentFiles=/etc/override"),
+        // The parser alone stays strict; observe() supplies the empty line.
+        ("EnvironmentFiles=\n", ""),
         ("Wants=", "X-Wants="),
         ("ControlGroup=", "Id=foreign.service\nControlGroup="),
     ] {
@@ -340,6 +403,291 @@ fn effective_unit_must_match_every_registered_property() {
             "accepted changed {from}"
         );
     }
+}
+
+/// A fake filesystem for the drop-in rule: every listed path with its owner,
+/// mode and kind; anything else is missing.
+#[cfg(target_os = "linux")]
+fn drop_in_tree(entries: &[(&str, u32, u32, manager::NodeKind)]) -> impl Fn(&Path) -> std::io::Result<manager::Node> {
+    let map: std::collections::BTreeMap<PathBuf, manager::Node> = entries
+        .iter()
+        .map(|&(path, uid, mode, kind)| (PathBuf::from(path), manager::Node { uid, mode, kind }))
+        .collect();
+    move |path: &Path| map.get(path).copied().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+}
+
+/// The system directories a Fedora user manager reads, all root-owned 0755.
+#[cfg(target_os = "linux")]
+fn system_dirs() -> Vec<(&'static str, u32, u32, manager::NodeKind)> {
+    use manager::NodeKind::Dir;
+    [
+        "/", "/usr", "/usr/lib", "/usr/lib/systemd", "/usr/lib/systemd/user", "/usr/lib/systemd/user/service.d",
+        "/etc", "/etc/systemd", "/etc/systemd/user", "/etc/systemd/user/service.d",
+        "/etc/systemd/user/tethys-une-agent-bus.service.d", "/etc/systemd/user/tethys-.service.d",
+    ]
+    .into_iter()
+    .map(|p| (p, 0, 0o40755, Dir))
+    .collect()
+}
+
+/// Review delegation-41059d F-1: Fedora 44/45 ship a type-level user drop-in, so
+/// DropInPaths is never empty there. Root-owned type-level `service.d/*.conf`
+/// passes; user-writable, unit-specific, prefix, linked or odd entries do not,
+/// and the refusal names the drop-in.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_root_owned_type_level_service_drop_ins_pass() {
+    use manager::NodeKind::{Dir, File, Other, Symlink};
+    const FEDORA: &str = "/usr/lib/systemd/user/service.d/10-timeout-abort.conf";
+    let mut base = system_dirs();
+    base.extend([
+        (FEDORA, 0, 0o100644, File),
+        ("/etc/systemd/user/service.d/50-admin.conf", 0, 0o100644, File),
+        ("/etc/systemd/user/tethys-une-agent-bus.service.d/override.conf", 0, 0o100644, File),
+        ("/etc/systemd/user/tethys-.service.d/override.conf", 0, 0o100644, File),
+        ("/etc/systemd/user/service.d/notes.txt", 0, 0o100644, File),
+    ]);
+    let check = |value: &str, extra: &[(&'static str, u32, u32, manager::NodeKind)]| {
+        let mut tree = base.clone();
+        // A later entry for the same path replaces the base one.
+        tree.extend_from_slice(extra);
+        manager::check_drop_ins(value, "tethys-une-agent-bus.service", &drop_in_tree(&tree))
+    };
+    check("", &[]).unwrap();
+    check(FEDORA, &[]).unwrap();
+    check(&format!("{FEDORA} /etc/systemd/user/service.d/50-admin.conf"), &[]).unwrap();
+    let refused = |value: &str, extra: &[(&'static str, u32, u32, manager::NodeKind)], reason: &str| {
+        let error = format!("{:#}", check(value, extra).unwrap_err());
+        let first = value.split_whitespace().find(|p| !p.starts_with(FEDORA)).unwrap_or(value);
+        assert!(error.contains(&format!("{first:?}")), "{value}: {error}");
+        assert!(error.contains(reason), "{value}: {error}");
+    };
+    // A user's own drop-in directory.
+    refused(
+        "/home/u/.config/systemd/user/service.d/override.conf",
+        &[
+            ("/home", 0, 0o40755, Dir), ("/home/u", 1000, 0o40700, Dir), ("/home/u/.config", 1000, 0o40700, Dir),
+            ("/home/u/.config/systemd", 1000, 0o40755, Dir), ("/home/u/.config/systemd/user", 1000, 0o40755, Dir),
+            ("/home/u/.config/systemd/user/service.d", 1000, 0o40755, Dir),
+            ("/home/u/.config/systemd/user/service.d/override.conf", 1000, 0o100644, File),
+        ],
+        "not owned by root",
+    );
+    // Unit-specific and prefix directories, even when root-owned.
+    refused(&format!("{FEDORA} /etc/systemd/user/tethys-une-agent-bus.service.d/override.conf"), &[], "type-level");
+    refused("/etc/systemd/user/tethys-.service.d/override.conf", &[], "type-level");
+    // Group- or world-writable directories and files.
+    refused(FEDORA, &[("/usr/lib/systemd/user/service.d", 0, 0o40775, Dir)], "writable by group or others");
+    refused(FEDORA, &[("/usr/lib/systemd/user", 0, 0o40777, Dir)], "writable by group or others");
+    refused(FEDORA, &[(FEDORA, 0, 0o100666, File)], "writable by group or others");
+    refused(
+        "/tmp/systemd/user/service.d/x.conf",
+        &[
+            ("/tmp", 0, 0o41777, Dir), ("/tmp/systemd", 0, 0o40755, Dir), ("/tmp/systemd/user", 0, 0o40755, Dir),
+            ("/tmp/systemd/user/service.d", 0, 0o40755, Dir), ("/tmp/systemd/user/service.d/x.conf", 0, 0o100644, File),
+        ],
+        "writable by group or others",
+    );
+    // Links anywhere on the way: a linked service.d, a linked file (a /dev/null mask), a linked ancestor.
+    refused(FEDORA, &[("/usr/lib/systemd/user/service.d", 0, 0o120777, Symlink)], "symbolic link");
+    refused(FEDORA, &[(FEDORA, 0, 0o120777, Symlink)], "symbolic link");
+    refused(FEDORA, &[("/usr/lib", 0, 0o120777, Symlink)], "symbolic link");
+    // Not a regular .conf in plain directories, missing, or not a plain absolute path.
+    refused("/etc/systemd/user/service.d/notes.txt", &[], "not a .conf file");
+    refused(FEDORA, &[(FEDORA, 0, 0o20644, Other)], "not a regular file");
+    refused(FEDORA, &[("/usr/lib/systemd/user/service.d", 0, 0o100644, File)], "not a regular file");
+    refused("/etc/systemd/user/service.d/gone.conf", &[], "cannot be inspected");
+    refused("/usr/lib/systemd/user/service.d/../service.d/10-timeout-abort.conf", &[], "plain absolute path");
+    refused("service.d/10-timeout-abort.conf", &[], "plain absolute path");
+    // A path with a space arrives as fragments, which fail.
+    refused("/etc/systemd/user/service.d/a b.conf", &[], "");
+    assert!(check("/etc/systemd/user/service.d/a b.conf", &[]).is_err());
+}
+
+/// An allowed drop-in does not relax any effective property, and a refused one
+/// is reported by path through the whole unit check.
+#[cfg(target_os = "linux")]
+#[test]
+fn allowed_drop_ins_still_verify_every_effective_property() {
+    use manager::NodeKind::File;
+    const FEDORA: &str = "/usr/lib/systemd/user/service.d/10-timeout-abort.conf";
+    let layout = Layout::at("/tmp/Core Demo");
+    let exe = layout.service_executable();
+    let names = ServiceNames::fresh();
+    let bus = &names.bus_unit;
+    let unit = &names.management_unit;
+    let file = PathBuf::from("/tmp/systemd").join(unit);
+    let text = service::management_unit_with(&layout.base, bus, Some(Path::new("")));
+    let env = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Environment="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let show=format!("Id={unit}\nLoadState=loaded\nFragmentPath={}\nDropInPaths={FEDORA}\nNeedDaemonReload=no\n\
+        ExecStart={{ path={} ; argv[]={} management serve ; ignore_errors=no ; }}\n\
+        Environment={env}\nUnsetEnvironment=\nRestart=on-failure\nKillMode=process\n\
+        Wants={bus}\nAfter=default.target {bus}\nUnitFileState=disabled\nActiveState=inactive\nMainPID=0\nControlGroup=\n",file.display(),exe.display(),exe.display());
+    let mut tree = system_dirs();
+    tree.push((FEDORA, 0, 0o100644, File));
+    let nodes = drop_in_tree(&tree);
+    let inspect = |answer: &str| manager::systemd_with_nodes(&exe, &file, unit, bus, &text, &manager::complete_environment_files(answer.into()), &nodes);
+    let obs = inspect(&show).unwrap();
+    assert!(!obs.running && !obs.enabled);
+    for (from, to) in [
+        ("Restart=on-failure", "Restart=always"),
+        ("KillMode=process", "KillMode=mixed"),
+        ("management serve", "agent serve"),
+        ("TETHYS_UNE_HOME=", "TETHYS_UNE_HOME=/other"),
+        ("UnsetEnvironment=", "UnsetEnvironment=TETHYS_UNE_HOME"),
+        ("UnsetEnvironment=", "EnvironmentFiles=/etc/override (ignore_errors=no)\nUnsetEnvironment="),
+        ("Wants=", "X-Wants="),
+        ("=disabled", "=masked"),
+    ] {
+        assert!(inspect(&show.replace(from, to)).is_err(), "accepted changed {from} with an allowed drop-in");
+    }
+    let foreign = show.replace(&format!("DropInPaths={FEDORA}"), &format!("DropInPaths={FEDORA} /etc/systemd/user/tethys-une-agent-bus.service.d/override.conf"));
+    let Err(error) = inspect(&foreign) else { panic!("accepted a unit-specific drop-in") };
+    let error = format!("{error:#}");
+    assert!(error.contains("\"/etc/systemd/user/tethys-une-agent-bus.service.d/override.conf\""), "{error}");
+    // The production inspector reads the real filesystem: a temp-dir lookalike is not root's.
+    let dir = std::env::temp_dir().join(format!("cutex-dropin-{}", std::process::id())).join("service.d");
+    fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("10-timeout-abort.conf");
+    fs::write(&conf, "[Service]\n").unwrap();
+    let real = manager::check_drop_ins(conf.to_str().unwrap(), unit, &manager::real_node).unwrap_err();
+    let _ = fs::remove_dir_all(dir.parent().unwrap());
+    let real = format!("{real:#}");
+    assert!(real.contains("not owned by root") || real.contains("writable by group or others"), "{real}");
+    assert_eq!(manager::real_node(Path::new("/")).unwrap().kind, manager::NodeKind::Dir);
+    assert_eq!(manager::real_node(Path::new("/")).unwrap().uid, 0);
+}
+
+/// systemctl prints nothing for an empty EnvironmentFiles in every release, so
+/// observe() reads a missing line as the empty list. A non-empty list always
+/// prints, one line per entry, and stays refused (a value, or a repeated key).
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_environment_files_line_is_the_empty_list_and_printed_entries_stay_refused() {
+    let layout = Layout::at("/tmp/Core Demo");
+    let exe = layout.service_executable();
+    let names = ServiceNames::fresh();
+    let bus = &names.bus_unit;
+    let unit = &names.management_unit;
+    let file = PathBuf::from("/tmp/systemd").join(unit);
+    let text = service::management_unit_with(&layout.base, bus, Some(Path::new("")));
+    let env = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Environment="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The systemd 259.5 answer from the rehearsal: no EnvironmentFiles line, UnsetEnvironment printed.
+    let omitted=format!("Id={unit}\nLoadState=loaded\nFragmentPath={}\nDropInPaths=\nNeedDaemonReload=no\n\
+        ExecStart={{ path={} ; argv[]={} management serve ; ignore_errors=no ; }}\n\
+        Environment={env}\nUnsetEnvironment=\nRestart=on-failure\nKillMode=process\n\
+        Wants={bus}\nAfter=default.target {bus}\nUnitFileState=disabled\nActiveState=inactive\nMainPID=0\nControlGroup=",file.display(),exe.display(),exe.display());
+    let inspect = |answer: String| manager::systemd(&exe, &file, unit, bus, &text, &manager::complete_environment_files(answer));
+    assert!(manager::systemd(&exe, &file, unit, bus, &text, &omitted).is_err(), "the parser alone needs the line");
+    let completed = manager::complete_environment_files(omitted.clone());
+    assert_eq!(completed, format!("{omitted}\nEnvironmentFiles=\n"));
+    assert_eq!(manager::complete_environment_files(format!("{omitted}\n")), completed);
+    let obs = inspect(omitted.clone()).unwrap();
+    assert!(!obs.running && !obs.enabled);
+    // Printed lines are kept as they are: an empty one passes, entries are refused.
+    let with = |lines: &str| omitted.replace("UnsetEnvironment=", &format!("{lines}UnsetEnvironment="));
+    assert!(inspect(with("EnvironmentFiles=\n")).is_ok());
+    for entries in [
+        "EnvironmentFiles=/etc/override (ignore_errors=no)\n",
+        "EnvironmentFiles=/home/u/.env (ignore_errors=yes)\n",
+        "EnvironmentFiles=/a (ignore_errors=no)\nEnvironmentFiles=/b (ignore_errors=yes)\n",
+        "EnvironmentFiles=\nEnvironmentFiles=/b (ignore_errors=no)\n",
+    ] {
+        assert_eq!(manager::complete_environment_files(with(entries)), with(entries));
+        assert!(inspect(with(entries)).is_err(), "accepted {entries:?}");
+    }
+}
+
+/// A fresh install with default units on a host whose user manager answers
+/// `systemctl --user` (private socket) in the systemd 259 shape and has no user
+/// D-Bus session: install, verify and uninstall complete, and nothing but
+/// systemctl is run (review delegation-6d12ef P2-1 / P3-4).
+#[cfg(target_os = "linux")]
+#[test]
+fn fresh_install_and_uninstall_need_no_user_bus() {
+    if crate::test_support::test_runs_in_private_home(
+        "upgrade::service_identity::tests::fresh_install_and_uninstall_need_no_user_bus",
+    ) {
+        return;
+    }
+    struct NoBus {
+        layout: Layout,
+        dir: PathBuf,
+        names: ServiceNames,
+        enabled: std::cell::Cell<[bool; 2]>,
+        mutating: std::cell::RefCell<Vec<String>>,
+    }
+    impl Exec for NoBus {
+        fn run(&self, program: &str, args: &[String]) -> Result<String> {
+            ensure!(program == "systemctl", "{program}: no user bus on this host");
+            match args[1].as_str() {
+                "list-unit-files" | "list-units" | "daemon-reload" => return Ok(String::new()),
+                "show" => {}
+                _ => {
+                    self.mutating.borrow_mut().push(args.join(" "));
+                    let to = if args.iter().any(|a| a == "enable") {
+                        Some(true)
+                    } else if args.iter().any(|a| a == "disable") {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if let Some(to) = to {
+                        let mut enabled = self.enabled.get();
+                        for (i, name) in units(&self.names).iter().enumerate() {
+                            if args.iter().any(|a| a.as_str() == *name) {
+                                enabled[i] = to;
+                            }
+                        }
+                        self.enabled.set(enabled);
+                    }
+                    return Ok(String::new());
+                }
+            }
+            let group = units(&self.names);
+            let i = group.iter().position(|n| args.iter().any(|a| a.as_str() == *n)).expect("show for a managed unit");
+            let name = group[i];
+            let file = self.dir.join(name);
+            let text = fs::read_to_string(&file)?;
+            let verb = if i == 0 { "agent" } else { "management" };
+            let main = ProgramPair::for_release(&self.layout.read_install()?.active_release)?.main_name();
+            let exe = self.layout.current_link().join(main);
+            let env = text.lines().filter_map(|l| l.strip_prefix("Environment=")).collect::<Vec<_>>().join(" ");
+            let state = if self.enabled.get()[i] { "enabled" } else { "disabled" };
+            Ok(format!("Id={name}\nLoadState=loaded\nFragmentPath={}\nDropInPaths=\nNeedDaemonReload=no\n\
+                ExecStart={{ path={} ; argv[]={} {verb} serve ; ignore_errors=no ; }}\n\
+                Environment={env}\nUnsetEnvironment=\nRestart=on-failure\nKillMode=process\n\
+                Wants={}\nAfter=default.target {}\nUnitFileState={state}\nActiveState=inactive\nMainPID=0\nControlGroup=\n",
+                file.display(), exe.display(), exe.display(), group[0], group[0]))
+        }
+    }
+    let home = crate::profiles::lifecycle::tests::TestHome::new();
+    let names = ServiceNames::for_install().unwrap();
+    let mut f = Fixture::new(names.clone());
+    f.options.unit_dir = None;
+    let layout = f.layout();
+    let dir = default_dir().unwrap();
+    assert!(dir.starts_with(home.root()));
+    let sim = NoBus {
+        layout: layout.clone(),
+        dir: dir.clone(),
+        names: names.clone(),
+        enabled: std::cell::Cell::new([false; 2]),
+        mutating: Default::default(),
+    };
+    service::install_with_id(&f.options, &sim, Some("i-nobus")).unwrap();
+    verify(&layout, &sim).unwrap();
+    assert!(sim.mutating.borrow().iter().any(|c| c.starts_with("--user enable --now")), "{:?}", sim.mutating.borrow());
+    service::uninstall(&layout, false, &sim).unwrap();
+    assert!(units(&names).iter().all(|u| !dir.join(u).exists()), "uninstall removes both units");
 }
 
 #[cfg(target_os = "linux")]
@@ -403,10 +751,10 @@ fn stopped_pair_switches_program_only_and_can_resume_or_roll_back() {
     let api = f.dir().join(service::MANAGEMENT_UNIT);
     let bus_old = fs::read_to_string(&bus).unwrap();
     let api_old = fs::read_to_string(&api).unwrap();
-    let renamed = ProgramPair::for_release("0.3.1").unwrap();
-    fs::create_dir_all(layout.release_dir("0.3.1")).unwrap();
+    let renamed = ProgramPair::for_release("0.3.2").unwrap();
+    fs::create_dir_all(layout.release_dir("0.3.2")).unwrap();
     for name in renamed.names() {
-        fs::write(layout.release_dir("0.3.1").join(name), name).unwrap();
+        fs::write(layout.release_dir("0.3.2").join(name), name).unwrap();
     }
     let switch = |from: &str, to: &str| {
         let mut record = layout.read_install().unwrap();
@@ -417,7 +765,7 @@ fn stopped_pair_switches_program_only_and_can_resume_or_roll_back() {
         fs::remove_file(layout.current_link()).unwrap();
         std::os::unix::fs::symlink(Path::new("releases").join(to), layout.current_link()).unwrap();
     };
-    switch("r1", "0.3.1");
+    switch("r1", "0.3.2");
     assert!(verify(&layout, &f.exec).is_err());
     let change = inspect(&layout, &f.exec, true).unwrap();
     assert_eq!(change.pending.len(), 2);
@@ -433,7 +781,7 @@ fn stopped_pair_switches_program_only_and_can_resume_or_roll_back() {
         .unwrap()
         .contains("/current/tethys-une-core"));
     assert!(!f.dir().join(service::NEW_BUS_UNIT).exists());
-    switch("0.3.1", "r1");
+    switch("0.3.2", "r1");
     prepare_start(&layout, &f.exec).unwrap();
     assert_eq!(fs::read_to_string(&bus).unwrap(), bus_old);
     assert_eq!(fs::read_to_string(&api).unwrap(), api_old);
@@ -503,11 +851,11 @@ fn bridge_adds_both_home_keys_to_stopped_legacy_units_and_reverts_exactly() {
             fs::write(&path, &text).unwrap();
             original.push((path, text));
         }
-        fs::rename(layout.release_dir("r1"), layout.release_dir("0.3.0")).unwrap();
-        record.active_release = "0.3.0".into();
+        fs::rename(layout.release_dir("r1"), layout.release_dir("0.3.1")).unwrap();
+        record.active_release = "0.3.1".into();
         record.previous_release = Some("r1".into());
         layout.write_install(&record).unwrap();
-        layout::point_current(&layout, "0.3.0").unwrap();
+        layout::point_current(&layout, "0.3.1").unwrap();
         prepare_start(&layout, &f.exec).unwrap();
         for (path, _) in &original {
             let text = fs::read_to_string(path).unwrap();
@@ -520,9 +868,9 @@ fn bridge_adds_both_home_keys_to_stopped_legacy_units_and_reverts_exactly() {
                 );
             }
         }
-        fs::rename(layout.release_dir("0.3.0"), layout.release_dir("r1")).unwrap();
+        fs::rename(layout.release_dir("0.3.1"), layout.release_dir("r1")).unwrap();
         record.active_release = "r1".into();
-        record.previous_release = Some("0.3.0".into());
+        record.previous_release = Some("0.3.1".into());
         layout.write_install(&record).unwrap();
         layout::point_current(&layout, "r1").unwrap();
         prepare_start(&layout, &f.exec).unwrap();
@@ -576,7 +924,7 @@ fn check_loaded_launch_home(home: &Path) {
     };
     let record: InstallRecord = serde_json::from_value(serde_json::json!({
         "schema":layout::INSTALL_SCHEMA,"os":"macos","serviceManager":"launchd","createdAt":"then",
-        "channel":"release","activeRelease":"0.3.0"
+        "channel":"release","activeRelease":"0.3.1"
     })).unwrap();
     let text = spec.plist();
     let (_, matched) = definition.select_home(&text, false, &record).unwrap();
@@ -806,7 +1154,7 @@ fn exercise_login_control(case: LoginCase) {
                 ensure!(!self.fail_reload.replace(false), "lost reload reply");
                 self.stale.set(false);
                 if self.crash_after_both
-                    && self.layout.active_release()? == "0.3.1"
+                    && self.layout.active_release()? == "0.3.2"
                     && self
                         .log
                         .borrow()
@@ -834,7 +1182,7 @@ fn exercise_login_control(case: LoginCase) {
                 }
                 let verb = if i == 0 { "agent" } else { "management" };
                 let text = fs::read_to_string(&file)?;
-                let new = ProgramPair::for_release("0.3.1")?.main_name();
+                let new = ProgramPair::for_release("0.3.2")?.main_name();
                 let stale = self.stale.get() && i == 0 && !self.fail_reload.get();
                 let reload = if stale { "yes" } else { "no" };
                 let pid = self.running.get()[i];
@@ -851,9 +1199,12 @@ fn exercise_login_control(case: LoginCase) {
                     .filter_map(|line| line.strip_prefix("Environment="))
                     .collect::<Vec<_>>()
                     .join(" ");
+                // The bus unit answers like systemd 259 (no line for the empty
+                // EnvironmentFiles), the management unit like older managers.
+                let files = if i == 0 { "" } else { "EnvironmentFiles=\n" };
                 return Ok(format!("Id={name}\nLoadState=loaded\nFragmentPath={}\nDropInPaths=\nNeedDaemonReload={reload}\n\
                 ExecStart={{ path={} ; argv[]={} {verb} serve ; ignore_errors=no ; }}\n\
-                Environment={env}\nEnvironmentFiles=\nUnsetEnvironment=\nRestart=on-failure\nKillMode=process\n\
+                Environment={env}\n{files}UnsetEnvironment=\nRestart=on-failure\nKillMode=process\n\
                 Wants={}\nAfter=default.target {}\nUnitFileState={}\nActiveState={active}\nMainPID={pid}\nControlGroup=/fixture/{name}\n",
                     file.display(),exe.display(),exe.display(),group[0],group[0],scope[i]));
             }
@@ -932,7 +1283,7 @@ fn exercise_login_control(case: LoginCase) {
     let names = ServiceNames::for_test_label(&uuid::Uuid::new_v4().simple().to_string());
     let mut f = Fixture::new(names.clone());
     if rebind {
-        f.options.release = "0.3.0".into();
+        f.options.release = "0.3.1".into();
         f.options.base = home.root().join(".local/share/cutex");
     }
     f.install();
@@ -996,8 +1347,8 @@ fn exercise_login_control(case: LoginCase) {
         };
         let mut run = Run::new(
             RunKind::Apply,
-            "0.3.0",
             "0.3.1",
+            "0.3.2",
             Mode::Full,
             MigrationClass::ReloadSafe,
             60,
@@ -1012,7 +1363,7 @@ fn exercise_login_control(case: LoginCase) {
             use crate::upgrade::aliases;
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(
-                layout.release_executable("0.3.0"),
+                layout.release_executable("0.3.1"),
                 fs::Permissions::from_mode(0o700),
             )
             .unwrap();
@@ -1158,7 +1509,7 @@ fn exercise_login_control(case: LoginCase) {
             use crate::upgrade::aliases;
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(
-                layout.release_executable("0.3.1"),
+                layout.release_executable("0.3.2"),
                 fs::Permissions::from_mode(0o700),
             )
             .unwrap();
@@ -1601,4 +1952,18 @@ fn launchd_failed_withdrawal_restores_only_prior_login_authorization() {
         }
         assert!(!changes.iter().any(|cmd| cmd.starts_with("bootstrap ")));
     }
+}
+
+#[test]
+fn both_pre_rename_bridge_releases_and_renamed_releases_require_the_new_template() {
+    // 0.3.1 shipped without the program rename. It still generates the new
+    // service template (`TETHYS_UNE_HOME`) that 0.3.0 introduced.
+    for release in ["0.3.0", "v0.3.0", "0.3.1", "v0.3.1", "0.3.2", "0.4.0"] {
+        assert!(aliases_required(release), "{release}");
+    }
+    for release in ["0.2.11", "v0.2.9", "r362", "r1"] {
+        assert!(!aliases_required(release), "{release}");
+    }
+    assert!(!ProgramPair::for_release("0.3.1").unwrap().is_renamed());
+    assert!(ProgramPair::for_release("0.3.2").unwrap().is_renamed());
 }

@@ -212,7 +212,7 @@ fn verify_install(layout: &Layout, name: &str) -> Result<()> {
         regular(&dir, true)?;
     }
     // The registration continues to target the original command after
-    // 0.3.1. Its compatibility entry must be the same file as the active main.
+    // 0.3.2. Its compatibility entry must be the same file as the active main.
     let pair = crate::upgrade::program_pair::ProgramPair::for_release(release)?;
     pair.verify(&layout.release_dir(release))?;
     let source_main = layout.release_dir(release).join(pair.main_name());

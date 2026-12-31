@@ -1,6 +1,6 @@
-# TethysUNE 0.3.0 双仓离线演练
+# TethysUNE 0.3.1 双仓离线演练
 
-[核验脚本](channel_rehearsal.py) 在本地只读检查后端、桌面的新旧四个仓库快照。它不会联网、生成密钥、签发、推送、解包到磁盘或运行包内程序。适用于准备桥接版、核对留守仓，以及在副本里模拟 0.3.1。通过只说明交给脚本的快照、计划和可选回执一致。发布仍需真实旧客户端冷升级、匿名复核和主人批准。
+[核验脚本](channel_rehearsal.py) 在本地只读检查后端、桌面的新旧四个仓库快照。它不会联网、生成密钥、签发、推送、解包到磁盘或运行包内程序。0.3.0 从未发布，桥接版是 0.3.1（后端和桌面同版本）。适用于准备桥接版、核对留守仓，以及在副本里模拟 0.3.2。通过只说明交给脚本的快照、计划和可选回执一致。发布仍需真实旧客户端冷升级、匿名复核和主人批准。
 
 ## 执行
 
@@ -12,7 +12,7 @@ python3 -I -B tools/channel_rehearsal.py plan.json snapshot > graph.json
 python3 -I -B tools/channel_rehearsal.py plan.json snapshot --receipts responses.json > checked.json
 ```
 
-首次出错即退出非零，查看 JSON 的 `error`，修正副本或签发输入，再从空缓存复核。退出零才可使用结果。保留计划摘要、核验脚本提交号、采集时间及输出。输出中 `files` 每项列出仓名、tag 或分支相对路径、URL、父节点、平台、大小和摘要。有独立签名时还列出签名路径与通过的公钥 ID，签名文件另有一行。镜像别名按已验文件和签名分别逐字比对，标记 `identicalTo`。`history` 里的证据没有线上 URL。`steps` 检查相邻版本，`routes` 按最低可升版本列出每个后端前驱到目标的路径。中间跳需另备明确的固定版本安装入口，不能直接点击默认更新。0.3.1 演练中旧仓目标仍为 0.3.0，升级成功后才在新仓继续。
+首次出错即退出非零，查看 JSON 的 `error`，修正副本或签发输入，再从空缓存复核。退出零才可使用结果。保留计划摘要、核验脚本提交号、采集时间及输出。输出中 `files` 每项列出仓名、tag 或分支相对路径、URL、父节点、平台、大小和摘要。有独立签名时还列出签名路径与通过的公钥 ID，签名文件另有一行。镜像别名按已验文件和签名分别逐字比对，标记 `identicalTo`。`history` 里的证据没有线上 URL。`steps` 检查相邻版本，`routes` 按最低可升版本列出每个后端前驱到目标的路径。中间跳需另备明确的固定版本安装入口，不能直接点击默认更新。0.3.2 演练中旧仓目标仍为 0.3.1，升级成功后才在新仓继续。
 
 [离线测试](test_channel_rehearsal.py) 用合成小归档和仅限单元测试的摘要标记走四仓图，用 [Rust 既有公开向量](../src/upgrade/minisign.rs) 另测真实验签及篡改拒绝。正式 CLI 始终调用 minisign 验签，拒绝测试标记。不要把测试公钥、示例值、源码导出的未签索引或私有套件放进正式计划。
 
@@ -27,9 +27,9 @@ python3 -I -B tools/channel_rehearsal.py plan.json snapshot --receipts responses
 | `latest.json` | 桌面匿名 API 原文，含 tag_name、draft、prerelease、assets 中每项的 name 与 size。后端若提供 latest 也放入，须指人读版。 |
 | `history/<原件 SHA-256>/<文件名>` | 每个被替代的历史签名索引及其同目录签名，文件名保持 index.json、modules.json 或 portraits.json。索引指向的旧包仍放原 tag。当前索引只能从当前 tag 读取。 |
 
-后端保留 `channel-release/channel.json`、`channel-components/index.json`、各版 `cutex-<版本>/manifest.json`、相应签名、全平台程序对、Native、可选和固定组件、各版本引导器自验链。显式桥接指针 tag 必须是 `cutex-0.3.0`，也可省略。即使别处清单同字节，[旧端 stage](../src/upgrade/stage.rs) 仍会拒绝其他 tag。程序和 Native 缺 tag 时按机器标签查找，组件缺 tag 时按 `component-<名>-<版本>` 查找。桥接版再放机器标签的能力清单及签名，人读 `v0.3.0` 放相同程序包、清单、引导器、签名及签过的 SHA256SUMS。附加签发件用下述 extra 明列。
+后端保留 `channel-release/channel.json`、`channel-components/index.json`、各版 `cutex-<版本>/manifest.json`、相应签名、全平台程序对、Native、可选和固定组件、各版本引导器自验链。显式桥接指针 tag 必须是 `cutex-0.3.1`，也可省略。即使别处清单同字节，[旧端 stage](../src/upgrade/stage.rs) 仍会拒绝其他 tag。程序和 Native 缺 tag 时按机器标签查找，组件缺 tag 时按 `component-<名>-<版本>` 查找。桥接版再放机器标签的能力清单及签名，人读 `v0.3.1` 放相同程序包、清单、引导器、签名及签过的 SHA256SUMS。附加签发件用下述 extra 明列。
 
-桌面 `v0.3.0` 仅放一套 `cutex-desktop-0.3.0-<平台>` 包，Linux x64 用 tar.gz，Windows x64 和 macOS 两架构用 zip。每包和 SHA256SUMS 各有签名。顶层目录与去掉扩展名的包名一致。辅助标签含 `modules-release`、`portrait-collections`、`desktop-appearance-v1` 和 `fonts-zh-1`。模块、肖像集按已签索引里的实际 URL 读取，资源归档由已签索引或外观证明绑定。签名 URL 依赖另一仓时停止，交发布负责人确认独立可用的签发输入，禁止本地改文。外观证明按每个历史客户端内置原件的摘要查 `appearance-<摘要>.json` 和签名。字体按旧客户端固定的 87,826,432 字节与 SHA-256 核验。
+桌面 `v0.3.1` 仅放一套 `cutex-desktop-0.3.1-<平台>` 包，Linux x64 用 tar.gz，Windows x64 和 macOS 两架构用 zip。每包和 SHA256SUMS 各有签名。顶层目录与去掉扩展名的包名一致。辅助标签含 `modules-release`、`portrait-collections`、`desktop-appearance-v1` 和 `fonts-zh-1`。模块、肖像集按已签索引里的实际 URL 读取，资源归档由已签索引或外观证明绑定。签名 URL 依赖另一仓时停止，交发布负责人确认独立可用的签发输入，禁止本地改文。外观证明按每个历史客户端内置原件的摘要查 `appearance-<摘要>.json` 和签名。字体按旧客户端固定的 87,826,432 字节与 SHA-256 核验。
 
 ## 独立信任计划
 
@@ -47,13 +47,13 @@ python3 -I -B tools/channel_rehearsal.py plan.json snapshot --receipts responses
       "bootstrap": {}, "bootstrapException": "示例。换成结束支持的依据及替代入口"
     },
     {
-      "version": "0.3.0", "sequence": 11, "commit": "桥接提交",
+      "version": "0.3.1", "sequence": 11, "commit": "桥接提交",
       "manifestSha256": "桥清单摘要", "capabilitiesSha256": "能力清单摘要",
       "platforms": ["linux-x64", "windows-x64"],
       "bootstrap": {"linux-x64": "Linux 引导器摘要", "windows-x64": "Windows 引导器摘要"}
     }
   ],
-  "desktop": {"0.3.0": "桌面 SHA256SUMS 文件本身的摘要"},
+  "desktop": {"0.3.1": "桌面 SHA256SUMS 文件本身的摘要"},
   "sites": {
     "cutex": {"defaultBranch": "release", "components": ["旧索引摘要", "当前索引摘要"]},
     "tethys-une-core": {"defaultBranch": "release", "components": ["旧索引摘要", "当前索引摘要"]},
@@ -74,7 +74,7 @@ python3 -I -B tools/channel_rehearsal.py plan.json snapshot --receipts responses
 - `core` 按前驱顺序列全最老支持版、最新 0.2.x、受支持引导器版本、中间跳、回退版和桥接版。最高历史水位必须入列。逐版列出全部平台和仍支持的引导器。缺引导器时填写具体 `bootstrapException`，桥接版 Linux 和 Windows x64 不允许缺项。程序清单声明的 Native 与组件按原件全量展开，不能从源码猜平台。
 - `components`、`packs`、`collections` 各按序号递增，最后一项是当前签名索引，历史同序同文只列一次。要验证水位，须列入全部受支持历史水位及原件。历史组件通道仅接受演练工具中指定的旧签名标签，且必须早于首个官方 public-stable 快照，不允许倒退。撤回包也要保留，禁止推荐。索引与清单重合的组件同版本同平台不能换包。
 - `appearance` 列全所需证明。各仓可加 `"extra": {"标签/资产": {"sha256": "原件摘要", "signed": true}}`，补入其他发包附件、机器标签、历史帮助、组件 README 或必须长期访问的地址。无独立签名的历史文档使用 false，仍需摘要。两仓静态共用依赖须放相同路径和字节。辅助索引内有各自仓名，分仓登记。
-- 演练下一版时同时在 core 末尾和 desktop 增加 0.3.1，保留 0.3.0 所有材料。新仓另放 `cutex-0.3.1`、`v0.3.1`、新程序名和新指针，后端副程序仍为 cutex-mcp。次版引导器命名待正式确认。可选短命令不参与包验收。
+- 演练下一版时同时在 core 末尾和 desktop 增加 0.3.2，保留 0.3.1 所有材料。新仓另放 `cutex-0.3.2`、`v0.3.2`、新程序名和新指针，后端副程序仍为 cutex-mcp。次版引导器命名待正式确认。可选短命令不参与包验收。
 
 ## 匿名读回与主人操作
 

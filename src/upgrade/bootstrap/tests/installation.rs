@@ -185,7 +185,7 @@ fn signed_bootstrap_installs_and_repairs_only_the_selected_release_pair() {
                 dir.join(pair.main_name())
             );
             let record = integrity::read(&layout, release).unwrap();
-            if release != "0.3.0" {
+            if !matches!(release, "0.3.0" | "0.3.1") {
                 assert_eq!(record.source, integrity::SOURCE_STAGE);
                 assert_eq!(
                     record.artifact_sha256.as_deref(),
@@ -311,7 +311,7 @@ fn r3_online_signed_in_place_upgrade_follows_the_quiesced_runner() {
         let names = ServiceNames::for_layout(&layout).unwrap();
         let data = binding.data.path.join("owner-state");
         fs::write(&data, b"preserved").unwrap();
-        let next = publish(root, key, "0.3.0", 43, None, |_| {}).manifest;
+        let next = publish(root, key, "0.3.1", 43, None, |_| {}).manifest;
         let target = Target {
             release: &next.cutex.release,
             commit: &next.cutex.commit,
@@ -454,7 +454,7 @@ fn signed_bootstrap_reinstalls_after_retained_uninstall_manual_deletion_and_forg
 
 #[test]
 fn a_release_label_alone_cannot_authorize_a_renamed_service_install() {
-    fixture_for("0.3.1", |t, root, _, _| {
+    fixture_for("0.3.2", |t, root, _, _| {
         let layout = Layout::at(root.join("apps"));
         let services = Services::new(root, false);
         t.with_payload(&layout, None, |opts, _| {
@@ -509,7 +509,7 @@ fn windows_manual_resume_after_swap_intent_checks_the_renamed_main_slot() {
         Interrupt::MissingCommand,
         Interrupt::ForeignCommand,
     ] {
-        fixture_for("0.3.0", |t, root, key, _| {
+        fixture_for("0.3.1", |t, root, key, _| {
             let mut req = request(root);
             let services = Services::new(root, false);
             let ready = Ready {
@@ -521,7 +521,7 @@ fn windows_manual_resume_after_swap_intent_checks_the_renamed_main_slot() {
             let layout = Layout::at(&binding.install.as_ref().unwrap().path);
             let name = ServiceNames::for_layout(&layout).unwrap().task_name;
             let initial = task::verify(&layout, &name, &services).unwrap();
-            let next = "0.3.1";
+            let next = "0.3.2";
             let manifest = stage_windows_target(&layout, root, key, next);
             let target = Target {
                 release: next,
@@ -602,7 +602,7 @@ fn windows_fresh_repair_and_upgrade_keep_one_registration_and_path() {
         );
         assert_eq!(fs::read(&path).unwrap(), before);
 
-        let next = "0.3.1";
+        let next = "0.3.2";
         let manifest = stage_windows_target(&layout, root, key, next);
         let target = Target {
             release: next,
@@ -768,8 +768,8 @@ fn interrupted_registration_resumes_original_id_only() {
 
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
-fn interrupted_registration_resumes_signed_0_3_1_payload() {
-    check_interrupted_registration("0.3.1");
+fn interrupted_registration_resumes_signed_0_3_2_payload() {
+    check_interrupted_registration("0.3.2");
 }
 
 fn check_interrupted_registration(release: &str) {
@@ -931,7 +931,7 @@ fn fresh_install_rejects_private_runtime_host_in_fixture_app_data() {
 #[cfg(windows)]
 #[test]
 fn windows_default_install_repairs_the_same_signed_task_below_a_profile_junction() {
-    fixture_for("0.3.0", |t, root, _, _| {
+    fixture_for("0.3.1", |t, root, _, _| {
         let profile = root.join("profile");
         let moved = root.join("moved profile");
         fs::create_dir(&moved).unwrap();
